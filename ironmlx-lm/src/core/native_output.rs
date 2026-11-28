@@ -217,6 +217,15 @@ impl NativeOutputParser {
         })
     }
 
+    /// True when output stopped inside the header of a new Inkling message.
+    /// A partial end-of-sampling marker is not a new message.
+    pub(crate) fn cut_inside_message_header(&self) -> bool {
+        self.dialect == NativeOutputDialect::Inkling2
+            && self.inkling_header
+            && !self.pending.is_empty()
+            && !"<|content_model_end_sampling|>".starts_with(self.pending.as_str())
+    }
+
     pub fn new(config: NativeOutputDecoderConfig) -> Self {
         let state = if config.reasoning_enabled
             && !matches!(

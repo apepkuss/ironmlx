@@ -821,6 +821,8 @@ pub(crate) fn compile_output_constraint_with_native(
         }
         (plan, _) => plan,
     };
+    // Protocol decoders report the token limit and return only completed calls.
+    let plan = plan.map(|plan| plan.allow_length_truncation());
     match max_output_tokens {
         Some(total) => tokenizer.apply_reasoning_budget(plan, native_output, total),
         None => Ok(plan),

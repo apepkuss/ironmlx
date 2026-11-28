@@ -475,6 +475,7 @@ fn anthropic_stop_reason(reason: &'static str) -> &'static str {
     match reason {
         "stop" => "end_turn",
         "length" => "max_tokens",
+        "tool_calls" => "tool_use",
         other => other,
     }
 }
@@ -1509,12 +1510,7 @@ async fn anthropic_stream_completion(
             .map(|context| &context.constraint_options)
             .cloned()
             .unwrap_or_default();
-        let frames = match encoder.finish(
-            &options,
-            anthropic_stop_reason(model_finish),
-            output_tokens,
-            thinking_tokens,
-        ) {
+        let frames = match encoder.finish(&options, output_tokens, thinking_tokens) {
             Ok(frames) => frames,
             Err(error) => {
                 let _ = tx.blocking_send(Ok(anthropic_error_event(&format!("{error:#}"))));
@@ -2107,6 +2103,7 @@ mod tests {
     fn anthropic_stop_reason_maps_openai_reasons() {
         assert_eq!(anthropic_stop_reason("stop"), "end_turn");
         assert_eq!(anthropic_stop_reason("length"), "max_tokens");
+        assert_eq!(anthropic_stop_reason("tool_calls"), "tool_use");
         assert_eq!(anthropic_stop_reason("other"), "other");
     }
 }

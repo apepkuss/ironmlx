@@ -641,6 +641,12 @@ impl fmt::Debug for ConstraintPlan {
 }
 
 impl ConstraintPlan {
+    /// Let a caller's output decoder handle an unfinished result at the token limit.
+    pub fn allow_length_truncation(mut self) -> Self {
+        self.require_accepting_state_at_length = false;
+        self
+    }
+
     fn guard_tool_schemas(
         self,
         dialect: ToolDialect,
@@ -3197,6 +3203,9 @@ mod tests {
                 .start_session()
                 .unwrap()
                 .requires_accepting_state_at_length());
+            let mut truncated = tool_only.allow_length_truncation().start_session().unwrap();
+            assert!(!truncated.requires_accepting_state_at_length());
+            assert!(!truncated.is_accepting().unwrap());
         }
 
         let structured_output = tokenizer

@@ -1443,11 +1443,7 @@ fn tool_unary_response(
         role: "assistant",
         content,
         model: model_id,
-        stop_reason: Some(if has_tool_calls {
-            "tool_use"
-        } else {
-            output.finish_reason
-        }),
+        stop_reason: Some(output.finish_reason),
         stop_sequence: None,
         usage: Usage {
             input_tokens,
@@ -1516,6 +1512,7 @@ pub(crate) struct ToolStreamEncoder {
     open_thinking: Option<(usize, String)>,
     open_text_index: Option<usize>,
     call_names: Vec<String>,
+    finish_reason: Option<GeneratedFinishReason>,
     content: String,
     output_format: StructuredOutputFormat,
 }
@@ -1535,6 +1532,7 @@ impl ToolStreamEncoder {
             open_thinking: None,
             open_text_index: None,
             call_names: Vec::new(),
+            finish_reason: None,
             content: String::new(),
             output_format,
         }
@@ -1700,7 +1698,12 @@ impl ToolStreamEncoder {
                         &serde_json::json!({"type": "content_block_stop", "index": index}),
                     ));
                 }
-                GeneratedOutputEvent::Finished(_) => {}
+                GeneratedOutputEvent::Finished(reason) => {
+                    anyhow::ensure!(
+                        self.finish_reason.replace(reason).is_none(),
+                        "duplicate Messages stream terminal event"
+                    );
+                }
                 other => anyhow::bail!(
                     "Anthropic Messages cannot represent generated {} output",
                     other.kind()
@@ -1713,11 +1716,18 @@ impl ToolStreamEncoder {
     pub(crate) fn finish(
         mut self,
         options: &ToolConstraintOptions,
-        model_finish: &'static str,
         output_tokens: u32,
         thinking_tokens: u32,
     ) -> anyhow::Result<Vec<Bytes>> {
-        super::openai::validate_tool_choice_output(options, &self.call_names, model_finish)?;
+        let finish_reason = self
+            .finish_reason
+            .ok_or_else(|| anyhow::anyhow!("Messages stream ended before a terminal event"))?;
+        super::openai::validate_tool_choice_output(
+            options,
+            &self.call_names,
+            finish_reason.as_str(),
+        )?;
+        let stop_reason = anthropic_finish_reason(finish_reason);
         let mut frames = Vec::new();
         self.close_thinking(&mut frames);
         self.close_text(&mut frames);
@@ -1735,11 +1745,6 @@ impl ToolStreamEncoder {
                 &serde_json::json!({"type": "content_block_stop", "index": 0}),
             ));
         }
-        let stop_reason = if self.call_names.is_empty() {
-            model_finish
-        } else {
-            "tool_use"
-        };
         self.output_format.validate_completion(
             &self.content,
             !self.call_names.is_empty(),
@@ -1877,11 +1882,6 @@ where
         }
         if let Some(reason) = event.finish_reason {
             model_finish = reason;
-            output.finish_reason = match reason {
-                "stop" => "end_turn",
-                "length" => "max_tokens",
-                other => other,
-            };
             finished = true;
             break;
         }
@@ -2023,16 +2023,7 @@ where
                 return;
             }
         }
-        let stop_reason = anthropic_finish_reason(
-            GeneratedFinishReason::from_generation(model_finish, !encoder.call_names.is_empty())
-                .expect("generation finish reason already validated"),
-        );
-        let frames = match encoder.finish(
-            &constraint_options,
-            stop_reason,
-            output_tokens,
-            thinking_tokens,
-        ) {
+        let frames = match encoder.finish(&constraint_options, output_tokens, thinking_tokens) {
             Ok(frames) => frames,
             Err(error) => {
                 let _ = tx.send(Ok(format_stream_error(&error))).await;
@@ -2121,7 +2112,6 @@ where
         }
         let mut output_tokens: u32 = 0;
         let mut thinking_tokens: u32 = 0;
-        let mut model_finish: &'static str = "stop";
         let mut finished = false;
         while let Some(ev) =
             super::api_transport::recv_or_disconnect(&disconnect, &mut event_rx).await
@@ -2147,7 +2137,6 @@ where
                 thinking_tokens += 1;
             }
             if let Some(reason) = ev.finish_reason {
-                model_finish = reason;
                 match decoder.finish(reason) {
                     Ok(tail) => events.extend(tail),
                     Err(error) => {
@@ -2180,13 +2169,8 @@ where
             let _ = tx.send(Ok(format_stream_error(&error))).await;
             return;
         }
-        let stop_reason = anthropic_finish_reason(
-            GeneratedFinishReason::from_generation(model_finish, false)
-                .expect("generation finish reason already validated"),
-        );
         let frames = match encoder.finish(
             &ToolConstraintOptions::default(),
-            stop_reason,
             output_tokens,
             thinking_tokens,
         ) {
@@ -3167,7 +3151,7 @@ mod tests {
                         name: "get_weather".to_owned(),
                         arguments: serde_json::json!({"city": "Tokyo"}),
                     }],
-                    finish_reason: "end_turn",
+                    finish_reason: "tool_use",
                     completion_tokens: 7,
                     thinking_tokens: 0,
                 },
@@ -3232,12 +3216,13 @@ mod tests {
                         GeneratedOutputEvent::ReasoningDelta("check ".to_owned()),
                         GeneratedOutputEvent::ReasoningDelta("evidence".to_owned()),
                         GeneratedOutputEvent::TextDelta("answer".to_owned()),
+                        GeneratedOutputEvent::Finished(GeneratedFinishReason::Stop),
                     ])
                     .unwrap(),
             );
             frames.extend(
                 encoder
-                    .finish(&ToolConstraintOptions::default(), "end_turn", 3, 2)
+                    .finish(&ToolConstraintOptions::default(), 3, 2)
                     .unwrap(),
             );
             let payloads = frames.iter().map(event_payload).collect::<Vec<_>>();
@@ -3301,12 +3286,13 @@ mod tests {
                             name: "time".to_owned(),
                             arguments: serde_json::json!({"zone": "Asia/Tokyo"}),
                         }),
+                        GeneratedOutputEvent::Finished(GeneratedFinishReason::ToolCalls),
                     ])
                     .unwrap(),
             );
             frames.extend(
                 encoder
-                    .finish(&ToolConstraintOptions::default(), "end_turn", 9, 0)
+                    .finish(&ToolConstraintOptions::default(), 9, 0)
                     .unwrap(),
             );
             let payloads = frames.iter().map(event_payload).collect::<Vec<_>>();
@@ -3338,19 +3324,121 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn completed_call_survives_a_later_truncation_in_messages() {
+            let request = request_with_choice(serde_json::json!({"type": "any"}))
+                .into_chat_request()
+                .unwrap();
+            let prepared = super::super::super::openai::prepare_tool_request(
+                &request,
+                Some(ToolDialect::Qwen35),
+            )
+            .unwrap()
+            .unwrap();
+            let mut decoder = GeneratedOutputDecoder::from_decoded(Some(ToolOutputDecoderConfig {
+                dialect: prepared.dialect,
+                response_id: "msg_truncated".to_owned(),
+                definitions: prepared.definitions,
+                output_schema: None,
+            }))
+            .unwrap();
+            let mut events = decoder
+                .push_text_delta(concat!(
+                    "<tool_call><function=get_weather><parameter=city>Tokyo</parameter></function></tool_call>",
+                    "<tool_call><function=get_weather><parameter=city>Par",
+                ))
+                .unwrap();
+            events.extend(decoder.finish("length").unwrap());
+
+            let mut output = ParsedToolOutput {
+                content: String::new(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: "end_turn",
+                completion_tokens: 57,
+                thinking_tokens: 0,
+            };
+            collect_tool_events(&mut output, events.clone()).unwrap();
+            let response = tool_unary_response(
+                "msg_truncated".to_owned(),
+                "local-model".to_owned(),
+                12,
+                output,
+                StructuredOutputFormat::Text,
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let message: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let content = message["content"].as_array().unwrap();
+            assert_eq!(message["stop_reason"], "max_tokens");
+            assert_eq!(content.len(), 1);
+            assert_eq!(content[0]["input"]["city"], "Tokyo");
+
+            let mut encoder = ToolStreamEncoder::new(
+                "msg_truncated".to_owned(),
+                "local-model".to_owned(),
+                12,
+                StructuredOutputFormat::Text,
+            );
+            let mut frames = encoder.push_events(events).unwrap();
+            frames.extend(
+                encoder
+                    .finish(&prepared.constraint_options.unwrap(), 57, 0)
+                    .unwrap(),
+            );
+            let payloads = frames.iter().map(event_payload).collect::<Vec<_>>();
+            let blocks = payloads
+                .iter()
+                .filter(|payload| payload["type"] == "content_block_start")
+                .collect::<Vec<_>>();
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0]["content_block"]["name"], "get_weather");
+            assert_eq!(
+                payloads
+                    .iter()
+                    .find(|payload| payload["type"] == "message_delta")
+                    .unwrap()["delta"]["stop_reason"],
+                "max_tokens"
+            );
+            assert_eq!(payloads.last().unwrap()["type"], "message_stop");
+        }
+
         #[test]
         fn stream_encoder_enforces_required_and_serial_choices() {
             let required = ToolConstraintOptions {
                 choice: ironmlx_lm::core::constrained::ToolChoiceConstraint::Required,
                 allow_parallel_calls: true,
             };
-            let encoder = ToolStreamEncoder::new(
+            let mut encoder = ToolStreamEncoder::new(
                 "msg_1".to_owned(),
                 "local-model".to_owned(),
                 1,
                 StructuredOutputFormat::Text,
             );
-            assert!(encoder.finish(&required, "end_turn", 1, 0).is_err());
+            encoder
+                .push_events(vec![GeneratedOutputEvent::Finished(
+                    GeneratedFinishReason::Stop,
+                )])
+                .unwrap();
+            assert!(encoder.finish(&required, 1, 0).is_err());
+
+            let mut truncated = ToolStreamEncoder::new(
+                "msg_3".to_owned(),
+                "local-model".to_owned(),
+                1,
+                StructuredOutputFormat::Text,
+            );
+            truncated
+                .push_events(vec![GeneratedOutputEvent::Finished(
+                    GeneratedFinishReason::Length,
+                )])
+                .unwrap();
+            let frames = truncated.finish(&required, 1, 0).unwrap();
+            assert!(frames
+                .iter()
+                .any(|frame| String::from_utf8_lossy(frame)
+                    .contains("\"stop_reason\":\"max_tokens\"")));
 
             let serial = ToolConstraintOptions {
                 choice: ironmlx_lm::core::constrained::ToolChoiceConstraint::Auto,
@@ -3374,9 +3462,10 @@ mod tests {
                         name: "two".to_owned(),
                         arguments: serde_json::json!({}),
                     }),
+                    GeneratedOutputEvent::Finished(GeneratedFinishReason::ToolCalls),
                 ])
                 .unwrap();
-            assert!(encoder.finish(&serial, "end_turn", 1, 0).is_err());
+            assert!(encoder.finish(&serial, 1, 0).is_err());
         }
     }
 }

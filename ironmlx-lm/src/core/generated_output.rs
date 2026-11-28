@@ -384,6 +384,13 @@ impl<'a> GeneratedOutputDecoder<'a> {
                 .native_parser
                 .as_ref()
                 .is_some_and(NativeOutputParser::is_reasoning);
+        // The limit can also land in the header of the next message, before
+        // any parser knows whether another call was coming.
+        let cut_message = reason == "length"
+            && self
+                .native_parser
+                .as_ref()
+                .is_some_and(NativeOutputParser::cut_inside_message_header);
         let native_events = match self.native_parser.take() {
             Some(parser) => parser.finish(reason)?,
             None => Vec::new(),
@@ -407,11 +414,13 @@ impl<'a> GeneratedOutputDecoder<'a> {
             None => Vec::new(),
         });
         self.record_tool_calls(&events);
-        events.push(GeneratedOutputEvent::Finished(if dropped_call {
-            GeneratedFinishReason::Length
-        } else {
-            GeneratedFinishReason::from_generation(reason, self.saw_tool_call)?
-        }));
+        events.push(GeneratedOutputEvent::Finished(
+            if dropped_call || cut_message {
+                GeneratedFinishReason::Length
+            } else {
+                GeneratedFinishReason::from_generation(reason, self.saw_tool_call)?
+            },
+        ));
         Ok(events)
     }
 
@@ -591,6 +600,50 @@ mod tests {
             .push_text_delta("<tool_call><function=get_weather><parameter=city>Tok")
             .unwrap();
         assert!(decoder.finish("stop").is_err());
+    }
+
+    #[test]
+    fn a_limit_inside_the_next_inkling_message_header_ends_the_reply_as_length() {
+        let call = "<|message_model|><|content_invoke_tool_json|>\
+            {\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\",\"days\":2}}<|end_message|>";
+        for (tail, expected) in [
+            ("", GeneratedFinishReason::ToolCalls),
+            ("<|content_model_end_", GeneratedFinishReason::ToolCalls),
+            ("<|message_model|>", GeneratedFinishReason::Length),
+            (
+                "<|message_model|><|content_invoke_",
+                GeneratedFinishReason::Length,
+            ),
+        ] {
+            let mut decoder = GeneratedOutputDecoder::from_decoded_with_native(
+                Some(ToolOutputDecoderConfig {
+                    dialect: ToolDialect::Inkling2,
+                    response_id: "response".to_owned(),
+                    definitions: vec![weather_tool()],
+                    output_schema: None,
+                }),
+                Some(NativeOutputDecoderConfig {
+                    dialect: crate::core::native_output::NativeOutputDialect::Inkling2,
+                    reasoning_enabled: false,
+                }),
+            )
+            .unwrap();
+            let mut events = decoder.push_text_delta(call).unwrap();
+            events.extend(decoder.push_text_delta(tail).unwrap());
+            events.extend(decoder.finish("length").unwrap());
+            assert_eq!(
+                events,
+                vec![
+                    GeneratedOutputEvent::ToolCall(ToolCall {
+                        id: "call_response_0".to_owned(),
+                        name: "get_weather".to_owned(),
+                        arguments: serde_json::json!({"city": "Tokyo", "days": 2}),
+                    }),
+                    GeneratedOutputEvent::Finished(expected),
+                ],
+                "{tail:?}"
+            );
+        }
     }
 
     #[test]
