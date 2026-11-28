@@ -1,11 +1,11 @@
 {
   "channel": "stable",
-  "tag": "v0.5.1",
-  "build": 13,
-  "source_commit": "b8d465752cf55b5a04eedc7b8d669609f87f3a43",
+  "tag": "v0.6.0",
+  "build": 14,
+  "source_commit": "b5138f0d0e802feae1390a57817eaf1913f13396",
   "feed_url": "https://raw.githubusercontent.com/apepkuss/ironmlx/updates/stable.xml",
-  "archive": "IronMLX-v0.5.1-update.zip",
-  "archive_sha256": "4c1fe6fddc3974aa322f3a1446b78118a5812f3594e5353a50eb1a26056044ec",
+  "archive": "IronMLX-v0.6.0-update.zip",
+  "archive_sha256": "66d3e596d648aa65adc4851ab89d52e87622b49ef98c639c29e9c933232cfd33",
   "feed": "stable.xml",
-  "feed_sha256": "ec2550ff51b8f2671c02deef8cd3fdca398a6c6e53fc53c465e28ac823698442"
+  "feed_sha256": "a895661d4eb47132ed2a8a5086f6e8a6c99983748ada574ecb404af287b5a1bd"
 }
