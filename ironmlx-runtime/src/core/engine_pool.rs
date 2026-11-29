@@ -3975,10 +3975,17 @@ async fn load_engine_variant(
                     prompt_lookup.is_none(),
                     "Inkling DSpark cannot share decoding with PromptLookup"
                 );
-                anyhow::ensure!(
-                    runtime.kv_cache_turboquant_bits.is_none(),
-                    "Inkling DSpark requires the native KV cache"
-                );
+                // KV quantization and active KV offload are daemon-wide defaults;
+                // DSpark only runs on the native KV cache, so it opts out here
+                // instead of failing the load.
+                if runtime.kv_cache_turboquant_bits.is_some() || runtime.active_kv_offload.enabled {
+                    tracing::warn!(
+                        model = %model.id,
+                        kv_quant = ?runtime.kv_cache_turboquant_bits,
+                        active_kv_offload = runtime.active_kv_offload.enabled,
+                        "Inkling DSpark uses the native KV cache; ignoring KV quantization and active KV offload for this model"
+                    );
+                }
                 let path = mtp.model_dir.join("mtp.safetensors");
                 let draft = run_load_section(|| {
                     ironmlx_lm::models::DFlash2DraftModel::from_inkling_sidecar(&loader, &path)
