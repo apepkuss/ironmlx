@@ -758,6 +758,18 @@ pub(crate) fn compile_output_constraint_with_native(
     max_output_tokens: Option<usize>,
 ) -> anyhow::Result<Option<ironmlx_lm::core::constrained::ConstraintPlan>> {
     let enabled_reasoning = native_output.filter(|config| config.reasoning_enabled);
+    // Tool grammars for a dialect that reasons before every call decision keep
+    // its reasoning rule; the decoder hides that text when it was disabled.
+    let tool_reasoning = enabled_reasoning.or_else(|| {
+        native_output
+            .filter(|config| config.dialect.tool_grammar_keeps_reasoning())
+            .map(
+                |config| ironmlx_lm::core::native_output::NativeOutputDecoderConfig {
+                    reasoning_enabled: true,
+                    ..config
+                },
+            )
+    });
     let plan = prepared_tools
         .and_then(|prepared| {
             prepared
@@ -768,7 +780,7 @@ pub(crate) fn compile_output_constraint_with_native(
         .map(|(prepared, options)| {
             if matches!(&options.choice, ToolChoiceConstraint::Auto) {
                 if let Some(schema) = output_schema {
-                    if let Some(reasoning) = enabled_reasoning {
+                    if let Some(reasoning) = tool_reasoning {
                         return tokenizer.compile_tool_or_json_constraint_with_reasoning(
                             &prepared.model_definitions,
                             options,
@@ -783,14 +795,16 @@ pub(crate) fn compile_output_constraint_with_native(
                     );
                 }
             }
-            if !matches!(options.choice, ToolChoiceConstraint::Auto) {
-                if let Some(reasoning) = enabled_reasoning {
-                    return tokenizer.compile_tool_constraint_with_reasoning(
-                        &prepared.model_definitions,
-                        options,
-                        reasoning,
-                    );
-                }
+            let reasoning = tool_reasoning.filter(|reasoning| {
+                !matches!(options.choice, ToolChoiceConstraint::Auto)
+                    || reasoning.dialect.tool_grammar_keeps_reasoning()
+            });
+            if let Some(reasoning) = reasoning {
+                return tokenizer.compile_tool_constraint_with_reasoning(
+                    &prepared.model_definitions,
+                    options,
+                    reasoning,
+                );
             }
             tokenizer.compile_tool_constraint(&prepared.model_definitions, options)
         })

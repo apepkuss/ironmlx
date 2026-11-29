@@ -180,6 +180,24 @@ impl NativeOutputDialect {
         }
     }
 
+    /// Whether tool grammars must keep this dialect's reasoning even when the
+    /// request disabled it, with the reasoning text left out of the response.
+    ///
+    /// Inkling reasons before deciding on a tool call at every effort level,
+    /// including 0, and an empty reasoning message only makes it reason again.
+    /// Its reasoning message opens with a special token that no text or call
+    /// rule can produce, so a grammar without an explicit reasoning rule masks
+    /// the model's first choice and it answers in text instead of calling.
+    pub fn tool_grammar_keeps_reasoning(self) -> bool {
+        matches!(self, Self::Inkling2)
+    }
+
+    /// Whether a response hides reasoning this dialect produced although the
+    /// request disabled it (see [`Self::tool_grammar_keeps_reasoning`]).
+    pub fn hides_disabled_reasoning(self) -> bool {
+        self.tool_grammar_keeps_reasoning()
+    }
+
     /// Gemma channel delimiters and GLM's `<think>` delimiters are special
     /// tokens and must remain visible to the parser. The remaining tagged
     /// reasoning dialects encode their markers as ordinary text.

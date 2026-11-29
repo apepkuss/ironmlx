@@ -244,6 +244,12 @@ pub struct ToolOutputDecoderConfig {
     pub output_schema: Option<serde_json::Value>,
 }
 
+fn hides_reasoning(native: Option<NativeOutputDecoderConfig>) -> bool {
+    native.is_some_and(|config| {
+        !config.reasoning_enabled && config.dialect.hides_disabled_reasoning()
+    })
+}
+
 /// Converts committed token ids into protocol-neutral typed output events.
 ///
 /// The decoder owns request-local detokenization and optional native tool
@@ -253,6 +259,9 @@ pub struct GeneratedOutputDecoder<'a> {
     detok: Option<DecodeStream<'a>>,
     native_parser: Option<NativeOutputParser>,
     tool_parser: Option<ToolCallParser>,
+    /// Drop reasoning text the model produced although the request disabled
+    /// it; token accounting still sees it as reasoning.
+    hide_reasoning: bool,
     saw_tool_call: bool,
     last_token_was_reasoning: bool,
     reasoning_incomplete: bool,
@@ -281,6 +290,7 @@ impl<'a> GeneratedOutputDecoder<'a> {
             detok: Some(tokenizer.decode_stream(skip_special)),
             native_parser: native.map(NativeOutputParser::new),
             tool_parser,
+            hide_reasoning: hides_reasoning(native),
             saw_tool_call: false,
             last_token_was_reasoning: false,
             reasoning_incomplete: false,
@@ -303,6 +313,7 @@ impl<'a> GeneratedOutputDecoder<'a> {
             detok: None,
             native_parser: native.map(NativeOutputParser::new),
             tool_parser,
+            hide_reasoning: hides_reasoning(native),
             saw_tool_call: false,
             last_token_was_reasoning: false,
             reasoning_incomplete: false,
@@ -455,6 +466,7 @@ impl<'a> GeneratedOutputDecoder<'a> {
                     Some(parser) => output.extend(parser.push(&text)?),
                     None => output.push(GeneratedOutputEvent::TextDelta(text)),
                 },
+                GeneratedOutputEvent::ReasoningDelta(_) if self.hide_reasoning => {}
                 other => output.push(other),
             }
         }
@@ -643,6 +655,37 @@ mod tests {
                 ],
                 "{tail:?}"
             );
+        }
+    }
+
+    #[test]
+    fn inkling_reasoning_is_hidden_only_when_the_request_disabled_it() {
+        let call = "<|message_model|><|content_thinking|>Need the weather tool.<|end_message|>\
+                    <|message_model|>get_weather<|content_invoke_tool_json|>\
+                    {\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\",\"days\":2}}<|end_message|>";
+        for reasoning_enabled in [false, true] {
+            let mut decoder = GeneratedOutputDecoder::from_decoded_with_native(
+                Some(ToolOutputDecoderConfig {
+                    dialect: ToolDialect::Inkling2,
+                    response_id: "response".to_owned(),
+                    definitions: vec![weather_tool()],
+                    output_schema: None,
+                }),
+                Some(NativeOutputDecoderConfig {
+                    dialect: crate::core::native_output::NativeOutputDialect::Inkling2,
+                    reasoning_enabled,
+                }),
+            )
+            .unwrap();
+            let mut events = decoder.push_text_delta(call).unwrap();
+            events.extend(decoder.finish("stop").unwrap());
+            let reasoning = events
+                .iter()
+                .any(|event| matches!(event, GeneratedOutputEvent::ReasoningDelta(_)));
+            assert_eq!(reasoning, reasoning_enabled);
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, GeneratedOutputEvent::ToolCall(_))));
         }
     }
 
