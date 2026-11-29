@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 ironmlx-audio = { path = "../ironmlx-audio" }
 clap = { version = "4", features = ["derive"], optional = true }
+# Matches the production MLX precision before integration/all-target tests run.
+ctor = { version = "1", optional = true }
 ironmlx-core = { path = "../ironmlx-core" }
 ironmlx-ane = { path = "../ironmlx-ane" }
 mlx = { path = "../mlx" }
@@ -36,13 +38,15 @@ uuid = { version = "1", features = ["v4"] }
 default = []
 tools = ["dep:clap"]
 vision-dump = []
-test-support = []
+test-support = ["dep:ctor"]
 
 [dev-dependencies]
 ironmlx-core = { path = "../ironmlx-core", features = ["test-support"] }
 approx = "0.5"
 serial_test = { version = "3", default-features = false }
 dirs = "6"
+# Unit-test builds do not enable crate features, so they need the macro here too.
+ctor = "1"
 
 [[bin]]
 name = "ironmlx-bf16-linear-layout-ab"

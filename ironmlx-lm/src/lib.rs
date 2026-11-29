@@ -7,3 +7,6 @@ pub use anyhow::{Error, Result};
 pub use core::{ChatTemplate, KVCache, Loader, Message, Model, QuantMeta, Sampler, Tokenizer};
 #[cfg(feature = "test-support")]
 pub mod test_support;
+
+#[cfg(any(test, feature = "test-support"))]
+mod test_precision;
