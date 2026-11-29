@@ -1725,9 +1725,10 @@ fn run_app_daemon(args: ServeArgs) -> Result<()> {
     })
 }
 
-/// Serve one ASR, diarization or Breeze TTS checkpoint through the engine
-/// pool, which owns their non-causal runtimes.
-fn run_audio_server(args: ServeArgs, model_dir: PathBuf) -> Result<()> {
+/// Serve one ASR, diarization, Breeze TTS or IndexTTS checkpoint through the
+/// engine pool, which owns their non-causal runtimes. IndexTTS uses the
+/// resources the App prepared under the data root.
+fn run_audio_server(args: ServeArgs, model_dir: PathBuf, indextts: bool) -> Result<()> {
     use ironmlx_runtime::core::engine_pool::{
         EngineLoadPolicy, EngineModelManifest, EnginePoolConfig,
     };
@@ -1739,12 +1740,19 @@ fn run_audio_server(args: ServeArgs, model_dir: PathBuf) -> Result<()> {
     {
         bail!("audio model serving does not accept generation scheduler or speculative decoding settings");
     }
+    let audio = indextts
+        .then(|| {
+            ironmlx_runtime::core::audio_execution::AudioModelResources::prepared_indextts25(
+                &ironmlx_runtime::core::data_root::data_root()?,
+            )
+        })
+        .transpose()?;
     let manifest = EngineModelManifest {
         id: single_model_id(&args)?,
         path: model_dir,
         load_policy: EngineLoadPolicy::Preload,
         default: false,
-        audio: None,
+        audio,
         decision: None,
         scheduler_profile: None,
         mtp_model_dir: None,
@@ -1795,11 +1803,14 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         ));
     }
 
+    if ironmlx_audio::indextts25::is_source_snapshot(&model_dir) {
+        return run_audio_server(args, model_dir, true);
+    }
     if matches!(
         read_model_type(&model_dir)?.as_str(),
         "qwen3_asr" | "nemotron_diarization" | "breeze_tts"
     ) {
-        return run_audio_server(args, model_dir);
+        return run_audio_server(args, model_dir, false);
     }
 
     let mut resolved_scheduler = if args.dflash2_model_dir.is_some() {

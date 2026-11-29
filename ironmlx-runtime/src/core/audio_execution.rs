@@ -36,6 +36,30 @@ pub struct AudioModelResources {
     pub execution: AudioExecutionLimits,
 }
 impl AudioModelResources {
+    /// IndexTTS 2.5 resources at the layout the App prepares under the data
+    /// root. Only the location is fixed here; the loader verifies contents.
+    pub fn prepared_indextts25(data_root: &std::path::Path) -> anyhow::Result<Self> {
+        let directory = data_root
+            .join("audio/indextts25")
+            .join(ironmlx_audio::indextts25::source_revision());
+        let resources = Self {
+            derived_resources: directory.join("derived"),
+            resource_lock: directory.join("sources.json"),
+            wetext_fsts: directory.join("text/wetext/fsts"),
+            unidic_dir: directory.join("text/unidic-lite-1.0.8/unidic_lite/dicdir"),
+            execution: AudioExecutionLimits::default(),
+        };
+        if !resources.resource_lock.is_file() {
+            anyhow::bail!(
+                "IndexTTS 2.5 reference encoder and text resources are not prepared at {}; \
+                 download IndexTTS 2.5 once in the IronMLX App to prepare them, or pass \
+                 --model-manifest with an explicit audio resources entry",
+                directory.display()
+            );
+        }
+        Ok(resources)
+    }
+
     fn resolved(&self, snapshot: PathBuf) -> ResolvedModelResources {
         ResolvedModelResources {
             source_snapshot: snapshot,

@@ -23,6 +23,13 @@ See [ironmlx-audio developer reference](../ironmlx-audio/README.md) for the reso
 conversion tools. Resource paths are explicit local paths. Loading validates the
 resources; the server does not download or convert them.
 
+For a single model, `ironmlx serve --model <snapshot>` recognizes the fixed
+IndexTTS 2.5 snapshot and uses the resources the App prepared under the data root,
+`<data-root>/audio/indextts25/<revision>/` (`~/.ironmlx` by default, or
+`ironmlx --data-root <DIR>`). If they are missing, startup fails and names that
+directory; download IndexTTS 2.5 once in the App, or use a manifest with explicit
+paths.
+
 For the model pool, use `ironmlx serve --model-manifest models.json`:
 
 ```json
