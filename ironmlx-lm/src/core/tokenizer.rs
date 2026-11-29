@@ -264,6 +264,28 @@ impl Tokenizer {
         chat.render_serializable(messages, add_generation_prompt, extra_kwargs)
     }
 
+    /// Render a free-form (unconstrained) generation prompt. Unlike
+    /// [`Self::apply_chat_template`], this honours a disabled reasoning mode
+    /// whose template cannot express it, by opening the visible answer
+    /// channel (see `NativeOutputDialect::reasoning_off_prompt_suffix`).
+    /// Native tool grammars emit their own message headers, so tool prompts
+    /// must keep using [`Self::apply_chat_template`].
+    pub fn apply_generation_chat_template<M: Serialize>(
+        &self,
+        messages: &[M],
+        extra_kwargs: Option<&serde_json::Value>,
+    ) -> Result<String> {
+        let mut prompt = self.apply_chat_template(messages, true, extra_kwargs)?;
+        if let Some(dialect) = self.native_output_dialect {
+            if let Some(suffix) = dialect.reasoning_off_prompt_suffix() {
+                if !dialect.reasoning_enabled(extra_kwargs)? {
+                    prompt.push_str(suffix);
+                }
+            }
+        }
+        Ok(prompt)
+    }
+
     /// Render and tokenize a native tool prompt with exact-result and safe-prefix caching.
     /// Cache keys preserve the exact serialized messages and template kwargs. Prefix reuse is
     /// restricted to context-independent special-token boundaries (not normalized, single-word,

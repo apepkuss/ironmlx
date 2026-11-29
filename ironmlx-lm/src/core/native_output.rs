@@ -164,6 +164,22 @@ impl NativeOutputDialect {
         }
     }
 
+    /// Text appended to a rendered free-form prompt when reasoning is off, so
+    /// generation starts in the visible answer channel.
+    ///
+    /// Inkling's template only states a thinking effort; at effort 0 the
+    /// model still opens `<|content_thinking|>` on its own. Starting the
+    /// assistant message in `<|content_text|>` matches how the next turn
+    /// renders the reply, so the whole prompt stays a reusable prefix.
+    /// Constrained tool and schema grammars choose the channel themselves and
+    /// must not receive this suffix.
+    pub fn reasoning_off_prompt_suffix(self) -> Option<&'static str> {
+        match self {
+            Self::Inkling2 => Some("<|message_model|><|content_text|>"),
+            _ => None,
+        }
+    }
+
     /// Gemma channel delimiters and GLM's `<think>` delimiters are special
     /// tokens and must remain visible to the parser. The remaining tagged
     /// reasoning dialects encode their markers as ordinary text.
@@ -296,6 +312,17 @@ impl NativeOutputParser {
                 if STOP.starts_with(&self.pending) && !eof {
                     break;
                 }
+                // Standalone constrained JSON, and a reply whose prompt already
+                // opened the text channel, start at the payload without model
+                // framing; that payload may itself begin with `<`.
+                let header_start = ["<|message_model|>", "<|content_"].iter().any(|marker| {
+                    self.pending.starts_with(marker) || (!eof && marker.starts_with(&self.pending))
+                });
+                if !header_start {
+                    self.inkling_header = false;
+                    self.state = ChannelState::Text;
+                    continue;
+                }
                 if let Some(start) = self.pending.find("<|content_") {
                     let Some(end) = self.pending[start..].find("|>").map(|n| start + n + 2) else {
                         if eof {
@@ -326,13 +353,6 @@ impl NativeOutputParser {
                         events.push(GeneratedOutputEvent::TextDelta(channel));
                     }
                     self.inkling_header = false;
-                    continue;
-                }
-                // Standalone constrained JSON starts at its payload, without
-                // model framing. Ordinary generation uses the native header.
-                if !self.pending.starts_with('<') {
-                    self.inkling_header = false;
-                    self.state = ChannelState::Text;
                     continue;
                 }
                 if eof {
@@ -664,6 +684,35 @@ mod tests {
                     "<|tool_call>call:get_weather{}<tool_call|>".into()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn inkling_reply_opened_by_the_prompt_starts_at_its_payload() {
+        let dialect = NativeOutputDialect::Inkling2;
+        assert!(!dialect
+            .reasoning_enabled(Some(&serde_json::json!({"reasoning_effort": "none"})))
+            .unwrap());
+        assert_eq!(
+            dialect.reasoning_off_prompt_suffix(),
+            Some("<|message_model|><|content_text|>")
+        );
+        let mut parser = NativeOutputParser::new(NativeOutputDecoderConfig {
+            dialect,
+            reasoning_enabled: false,
+        });
+        let mut events = Vec::new();
+        for chunk in [
+            "<",
+            "b>391</b><|end_",
+            "message|><|content_model_end_sampling|>",
+        ] {
+            events.extend(parser.push(chunk).unwrap());
+        }
+        events.extend(parser.finish("stop").unwrap());
+        assert_eq!(
+            events,
+            vec![GeneratedOutputEvent::TextDelta("<b>391</b>".into())]
         );
     }
 

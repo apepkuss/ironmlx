@@ -166,7 +166,7 @@ fn ensure_mtp_generation_supported(
         | ironmlx_lm::models::ModelArchitecture::Gemma4
         | ironmlx_lm::models::ModelArchitecture::Inkling2 => Ok(()),
         _ => Err(anyhow!(
-            "--mtp-model-dir currently supports Qwen/Gemma4 generation only"
+            "--mtp-model-dir currently supports Qwen/Gemma4/Inkling generation only"
         )),
     }
 }
@@ -249,7 +249,7 @@ fn build_generate_request<M: Model>(
             content: prompt_content,
         }];
         let extra_kwargs = serde_json::json!({"enable_thinking": args.enable_thinking});
-        tokenizer.apply_chat_template(&messages, true, Some(&extra_kwargs))?
+        tokenizer.apply_generation_chat_template(&messages, Some(&extra_kwargs))?
     } else {
         prompt_content
     };
@@ -954,6 +954,6 @@ mod tests {
             &args,
         )
         .unwrap_err();
-        assert!(arch_err.to_string().contains("Qwen/Gemma4"));
+        assert!(arch_err.to_string().contains("Qwen/Gemma4/Inkling"));
     }
 }

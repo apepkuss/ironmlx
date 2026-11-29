@@ -174,11 +174,8 @@ pub fn render_and_encode(
             message
         })
         .collect();
-    let prompt = tokenizer.apply_chat_template(
-        &template_messages,
-        /* add_generation_prompt = */ true,
-        chat_template_kwargs,
-    )?;
+    let prompt =
+        tokenizer.apply_generation_chat_template(&template_messages, chat_template_kwargs)?;
     tokenizer.encode(&prompt, /* add_special_tokens = */ false)
 }
 

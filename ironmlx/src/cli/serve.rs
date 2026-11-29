@@ -178,7 +178,7 @@ pub struct ServeArgs {
     pub scheduler_autotune_report: bool,
 
     /// Optional local MTP/drafter model directory. When set, greedy or exact
-    /// sampled speculative decoding is enabled for supported Qwen and Gemma4 models.
+    /// sampled speculative decoding is enabled for supported Qwen, Gemma4 and Inkling models.
     #[arg(long = "mtp-model-dir")]
     pub mtp_model_dir: Option<PathBuf>,
 
@@ -665,7 +665,9 @@ fn resolve_serve_mtp_config(
         ironmlx_lm::models::ModelArchitecture::Qwen35Dense
         | ironmlx_lm::models::ModelArchitecture::Qwen35Moe
         | ironmlx_lm::models::ModelArchitecture::Gemma4 => {}
-        _ => bail!("ironmlx serve --mtp-model-dir currently supports Qwen/Gemma4 models only"),
+        _ => bail!(
+            "ironmlx serve --mtp-model-dir currently supports Qwen/Gemma4/Inkling models only"
+        ),
     }
     if !model_dir.exists() {
         bail!(
@@ -1723,7 +1725,9 @@ fn run_app_daemon(args: ServeArgs) -> Result<()> {
     })
 }
 
-fn run_asr_server(args: ServeArgs, model_dir: PathBuf) -> Result<()> {
+/// Serve one ASR, diarization or Breeze TTS checkpoint through the engine
+/// pool, which owns their non-causal runtimes.
+fn run_audio_server(args: ServeArgs, model_dir: PathBuf) -> Result<()> {
     use ironmlx_runtime::core::engine_pool::{
         EngineLoadPolicy, EngineModelManifest, EnginePoolConfig,
     };
@@ -1733,7 +1737,7 @@ fn run_asr_server(args: ServeArgs, model_dir: PathBuf) -> Result<()> {
         || resolve_prompt_lookup_config(&args)?.is_some()
         || args.scheduler_profile.is_some()
     {
-        bail!("ASR serving does not accept generation scheduler or speculative decoding settings");
+        bail!("audio model serving does not accept generation scheduler or speculative decoding settings");
     }
     let manifest = EngineModelManifest {
         id: single_model_id(&args)?,
@@ -1793,9 +1797,9 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
 
     if matches!(
         read_model_type(&model_dir)?.as_str(),
-        "qwen3_asr" | "nemotron_diarization"
+        "qwen3_asr" | "nemotron_diarization" | "breeze_tts"
     ) {
-        return run_asr_server(args, model_dir);
+        return run_audio_server(args, model_dir);
     }
 
     let mut resolved_scheduler = if args.dflash2_model_dir.is_some() {
@@ -3586,9 +3590,9 @@ mod scheduler_profile_tests {
                 ..SchedulerServeConfig::default()
             },
         )
-        .expect_err("non-Qwen/Gemma4 must be rejected");
+        .expect_err("non-Qwen/Gemma4/Inkling must be rejected");
 
-        assert!(err.to_string().contains("Qwen/Gemma4"));
+        assert!(err.to_string().contains("Qwen/Gemma4/Inkling"));
         std::fs::remove_dir_all(temp_dir).expect("cleanup");
     }
 

@@ -131,7 +131,7 @@ pub fn validate_mtp_pair(
         _ => {
             return Ok(MtpCompatibility::not_compatible(
                 MTP_UNSUPPORTED_ARCHITECTURE_CODE,
-                "MTP currently supports Qwen/Gemma4 models only.",
+                "MTP currently supports Qwen/Gemma4/Inkling models only.",
                 None,
             ));
         }

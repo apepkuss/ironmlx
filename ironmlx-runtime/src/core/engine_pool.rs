@@ -3594,7 +3594,7 @@ fn resolve_engine_mtp_config(
         | ModelArchitecture::Gemma4
         | ModelArchitecture::Inkling2 => {}
         _ => bail!(
-            "engine model `{}` configures MTP for a non-Qwen/Gemma4 architecture",
+            "engine model `{}` configures MTP for a non-Qwen/Gemma4/Inkling architecture",
             model.id
         ),
     }
