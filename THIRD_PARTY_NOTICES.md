@@ -13,7 +13,7 @@ product.
 | fmt | `12.1.0` | MIT | `THIRD_PARTY_LICENSES/native-fmt-mit.txt` | https://github.com/fmtlib/fmt.git |
 | gguflib | `8fa6eb65236618e28fd7710a0fba565f7faa1848` | MIT | `THIRD_PARTY_LICENSES/native-gguflib-mit.txt` | https://github.com/antirez/gguf-tools.git |
 | metal-cpp | `metal-cpp_26.zip` | Apache-2.0 | `THIRD_PARTY_LICENSES/native-metal-cpp-apache-2.0.txt` | https://developer.apple.com/metal/cpp/ |
-| MLX C++ with bundled JACCL | `ab6328fa3685511ba575ce05d78c540ebd352309` | MIT | `THIRD_PARTY_LICENSES/native-mlx-mit.txt` | https://github.com/apepkuss/mlx.git |
+| MLX C++ with bundled JACCL | `1179c47e71a99a635af1b37ce7a6c72a1407a9d2` | MIT | `THIRD_PARTY_LICENSES/native-mlx-mit.txt` | https://github.com/apepkuss/mlx.git |
 | MLX Metal kernel headers (vendored, IronMLX fork) | `ab6328fa3685511ba575ce05d78c540ebd352309` | MIT | `THIRD_PARTY_LICENSES/native-mlx-kernel-headers-fork-mit.txt` | https://github.com/apepkuss/mlx.git |
 | MLX Metal kernel headers (vendored, upstream v0.32.3) | `64ea011cb65f14d9ce2737e60db9a4ae91ed7441` | MIT | `THIRD_PARTY_LICENSES/native-mlx-kernel-headers-v0.32.3-mit.txt` | https://github.com/ml-explore/mlx.git |
 | nlohmann/json | `3.11.3` | MIT | `THIRD_PARTY_LICENSES/native-nlohmann-json-mit.txt` | https://github.com/nlohmann/json.git |

@@ -2,7 +2,7 @@
   "$schema": "https://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:327a76b8-0c4e-5780-98d2-2d4e568a1292",
+  "serialNumber": "urn:uuid:5fb1c4ec-37d5-5cee-8974-1e6586fe6830",
   "version": 1,
   "metadata": {
     "component": {
@@ -13497,9 +13497,9 @@
     },
     {
       "type": "library",
-      "bom-ref": "native:MLX C++ with bundled JACCL@ab6328fa3685511ba575ce05d78c540ebd352309",
+      "bom-ref": "native:MLX C++ with bundled JACCL@1179c47e71a99a635af1b37ce7a6c72a1407a9d2",
       "name": "MLX C++ with bundled JACCL",
-      "version": "ab6328fa3685511ba575ce05d78c540ebd352309",
+      "version": "1179c47e71a99a635af1b37ce7a6c72a1407a9d2",
       "licenses": [
         {
           "expression": "MIT"
@@ -13516,7 +13516,7 @@
         },
         {
           "name": "ironmlx:source-commit",
-          "value": "ab6328fa3685511ba575ce05d78c540ebd352309"
+          "value": "1179c47e71a99a635af1b37ce7a6c72a1407a9d2"
         }
       ],
       "externalReferences": [
@@ -13525,7 +13525,7 @@
           "url": "https://github.com/apepkuss/mlx.git"
         }
       ],
-      "purl": "pkg:github/apepkuss/mlx@ab6328fa3685511ba575ce05d78c540ebd352309"
+      "purl": "pkg:github/apepkuss/mlx@1179c47e71a99a635af1b37ce7a6c72a1407a9d2"
     },
     {
       "type": "library",

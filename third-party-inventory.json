@@ -849,13 +849,13 @@
         "license_file": "native-mlx-mit.txt",
         "license_sha256": "ccfab7ccb2ea306f71531c8ca77bb55507606cd90768b1e32b8b52ab5b48cf01",
         "repository": "https://github.com/apepkuss/mlx.git",
-        "revision": "ab6328fa3685511ba575ce05d78c540ebd352309",
+        "revision": "1179c47e71a99a635af1b37ce7a6c72a1407a9d2",
         "source_integrity": {
-          "commit": "ab6328fa3685511ba575ce05d78c540ebd352309",
+          "commit": "1179c47e71a99a635af1b37ce7a6c72a1407a9d2",
           "type": "git"
         },
         "upstream_repository": "https://github.com/ml-explore/mlx.git",
-        "upstream_revision": "8a81722b1d71cac9b7dde47e56a438c4b529129b"
+        "upstream_revision": "a8f66b5901791a38ff527f249e1f1a84f46c03b6"
       },
       {
         "component": "MLX Metal kernel headers (vendored, IronMLX fork)",
@@ -907,6 +907,7 @@
           "CoreFoundation.framework",
           "CryptoKit.framework",
           "Foundation.framework",
+          "IOKit.framework",
           "Metal.framework",
           "MetalPerformanceShaders.framework",
           "MetalPerformanceShadersGraph.framework",

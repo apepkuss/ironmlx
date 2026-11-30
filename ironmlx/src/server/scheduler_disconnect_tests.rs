@@ -16,6 +16,11 @@ use {
     ironmlx_runtime::core::scheduler_actor::test_support::SchedulerActorFakeModel,
 };
 
+// Liveness bounds, not latency targets. The whole test normally takes about
+// 1 s, but on CI its first admission occasionally exceeded a 2 s window.
+const ADMISSION_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_SSE_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Clone)]
 struct SseDisconnectContractState {
     scheduler: SchedulerActorHandle,
@@ -41,7 +46,7 @@ async fn scheduler_disconnect_contract_stream(
         .expect("disconnect-contract admission accepted")
         .event_rx;
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(ADMISSION_LIVE_TIMEOUT, async {
         loop {
             if state.scheduler.b_active.load(Ordering::Relaxed) == 1
                 && state
@@ -105,7 +110,7 @@ async fn disconnect_tcp_client_after_first_sse_frame(address: std::net::SocketAd
         .await
         .expect("write contract request");
 
-    let response = tokio::time::timeout(Duration::from_secs(2), async {
+    let response = tokio::time::timeout(FIRST_SSE_FRAME_TIMEOUT, async {
         let mut response = Vec::new();
         let mut buffer = [0_u8; 512];
         loop {
