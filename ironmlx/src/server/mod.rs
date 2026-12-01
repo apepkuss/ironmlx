@@ -573,7 +573,7 @@ mod tests {
         assert_eq!(json["data"][0]["object"], "model");
         assert_eq!(json["data"][0]["owned_by"], "ironmlx");
         assert_eq!(json["data"][0]["context_window"], 65536);
-        assert_eq!(json["data"][0]["max_output_tokens"], 4096);
+        assert_eq!(json["data"][0]["max_output_tokens"], 16384);
         let unknown = serde_json::to_value(dflash2_model_list("unknown", 0, None)).unwrap();
         assert!(unknown["data"][0].get("context_window").is_none());
         assert!(unknown["data"][0].get("max_output_tokens").is_none());

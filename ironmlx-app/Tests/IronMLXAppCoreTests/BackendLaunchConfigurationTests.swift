@@ -437,13 +437,57 @@ private func argumentValue(_ flag: String, in arguments: [String]) -> String? {
     #expect(config.arguments.contains("12"))
 }
 
-@Test func backendLaunchOptionsUseDefaultColdCacheLimit() {
-    let options = BackendLaunchOptions(
-        config: AppConfig(hotCache: 0, cacheEnable: true, cacheDir: "/tmp/cache"),
-        physicalMemoryBytes: 128 * 1024 * 1024 * 1024
-    )
+@Test func backendLaunchOptionsDefaultColdCacheLimitFollowsFreeSpace() {
+    let gib = BackendLaunchOptions.bytesPerGigabyte
+    let limit = { (coldCache: Int?, freeGB: Int?) in
+        BackendLaunchOptions(
+            config: AppConfig(hotCache: 0, coldCache: coldCache, cacheEnable: true, cacheDir: "/tmp/cache"),
+            physicalMemoryBytes: 128 * 1024 * 1024 * 1024,
+            availableDiskBytes: { _ in freeGB.map { $0 * gib } }
+        ).ssdPrefixCacheMaxGB
+    }
 
-    #expect(options.ssdPrefixCacheMaxGB == 10)
+    #expect(limit(nil, 300) == 30)
+    #expect(limit(nil, 60) == 10)
+    // A limit the user chose is kept.
+    #expect(limit(10, 300) == 10)
+    #expect(limit(80, 300) == 80)
+}
+
+@Test func coldCacheDefaultMigrationClearsTheRetiredDefaultOnce() throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ironmlx-cold-cache-migration-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let suite = "ironmlx-cold-cache-migration-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let store = AppConfigStore(url: directory.appendingPathComponent("app_config.json"))
+    #expect(store.update { $0.coldCache = 10 })
+    #expect(ColdCacheDefaultMigration.runIfNeeded(store: store, defaults: defaults))
+    #expect(store.load().coldCache == nil)
+
+    // Chosen after the migration, the same value stays.
+    #expect(store.update { $0.coldCache = 10 })
+    #expect(!ColdCacheDefaultMigration.runIfNeeded(store: store, defaults: defaults))
+    #expect(store.load().coldCache == 10)
+
+    // Another value was a choice all along.
+    let other = AppConfigStore(url: directory.appendingPathComponent("other_config.json"))
+    #expect(other.update { $0.coldCache = 40 })
+    #expect(!ColdCacheDefaultMigration.runIfNeeded(store: other, defaults: defaults))
+    #expect(other.load().coldCache == 40)
+}
+
+@Test func coldCacheCapacityPolicyDefaultIsATenthOfFreeSpaceWithinTheRange() {
+    let gib = BackendLaunchOptions.bytesPerGigabyte
+
+    #expect(ColdCacheCapacityPolicy.defaultGigabytes(availableBytes: 15 * gib) == 5)
+    #expect(ColdCacheCapacityPolicy.defaultGigabytes(availableBytes: 100 * gib) == 10)
+    #expect(ColdCacheCapacityPolicy.defaultGigabytes(availableBytes: 300 * gib) == 30)
+    #expect(ColdCacheCapacityPolicy.defaultGigabytes(availableBytes: 1200 * gib) == 100)
+    #expect(ColdCacheCapacityPolicy.defaultGigabytes(availableBytes: nil) == 10)
 }
 
 @Test func coldCacheCapacityPolicyUsesDiskSpaceAndReserve() {

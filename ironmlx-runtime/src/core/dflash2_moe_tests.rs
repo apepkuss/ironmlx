@@ -2537,6 +2537,171 @@ fn image_prefix_artifacts_survive_an_appended_image_and_separate_same_grid_image
     );
 }
 
+/// A prefill its client abandons is kept at the last chunk it finished: the
+/// retry restores that position and decodes like a prefill that was never
+/// interrupted.
+#[test]
+#[serial(mlx_metal)]
+#[ignore = "loads a full local Qwen3.6 MoE target and the incoai DFlash2 draft"]
+fn cancelled_prefill_resumes_from_its_last_chunk() {
+    let Some(fixture) = fixture() else {
+        eprintln!("skipping: QWEN36_MOE_DFLASH2_TARGET or DFLASH2_MODEL is not set");
+        return;
+    };
+    let notes = "The survey log records tide heights, bird counts and the weather each morning. "
+        .repeat(600);
+    let ids = fixture
+        .tokenizer
+        .encode(&format!("{notes}Summarize these notes."), false)
+        .expect("encode");
+    let chunk = request(Vec::new(), 0, Vec::new(), Sampler::greedy()).prefill_chunk_size;
+    assert!(ids.len() > 4 * chunk, "the prompt spans several chunks");
+    let start = |cache: &mut DFlash2PrefixCache, is_cancelled: &dyn Fn() -> bool| {
+        DFlash2TextGenerationStream::new_scheduler_b1_text_only_with_cancellation(
+            &fixture.target,
+            &fixture.draft,
+            &fixture.tokenizer,
+            request(ids.clone(), 24, Vec::new(), Sampler::greedy()),
+            DFlash2ExecutionOptions {
+                block_size: 8,
+                p2: DFlash2P2Options::default(),
+            },
+            Some((cache, "cancelled-prefill-test")),
+            is_cancelled,
+        )
+    };
+    let new_cache = || DFlash2PrefixCache::new(8 << 30).expect("prefix cache");
+
+    let mut uninterrupted = start(&mut new_cache(), &|| false).expect("DFlash2 stream");
+    let reference = drain(|| uninterrupted.next_token());
+    drop(uninterrupted);
+
+    let mut cache = new_cache();
+    let checks = std::cell::Cell::new(0_usize);
+    let gone_after_a_few_chunks = || {
+        checks.set(checks.get() + 1);
+        checks.get() > 4
+    };
+    let error = match start(&mut cache, &gone_after_a_few_chunks) {
+        Ok(_) => panic!("the abandoned prefill ran to its end"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("DFlash2 request cancelled"), "{error}");
+    let kept = cache
+        .entries
+        .iter()
+        .map(|entry| entry.token_ids.len())
+        .max()
+        .expect("the abandoned prefill kept a position");
+    assert!(
+        0 < kept && kept < ids.len() && kept % chunk == 0,
+        "kept {kept} of {} prompt tokens",
+        ids.len()
+    );
+
+    let mut retry = start(&mut cache, &|| false).expect("DFlash2 stream");
+    assert_eq!(retry.prefix_cache_hit_tokens(), kept);
+    assert_eq!(drain(|| retry.next_token()), reference);
+    eprintln!(
+        "[qwen36-moe-dflash2 cancelled prefill] kept {kept} of {} prompt tokens: {error}",
+        ids.len()
+    );
+}
+
+/// A long prompt prefilled in one go stores a position on entering each
+/// stretch the disk store keeps one for, so a prompt that forks from its
+/// middle restores the stretch before the fork from disk after a restart and
+/// decodes as it does without the store.
+#[test]
+#[ignore]
+#[serial(mlx_metal)]
+fn forked_prompt_restores_a_position_stored_during_prefill() {
+    use crate::core::dflash2_prefix_store::{
+        stored_boundary_stretch, tests as store_tests, DFlash2DiskStore,
+    };
+
+    const FINGERPRINT: &str = "prefill-positions-test";
+    let Some(fixture) = fixture() else {
+        eprintln!("skipping: QWEN36_MOE_DFLASH2_TARGET or DFLASH2_MODEL is not set");
+        return;
+    };
+    let notes = "The survey log records tide heights, bird counts and the weather each morning. "
+        .repeat(700);
+    let encode = |text: &str| fixture.tokenizer.encode(text, false).expect("encode");
+    let ids = encode(&format!("{notes}Summarize these notes."));
+    let chunk = request(Vec::new(), 0, Vec::new(), Sampler::greedy()).prefill_chunk_size;
+    // The first chunk boundary of each stretch after the first.
+    let mut expected = Vec::new();
+    let mut stored = 0;
+    for stop in (chunk..ids.len()).step_by(chunk) {
+        if stored_boundary_stretch(stop, ids.len()) != stored_boundary_stretch(stored, ids.len()) {
+            expected.push(stop);
+            stored = stop;
+        }
+    }
+    assert!(
+        expected.len() >= 2,
+        "the prompt spans stretches: {expected:?}"
+    );
+    // The fork leaves the prompt inside the second stretch.
+    let shared = expected[0] + chunk / 2;
+    let mut fork = ids[..shared].to_vec();
+    fork.extend(encode(" Then list every bird the log names, one per line."));
+    assert_ne!(fork[shared], ids[shared], "the fork leaves the prompt");
+
+    let run = |ids: &[u32], cache: &mut DFlash2PrefixCache| {
+        let mut stream = DFlash2TextGenerationStream::new_scheduler_b1_text_only_with_cancellation(
+            &fixture.target,
+            &fixture.draft,
+            &fixture.tokenizer,
+            request(ids.to_vec(), 24, Vec::new(), Sampler::greedy()),
+            DFlash2ExecutionOptions {
+                block_size: 8,
+                p2: DFlash2P2Options::default(),
+            },
+            Some((cache, FINGERPRINT)),
+            &|| false,
+        )
+        .expect("DFlash2 stream");
+        let hit = stream.prefix_cache_hit_tokens();
+        (drain(|| stream.next_token()), hit)
+    };
+    let new_cache = || DFlash2PrefixCache::new(8 << 30).expect("prefix cache");
+    let (reference, hit) = run(&fork, &mut new_cache());
+    assert_eq!(hit, 0);
+
+    let dir = store_tests::temp_root("dflash2-prefill-positions");
+    let disk_cache = || {
+        let store =
+            DFlash2DiskStore::open(&dir, &store_tests::test_identity(), None).expect("store");
+        new_cache().with_disk(Some(DFlash2PrefixWriter::spawn(store).expect("writer")))
+    };
+    let mut cache = disk_cache();
+    let (_, hit) = run(&ids, &mut cache);
+    assert_eq!(hit, 0);
+    cache.disk.as_ref().expect("disk").flush();
+    for &len in &expected {
+        let at = cache
+            .disk_candidate(&ids[..len], &|_| FINGERPRINT.to_owned(), 0)
+            .expect("stored position");
+        assert_eq!(usize::try_from(at.cached_len).expect("len"), len);
+    }
+    drop(cache);
+
+    // A new process restores the fork from the position before it.
+    let mut cache = disk_cache();
+    assert!(cache.entries.is_empty());
+    let (forked, hit) = run(&fork, &mut cache);
+    assert_eq!(hit, expected[0], "the fork restores the stored position");
+    assert_eq!(forked, reference, "decodes as without the store");
+    eprintln!(
+        "[qwen36-moe-dflash2 prefill positions] {} prompt tokens stored {expected:?}; fork at {shared} restored {hit}",
+        ids.len()
+    );
+    drop(cache);
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
 /// A chat follow-up turn restores turn 1's prompt up to its generation
 /// suffix (which the template drops when it renders the reply as history),
 /// with thinking on and off and across prefill chunks. The boundary state

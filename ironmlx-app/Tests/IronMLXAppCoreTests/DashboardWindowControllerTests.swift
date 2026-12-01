@@ -245,7 +245,7 @@ import WebKit
     #expect(script.contains(#""model_ttl_minutes":15"#))
     #expect(script.contains("window.__IRONMLX_AUTO_HOT_CACHE_BYTES__"))
     #expect(script.contains("window.__IRONMLX_COLD_CACHE_CAPACITY__"))
-    #expect(script.contains(#""default_gb":10"#))
+    #expect(script.contains(#""default_gb":"#))
     #expect(script.contains(#""min_gb":1"#))
 }
 

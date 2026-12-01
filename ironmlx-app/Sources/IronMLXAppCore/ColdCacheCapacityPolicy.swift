@@ -37,7 +37,7 @@ public enum ColdCacheCapacityPolicy {
         return ColdCacheCapacity(
             minGB: minGB,
             maxGB: maximumGigabytes(availableBytes: availableBytes),
-            defaultGB: BackendLaunchOptions.defaultColdCacheLimitGB,
+            defaultGB: defaultGigabytes(availableBytes: availableBytes),
             reserveGB: reserveGB,
             freeGB: freeGigabytes(availableBytes: availableBytes)
         )
@@ -54,6 +54,19 @@ public enum ColdCacheCapacityPolicy {
         let reserveProtectedBytes = max(0, availableBytes - reserveGB * gib)
         let candidateBytes = min(hardMaxBytes, halfAvailableBytes, reserveProtectedBytes)
         return max(minGB, candidateBytes / gib)
+    }
+
+    /// The limit of a user who never chose one: a tenth of the free space,
+    /// not below `BackendLaunchOptions.defaultColdCacheLimitGB`, within what
+    /// the settings allow.
+    public static func defaultGigabytes(availableBytes: Int?) -> Int {
+        let maxGB = maximumGigabytes(availableBytes: availableBytes)
+        let floorGB = BackendLaunchOptions.defaultColdCacheLimitGB
+        guard let availableBytes, availableBytes > 0 else {
+            return min(floorGB, maxGB)
+        }
+        let tenthGB = availableBytes / 10 / BackendLaunchOptions.bytesPerGigabyte
+        return min(max(floorGB, tenthGB), maxGB)
     }
 
     public static func availableCapacityBytes(
@@ -100,5 +113,41 @@ public enum ColdCacheCapacityPolicy {
             url = parent
         }
         return url
+    }
+}
+
+/// Settings pages before the default followed the free space wrote the default of the time on
+/// every save, whatever the user changed. Once per configuration file, that value becomes "never
+/// chosen"; a limit chosen afterwards is kept, the same value included.
+public enum ColdCacheDefaultMigration {
+    public static let retiredDefaultGB = 10
+
+    static func key(for store: AppConfigStore) -> String {
+        "ironmlx.migration.coldCacheFollowsFreeSpace:\(store.url.path)"
+    }
+
+    /// Returns whether a stored limit was cleared.
+    @discardableResult
+    public static func runIfNeeded(store: AppConfigStore, defaults: UserDefaults = .standard) -> Bool {
+        let key = key(for: store)
+        guard !defaults.bool(forKey: key) else {
+            return false
+        }
+        let config = store.load()
+        // An unreadable configuration is left to its recovery; the next launch tries again.
+        guard store.recoveryIssue == nil else {
+            return false
+        }
+        let retired = config.coldCache == retiredDefaultGB
+        if retired {
+            guard store.update({ $0.coldCache = nil }) else {
+                return false
+            }
+            IronMLXAppLogger.info(
+                "event=configuration_migrated kind=cold_cache_default from_gb=\(retiredDefaultGB) to=free_space"
+            )
+        }
+        defaults.set(true, forKey: key)
+        return retired
     }
 }

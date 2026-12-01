@@ -26,7 +26,7 @@ CLI 需提供可直接执行的 `dsh` 命令，例如按官方 npm 包安装：`
 
 上游 Headless 默认禁用凭据存储。一键配置会显式启用其默认托管存储，并设置 `watch: false`，使已保存的本机占位凭据无需通过环境变量导出即可使用；已有自定义凭据存储覆盖时停止配置。Web 和 Desktop 保持原有凭据行为。
 
-官方两个入口共享 `~/.dsh/.credentials.yaml`，使用独立引用 `IRONMLX_HARNESS_API_KEY` 保存本机占位值 `local`。一键配置只适用于本机模式，采用当前模型公布的 context window，输出预算不超过 `4096` tokens，使用 SSE，默认不声明 reasoning 档位。它合并已有 Provider 和模型，选择 IronMLX 作为对应 profile 的新会话默认模型；其他 profile、已有会话和社区配置不变。修改前备份现有文件，文件权限设为 `0600`；不更改的文件不重写、不重复备份，写入失败时尝试恢复已修改文件。YAML 注释和格式可能规范化，原始内容保留在备份中。
+官方两个入口共享 `~/.dsh/.credentials.yaml`，使用独立引用 `IRONMLX_HARNESS_API_KEY` 保存本机占位值 `local`。一键配置只适用于本机模式，采用当前模型公布的 context window，输出预算不超过 `16384` tokens，使用 SSE，默认不声明 reasoning 档位。它合并已有 Provider 和模型，选择 IronMLX 作为对应 profile 的新会话默认模型；其他 profile、已有会话和社区配置不变。修改前备份现有文件，文件权限设为 `0600`；不更改的文件不重写、不重复备份，写入失败时尝试恢复已修改文件。YAML 注释和格式可能规范化，原始内容保留在备份中。
 
 仅支持默认 `~/.dsh`。检测到进程或 CLI 登录 Shell 的自定义 `DSH_HOME` 时停止；不会跟随符号链接写入社区目录。请先关闭官方 Desktop 与运行中的 `dsh`。检测到 profile 锁、旧 `settings.yaml`、home 级 `cordis.patch.yml` 对模型／Provider／凭据存储的覆盖，或不能安全合并的 YAML 时停止，改用手动配置或先处理冲突。首次启动官方应用负责初始化 profile 的 package manifest，一键配置不会代为安装插件。
 
@@ -63,7 +63,7 @@ rm -f "$probe_file"
 
 若现有 `llm-pi-ai` 条目包含 `disabled: true`，一键配置会在修改 profile 或凭据前报告冲突，不生成备份。请先确认是否确实需要启用插件，手动处理该禁用条目后重试；向导不会自动改变禁用状态。
 
-已有文件在修改前保存为同目录下的 `*.ironmlx-backup-<UUID>`；保留其他 provider 和设置，YAML 格式及注释可能被规范化，原始文本可从备份恢复。重复应用相同配置不重复生成备份。单轮输出预算最多采用 `4096` tokens，并受模型公布容量限制。
+已有文件在修改前保存为同目录下的 `*.ironmlx-backup-<UUID>`；保留其他 provider 和设置，YAML 格式及注释可能被规范化，原始文本可从备份恢复。重复应用相同配置不重复生成备份。单轮输出预算最多采用 `16384` tokens，并受模型公布容量限制。
 
 “配置已保存”只表示写入完成。打开社区版 DSH Desktop，新建会话并选择 **IronMLX / 你的模型**，按下文验证连接。本机未安装时的提示已通过原生 Dashboard 测试；已安装路径使用临时配置验证；2026-11-01 已通过真实社区 Desktop host 执行一次 read，返回随机文件标记、isError=false，且会话正常完成。已成功的文本聊天直接复用。
 
@@ -93,7 +93,7 @@ DSH Desktop 通过 GUI 保存提供方配置，不会自动加载 CLI overlay，
 
 4. 点击 **获取可用模型**。
 5. 点击 **取消全选**，然后只选择具备 Agent 能力的对话 LLM。IronMLX 的模型目录还可能包含 TTS、图像生成、视觉和 decision model；不要将这些模型添加为 DSH 对话模型。
-6. 点击 **添加所选** 并展开模型设置。保留自动发现的 **上下文窗口**，并检查 **最大输出 token 数**：如果模型参数页配置了 `default_max_output_tokens`，IronMLX 会公布该值；否则公布保守默认值 `4096`（小上下文窗口会进一步降低）。任务确实需要更长回答且上下文空间充足时，可以改为 `8192` 或 `16384`。reasoning token 与可见正文共同消耗该预算，数值越大也可能带来越高的延迟和内存压力。
+6. 点击 **添加所选** 并展开模型设置。保留自动发现的 **上下文窗口**，并检查 **最大输出 token 数**：如果模型参数页配置了 `default_max_output_tokens`，IronMLX 会公布该值；否则公布默认值 `16384`（小上下文窗口会进一步降低）。任务确实需要更长回答且上下文空间充足时，可以改为 `8192` 或 `16384`。reasoning token 与可见正文共同消耗该预算，数值越大也可能带来越高的延迟和内存压力。
 7. 点击 **创建提供方**。
 8. 新建会话，选择 **IronMLX / 你的模型**。
 
@@ -115,7 +115,7 @@ CLI 优先使用上述一键配置。以下独立 overlay 是按次使用的高�
 
 在 IronMLX Dashboard 的 **Agent** 页选择 **DeepSeek Harness → DSH CLI**。
 
-CLI 向导根据当前已加载模型生成 dsh overlay，并在可用时从 `/v1/models` 读取 `context_window`、`max_output_tokens`。复制前请检查单轮输出预算：向导初始值不超过 4096 tokens，不会直接采用服务端公布的完整输出能力。若容量信息不可用，请手动填写模型实际的上限。
+CLI 向导根据当前已加载模型生成 dsh overlay，并在可用时从 `/v1/models` 读取 `context_window`、`max_output_tokens`。复制前请检查单轮输出预算：向导初始值不超过 16384 tokens，不会直接采用服务端公布的完整输出能力。若容量信息不可用，请手动填写模型实际的上限。
 
 ### 手动编写配置
 

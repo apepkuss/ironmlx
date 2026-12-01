@@ -26,7 +26,7 @@ Installation and version checks precede model, backend, and file operations. Wit
 
 Headless disables the credential store in the shipped bundle. One-click setup explicitly enables its default managed store with `watch: false`, so it can resolve the saved local placeholder without an exported key. Existing custom credential-store overrides stop setup. Web and Desktop retain their normal credential behavior.
 
-The official modes share `~/.dsh/.credentials.yaml`, with a dedicated `IRONMLX_HARNESS_API_KEY` reference holding the local placeholder `local`. One-click setup requires local mode, uses the model's advertised context window, caps output at `4096` tokens, uses SSE, and declares no reasoning levels by default. It merges existing providers and models and selects IronMLX as the new-session default for the selected profiles. Other profiles, existing sessions, and community configuration are unchanged. Existing files are backed up before modification and written with `0600` permissions; unchanged files are neither rewritten nor backed up again, and a failed write attempts to restore modified files. YAML comments and formatting may normalize; backups retain the original bytes.
+The official modes share `~/.dsh/.credentials.yaml`, with a dedicated `IRONMLX_HARNESS_API_KEY` reference holding the local placeholder `local`. One-click setup requires local mode, uses the model's advertised context window, caps output at `16384` tokens, uses SSE, and declares no reasoning levels by default. It merges existing providers and models and selects IronMLX as the new-session default for the selected profiles. Other profiles, existing sessions, and community configuration are unchanged. Existing files are backed up before modification and written with `0600` permissions; unchanged files are neither rewritten nor backed up again, and a failed write attempts to restore modified files. YAML comments and formatting may normalize; backups retain the original bytes.
 
 Only the default `~/.dsh` is supported. A custom process or CLI login-shell `DSH_HOME` stops setup; symlinks into community directories are not followed. Close official Desktop and running `dsh` sessions first. Profile locks, legacy `settings.yaml`, home-level model/provider/credential-store overrides in `cordis.patch.yml`, and YAML that cannot be safely merged stop setup. Resolve the conflict or configure manually. The first official launch initializes profile package manifests; one-click setup does not install plugins.
 
@@ -63,7 +63,7 @@ In the IronMLX App, open **Dashboard → Agent → DSH Desktop**, select a model
 
 If the existing `llm-pi-ai` entry has `disabled: true`, setup reports a conflict before changing either the profile or credentials, and creates no backup. Confirm that the plugin should be enabled, resolve the disabled entry manually, and retry. Setup does not silently enable it.
 
-Existing files are backed up beside the originals as `*.ironmlx-backup-<UUID>` before modification. Other providers and settings are retained; YAML formatting and comments may be normalized, with original text retained in backups. Reapplying unchanged configuration does not create more backups. The output budget is capped at 4096 tokens and bounded by advertised model capacity.
+Existing files are backed up beside the originals as `*.ironmlx-backup-<UUID>` before modification. Other providers and settings are retained; YAML formatting and comments may be normalized, with original text retained in backups. Reapplying unchanged configuration does not create more backups. The output budget is capped at 16384 tokens and bounded by advertised model capacity.
 
 Configuration saved is separate from connection verified: open community DSH Desktop, start a new chat, select **IronMLX / your model**, and run the verification below. Native Dashboard tests cover the uninstalled machine; configuration writes are tested in temporary fixtures. The installed community Desktop host passed real tool execution on 2026-11-01: one read call returned a random file marker with isError=false and the turn completed. The existing successful text chat was reused.
 
@@ -93,7 +93,7 @@ On the IronMLX Dashboard **Agent** page, select **DSH Desktop**. The guide provi
 
 4. Select **Fetch available models**.
 5. Select **Deselect all**, then choose only an Agent-capable conversation LLM. IronMLX's model catalog can also contain TTS, image-generation, vision, and decision models; do not add those as DSH chat models.
-6. Select **Add selected** and expand the model settings. Keep the discovered **Context window**. Review **Max output tokens**: IronMLX publishes the model parameter page's `default_max_output_tokens` when configured, otherwise it publishes a conservative default of `4096` (or less for a small context window). You may raise it, for example to `8192` or `16384`, when the workload needs longer answers and the model has enough context. Reasoning tokens and visible output share this budget, so larger values can increase latency and memory pressure.
+6. Select **Add selected** and expand the model settings. Keep the discovered **Context window**. Review **Max output tokens**: IronMLX publishes the model parameter page's `default_max_output_tokens` when configured, otherwise it publishes a default of `16384` (or less for a small context window). You may raise it, for example to `8192` or `16384`, when the workload needs longer answers and the model has enough context. Reasoning tokens and visible output share this budget, so larger values can increase latency and memory pressure.
 7. Select **Create provider**.
 8. Start a new chat and select **IronMLX / your model**.
 
@@ -115,7 +115,7 @@ Prefer official CLI one-click setup above. The following overlay is an advanced 
 
 On the IronMLX Dashboard **Agent** page, select **DeepSeek Harness → DSH CLI**.
 
-The CLI guide uses the currently loaded model, reads `context_window` and `max_output_tokens` from `/v1/models` when available, and generates a dsh overlay. Review the per-turn output budget before copying: the guide initially uses at most 4096 tokens, not the service's full output capability. If capacity information is unavailable, enter the model's actual limits manually.
+The CLI guide uses the currently loaded model, reads `context_window` and `max_output_tokens` from `/v1/models` when available, and generates a dsh overlay. Review the per-turn output budget before copying: the guide initially uses at most 16384 tokens, not the service's full output capability. If capacity information is unavailable, enter the model's actual limits manually.
 
 ### Write configuration manually
 

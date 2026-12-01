@@ -4,9 +4,12 @@ use super::runtime_config::EngineModelConfig;
 use ironmlx_lm::models::ModelArchitecture;
 use serde_json::Value;
 
-/// Conservative output budget advertised when a causal model has no trusted
-/// independent output-only limit and no deployment override.
-pub const DEFAULT_ADVERTISED_MAX_OUTPUT_TOKENS: usize = 4_096;
+/// Output budget advertised when a causal model has no trusted independent
+/// output-only limit and no deployment override. Reasoning shares it with the
+/// visible answer, and a reasoning model's harder turns run past 4K (Inkling
+/// thought 4.6K tokens at the median on LiveCodeBench medium problems), so
+/// agent clients that adopt this budget would cut them off.
+pub const DEFAULT_ADVERTISED_MAX_OUTPUT_TOKENS: usize = 16_384;
 
 /// Resolve the output budget published by model discovery.
 ///
@@ -137,7 +140,11 @@ mod tests {
     fn advertised_output_budget_prefers_configuration_then_uses_safe_fallback() {
         assert_eq!(
             advertised_max_output_tokens(Some(262_144), None),
-            Some(4_096)
+            Some(16_384)
+        );
+        assert_eq!(
+            advertised_max_output_tokens(Some(16_384), None),
+            Some(8_192)
         );
         assert_eq!(
             advertised_max_output_tokens(Some(262_144), Some(8_192)),

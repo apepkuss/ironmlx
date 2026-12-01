@@ -1254,7 +1254,9 @@ private func dashboardHTML(_ html: String, contains needle: String) -> Bool {
     )
 
     #expect(dashboardHTML(html, contains: #"min="1" max="10" value="10" id="cfg-cold-cache""#))
-    #expect(dashboardHTML(html, contains: "numberInputValue('cfg-cold-cache', 10)"))
+    #expect(dashboardHTML(html, contains: "numberInputValue('cfg-cold-cache', coldCacheDefault)"))
+    // A limit the user never chose is not written, so it keeps following the free space.
+    #expect(dashboardHTML(html, contains: "cold_cache: coldCacheChosen ? coldCache : undefined"))
     #expect(dashboardHTML(html, contains: "const coldCache = clampColdCacheLimit(rawColdCache)"))
     #expect(!dashboardHTML(html, contains: "Set 0 to disable"))
     #expect(!dashboardHTML(html, contains: "设为 0 则禁用"))

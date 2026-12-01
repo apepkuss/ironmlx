@@ -4007,25 +4007,32 @@ fn try_save_prefill_checkpoint(
 }
 
 /// Whether a prefill checkpoint of `len` tokens, saved after the line's
-/// previous position `previous`, is worth writing to disk.
+/// previous position `previous` while prefilling a prompt of `prompt_len`
+/// tokens, is worth writing to disk.
 ///
 /// An entry that stores sliding-window layers keeps its own window, so the
 /// store thins such a line out (`drop_superseded_window_checkpoints`): of
-/// the older positions it keeps only the shortest in each power-of-two
-/// length range. A checkpoint in the same range as the position before it
-/// would be written only to be deleted, so it stays in memory only. The
-/// prompt's split point (`split_point`) is always written: the same prompt
-/// sent again restores it. Other caches keep every checkpoint on disk.
+/// the older positions it keeps only the shortest in each stretch of a few
+/// thousand tokens (`stored_boundary_stretch`). A checkpoint in the same
+/// stretch as the position before it would be written only to be deleted,
+/// so it stays in memory only; the first one of each stretch is written, so
+/// a later prompt that rewinds into this one recomputes a stretch at most.
+/// The prompt's split point (`split_point`) is always written: the same
+/// prompt sent again restores it. Other caches keep every checkpoint on
+/// disk.
 fn prefill_checkpoint_goes_to_disk(
     cache: &[LayerCache],
     previous: usize,
     len: usize,
+    prompt_len: usize,
     split_point: bool,
 ) -> bool {
     if split_point || ironmlx_lm::core::cache::layer::prefix_window(cache).is_none() {
         return true;
     }
-    previous == 0 || len.ilog2() > previous.ilog2()
+    use super::dflash2_prefix_store::stored_boundary_stretch;
+    previous == 0
+        || stored_boundary_stretch(len, prompt_len) != stored_boundary_stretch(previous, prompt_len)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17256,6 +17263,10 @@ impl<M: Model> Scheduler<M> {
             );
             self.cache = Some(new_cache);
         } else {
+            // An empty pool can still restore blocks from the SSD store (the
+            // first prompt after a restart), which takes the same in-place
+            // path, so here too the row joins the execution layout only in
+            // `admit_mid_finalize`.
             self.discard_retained_immutable_prefix_cache();
             self.cache = Some(self.make_model_cache_for_rows(
                 model,
@@ -17264,7 +17275,6 @@ impl<M: Model> Scheduler<M> {
                 model.cache_dtype(),
                 turboquant_bits,
             )?);
-            self.cache_rows = vec![row_idx];
         }
         // `prefill_admitted` has begun the warm-up of everything this row needs.
         let mut handle =
@@ -18467,6 +18477,7 @@ impl<M: Model> Scheduler<M> {
                 &handle.temp_cache,
                 handle.chunk_start as usize,
                 chunk_end as usize,
+                handle.prompt_ids.len(),
                 chunk_end as usize == split,
             );
             match try_save_prefill_checkpoint(
@@ -22302,6 +22313,44 @@ mod tests {
 
     fn configure_local_test_metallib() {
         crate::test_metallib::configure_from_mlx_dir();
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn sliding_window_prefill_stores_one_checkpoint_per_stretch() {
+        configure_local_test_metallib();
+        let window_layer = |window| {
+            LayerCache::Full(
+                KVCache::new(1, 2, 8, 8, Dtype::Float32, 128)
+                    .with_step(64)
+                    .with_window(window, 0),
+            )
+        };
+        // The disk positions of a 40,499-token prompt prefilled in chunks of
+        // 2048: far from its end the first chunk boundary of each 8192
+        // tokens, within 32768 of it the first of each 4096.
+        let stored = |cache: &[LayerCache]| -> Vec<usize> {
+            (1..20)
+                .map(|chunk| chunk * 2048)
+                .filter(|&len| {
+                    prefill_checkpoint_goes_to_disk(cache, len - 2048, len, 40_499, false)
+                })
+                .collect()
+        };
+        assert_eq!(
+            stored(&[window_layer(0), window_layer(1024)]),
+            vec![2048, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864]
+        );
+        // A cache without sliding-window layers stores every checkpoint.
+        assert_eq!(stored(&[window_layer(0)]).len(), 19);
+        // The split point is stored wherever it falls.
+        assert!(prefill_checkpoint_goes_to_disk(
+            &[window_layer(1024)],
+            38_912,
+            40_000,
+            40_499,
+            true
+        ));
     }
 
     /// Keep tests that use the process-wide asynchronous prefix-store queue
@@ -31117,6 +31166,66 @@ mod tests {
         scheduler
             .validate_request_owned_kv_invariants()
             .expect("SSD restore invariants");
+
+        scheduler.evict(hit).expect("evict SSD hit request");
+        scheduler.evict_all().expect("reset after SSD hit");
+        scheduler.discard_retained_immutable_prefix_cache();
+        crate::core::cache::process_async_prefix_store_queue().wait_idle();
+        std::fs::remove_dir_all(root).expect("cleanup prefix cache");
+    }
+
+    /// After a restart the block pool is empty while the SSD still holds the
+    /// blocks, so a prompt prefilled in adaptive chunks restores them into a
+    /// cache that was installed without a retained pool.
+    #[test]
+    #[serial(mlx_metal)]
+    fn adaptive_chunk_prefill_restores_ssd_blocks_into_empty_pool() {
+        let root = std::env::temp_dir().join(format!(
+            "ironmlx-immutable-ssd-adaptive-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let config =
+            crate::core::cache::PagedPrefixCacheConfig::new(&root, "immutable-ssd-adaptive", 2, 64)
+                .expect("prefix config");
+        let mut scheduler = Scheduler::<StepDecodeMaskModel>::new(
+            1,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .expect("scheduler startup");
+        scheduler
+            .enable_paged_prefix_cache(config)
+            .expect("enable paged prefix cache");
+
+        let warm = scheduler
+            .admit(mk_req(vec![1, 2, 3, 4, 5, 6]))
+            .expect("admit warm request");
+        scheduler
+            .prefill_admitted(&StepDecodeMaskModel::default())
+            .expect("warm prefill");
+        scheduler.evict(warm).expect("evict warm request");
+        scheduler.evict_all().expect("reset scheduler phase");
+        crate::core::cache::process_async_prefix_store_queue().wait_idle();
+        scheduler.discard_retained_immutable_prefix_cache();
+
+        let hit = scheduler
+            .admit(mk_req(vec![1, 2, 3, 4, 9, 10, 11, 12]))
+            .expect("admit SSD hit request");
+        let model = StepDecodeMaskModel::default();
+        let events = scheduler
+            .prefill_single_adaptive_chunks(&model, 0, 2)
+            .expect("adaptive prefill over SSD blocks");
+        assert_eq!(events.len(), 1);
+        // Only the four tokens past the restored blocks are computed.
+        assert_eq!(model.hidden_seq_lens(), vec![2, 1]);
+        assert_eq!(model.forward_seq_lens(), vec![1]);
+        let stats = scheduler.request_owned_kv_stats();
+        assert_eq!(stats.immutable_prefix.ssd_blocks_loaded, 2);
+        assert_eq!(stats.immutable_prefix.restored_blocks, 2);
+        assert_eq!(stats.physical.orphan_pages, 0);
+        scheduler
+            .validate_request_owned_kv_invariants()
+            .expect("adaptive SSD restore invariants");
 
         scheduler.evict(hit).expect("evict SSD hit request");
         scheduler.evict_all().expect("reset after SSD hit");

@@ -44,6 +44,43 @@ impl NativeOutputDialect {
         }
     }
 
+    /// Reasoning effort a request gets when it names none. Inkling's template
+    /// falls back to 0.9 ("high"); at "medium" (0.7) it reasons about a
+    /// quarter less with no answers lost on GSM8K, HumanEval and
+    /// LiveCodeBench samples, which keeps more agent turns inside a client's
+    /// output limit.
+    pub fn default_reasoning_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Inkling2 => Some("medium"),
+            _ => None,
+        }
+    }
+
+    /// `kwargs` with [`Self::default_reasoning_effort`] filled in when the
+    /// request leaves `reasoning_effort` out; `None` when nothing changes.
+    pub fn with_default_reasoning_effort(
+        self,
+        kwargs: Option<&serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        let effort = self.default_reasoning_effort()?;
+        let mut object = match kwargs {
+            None => serde_json::Map::new(),
+            Some(serde_json::Value::Object(object)) => {
+                if object
+                    .get("reasoning_effort")
+                    .is_some_and(|value| !value.is_null())
+                {
+                    return None;
+                }
+                object.clone()
+            }
+            // Rendering reports the malformed value.
+            Some(_) => return None,
+        };
+        object.insert("reasoning_effort".to_owned(), effort.into());
+        Some(serde_json::Value::Object(object))
+    }
+
     /// Detect a native output contract from the model type and exact template
     /// markers. Similar-looking templates are deliberately not enabled.
     pub fn detect(model_type: &str, template: &str) -> Option<Self> {
@@ -702,6 +739,34 @@ mod tests {
                     "<|tool_call>call:get_weather{}<tool_call|>".into()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn inkling_requests_without_an_effort_reason_at_medium() {
+        let dialect = NativeOutputDialect::Inkling2;
+        use serde_json::json;
+        assert_eq!(
+            dialect.with_default_reasoning_effort(None),
+            Some(json!({"reasoning_effort": "medium"}))
+        );
+        assert_eq!(
+            dialect.with_default_reasoning_effort(Some(&json!({"enable_thinking": false}))),
+            Some(json!({"enable_thinking": false, "reasoning_effort": "medium"}))
+        );
+        assert_eq!(
+            dialect.with_default_reasoning_effort(Some(&json!({"reasoning_effort": null}))),
+            Some(json!({"reasoning_effort": "medium"}))
+        );
+        // A named effort, numeric or not, stays as it is.
+        for effort in [json!("high"), json!("none"), json!(0.9)] {
+            let kwargs = json!({ "reasoning_effort": effort });
+            assert_eq!(dialect.with_default_reasoning_effort(Some(&kwargs)), None);
+        }
+        // Other dialects keep their templates' own defaults.
+        assert_eq!(
+            NativeOutputDialect::Qwen38.with_default_reasoning_effort(None),
+            None
         );
     }
 

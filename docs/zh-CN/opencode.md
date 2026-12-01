@@ -20,7 +20,7 @@ OpenCode 2.2.5 或更新版本可通过原生 Chat Completions 运行时
 IronMLX 模型。远程 OpenCode 服务需要在其所在机器上配置 Provider。
 
 App 会先检查运行时版本和实时模型列表，再写入配置。配置包含独立的 `ironmlx`
-Provider、本地 endpoint、所选模型的实际上下文容量，以及最高 4096 token 的输出预算。
+Provider、本地 endpoint、所选模型的实际上下文容量，以及最高 16384 token 的输出预算。
 仅当已加载模型支持视觉时，才声明图像输入能力。默认关闭思考；当模型模板明确声明
 原生思考强度时，一键配置会生成模型档位和 `reasoning_content` 兼容映射。
 在 Desktop 选择 IronMLX 模型后，使用模型选择器旁的档位菜单切换：
@@ -33,7 +33,7 @@ Provider、本地 endpoint、所选模型的实际上下文容量，以及最高
 | Xhigh | `reasoning_effort=xhigh`、`enable_thinking=true`、`preserve_thinking=true` |
 
 这些是 Qwen3.8 模板的原生强度，不代表固定 token 预算；Qwen3.8 不支持 `high`。
-未知模板不会生成推测档位。思考和最终答案共用 4096 token 输出上限。
+未知模板不会生成推测档位。思考和最终答案共用 16384 token 输出上限。
 Chat Completions 通过 `delta.reasoning_content` 流式输出思考，最终正文使用
 `delta.content`；后续 assistant 消息通过 `reasoning_content` 回放历史思考。
 再次一键配置会恢复这些受管理的档位，默认仍关闭思考。
@@ -60,7 +60,7 @@ App 支持其环境中可见、采用绝对路径的 `XDG_CONFIG_HOME` 和 `OPEN
 ## 手动配置
 
 将以下 Provider 合并到 OpenCode 实际使用的配置中。替换 `your-model-id`、endpoint、
-上下文容量和输出预算；示例中的 32768 和 4096 仅用于说明。Dashboard 获取实际容量后，
+上下文容量和输出预算；示例中的 32768 和 16384 仅用于说明。Dashboard 获取实际容量后，
 会生成可复制的配置。
 
 ```json
@@ -83,7 +83,7 @@ App 支持其环境中可见、采用绝对路径的 `XDG_CONFIG_HOME` 和 `OPEN
             "input": ["text"],
             "output": ["text"]
           },
-          "limit": { "context": 32768, "output": 4096 }
+          "limit": { "context": 32768, "output": 16384 }
         }
       }
     }

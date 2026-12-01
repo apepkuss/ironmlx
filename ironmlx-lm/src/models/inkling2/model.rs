@@ -375,6 +375,11 @@ impl Model for Inkling2Model {
         // Every attention path here takes K/V as one contiguous array.
         true
     }
+    fn supports_turboquant_kv(&self) -> bool {
+        // Global layers hold 8-bit K/V of their own and local layers keep
+        // only their window.
+        false
+    }
     fn forward_on(
         &self,
         ids: &Array,

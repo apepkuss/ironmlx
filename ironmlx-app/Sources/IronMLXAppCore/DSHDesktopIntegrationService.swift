@@ -188,7 +188,7 @@ struct DSHDesktopIntegrationService {
         var selected = models.first { $0["id"] as? String == model.id } ?? [:]
         selected.merge([
             "id": model.id, "name": model.id, "contextWindow": model.contextWindow,
-            "maxTokens": min(4096, model.maxTokens), "reasoningEfforts": false,
+            "maxTokens": min(AgentOutputBudget.defaultMaxTokens, model.maxTokens), "reasoningEfforts": false,
         ]) { _, new in new }
         models.removeAll { $0["id"] as? String == model.id }
         models.append(selected)

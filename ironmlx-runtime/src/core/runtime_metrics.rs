@@ -103,6 +103,9 @@ pub struct ModelView {
     pub mode: Option<ModelMode>,
     pub is_default: bool,
     pub active_requests: u64,
+    /// Of `active_requests`, the ones still prefilling their prompt (always
+    /// 0 for a model that is not a language model).
+    pub prefilling_requests: u64,
     pub queued_requests: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_capacity: Option<u64>,
@@ -245,6 +248,7 @@ pub(crate) fn build_snapshot(
         any_loading |= entry.state == ModelState::Loading;
         any_failed |= entry.state == ModelState::Failed;
         let mut live = None;
+        let mut model_prefilling = 0_u64;
         if let Some(reading) = entry.reading {
             active_requests += reading.active_requests;
             queued_requests += reading.queued_requests;
@@ -254,9 +258,10 @@ pub(crate) fn build_snapshot(
                 prefix.eligible_tokens += cache.eligible_tokens;
             }
             if language {
-                prefilling_requests += reading
+                model_prefilling = reading
                     .active_requests
                     .saturating_sub(reading.decoding_requests);
+                prefilling_requests += model_prefilling;
                 decoding_language += reading.decoding_requests;
                 live = reading
                     .usage
@@ -310,6 +315,7 @@ pub(crate) fn build_snapshot(
             mode: entry.mode,
             is_default: entry.is_default,
             active_requests: model_active,
+            prefilling_requests: model_prefilling,
             queued_requests: model_queued,
             queue_capacity: entry.reading.and_then(|r| r.queue_capacity),
             live_decode_tokens_per_second: live,
@@ -1079,6 +1085,19 @@ mod tests {
         let snap = build(&[entry("b", "causal", ModelState::Loaded, Some(&prefill))]);
         assert_eq!(snap.activity.state, ActivityState::Prefilling);
         assert_eq!(snap.activity.prefilling_requests, 2);
+        assert_eq!(snap.models[0].prefilling_requests, 2);
+
+        // One request decodes while another prefills: the model shows both.
+        let mixed = lm_reading(3, 1);
+        let snap = build(&[entry("b", "causal", ModelState::Loaded, Some(&mixed))]);
+        assert_eq!(snap.activity.state, ActivityState::Generating);
+        assert_eq!(
+            (
+                snap.models[0].active_requests,
+                snap.models[0].prefilling_requests
+            ),
+            (3, 2)
+        );
 
         let idle = lm_reading(0, 0);
         let snap = build(&[entry("b", "causal", ModelState::Loaded, Some(&idle))]);
@@ -1093,6 +1112,7 @@ mod tests {
         };
         let snap = build(&[entry("t", "tts", ModelState::Loaded, Some(&reading))]);
         assert_eq!(snap.activity.state, ActivityState::Generating);
+        assert_eq!(snap.models[0].prefilling_requests, 0);
         assert_eq!(snap.activity.active_requests, 1);
         assert_eq!(snap.performance.live_decode_tokens_per_second, None);
     }
@@ -1374,6 +1394,7 @@ mod tests {
                     mode: Some(ModelMode::Dflash2),
                     is_default: true,
                     active_requests: 2,
+                    prefilling_requests: 1,
                     queued_requests: 1,
                     queue_capacity: Some(2),
                     live_decode_tokens_per_second: Some(42.8),
@@ -1389,6 +1410,7 @@ mod tests {
                     mode: None,
                     is_default: false,
                     active_requests: 0,
+                    prefilling_requests: 0,
                     queued_requests: 0,
                     queue_capacity: None,
                     live_decode_tokens_per_second: None,

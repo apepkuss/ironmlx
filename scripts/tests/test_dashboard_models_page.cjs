@@ -354,6 +354,29 @@ test('row_generating', () => {
   assert.equal(r.pinned, false);
 });
 
+test('row_prefilling', () => {
+  // A request still prefilling its prompt has no decode speed yet: the row
+  // says so, like the status page, instead of "Generating · —".
+  const p = page();
+  const view = { state: 'loaded', active_requests: 1, prefilling_requests: 1, queued_requests: 0,
+    weight_bytes: 15.7 * GB, kv_cache_bytes: 3 * GB };
+  const r = p.modelRowPresentation(mdl({ loaded: true }), ctxOf(null, view), 'en', 0);
+  assert.equal(r.dot, 'green');
+  assert.ok(r.detail.startsWith('Prefilling · '), r.detail);
+  assert.doesNotMatch(r.detail, /Generating|tok\/s/);
+  const zh = p.modelRowPresentation(mdl({ loaded: true }), ctxOf(null, view), 'zh-Hans', 0);
+  assert.ok(zh.detail.startsWith('预填充中 · '), zh.detail);
+
+  // One decoding, two prefilling: the speed and the prefilling count.
+  const mixed = { ...view, active_requests: 3, prefilling_requests: 2, live_decode_tokens_per_second: 80.2 };
+  const m = p.modelRowPresentation(mdl({ loaded: true }), ctxOf(null, mixed), 'en', 0);
+  assert.ok(m.detail.startsWith('Generating · 80 tok/s · 2 prefilling · '), m.detail);
+
+  // A backend without the field keeps the old label.
+  const old = { ...view, prefilling_requests: undefined, live_decode_tokens_per_second: 50 };
+  assert.ok(p.modelRowPresentation(mdl({ loaded: true }), ctxOf(null, old), 'en', 0).detail.startsWith('Generating · 50 tok/s'));
+});
+
 test('row_idle_with_unload', () => {
   const p = page();
   const view = { state: 'loaded', active_requests: 0, idle_unload_unix_ms: 12 * 60000, weight_bytes: 7 * GB, kv_cache_bytes: GB };

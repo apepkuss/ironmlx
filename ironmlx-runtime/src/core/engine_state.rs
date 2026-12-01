@@ -859,6 +859,25 @@ fn namespace_m1_prefix_cache(
     }
 }
 
+/// KV quantization is one setting for every model served. A model whose
+/// attention cannot read a TurboQuant cache runs on its own K/V storage.
+fn supported_turboquant_bits<M: Model>(
+    model: &M,
+    model_id: &str,
+    bits: Option<TurboQuantKVBits>,
+) -> Option<TurboQuantKVBits> {
+    let bits = bits?;
+    if model.supports_turboquant_kv() {
+        return Some(bits);
+    }
+    tracing::warn!(
+        model = %model_id,
+        kv_quant = %bits,
+        "this model keeps its own KV cache storage; ignoring KV quantization for it"
+    );
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_app_state<M, S>(
     model: M,
@@ -883,6 +902,8 @@ where
     S: SchedulerActorSpawner<M>,
 {
     let m1_plan = model.m1_execution_plan();
+    let kv_cache_turboquant_bits =
+        supported_turboquant_bits(&model, &model_id, kv_cache_turboquant_bits);
     let model = Arc::new(Mutex::new(model));
     let admission_deadline = std::time::Duration::from_millis(admission_deadline_ms);
 

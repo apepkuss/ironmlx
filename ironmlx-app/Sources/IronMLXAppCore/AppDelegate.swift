@@ -85,6 +85,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = ApplicationMenuBuilder.makeMainMenu()
         NSApp.setActivationPolicy(.accessory)
         configurationRecovery.inspect()
+        ColdCacheDefaultMigration.runIfNeeded(store: configStore)
 
         let config = configStore.load()
         let pinnedModels = Set(config.pinnedModelReferences)

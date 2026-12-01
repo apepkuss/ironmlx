@@ -163,7 +163,7 @@ private struct HarnessFixture {
         let models = try #require(provider["models"] as? [[String: Any]])
         let selected = try #require(models.first { $0["id"] as? String == f.model.id })
         #expect(selected["contextWindow"] as? Int == 64000)
-        #expect(selected["maxTokens"] as? Int == 4096)
+        #expect(selected["maxTokens"] as? Int == 8192)
         #expect(selected["reasoningEfforts"] as? Bool == false)
         let defaults = try #require(rows.first { $0["id"] as? String == "agent-default-model" }?["config"] as? [String: Any])
         #expect(defaults["provider"] as? String == "ironmlx-local")

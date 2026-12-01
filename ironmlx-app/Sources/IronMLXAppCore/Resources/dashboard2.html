@@ -5703,7 +5703,7 @@
               </div>
               <div class="agent-guide-note">
                 <span aria-hidden="true">i</span>
-                <span data-i18n="dsh_budget_note">The output budget is prefilled to at most 4096 tokens, not to the service's hard maximum. Reasoning and visible text share it; adjust it for your workload without exceeding the model limit.</span>
+                <span data-i18n="dsh_budget_note">The output budget is prefilled to at most 16384 tokens, not to the service's hard maximum. Reasoning and visible text share it; adjust it for your workload without exceeding the model limit.</span>
               </div>
               <div class="agent-guide-note">
                 <span aria-hidden="true">i</span>
@@ -5826,7 +5826,7 @@
                     </li>
                     <li data-i18n="dsh_desktop_step_4">Select Fetch available models.</li>
                     <li data-i18n="dsh_desktop_step_5">Deselect all, then select only an Agent-capable conversation LLM. Do not add TTS, image, vision, or decision models.</li>
-                    <li data-i18n="dsh_desktop_step_6">Select Add selected, expand the model settings, keep the discovered context window, and review Max output tokens. IronMLX advertises 4096 when the model has no independent limit; adjust it for your workload. Reasoning and visible output share this budget.</li>
+                    <li data-i18n="dsh_desktop_step_6">Select Add selected, expand the model settings, keep the discovered context window, and review Max output tokens. IronMLX advertises 16384 when the model has no independent limit; adjust it for your workload. Reasoning and visible output share this budget.</li>
                     <li data-i18n="dsh_desktop_step_7">Create the provider, then start a new chat with IronMLX / your model.</li>
                   </ol>
                   <div class="agent-guide-note">
@@ -6010,7 +6010,7 @@
               <button type="button" class="profile-help-trigger" aria-describedby="cold-cache-help-tooltip" aria-label="Cold cache help">?</button>
               <span class="profile-help-tooltip profile-help-tooltip-fixed" id="cold-cache-help-tooltip" role="tooltip">
                 <span class="profile-help-tooltip-title" data-i18n="cold_cache_help_title">How SSD cache works</span>
-                <span class="profile-help-tooltip-body" data-i18n="cold_cache_help_body">Keeps prefix cache data on local SSD so repeated long prompts skip prefill. The maximum follows the free disk space.</span>
+                <span class="profile-help-tooltip-body" data-i18n="cold_cache_help_body">Keeps prefix cache data on local SSD so repeated long prompts skip prefill. The default and the maximum follow the free disk space.</span>
               </span>
             </span>
           </div>
@@ -6975,7 +6975,7 @@
       dsh_capacity_manual: "Capacity could not be read from /v1/models. Check the entered limits against the model before using this overlay.",
       dsh_capacity_ready: "Limits were prefilled from /v1/models. Review the output budget before copying.",
       dsh_invalid_capacity: "Enter positive whole-number limits. Output must fit within context and the capacities reported by /v1/models.",
-      dsh_budget_note: "The output budget defaults to at most 4096 tokens, not automatically to the service's maximum. Reasoning and visible text share it; adjust it for your workload.",
+      dsh_budget_note: "The output budget defaults to at most 16384 tokens, not automatically to the service's maximum. Reasoning and visible text share it; adjust it for your workload.",
       dsh_settings_note: "Legacy settings.yaml is migrated on startup. Start dsh once before manual setup; home and command-line patches can override profile settings.",
       dsh_verify_desc: "Set a local placeholder key, run a text turn, then check a real file-reading tool call.",
       dsh_key_note: "The placeholder key only satisfies dsh's credential lookup on the local keyless endpoint. It is not a LAN API key.",
@@ -6989,7 +6989,7 @@
       dsh_desktop_step_3: "Fill in the custom provider form with these values:",
       dsh_desktop_step_4: "Select Fetch available models.",
       dsh_desktop_step_5: "Deselect all, then select only an Agent-capable conversation LLM. Do not add TTS, image, vision, or decision models.",
-      dsh_desktop_step_6: "Select Add selected, expand the model settings, keep the discovered context window, and review Max output tokens. IronMLX advertises 4096 when the model has no independent limit; adjust it for your workload. Reasoning and visible output share this budget.",
+      dsh_desktop_step_6: "Select Add selected, expand the model settings, keep the discovered context window, and review Max output tokens. IronMLX advertises 16384 when the model has no independent limit; adjust it for your workload. Reasoning and visible output share this budget.",
       dsh_desktop_step_7: "Create the provider, then start a new chat with IronMLX / your model.",
       dsh_desktop_provider_id: "Provider ID", dsh_desktop_display_name: "Display name", dsh_desktop_api_address: "API address",
       dsh_desktop_api_protocol: "API protocol", dsh_desktop_api_key: "API key",
@@ -7332,7 +7332,7 @@
       mem_limit_total: "Total memory limit", mem_limit_total_desc: "Limits total memory used by the backend service, including models, KV Cache, and runtime overhead. Set 0 for auto.",
       mem_limit_model: "Model memory limit", mem_limit_model_desc: "Limits total memory used by loaded model weights. Set 0 for no limit.",
       hot_cache: "Memory cache limit", hot_cache_desc: "In-memory prefix cache for frequent requests.", hot_cache_help_title: "How the memory cache works", hot_cache_help_body: "Keeps frequently used prompt prefixes in memory. Auto sizes the limit from system unified memory, up to 8GB; turn Auto off to set your own limit.",
-      cold_cache: "SSD cache limit", cold_cache_desc: "Limits SSD Prefix Cache disk usage.", cold_cache_help_title: "How SSD cache works", cold_cache_help_body: "Keeps prefix cache data on local SSD so repeated long prompts skip prefill. The maximum follows the free disk space.",
+      cold_cache: "SSD cache limit", cold_cache_desc: "Limits SSD Prefix Cache disk usage.", cold_cache_help_title: "How SSD cache works", cold_cache_help_body: "Keeps prefix cache data on local SSD so repeated long prompts skip prefill. The default and the maximum follow the free disk space.",
       auto: "Auto",
       cache: "Cache", enable_cache: "Prefix cache", cache_requires_prefix: "Turn on Prefix cache first.", enable_cache_desc: "Reuses shared prompt prefixes across requests to skip repeated prefill.", ssd_cache_dir: "SSD cache directory", ssd_cache_dir_desc: "Leave empty to keep the prefix cache in memory only.", ssd_requires_dir: "SSD cache is off while the SSD cache directory is empty.",
       active_kv_offload: "Active KV cache offload", active_kv_offload_desc: "Moves the KV cache of in-progress requests to SSD when memory is tight.", active_kv_offload_help_title: "How active KV offload works", active_kv_offload_help_body: "When memory runs short or all sequence slots are busy, writes the KV cache of in-progress requests to local SSD and reads it back when needed, allowing longer contexts and more concurrent requests. Generation gets slower, and a paused request stops briefly.", active_kv_offload_help_not_applicable: "Not applicable: DFlash2 models and the MTP speculative cache.",
@@ -7463,6 +7463,8 @@
       model_category_decision: "Decision",
       model_row_generating: "Generating · {tps} tok/s",
       model_row_queued: "{n} queued",
+      model_row_prefilling: "Prefilling",
+      model_row_prefilling_count: "{n} prefilling",
       model_row_weight: "Weights {gb} GB",
       model_row_kv: "KV {gb} GB",
       model_row_idle: "Idle",
@@ -7798,7 +7800,7 @@
       dsh_capacity_manual: "未能从 /v1/models 读取容量信息；使用此 overlay 前请核对手动填写的上限。",
       dsh_capacity_ready: "已根据 /v1/models 预填容量；复制前请检查输出预算。",
       dsh_invalid_capacity: "请输入正整数；输出预算不得超过上下文容量或 /v1/models 公布的上限。",
-      dsh_budget_note: "输出预算默认不超过 4096 tokens，不会一律取服务端硬上限。reasoning 与正文共同消耗它，请按任务需要调整。",
+      dsh_budget_note: "输出预算默认不超过 16384 tokens，不会一律取服务端硬上限。reasoning 与正文共同消耗它，请按任务需要调整。",
       dsh_settings_note: "旧版 settings.yaml 会在启动时迁移。手动配置前请先启动一次 dsh；home 级和命令行补丁可能覆盖 profile 设置。",
       dsh_verify_desc: "设置本地占位密钥，完成一轮文本请求，再验证真实的文件读取工具调用。",
       dsh_key_note: "占位密钥仅满足 dsh 对本地免鉴权 endpoint 的凭据查询；它不是 LAN API Key。",
@@ -7812,7 +7814,7 @@
       dsh_desktop_step_3: "在自定义提供方窗口中填写以下值：",
       dsh_desktop_step_4: "点击“获取可用模型”。",
       dsh_desktop_step_5: "先取消全选，再只选择具备 Agent 能力的对话 LLM；不要添加 TTS、图像、视觉或 decision model。",
-      dsh_desktop_step_6: "点击“添加所选”并展开模型设置。保留自动发现的“上下文窗口”，检查“最大输出 token 数”。模型没有独立上限时，IronMLX 会提供 4096；可按任务需要调整，reasoning 与可见正文共同消耗该预算。",
+      dsh_desktop_step_6: "点击“添加所选”并展开模型设置。保留自动发现的“上下文窗口”，检查“最大输出 token 数”。模型没有独立上限时，IronMLX 会提供 16384；可按任务需要调整，reasoning 与可见正文共同消耗该预算。",
       dsh_desktop_step_7: "点击“创建提供方”，然后使用“IronMLX / 你的模型”新建会话。",
       dsh_desktop_provider_id: "Provider ID", dsh_desktop_display_name: "显示名称", dsh_desktop_api_address: "API 地址",
       dsh_desktop_api_protocol: "API 协议", dsh_desktop_api_key: "API 密钥",
@@ -8155,7 +8157,7 @@
       mem_limit_total: "总内存上限", mem_limit_total_desc: "限制后端服务可使用的总内存，包括模型、KV Cache 和运行时开销。设为 0 表示自动。",
       mem_limit_model: "模型内存上限", mem_limit_model_desc: "限制已加载模型权重占用的总内存。设为 0 表示不限制。",
       hot_cache: "内存缓存上限", hot_cache_desc: "用于频繁访问的前缀缓存。", hot_cache_help_title: "内存缓存的作用", hot_cache_help_body: "把常用的提示词前缀保存在内存中。自动模式按系统统一内存估算，上限为 8GB；关闭【自动】可自行设定。",
-      cold_cache: "SSD 缓存上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁盘占用。", cold_cache_help_title: "SSD 缓存的作用", cold_cache_help_body: "把前缀缓存数据保存到本地 SSD，重复的长提示词可省去预填充。最大值随磁盘可用空间调整。",
+      cold_cache: "SSD 缓存上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁盘占用。", cold_cache_help_title: "SSD 缓存的作用", cold_cache_help_body: "把前缀缓存数据保存到本地 SSD，重复的长提示词可省去预填充。默认值和最大值随磁盘可用空间调整。",
       auto: "自动",
       cache: "缓存", enable_cache: "前缀缓存", cache_requires_prefix: "需先开启前缀缓存。", enable_cache_desc: "复用请求之间相同的提示词前缀，省去重复的预填充计算。", ssd_cache_dir: "SSD 缓存目录", ssd_cache_dir_desc: "留空则前缀缓存只放在内存中，不写入 SSD。", ssd_requires_dir: "SSD 缓存目录为空，SSD 缓存不启用。",
       active_kv_offload: "活跃 KV Cache 分层卸载", active_kv_offload_desc: "内存紧张时，把生成中请求的 KV Cache 暂存到 SSD。", active_kv_offload_help_title: "分层卸载的作用", active_kv_offload_help_body: "内存不足或并发位置已满时，把生成中请求的 KV Cache 临时写到本地 SSD，需要时再读回，从而支持更长的上下文和更多并发请求。代价是生成变慢，被暂停的请求会短暂停顿。", active_kv_offload_help_not_applicable: "不适用：DFlash2 模型、MTP 推测解码缓存。",
@@ -8286,6 +8288,8 @@
       model_category_decision: "决策",
       model_row_generating: "生成中 · {tps} tok/s",
       model_row_queued: "排队 {n}",
+      model_row_prefilling: "预填充中",
+      model_row_prefilling_count: "预填充 {n}",
       model_row_weight: "权重 {gb} GB",
       model_row_kv: "KV {gb} GB",
       model_row_idle: "空闲",
@@ -8621,7 +8625,7 @@
       dsh_capacity_manual: "無法從 /v1/models 讀取容量資訊；使用此 overlay 前請核對手動填入的上限。",
       dsh_capacity_ready: "已根據 /v1/models 預填容量；複製前請檢查輸出預算。",
       dsh_invalid_capacity: "請輸入正整數；輸出預算不得超過上下文容量或 /v1/models 公布的上限。",
-      dsh_budget_note: "輸出預算預設不超過 4096 tokens，不會一律採用伺服器硬上限。reasoning 與正文共用預算，請依工作需要調整。",
+      dsh_budget_note: "輸出預算預設不超過 16384 tokens，不會一律採用伺服器硬上限。reasoning 與正文共用預算，請依工作需要調整。",
       dsh_settings_note: "舊版 settings.yaml 會在啟動時移轉。手動設定前請先啟動一次 dsh；home 層與命令列補丁可能覆寫 profile 設定。",
       dsh_verify_desc: "設定本機佔位金鑰，完成一輪文字請求，再驗證實際的檔案讀取工具呼叫。",
       dsh_key_note: "佔位金鑰僅滿足 dsh 對本機免驗證 endpoint 的憑證查詢；它不是 LAN API Key。",
@@ -8635,7 +8639,7 @@
       dsh_desktop_step_3: "在自訂提供者視窗中填入以下值：",
       dsh_desktop_step_4: "按一下「取得可用模型」。",
       dsh_desktop_step_5: "先取消全選，再只選擇具備 Agent 能力的對話 LLM；不要加入 TTS、圖像、視覺或 decision model。",
-      dsh_desktop_step_6: "按一下「加入所選」並展開模型設定。保留自動探索的「上下文視窗」，檢查「最大輸出 token 數」。模型沒有獨立上限時，IronMLX 會提供 4096；可依工作需要調整，reasoning 與可見正文共同使用此預算。",
+      dsh_desktop_step_6: "按一下「加入所選」並展開模型設定。保留自動探索的「上下文視窗」，檢查「最大輸出 token 數」。模型沒有獨立上限時，IronMLX 會提供 16384；可依工作需要調整，reasoning 與可見正文共同使用此預算。",
       dsh_desktop_step_7: "按一下「建立提供者」，然後使用「IronMLX / 你的模型」建立新對話。",
       dsh_desktop_provider_id: "Provider ID", dsh_desktop_display_name: "顯示名稱", dsh_desktop_api_address: "API 位址",
       dsh_desktop_api_protocol: "API 協定", dsh_desktop_api_key: "API 金鑰",
@@ -8981,7 +8985,7 @@
       mem_limit_total: "總記憶體上限", mem_limit_total_desc: "限制後端服務可使用的總記憶體，包括模型、KV Cache 和執行階段開銷。設為 0 表示自動。",
       mem_limit_model: "模型記憶體上限", mem_limit_model_desc: "限制已載入模型權重占用的總記憶體。設為 0 表示不限制。",
       hot_cache: "記憶體快取上限", hot_cache_desc: "用於頻繁存取的前綴快取。", hot_cache_help_title: "記憶體快取的作用", hot_cache_help_body: "把常用的提示詞前綴保存在記憶體中。自動模式依系統統一記憶體估算，上限為 8GB；關閉「自動」可自行設定。",
-      cold_cache: "SSD 快取上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁碟占用。", cold_cache_help_title: "SSD 快取的作用", cold_cache_help_body: "把前綴快取資料保存到本機 SSD，重複的長提示詞可省去預填充。最大值隨磁碟可用空間調整。",
+      cold_cache: "SSD 快取上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁碟占用。", cold_cache_help_title: "SSD 快取的作用", cold_cache_help_body: "把前綴快取資料保存到本機 SSD，重複的長提示詞可省去預填充。預設值和最大值隨磁碟可用空間調整。",
       auto: "自動",
       cache: "快取", enable_cache: "前綴快取", cache_requires_prefix: "需先開啟前綴快取。", enable_cache_desc: "重用請求之間相同的提示詞前綴，省去重複的預填充運算。", ssd_cache_dir: "SSD 快取目錄", ssd_cache_dir_desc: "留空則前綴快取只放在記憶體中，不寫入 SSD。", ssd_requires_dir: "SSD 快取目錄為空，SSD 快取不啟用。",
       active_kv_offload: "活躍 KV Cache 分層卸載", active_kv_offload_desc: "記憶體緊張時，把生成中請求的 KV Cache 暫存到 SSD。", active_kv_offload_help_title: "分層卸載的作用", active_kv_offload_help_body: "記憶體不足或並行位置已滿時，把生成中請求的 KV Cache 暫時寫到本機 SSD，需要時再讀回，從而支援更長的上下文和更多並行請求。代價是生成變慢，被暫停的請求會短暫停頓。", active_kv_offload_help_not_applicable: "不適用：DFlash2 模型、MTP 推測解碼快取。",
@@ -9112,6 +9116,8 @@
       model_category_decision: "決策",
       model_row_generating: "生成中 · {tps} tok/s",
       model_row_queued: "排隊 {n}",
+      model_row_prefilling: "預填充中",
+      model_row_prefilling_count: "預填充 {n}",
       model_row_weight: "權重 {gb} GB",
       model_row_kv: "KV {gb} GB",
       model_row_idle: "閒置",
@@ -9447,7 +9453,7 @@
       dsh_capacity_manual: "/v1/models から容量を取得できませんでした。この overlay を使う前に入力値を確認してください。",
       dsh_capacity_ready: "/v1/models の容量を入力しました。コピーする前に出力予算を確認してください。",
       dsh_invalid_capacity: "正の整数を入力してください。出力予算はコンテキスト容量と /v1/models の上限以下にしてください。",
-      dsh_budget_note: "出力予算は最大 4096 tokens で初期入力され、サーバー上限を常に使うわけではありません。推論と本文は同じ予算を消費するため、用途に合わせて調整してください。",
+      dsh_budget_note: "出力予算は最大 16384 tokens で初期入力され、サーバー上限を常に使うわけではありません。推論と本文は同じ予算を消費するため、用途に合わせて調整してください。",
       dsh_settings_note: "旧 settings.yaml は起動時に移行されます。手動設定前に dsh を一度起動してください。home とコマンドラインのパッチは profile 設定を上書きします。",
       dsh_verify_desc: "ローカルの仮キーを設定し、テキストの応答と実際のファイル読み取りツール呼び出しを確認します。",
       dsh_key_note: "仮キーは認証不要のローカル endpoint で dsh の認証情報照会を満たすためだけのものです。LAN API Key ではありません。",
@@ -9461,7 +9467,7 @@
       dsh_desktop_step_3: "カスタムプロバイダー画面に次の値を入力します。",
       dsh_desktop_step_4: "「利用可能なモデルを取得」を選択します。",
       dsh_desktop_step_5: "全選択を解除し、Agent 対応の対話 LLM だけを選択します。TTS、画像、視覚、decision model は追加しないでください。",
-      dsh_desktop_step_6: "選択したモデルを追加してモデル設定を展開します。検出されたコンテキストウィンドウは維持し、最大出力トークン数を確認してください。モデルに独立した上限がない場合、IronMLX は 4096 を提示します。用途に合わせて調整でき、reasoning と表示される本文でこの予算を共有します。",
+      dsh_desktop_step_6: "選択したモデルを追加してモデル設定を展開します。検出されたコンテキストウィンドウは維持し、最大出力トークン数を確認してください。モデルに独立した上限がない場合、IronMLX は 16384 を提示します。用途に合わせて調整でき、reasoning と表示される本文でこの予算を共有します。",
       dsh_desktop_step_7: "プロバイダーを作成し、「IronMLX / 使用するモデル」で新しいチャットを開始します。",
       dsh_desktop_provider_id: "Provider ID", dsh_desktop_display_name: "表示名", dsh_desktop_api_address: "API アドレス",
       dsh_desktop_api_protocol: "API プロトコル", dsh_desktop_api_key: "API キー",
@@ -9807,7 +9813,7 @@
       mem_limit_total: "合計メモリ上限", mem_limit_total_desc: "バックエンドサービスが使用できる総メモリを制限します（モデル、KV Cache、ランタイムオーバーヘッドを含む）。0で自動。",
       mem_limit_model: "モデルメモリ上限", mem_limit_model_desc: "ロード済みモデル重みが使用する総メモリを制限します。0で制限なし。",
       hot_cache: "メモリキャッシュ上限", hot_cache_desc: "頻繁に利用されるプレフィックスキャッシュです。", hot_cache_help_title: "メモリキャッシュの役割", hot_cache_help_body: "よく使うプロンプトの先頭部分をメモリに保持します。自動ではシステム統合メモリから上限を見積もり、最大 8GB です。「自動」をオフにすると自分で設定できます。",
-      cold_cache: "SSDキャッシュ上限", cold_cache_desc: "SSD Prefix Cache の最大ディスク使用量です。", cold_cache_help_title: "SSD キャッシュの役割", cold_cache_help_body: "プレフィックスキャッシュのデータをローカル SSD に保存し、繰り返される長いプロンプトのプレフィルを省きます。最大値はディスクの空き容量に応じて調整されます。",
+      cold_cache: "SSDキャッシュ上限", cold_cache_desc: "SSD Prefix Cache の最大ディスク使用量です。", cold_cache_help_title: "SSD キャッシュの役割", cold_cache_help_body: "プレフィックスキャッシュのデータをローカル SSD に保存し、繰り返される長いプロンプトのプレフィルを省きます。既定値と最大値はディスクの空き容量に応じて調整されます。",
       auto: "自動",
       cache: "キャッシュ", enable_cache: "プレフィックスキャッシュ", cache_requires_prefix: "先に「プレフィックスキャッシュ」をオンにしてください。", enable_cache_desc: "リクエスト間で共通するプロンプトの先頭部分を再利用し、重複するプレフィルを省きます。", ssd_cache_dir: "SSD キャッシュディレクトリ", ssd_cache_dir_desc: "空欄にすると、プレフィックスキャッシュはメモリだけに保持され、SSD には書き込みません。", ssd_requires_dir: "SSD キャッシュディレクトリが空のため、SSD キャッシュは無効です。",
       active_kv_offload: "アクティブ KV キャッシュのオフロード", active_kv_offload_desc: "メモリが逼迫したとき、生成中のリクエストの KV Cache を SSD に一時退避します。", active_kv_offload_help_title: "オフロードの役割", active_kv_offload_help_body: "メモリ不足時や同時実行枠が埋まったときに、生成中のリクエストの KV Cache をローカル SSD に一時的に書き出し、必要に応じて読み戻します。より長いコンテキストと多くの同時リクエストを扱えますが、生成は遅くなり、一時停止したリクエストは少し止まります。", active_kv_offload_help_not_applicable: "非対象: DFlash2 モデル、MTP 推測デコードのキャッシュ。",
@@ -9938,6 +9944,8 @@
       model_category_decision: "デシジョン",
       model_row_generating: "生成中 · {tps} tok/s",
       model_row_queued: "待機 {n}",
+      model_row_prefilling: "プリフィル中",
+      model_row_prefilling_count: "プリフィル {n}",
       model_row_weight: "重み {gb} GB",
       model_row_kv: "KV {gb} GB",
       model_row_idle: "アイドル",
@@ -10273,7 +10281,7 @@
       dsh_capacity_manual: "/v1/models에서 용량을 가져오지 못했습니다. 이 overlay를 사용하기 전에 입력값을 확인하세요.",
       dsh_capacity_ready: "/v1/models의 용량을 채웠습니다. 복사하기 전에 출력 예산을 확인하세요.",
       dsh_invalid_capacity: "양의 정수를 입력하세요. 출력 예산은 컨텍스트 용량과 /v1/models의 상한을 넘을 수 없습니다.",
-      dsh_budget_note: "출력 예산은 최대 4096 tokens로 초기 설정되며 항상 서버 최대값을 사용하지는 않습니다. 추론과 본문이 같은 예산을 사용하므로 작업에 맞게 조정하세요.",
+      dsh_budget_note: "출력 예산은 최대 16384 tokens로 초기 설정되며 항상 서버 최대값을 사용하지는 않습니다. 추론과 본문이 같은 예산을 사용하므로 작업에 맞게 조정하세요.",
       dsh_settings_note: "이전 settings.yaml은 시작 시 마이그레이션됩니다. 수동 설정 전에 dsh를 한 번 시작하세요. home 및 명령줄 패치가 profile 설정을 재정의할 수 있습니다.",
       dsh_verify_desc: "로컬 임시 키를 설정하고 텍스트 응답과 실제 파일 읽기 도구 호출을 확인하세요.",
       dsh_key_note: "임시 키는 인증이 필요 없는 로컬 endpoint에서 dsh의 자격 증명 조회만 충족합니다. LAN API Key가 아닙니다.",
@@ -10287,7 +10295,7 @@
       dsh_desktop_step_3: "사용자 지정 제공자 양식에 다음 값을 입력하세요.",
       dsh_desktop_step_4: "사용 가능한 모델 가져오기를 선택하세요.",
       dsh_desktop_step_5: "전체 선택을 해제한 뒤 Agent를 지원하는 대화형 LLM만 선택하세요. TTS, 이미지, 비전 또는 decision model은 추가하지 마세요.",
-      dsh_desktop_step_6: "선택한 모델을 추가하고 모델 설정을 펼치세요. 검색된 컨텍스트 창은 유지하고 최대 출력 토큰 수를 확인하세요. 모델에 독립적인 한도가 없으면 IronMLX가 4096을 제시합니다. 작업에 맞게 조정할 수 있으며 reasoning과 표시되는 본문이 이 예산을 함께 사용합니다.",
+      dsh_desktop_step_6: "선택한 모델을 추가하고 모델 설정을 펼치세요. 검색된 컨텍스트 창은 유지하고 최대 출력 토큰 수를 확인하세요. 모델에 독립적인 한도가 없으면 IronMLX가 16384을 제시합니다. 작업에 맞게 조정할 수 있으며 reasoning과 표시되는 본문이 이 예산을 함께 사용합니다.",
       dsh_desktop_step_7: "제공자를 만든 다음 IronMLX / 사용할 모델로 새 채팅을 시작하세요.",
       dsh_desktop_provider_id: "Provider ID", dsh_desktop_display_name: "표시 이름", dsh_desktop_api_address: "API 주소",
       dsh_desktop_api_protocol: "API 프로토콜", dsh_desktop_api_key: "API 키",
@@ -10633,7 +10641,7 @@
       mem_limit_total: "전체 메모리 상한", mem_limit_total_desc: "백엔드 서비스가 사용할 수 있는 총 메모리를 제한합니다(모델, KV Cache, 런타임 오버헤드 포함). 0은 자동입니다.",
       mem_limit_model: "모델 메모리 상한", mem_limit_model_desc: "로드된 모델 가중치가 사용하는 총 메모리를 제한합니다. 0은 제한 없음입니다.",
       hot_cache: "메모리 캐시 한도", hot_cache_desc: "자주 사용하는 프리픽스 캐시입니다.", hot_cache_help_title: "메모리 캐시 역할", hot_cache_help_body: "자주 쓰는 프롬프트 앞부분을 메모리에 보관합니다. 자동은 시스템 통합 메모리를 기준으로 한도를 정하며 최대 8GB입니다. '자동'을 끄면 직접 설정할 수 있습니다.",
-      cold_cache: "SSD 캐시 한도", cold_cache_desc: "SSD Prefix Cache의 최대 디스크 사용량입니다.", cold_cache_help_title: "SSD 캐시 역할", cold_cache_help_body: "프리픽스 캐시 데이터를 로컬 SSD에 저장해 반복되는 긴 프롬프트의 프리필을 줄입니다. 최대값은 디스크 여유 공간에 맞춰 조정됩니다.",
+      cold_cache: "SSD 캐시 한도", cold_cache_desc: "SSD Prefix Cache의 최대 디스크 사용량입니다.", cold_cache_help_title: "SSD 캐시 역할", cold_cache_help_body: "프리픽스 캐시 데이터를 로컬 SSD에 저장해 반복되는 긴 프롬프트의 프리필을 줄입니다. 기본값과 최대값은 디스크 여유 공간에 맞춰 조정됩니다.",
       auto: "자동",
       cache: "캐시", enable_cache: "프리픽스 캐시", cache_requires_prefix: "먼저 '프리픽스 캐시'를 켜세요.", enable_cache_desc: "요청 간에 같은 프롬프트 앞부분을 재사용해 중복 프리필을 줄입니다.", ssd_cache_dir: "SSD 캐시 디렉토리", ssd_cache_dir_desc: "비워 두면 프리픽스 캐시를 메모리에만 두고 SSD에는 쓰지 않습니다.", ssd_requires_dir: "SSD 캐시 디렉토리가 비어 있어 SSD 캐시를 사용하지 않습니다.",
       active_kv_offload: "활성 KV 캐시 오프로드", active_kv_offload_desc: "메모리가 부족할 때 생성 중인 요청의 KV Cache를 SSD에 임시로 옮깁니다.", active_kv_offload_help_title: "오프로드 역할", active_kv_offload_help_body: "메모리가 부족하거나 동시 실행 슬롯이 가득 차면 생성 중인 요청의 KV Cache를 로컬 SSD에 임시로 기록하고 필요할 때 다시 읽어 옵니다. 더 긴 컨텍스트와 더 많은 동시 요청을 처리할 수 있지만 생성이 느려지고 일시 중지된 요청은 잠시 멈춥니다.", active_kv_offload_help_not_applicable: "비대상: DFlash2 모델, MTP 추측 디코딩 캐시.",
@@ -10764,6 +10772,8 @@
       model_category_decision: "결정",
       model_row_generating: "생성 중 · {tps} tok/s",
       model_row_queued: "대기 {n}",
+      model_row_prefilling: "프리필 중",
+      model_row_prefilling_count: "프리필 {n}",
       model_row_weight: "가중치 {gb} GB",
       model_row_kv: "KV {gb} GB",
       model_row_idle: "유휴",
@@ -17102,7 +17112,7 @@
         name: openCodeModel,
         capabilities: { tools: true, input: ['text'], output: ['text'] },
         limit: { context: openCodeCapacity?.contextWindow || 'CONTEXT_WINDOW',
-          output: openCodeValid ? Math.min(4096, openCodeCapacity.maxOutputTokens, openCodeCapacity.contextWindow) : 'OUTPUT_BUDGET' }
+          output: openCodeValid ? Math.min(16384, openCodeCapacity.maxOutputTokens, openCodeCapacity.contextWindow) : 'OUTPUT_BUDGET' }
       } }
     } } };
     setAgentCode('opencode-config-code', JSON.stringify(openCodeConfig, null, 2));
@@ -17132,7 +17142,7 @@
         dshContextInput.value = dshCapacity.contextWindow;
       }
       if (!dshOutputInput.dataset.userEdited && dshCapacity.maxOutputTokens) {
-        dshOutputInput.value = Math.min(4096, dshCapacity.maxOutputTokens, agentPositiveInteger(dshContextInput.value) || 4096);
+        dshOutputInput.value = Math.min(16384, dshCapacity.maxOutputTokens, agentPositiveInteger(dshContextInput.value) || 4096);
       }
     }
     const dshContext = agentPositiveInteger(dshContextInput.value);
@@ -17657,7 +17667,8 @@
     setCheckboxInput('cfg-hot-cache-auto', hotCacheAuto, true);
     setNumberInput('cfg-hot-cache', hotCacheAuto ? autoHotCacheSliderValue : appConfig.hot_cache, autoHotCacheSliderValue);
     applyColdCacheCapacity(window.__IRONMLX_COLD_CACHE_CAPACITY__);
-    setNumberInput('cfg-cold-cache', clampColdCacheLimit(appConfig.cold_cache && appConfig.cold_cache > 0 ? appConfig.cold_cache : 10), 10);
+    const coldCacheDefault = coldCacheCapacity().default_gb;
+    setNumberInput('cfg-cold-cache', clampColdCacheLimit(appConfig.cold_cache && appConfig.cold_cache > 0 ? appConfig.cold_cache : coldCacheDefault), coldCacheDefault);
     setCheckboxInput('cfg-cache-enable', appConfig.cache_enable, true);
     setTextInput('cfg-cache-dir', appConfig.cache_dir, window.__IRONMLX_DEFAULT_CACHE_DIR__ || '~/.ironmlx/cache/paged_prefix_cache');
     setCheckboxInput('cfg-active-kv-offload', appConfig.active_kv_offload, false);
@@ -17794,8 +17805,12 @@
     const themeActive = document.querySelector('#theme-select .seg-btn.active');
     const memTotalAuto = checkedInputValue('cfg-mem-total-auto', true);
     const memModelAuto = checkedInputValue('cfg-mem-model-auto', true);
-    const rawColdCache = numberInputValue('cfg-cold-cache', 10);
+    const coldCacheDefault = coldCacheCapacity().default_gb;
+    const rawColdCache = numberInputValue('cfg-cold-cache', coldCacheDefault);
     const coldCache = clampColdCacheLimit(rawColdCache);
+    // A limit never chosen stays unset, so it keeps following the free space.
+    const savedColdCache = (window.__IRONMLX_APP_CONFIG__ || {}).cold_cache;
+    const coldCacheChosen = (savedColdCache && savedColdCache > 0) || coldCache !== coldCacheDefault;
     if (rawColdCache !== coldCache) {
       const dict = I18N[currentLang] || I18N.en;
       showToast((dict.cold_cache_too_large || 'SSD cache limit was reduced to {max}GB to fit available disk space.').replace('{max}', coldCache), 'info');
@@ -17814,7 +17829,7 @@
       mem_model_auto: memModelAuto,
       mem_model: manualNumberInputValue('cfg-mem-model', 0),
       hot_cache: checkedInputValue('cfg-hot-cache-auto', true) ? 0 : numberInputValue('cfg-hot-cache', 0),
-      cold_cache: coldCache,
+      cold_cache: coldCacheChosen ? coldCache : undefined,
       cache_enable: checkedInputValue('cfg-cache-enable', true),
       cache_dir: document.getElementById('cfg-cache-dir').value,
       active_kv_offload: checkedInputValue('cfg-active-kv-offload', false),
@@ -19731,9 +19746,15 @@
       const active = statusNumber(view && view.active_requests) || 0;
       const queued = statusNumber(view && view.queued_requests) || 0;
       if (view && (active > 0 || queued > 0)) {
-        if (active > 0) {
+        // Of the active requests, the ones still prefilling their prompt have
+        // no decode speed yet (a backend without the field reports none).
+        const prefilling = Math.min(active, statusNumber(view.prefilling_requests) || 0);
+        if (active > prefilling) {
           const live = statusNumber(view.live_decode_tokens_per_second);
           parts.push(statusText('model_row_generating', lang, { tps: live === null ? STATUS_DASH : Math.round(live) }));
+          if (prefilling > 0) parts.push(statusText('model_row_prefilling_count', lang, { n: prefilling }));
+        } else if (prefilling > 0) {
+          parts.push(statusText('model_row_prefilling', lang));
         }
         if (queued > 0) parts.push(statusText('model_row_queued', lang, { n: queued }));
         return result('green', parts.concat(modelRowMemoryParts(view, lang)).join(' · '), 'normal', 'unload');

@@ -518,7 +518,8 @@ fn build_sampler(req: &MessagesRequest, defaults: SamplingDefaults) -> Sampler {
             s = s.with_repetition_penalty(penalty);
         }
     }
-    s
+    // Messages requests carry no seed: each samples on its own.
+    s.with_seed(super::openai::fresh_request_seed())
 }
 
 struct ToolResponseContext {

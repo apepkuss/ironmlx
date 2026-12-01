@@ -105,6 +105,13 @@ pub trait Model {
         false
     }
 
+    /// Whether this model's attention can read a TurboQuant K/V cache. A
+    /// model that stores K/V in a form of its own cannot: the two storages
+    /// would share one cache.
+    fn supports_turboquant_kv(&self) -> bool {
+        true
+    }
+
     /// Dtype expected by this model's KV cache tensors.
     fn cache_dtype(&self) -> Dtype {
         Dtype::Bfloat16

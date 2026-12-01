@@ -1285,7 +1285,10 @@ impl KVCache {
             segment_lens.push(len);
         }
         // A windowed cache also takes a trailing run of the prefix, as a
-        // windowed row exports it, and keeps no more than its window needs.
+        // windowed row exports it, and keeps all of that run: it starts at
+        // the block boundary the next export of this row starts at or after,
+        // which can lie before what the window alone needs. Of a whole
+        // history it keeps no more than its window needs.
         let keep = (self.window > 0 && self.turboquant.is_none()).then(|| self.kept_before_write());
         let stored_from = cached_len - total_len;
         let complete =
@@ -1295,7 +1298,11 @@ impl KVCache {
                 "KVCache::restore_dense_prefix_segments_for_row_on: segment lengths sum to {total_len}, expected {cached_len}"
             );
         }
-        let new_base = keep.map_or(0, |keep| stored_from.max(cached_len - keep));
+        let new_base = match keep {
+            Some(_) if stored_from > 0 => stored_from,
+            Some(keep) => (cached_len - keep).max(0),
+            None => 0,
+        };
         if let Some(tq) = &mut self.turboquant {
             let (k, v) = match segments {
                 [(k, v)] => ((*k).clone(), (*v).clone()),
@@ -5242,6 +5249,28 @@ mod tests {
             assert!(full
                 .restore_dense_prefix_layer_for_row_on(&k, &v, 0, 300, ())
                 .is_err());
+        }
+
+        /// A stored entry's run starts at a block boundary, which can lie
+        /// before what the window needs. The restored row keeps it all: the
+        /// row's next export starts at that boundary or after it.
+        #[test]
+        #[serial_test::serial(mlx_metal)]
+        fn restores_the_whole_stored_run_of_a_window() {
+            let stored_from = 300 - (WINDOW - 1 + ROLLBACK) - 5;
+            let (k, v) = tokens(&[stored_from], 300 - stored_from);
+            let mut restored = windowed(1, 100_000);
+            restored
+                .restore_dense_prefix_layer_for_row_on(&k, &v, 0, 300, ())
+                .expect("restore the stored run");
+            assert_eq!(restored.bases(), &[stored_from]);
+            assert_eq!(restored.offsets(), &[300]);
+            append(&mut restored, 2);
+            let (k, _) = restored
+                .owned_dense_range_for_row_on(0, stored_from, 302, ())
+                .expect("the run from its boundary on");
+            let expected: Vec<f32> = (stored_from..302).map(|p| p as f32).collect();
+            assert_eq!(row_values(&k, 0), expected);
         }
 
         #[test]

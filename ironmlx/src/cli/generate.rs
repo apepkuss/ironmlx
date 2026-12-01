@@ -270,7 +270,10 @@ fn build_generate_request<M: Model>(
             }
         }),
         decode_cadence_mid_chunk_cap: 256,
-        kv_cache_turboquant_bits: args.kv_quant.turboquant_bits(),
+        kv_cache_turboquant_bits: args
+            .kv_quant
+            .turboquant_bits()
+            .filter(|_| model.supports_turboquant_kv()),
         pixel_values: prepared_images.pixel_values,
         image_grid_thw: prepared_images.image_grid_thw,
         image_spatial_merge_size: prepared_images.image_spatial_merge_size,

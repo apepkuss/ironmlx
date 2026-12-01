@@ -11,25 +11,39 @@ use std::thread::JoinHandle;
 use anyhow::Context;
 
 use super::dflash2_prefix_store::{
-    write_compaction, write_save, DFlash2DiskSave, DFlash2DiskStore,
+    artifact_key, write_compaction, write_save, DFlash2DiskLineage, DFlash2DiskSave,
+    DFlash2DiskStore,
 };
 use crate::Result;
 
 /// Saves waiting to be written.
 const MAX_PENDING_JOBS: usize = 8;
 /// Bytes waiting to be written. One save larger than this is still accepted
-/// when nothing else is waiting (a cold prompt's whole K/V).
+/// when nothing else is waiting (a cold prompt's whole K/V) and does not
+/// count against the saves queued behind it, which are what the same
+/// request adds to it.
 const MAX_PENDING_BYTES: usize = 1 << 30;
 
 #[derive(Debug, Default)]
 struct Pending {
     jobs: usize,
     bytes: usize,
+    /// The saves waiting, in the order they will be written.
+    artifacts: Vec<QueuedArtifact>,
+}
+
+#[derive(Debug)]
+struct QueuedArtifact {
+    key: String,
+    token_ids: Vec<u32>,
+    fingerprint: String,
 }
 
 struct Job {
     save: DFlash2DiskSave,
     bytes: usize,
+    /// What of `bytes` counts against the queue's byte limit.
+    counted: usize,
 }
 
 pub(crate) struct DFlash2PrefixWriter {
@@ -87,11 +101,13 @@ impl DFlash2PrefixWriter {
                             );
                         }
                     }
+                    let key = artifact_key(&job.save.token_ids, &job.save.fingerprint);
                     drop(job.save);
                     let (state, idle) = &*worker_pending;
                     let mut state = lock(state);
                     state.jobs = state.jobs.saturating_sub(1);
-                    state.bytes = state.bytes.saturating_sub(job.bytes);
+                    state.bytes = state.bytes.saturating_sub(job.counted);
+                    state.artifacts.retain(|queued| queued.key != key);
                     idle.notify_all();
                 }
                 mlx::clear_streams();
@@ -112,30 +128,83 @@ impl DFlash2PrefixWriter {
     /// counted, never waited for.
     pub(crate) fn submit(&self, save: DFlash2DiskSave) -> bool {
         let bytes = save.payload_bytes();
+        // Only reached with nothing else waiting when over the limit.
+        let counted = if bytes > self.max_bytes { 0 } else { bytes };
+        let key = artifact_key(&save.token_ids, &save.fingerprint);
         let accepted = {
             let mut state = lock(&self.pending.0);
             let fits = state.jobs < self.max_jobs
                 && (state.jobs == 0 || state.bytes.saturating_add(bytes) <= self.max_bytes);
             if fits {
                 state.jobs += 1;
-                state.bytes += bytes;
+                state.bytes += counted;
+                state.artifacts.push(QueuedArtifact {
+                    key: key.clone(),
+                    token_ids: save.token_ids.clone(),
+                    fingerprint: save.fingerprint.clone(),
+                });
             }
             fits
         };
         let sent = accepted
-            && self
-                .sender
-                .as_ref()
-                .is_some_and(|sender| sender.send(Job { save, bytes }).is_ok());
+            && self.sender.as_ref().is_some_and(|sender| {
+                sender
+                    .send(Job {
+                        save,
+                        bytes,
+                        counted,
+                    })
+                    .is_ok()
+            });
         if accepted && !sent {
             let mut state = lock(&self.pending.0);
             state.jobs = state.jobs.saturating_sub(1);
-            state.bytes = state.bytes.saturating_sub(bytes);
+            state.bytes = state.bytes.saturating_sub(counted);
+            state.artifacts.retain(|queued| queued.key != key);
         }
         if !sent {
             self.store().note_dropped();
         }
         sent
+    }
+
+    /// The conversation an artifact at `token_ids` continues: what is stored
+    /// and what is queued. A queued save is written before any save
+    /// submitted after it, so a request that saves two positions in a row
+    /// stores the second as what it adds to the first.
+    pub(crate) fn lineage(
+        &self,
+        token_ids: &[u32],
+        fingerprint: &dyn Fn(usize) -> String,
+    ) -> DFlash2DiskLineage {
+        // Queued first: a save that lands in between is then seen twice, not
+        // missed.
+        let queued: Vec<(String, usize)> = lock(&self.pending.0)
+            .artifacts
+            .iter()
+            .filter(|queued| {
+                queued.token_ids.len() <= token_ids.len()
+                    && token_ids.starts_with(&queued.token_ids)
+                    && queued.fingerprint == fingerprint(queued.token_ids.len())
+            })
+            .map(|queued| (queued.key.clone(), queued.token_ids.len()))
+            .collect();
+        let mut lineage = self.store().lineage(token_ids, fingerprint);
+        for (key, len) in queued {
+            if len == token_ids.len() {
+                lineage.stored = true;
+                continue;
+            }
+            let len = i32::try_from(len).unwrap_or(i32::MAX);
+            if len > lineage.parent_len {
+                lineage.parent_len = len;
+                lineage.parent = Some(key.clone());
+            }
+            if !lineage.ancestors.contains(&key) {
+                lineage.ancestors.push(key);
+            }
+        }
+        lineage
     }
 
     /// The store's index. Hold it briefly: the writer needs it to finish.
@@ -211,7 +280,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::core::dflash2_prefix_store::tests::{temp_root, test_identity, test_save};
+    use crate::core::dflash2_prefix_store::tests::{
+        temp_root, test_identity, test_save, test_save_after,
+    };
 
     fn tokens(first: u32) -> Vec<u32> {
         (first..first + 40).collect()
@@ -238,6 +309,49 @@ mod tests {
             (snapshot.saves, snapshot.dropped, snapshot.entries),
             (1, 1, 1)
         );
+        drop(writer);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// A request that saves two positions in a row queues the second while
+    /// the first is still unwritten: it is stored as what it adds, not as a
+    /// second whole copy the queue has no room for.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn prefix_writer_stores_a_save_as_what_it_adds_to_a_queued_one() {
+        let dir = temp_root("dflash2-writer-queued-parent");
+        let store = DFlash2DiskStore::open(&dir, &test_identity(), None).expect("store");
+        let fingerprint = |_: usize| "runtime".to_owned();
+        let shorter: Vec<u32> = (0..400).collect();
+        let longer: Vec<u32> = (0..404).collect();
+        let first = test_save(&store, &shorter, true);
+        let whole = test_save(&store, &longer, true).payload_bytes();
+        let limit = first.payload_bytes() - 1;
+        assert!(whole > limit);
+        let writer = DFlash2PrefixWriter::spawn_with_limits(store, 8, limit).expect("writer");
+        {
+            let _held = writer.hold();
+            assert!(writer.submit(first));
+            assert_eq!(writer.lineage(&shorter, &fingerprint).parent, None);
+            assert!(writer.lineage(&shorter, &fingerprint).stored);
+            let lineage = writer.lineage(&longer, &fingerprint);
+            assert_eq!(lineage.parent_len, 400);
+            let second = test_save_after(lineage, &longer, true);
+            assert!(second.payload_bytes() < limit);
+            assert!(writer.submit(second));
+        }
+        writer.flush();
+        let snapshot = writer.store().snapshot();
+        assert_eq!(
+            (
+                snapshot.saves,
+                snapshot.dropped,
+                snapshot.failed,
+                snapshot.entries
+            ),
+            (2, 0, 0, 2)
+        );
+        assert_eq!(writer.lineage(&longer, &fingerprint).parent_len, 400);
         drop(writer);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }

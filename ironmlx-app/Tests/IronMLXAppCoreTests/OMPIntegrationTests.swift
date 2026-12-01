@@ -77,7 +77,7 @@ private struct OMPFixture {
     #expect(overrides["other-model"]?["maxTokens"] as? Int == 1024)
     #expect(overrides["test/model"]?["name"] as? String == "My model")
     #expect(overrides["test/model"]?["contextWindow"] as? Int == 64000)
-    #expect(overrides["test/model"]?["maxTokens"] as? Int == 4096)
+    #expect(overrides["test/model"]?["maxTokens"] as? Int == 8192)
     #expect(overrides["test/model"]?["reasoning"] as? Bool == false)
     #expect(try FileManager.default.attributesOfItem(atPath: fixture.primary.path)[.posixPermissions] as? Int == 0o600)
     let second = await fixture.service().configure(model: fixture.model, port: 9077)

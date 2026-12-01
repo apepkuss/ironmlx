@@ -261,7 +261,14 @@ impl Tokenizer {
             .chat
             .as_ref()
             .ok_or_else(|| anyhow!("tokenizer has no chat template"))?;
-        chat.render_serializable(messages, add_generation_prompt, extra_kwargs)
+        let defaulted = self
+            .native_output_dialect
+            .and_then(|dialect| dialect.with_default_reasoning_effort(extra_kwargs));
+        chat.render_serializable(
+            messages,
+            add_generation_prompt,
+            defaulted.as_ref().or(extra_kwargs),
+        )
     }
 
     /// Render a free-form (unconstrained) generation prompt. Unlike

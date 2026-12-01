@@ -117,7 +117,7 @@ private struct DSHFixture {
     #expect(ironmlx["api"] as? String == "openai-responses")
     let models = try #require(ironmlx["models"] as? [[String: Any]])
     #expect(models[0]["contextWindow"] as? Int == 64000)
-    #expect(models[0]["maxTokens"] as? Int == 4096)
+    #expect(models[0]["maxTokens"] as? Int == 8192)
     let credentials = try #require(Yams.load(yaml: String(contentsOf: fixture.credentials, encoding: .utf8)) as? [String: Any])
     let refs = try #require(credentials["refs"] as? [String: String])
     #expect(refs["EXISTING_KEY"] == "preserved")

@@ -317,10 +317,15 @@ impl PagedPrefixStore {
     }
 
     /// Thin out the stored shorter prefixes of the entry just written at
-    /// `key`, which stores sliding-window layers, by the rule the hot cache
-    /// applies (`PrefixLruCache::drop_superseded_window_checkpoints`): each
-    /// carries its own window files, so keeping every prefill checkpoint
-    /// costs a window apiece. Segment files left without an entry go too.
+    /// `key`, which stores sliding-window layers: each carries its own
+    /// window files, so keeping every prefill checkpoint costs a window
+    /// apiece. A window is small next to a disk, so the store keeps them
+    /// closer together than the hot cache does
+    /// (`PrefixLruCache::drop_superseded_window_checkpoints`): one per
+    /// stretch of a few thousand tokens, as the DFlash2 store does
+    /// (`superseded_stored_boundaries`), so a prompt that rewinds (a forked
+    /// or edited conversation) recomputes a stretch at most. Segment files
+    /// left without an entry go too.
     fn drop_superseded_window_checkpoints(
         &self,
         spec: &PagedPrefixKeySpec,
@@ -359,7 +364,7 @@ impl PagedPrefixStore {
                 paths.push(path);
             }
         }
-        let dropped = crate::core::dflash2_prefix_store::superseded_boundaries(&mut line);
+        let dropped = crate::core::dflash2_prefix_store::superseded_stored_boundaries(&mut line);
         if dropped.is_empty() {
             return Ok(());
         }

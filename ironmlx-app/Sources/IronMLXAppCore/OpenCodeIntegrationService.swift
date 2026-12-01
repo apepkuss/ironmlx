@@ -132,7 +132,7 @@ struct OpenCodeIntegrationService {
                     "name": previous["name"] as? String ?? model.id,
                     "capabilities": ["tools": true, "input": model.supportsVision ? ["text", "image"] : ["text"],
                                      "output": ["text"]],
-                    "limit": ["context": model.contextWindow, "output": min(4096, model.maxTokens)],
+                    "limit": ["context": model.contextWindow, "output": min(AgentOutputBudget.defaultMaxTokens, model.maxTokens)],
                 ]
                 if let reasoning = model.reasoning, !reasoning.nativeEfforts.isEmpty {
                     var capabilities = definition["capabilities"] as! [String: Any]

@@ -126,7 +126,7 @@ struct OMPIntegrationService {
         var overrides = provider["modelOverrides"] as? [String: Any] ?? [:]
         if let value = overrides[model.id], !(value is [String: Any]) { throw ConfigurationError.invalidDocument }
         var selected = overrides[model.id] as? [String: Any] ?? [:]
-        selected.merge(["contextWindow": model.contextWindow, "maxTokens": min(4096, model.maxTokens),
+        selected.merge(["contextWindow": model.contextWindow, "maxTokens": min(AgentOutputBudget.defaultMaxTokens, model.maxTokens),
                         "reasoning": false]) { _, new in new }
         overrides[model.id] = selected
         provider.merge(["baseUrl": "http://127.0.0.1:\(port)/v1", "auth": "none", "api": "openai-responses",

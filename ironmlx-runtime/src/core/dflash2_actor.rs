@@ -1055,6 +1055,38 @@ impl DFlash2ActorHandle {
     }
 }
 
+/// A request that ends during its prefill never reaches the completion log.
+/// A client that went away is the usual cause, so that case is not an error.
+fn log_prefill_ended_without_stream(
+    error: &anyhow::Error,
+    request_ids: &[RequestId],
+    replies: &[oneshot::Sender<Result<AdmitReply>>],
+    prompt_tokens: usize,
+    elapsed: std::time::Duration,
+) {
+    let request_ids: Vec<u64> = request_ids.iter().map(|id| id.0).collect();
+    let elapsed_ms = elapsed.as_millis() as u64;
+    if replies.iter().all(|reply| reply.is_closed()) {
+        tracing::info!(
+            target: "ironmlx::dflash2",
+            ?request_ids,
+            prompt_tokens,
+            elapsed_ms,
+            detail = %format!("{error:#}"),
+            "DFlash2 request cancelled during prefill"
+        );
+    } else {
+        tracing::error!(
+            target: "ironmlx::dflash2",
+            ?request_ids,
+            prompt_tokens,
+            elapsed_ms,
+            error = %format!("{error:#}"),
+            "DFlash2 request failed during prefill"
+        );
+    }
+}
+
 fn reply_stream_construction_error(
     error: &anyhow::Error,
     replies: Vec<oneshot::Sender<Result<AdmitReply>>>,
@@ -1851,6 +1883,14 @@ where
                     admission_governor_reservations.push(candidate_reservation);
                 }
 
+                // A prefill runs to its end before its request joins
+                // `active`; count it there meanwhile, so the model reads as
+                // prefilling and not as idle.
+                worker_active.store(
+                    (active.len() + admission_requests.len()) as u64,
+                    Ordering::Relaxed,
+                );
+                let prefill_started = std::time::Instant::now();
                 let streams_result = if admission_requests.len() > 1 {
                     DFlash2TextGenerationStream::new_scheduler_bn_text_only_with_cancellation(
                         &*model,
@@ -1915,11 +1955,19 @@ where
                 let streams = match streams_result {
                     Ok(streams) => streams,
                     Err(error) => {
+                        log_prefill_ended_without_stream(
+                            &error,
+                            &admission_request_ids,
+                            &admission_replies,
+                            batch_prompt_len,
+                            prefill_started.elapsed(),
+                        );
                         reply_stream_construction_error(
                             &error,
                             admission_replies,
                             &worker_in_flight,
                         );
+                        worker_active.store(active.len() as u64, Ordering::Relaxed);
                         continue;
                     }
                 };
@@ -2638,6 +2686,7 @@ where
                         request_id = completed.request_id.0,
                         batch_width,
                         error = %error,
+                        prefix_cache_hit_tokens = completed.stream.prefix_cache_hit_tokens(),
                         metrics = %serde_json::to_string(&metrics).unwrap_or_default(),
                         "DFlash2 request failed"
                     );
@@ -2647,6 +2696,7 @@ where
                         request_id = completed.request_id.0,
                         batch_width,
                         cancelled = outcome.cancelled,
+                        prefix_cache_hit_tokens = completed.stream.prefix_cache_hit_tokens(),
                         metrics = %serde_json::to_string(&metrics).unwrap_or_default(),
                         "DFlash2 request completed"
                     );

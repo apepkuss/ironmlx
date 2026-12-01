@@ -303,9 +303,9 @@ JSON Schema 契约见[通用约束](#json-schema)。
 | `service_tier` | string | 否 | `default` | auto/default 为前台；flex 在普通因果与 DFlash2 服务中使用后台优先级。见[请求优先级](#请求优先级)。 |
 | `temperature` | number | 否 | 模型采样默认值 | 有限数，范围 [0,2]。 |
 | `top_p` | number | 否 | 模型采样默认值 | 有限数，范围 (0,1]。 |
-| `seed` | integer | 否 | — | IronMLX 扩展：无符号请求种子。 |
+| `seed` | integer | 否 | 每个请求随机 | IronMLX 扩展：无符号请求种子。省略时每个请求各自采样；相同种子重放相同结果。 |
 | `ignore_eos` | boolean | 否 | `false` | IronMLX 扩展：忽略 EOS，继续到最终输出预算，用于受控测量。 |
-| `reasoning_effort` | string | 否 | 原生模板默认值 | Qwen3.8 的 low/medium/xhigh；要求匹配模板。 |
+| `reasoning_effort` | string | 否 | 原生模板默认值；Inkling 为 `medium` | Qwen3.8 的 low/medium/xhigh；Inkling 的 none/minimal/low/medium/high/xhigh/max；要求匹配模板。 |
 | `chat_template_kwargs` | object | 否 | — | IronMLX 扩展：enable_thinking 等受支持模板参数。 |
 
 两个预算字段均省略或为 null 时，App 与 CLI 多模型服务使用所选模型的 `default_max_output_tokens`（App 的 **MAX OUTPUT TOKENS**），未配置再回退到 256；固定单模型 CLI 服务回退到 256。同时提供两个字段时，两者都必须是正整数，即使首选字段已决定预算。输入加最终输出预算超出有效上下文容量时返回 413；输出预算不会修改 **MAX CONTEXT TOKENS**。两个惩罚参数只影响当前请求，不修改模型默认值；DiffusionGemma 拒绝非零惩罚。

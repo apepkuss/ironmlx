@@ -1004,6 +1004,28 @@ pub(crate) fn render_tool_prompt(
     tokenizer.render_and_encode_tool_prompt(&lowered, kwargs)
 }
 
+/// Seed for a request that names none: different for every request, so
+/// sampling the same prompt again gives another sample, as OpenAI-compatible
+/// clients expect when they regenerate. A request's own `seed` replays.
+pub(crate) fn fresh_request_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    // SplitMix64 over time, process and a per-process count: requests in the
+    // same nanosecond still differ.
+    let mut x = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 pub(crate) fn build_sampler(req: &ChatRequest, defaults: SamplingDefaults) -> Sampler {
     let mut s = Sampler::greedy();
     if let Some(t) = req.temperature.or(defaults.temperature) {
@@ -1026,9 +1048,7 @@ pub(crate) fn build_sampler(req: &ChatRequest, defaults: SamplingDefaults) -> Sa
             s = s.with_repetition_penalty(penalty);
         }
     }
-    if let Some(seed) = req.seed {
-        s = s.with_seed(seed);
-    }
+    s = s.with_seed(req.seed.unwrap_or_else(fresh_request_seed));
     // Keep explicit zero equivalent to omission, including fast-path eligibility.
     if let Some(penalty) = req.frequency_penalty.filter(|value| *value != 0.0) {
         s = s.with_frequency_penalty(penalty);
@@ -4055,6 +4075,22 @@ mod tests {
         assert_eq!(sampler.top_p, Some(0.6));
         assert_eq!(sampler.top_k, Some(40));
         assert_eq!(sampler.repetition_penalty, Some(1.1));
+    }
+
+    #[test]
+    fn requests_without_a_seed_each_get_their_own() {
+        let request = |body: serde_json::Value| -> ChatRequest {
+            serde_json::from_value(body).expect("chat request")
+        };
+        let unseeded = request(serde_json::json!({"messages": [], "temperature": 1.0}));
+        let seeds: std::collections::HashSet<u64> = (0..64)
+            .map(|_| build_sampler(&unseeded, SamplingDefaults::default()).seed)
+            .collect();
+        assert_eq!(seeds.len(), 64, "every request samples on its own seed");
+        let seeded = request(serde_json::json!({"messages": [], "seed": 7}));
+        for _ in 0..2 {
+            assert_eq!(build_sampler(&seeded, SamplingDefaults::default()).seed, 7);
+        }
     }
 
     #[test]

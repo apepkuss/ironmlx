@@ -94,7 +94,10 @@ public struct BackendLaunchOptions: Equatable {
 
     public init(
         config: AppConfig,
-        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        availableDiskBytes: (String) -> Int? = {
+            ColdCacheCapacityPolicy.availableCapacityBytes(forDirectoryPath: $0)
+        }
     ) {
         let cacheEnabled = config.cacheEnable ?? true
         let prefixCacheDir = cacheEnabled ? Self.ssdPrefixCacheDirectory(config.cacheDir) : nil
@@ -102,9 +105,11 @@ public struct BackendLaunchOptions: Equatable {
             ? Self.hotCacheLimitBytes(hotCacheGigabytes: config.hotCache, physicalMemoryBytes: physicalMemoryBytes)
             : nil
         // The SSD limit only applies to an SSD store; without a directory the prefix cache is memory-only.
-        let ssdPrefixCacheMaxGB = prefixCacheDir != nil
-            ? Self.coldCacheLimitGigabytes(config.coldCache)
-            : nil
+        // A user who never chose a limit gets one that follows the free space.
+        let ssdPrefixCacheMaxGB = prefixCacheDir.map { directory in
+            config.coldCache.map { Self.coldCacheLimitGigabytes($0) }
+                ?? ColdCacheCapacityPolicy.defaultGigabytes(availableBytes: availableDiskBytes(directory))
+        }
         self.init(
             prefillChunkSize: config.prefillChunkSize,
             bMax: config.maxSequences,

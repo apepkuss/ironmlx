@@ -117,7 +117,7 @@ private struct OpenCodeFixture {
     let settings = try #require(provider["settings"] as? [String: String])
     #expect(settings == ["baseURL": "http://127.0.0.1:9077/v1", "apiKey": "", "provider": "ironmlx"])
     let models = try #require(provider["models"] as? [String: [String: Any]])
-    #expect(models["test/model"]?["limit"] as? [String: Int] == ["context": 32768, "output": 4096])
+    #expect(models["test/model"]?["limit"] as? [String: Int] == ["context": 32768, "output": 8192])
     #expect(document["model"] as? String == "other/default")
     #expect(try FileManager.default.attributesOfItem(atPath: fixture.jsonc.path)[.posixPermissions] as? Int == 0o600)
     let second = await fixture.service().configure(model: fixture.model, port: 9077)
@@ -292,7 +292,7 @@ private func waitForOpenCodeUI(_ webView: WKWebView, _ condition: String) async 
     #expect(try await webView.evaluateJavaScript("document.getElementById('opencode-manual').open") as? Bool == true)
     _ = try await webView.evaluateJavaScript("window.__LAST_LOADED_IDS__=['test/model']; dshModelCapacities.set('test/model',{contextWindow:32768,maxOutputTokens:8192}); renderAgentGuideConfiguration()")
     #expect(try await webView.evaluateJavaScript("JSON.parse(document.getElementById('opencode-config-code').textContent).providers.ironmlx.limit === undefined") as? Bool == true)
-    #expect(try await webView.evaluateJavaScript("JSON.parse(document.getElementById('opencode-config-code').textContent).providers.ironmlx.models['test/model'].limit.output") as? Int == 4096)
+    #expect(try await webView.evaluateJavaScript("JSON.parse(document.getElementById('opencode-config-code').textContent).providers.ironmlx.models['test/model'].limit.output") as? Int == 8192)
     #expect(try await webView.evaluateJavaScript("document.getElementById('copy-opencode-config').disabled") as? Bool == false)
 
     // Exercise the production bridge through real loopback reads and a real configuration write.

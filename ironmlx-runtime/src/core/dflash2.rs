@@ -824,6 +824,11 @@ impl DFlash2PrefixCache {
         Ok(saved)
     }
 
+    /// Whether prefill positions can be stored.
+    fn stores_on_disk(&self) -> bool {
+        self.disk.is_some()
+    }
+
     /// Queue a boundary for the disk store. A failure costs the stored copy,
     /// never the request.
     fn store_on_disk(
@@ -871,7 +876,7 @@ impl DFlash2PrefixCache {
     ) -> Result<Option<DFlash2DiskSave>> {
         let token_ids = save.token_ids;
         let cached_len = i32::try_from(token_ids.len())?;
-        let lineage = disk.store().lineage(token_ids, save.fingerprint);
+        let lineage = disk.lineage(token_ids, save.fingerprint);
         if lineage.stored {
             return Ok(None);
         }
@@ -2960,6 +2965,10 @@ where
         };
 
         let mut inkling_first_logits = None;
+        // The longest position of this prompt the prefix cache holds.
+        let mut cached_position = position;
+        // The longest position of this prompt the disk store was given.
+        let mut stored_position = position;
         while position < prompt_len_i32 {
             // Experimental, default off: at each bulk chunk boundary release
             // cached buffers sized for the previous chunk (attention scores
@@ -2971,30 +2980,54 @@ where
             {
                 mlx::clear_cache();
             }
-            ensure_dflash2_request_not_cancelled(is_cancelled)?;
-            let remaining = prompt_len_i32 - position;
-            let chunk_len = dflash2_prefill_chunk_len(
-                remaining,
-                request.prefill_chunk_size,
-                position,
-                prefill_execution,
-            );
-            let chunk_len = match turn_boundary {
-                Some(boundary) if position < boundary => chunk_len.min(boundary - position),
-                _ => chunk_len,
-            };
-            // A chunk never splits an image's pad run.
-            let chunk_len = match vl.as_ref() {
-                Some(vl) => {
-                    extend_vl_chunk_end_for_image_pad(
-                        &request.prompt_ids,
-                        vl.image_token_id,
-                        position,
-                        position + chunk_len,
-                    ) - position
+            if is_cancelled.is_some_and(|is_cancelled| is_cancelled()) {
+                // The client went away. What this prefill computed is kept
+                // as a position its retry resumes from, like a whole prompt:
+                // anything the retry saves supersedes it.
+                if let (Some(cache), Some(context), Some(hidden), true) = (
+                    prefix_cache.as_deref_mut(),
+                    context_hidden.as_ref(),
+                    last_hidden.as_ref(),
+                    position > cached_position,
+                ) {
+                    let stop = usize::try_from(position)?;
+                    let save = DFlash2PrefixSave {
+                        token_ids: &request.prompt_ids[..stop],
+                        fingerprint: &prefix_key,
+                        role: DFlash2PrefixRole::Prompt { reusable_len: stop },
+                        target_cache: &target_cache,
+                        context_hidden: context,
+                        last_hidden: hidden,
+                        parent: prefix_lineage,
+                    };
+                    match cache.insert(save, &prefix_save_shortfall) {
+                        Ok(Some(_)) => tracing::info!(
+                            cached_len = stop,
+                            prompt_tokens = prompt_len,
+                            "DFlash2 cancelled prefill kept for its retry"
+                        ),
+                        Ok(None) => {}
+                        Err(error) => tracing::warn!(
+                            cached_len = stop,
+                            error = %error,
+                            "DFlash2 cancelled prefill not kept"
+                        ),
+                    }
                 }
-                None => chunk_len,
-            };
+                return Err(dflash2_prefill_cancelled(
+                    position,
+                    prompt_len,
+                    prefix_cache_hit_tokens,
+                ));
+            }
+            let chunk_len = dflash2_next_prefill_chunk_len(
+                &request.prompt_ids,
+                position,
+                request.prefill_chunk_size,
+                prefill_execution,
+                turn_boundary,
+                vl.as_ref().map(|vl| vl.image_token_id),
+            );
             let start = position as usize;
             let stop = start + chunk_len as usize;
             // A cold prefill's first chunk also allocates the target cache.
@@ -3036,7 +3069,6 @@ where
                     StreamOrDevice::default(),
                 )?,
             };
-            ensure_dflash2_request_not_cancelled(is_cancelled)?;
             let target = StreamOrDevice::default();
             let chunk_last = slice_sequence_position(&output.hidden, chunk_len - 1, target)?;
             if draft.is_inkling_dspark() {
@@ -3086,7 +3118,6 @@ where
             }
             PrefillPhaseDiagnostic::mark(&mut phases, "chunk", chunk_len);
             memory_phase_diagnostic("prefill_chunk_evaluated", position + chunk_len, prompt_len);
-            ensure_dflash2_request_not_cancelled(is_cancelled)?;
             // Dense and linear target state is materially larger than an
             // ordinary paged-KV prefix entry. Retain the exact full prompt and
             // one shorter boundary instead of every cumulative prefill chunk:
@@ -3126,9 +3157,13 @@ where
                     last_hidden: chunk_last_hidden,
                     parent: prefix_lineage,
                 };
+                if role == DFlash2PrefixRole::Boundary {
+                    stored_position = stop as i32;
+                }
                 match cache.insert(save, &prefix_save_shortfall) {
                     Ok(Some(id)) => {
                         prefix_lineage = Some(id);
+                        cached_position = stop as i32;
                         tracing::debug!(
                             cached_len = stop,
                             "DFlash2 cross-request prefix artifact saved"
@@ -3142,6 +3177,31 @@ where
                     ),
                 }
                 PrefillPhaseDiagnostic::mark(&mut phases, "save", stop as i32);
+            } else if let Some(cache) = prefix_cache
+                .as_deref()
+                .filter(|cache| cache.stores_on_disk())
+            {
+                // The store alone gets the first chunk boundary of every
+                // stretch it keeps one for: a later prompt that rewinds into
+                // this one restores it and recomputes a stretch at most.
+                use super::dflash2_prefix_store::stored_boundary_stretch;
+                let stretch = |len: i32| {
+                    stored_boundary_stretch(usize::try_from(len).unwrap_or(0), prompt_len)
+                };
+                if stretch(stop as i32) != stretch(stored_position) {
+                    let save = DFlash2PrefixSave {
+                        token_ids: &request.prompt_ids[..stop],
+                        fingerprint: &prefix_key,
+                        role: DFlash2PrefixRole::Boundary,
+                        target_cache: &target_cache,
+                        context_hidden: retained,
+                        last_hidden: chunk_last_hidden,
+                        parent: prefix_lineage,
+                    };
+                    cache.store_on_disk(&save, None, &prefix_save_shortfall);
+                    stored_position = stop as i32;
+                    PrefillPhaseDiagnostic::mark(&mut phases, "store", stop as i32);
+                }
             }
             position += chunk_len;
         }
@@ -6554,6 +6614,15 @@ fn ensure_dflash2_request_not_cancelled(is_cancelled: Option<&dyn Fn() -> bool>)
     Ok(())
 }
 
+/// A cancelled prefill says how far it got: `position` prompt tokens are in
+/// the target cache, `restored` of them from the prefix cache.
+fn dflash2_prefill_cancelled(position: i32, prompt_len: usize, restored: usize) -> anyhow::Error {
+    anyhow!("DFlash2 request cancelled").context(format!(
+        "prefill stopped at {position} of {prompt_len} prompt tokens \
+         ({restored} restored from the prefix cache)"
+    ))
+}
+
 fn materialize_dflash2_target_cache_prefix(
     target_cache: &[LayerCache],
     expected_cached_len: i32,
@@ -7363,6 +7432,43 @@ fn dflash2_prefill_chunk_len(
         remaining - 1
     } else {
         ordinary_chunk
+    }
+}
+
+/// Tokens the prefill chunk starting at `position` covers. It ends at the
+/// chat turn boundary when it would reach past it, so the state there can be
+/// saved for the next turn. An image prompt's chunk never splits an image's
+/// pad run and absorbs a short final text tail, except across that boundary:
+/// the tail there is the generation suffix, and no pad run reaches into it.
+fn dflash2_next_prefill_chunk_len(
+    prompt_ids: &[u32],
+    position: i32,
+    requested_chunk_size: usize,
+    execution: DFlash2PrefillExecution,
+    turn_boundary: Option<i32>,
+    image_token_id: Option<i32>,
+) -> i32 {
+    let prompt_len = i32::try_from(prompt_ids.len()).unwrap_or(i32::MAX);
+    let up_to_boundary = |chunk_len: i32| match turn_boundary {
+        Some(boundary) if position < boundary => chunk_len.min(boundary - position),
+        _ => chunk_len,
+    };
+    let chunk_len = up_to_boundary(dflash2_prefill_chunk_len(
+        prompt_len - position,
+        requested_chunk_size,
+        position,
+        execution,
+    ));
+    match image_token_id {
+        Some(image_token_id) => up_to_boundary(
+            extend_vl_chunk_end_for_image_pad(
+                prompt_ids,
+                image_token_id,
+                position,
+                position + chunk_len,
+            ) - position,
+        ),
+        None => chunk_len,
     }
 }
 
@@ -8690,6 +8796,45 @@ mod tests {
             "no rejected draft was rolled back"
         );
         assert_eq!(tree, linear, "tree output diverged from linear decoding");
+    }
+
+    /// An image prompt's chunk absorbs a short final text tail. At a chat
+    /// turn boundary that tail is the generation suffix: the chunk ends at
+    /// the boundary like a text prompt's, so the state there is saved and the
+    /// next turn restores it.
+    #[test]
+    fn image_prompt_chunk_ends_at_the_turn_boundary() {
+        const PAD: u32 = 42;
+        let prompt = |text: usize| {
+            let mut ids = vec![1_u32; 10];
+            ids.extend([PAD; 8]);
+            ids.extend(vec![2_u32; text]);
+            ids.extend([7, 8]);
+            ids
+        };
+        let chunk = |ids: &[u32], position, size, boundary, image| {
+            dflash2_next_prefill_chunk_len(
+                ids,
+                position,
+                size,
+                DFlash2PrefillExecution::SchedulerB1,
+                boundary,
+                image,
+            )
+        };
+        let ids = prompt(30);
+        for image in [None, Some(PAD as i32)] {
+            assert_eq!(chunk(&ids, 0, 2048, Some(48), image), 48, "{image:?}");
+            assert_eq!(chunk(&ids, 48, 2048, Some(48), image), 2, "{image:?}");
+        }
+        // A chunk boundary a few tokens before the end: the tail is absorbed
+        // up to the turn boundary, to the end without one.
+        assert_eq!(chunk(&ids, 0, 40, Some(48), Some(PAD as i32)), 48);
+        assert_eq!(chunk(&ids, 0, 40, None, Some(PAD as i32)), 50);
+        // A pad run is still kept whole.
+        let ids = prompt(200);
+        assert_eq!(chunk(&ids, 0, 14, Some(218), Some(PAD as i32)), 18);
+        assert_eq!(chunk(&ids, 0, 14, Some(218), None), 14);
     }
 
     #[test]

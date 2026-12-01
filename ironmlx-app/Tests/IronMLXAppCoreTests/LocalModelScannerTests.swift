@@ -1232,7 +1232,7 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     let model = try #require(LocalModelScanner(rootURL: root).scan().first)
     #expect(model.maxPositionEmbeddings == 1048576)
     #expect(model.reasoning?.nativeEfforts == ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
-    #expect(model.reasoning?.defaultEffort == "high")
+    #expect(model.reasoning?.defaultEffort == "medium")
     #expect(model.capabilities?.supportsVision == true)
     #expect(model.capabilities?.supportsPromptLookup == false)
     #expect(model.capabilities?.supportsMtp == false)

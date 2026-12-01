@@ -1297,7 +1297,7 @@ public struct LocalModelScanner: Sendable {
            ["<|content_thinking|>", "<|message_model|>", "reasoning_effort"].allSatisfy(template.contains) {
             return LocalModelReasoningMetadata(
                 nativeEfforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
-                defaultEffort: "high", supportsDisable: true, source: "chat_template"
+                defaultEffort: "medium", supportsDisable: true, source: "chat_template"
             )
         }
         guard modelType == "qwen3_5" || modelType == "qwen3_5_moe" else { return nil }

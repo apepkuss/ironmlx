@@ -2015,7 +2015,7 @@ mod tests {
         for (id, cache_cap, default_budget, expected_context, expected_output) in [
             ("small-cache", 8192, Some(256), 8192, 256),
             ("model-limited", 524288, Some(32768), 262144, 32768),
-            ("no-default", 65536, None, 65536, 4096),
+            ("no-default", 65536, None, 65536, 16384),
         ] {
             let load = build_engine_model_config(
                 &SchedulerResolutionOptions::from(&args),

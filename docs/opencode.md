@@ -25,7 +25,7 @@ in a new session. A remote OpenCode server needs its own provider configuration.
 
 The App checks the runtime version and live model inventory before writing. It
 registers the `ironmlx` provider with the local endpoint, the selected model's
-actual context capacity, and an output budget capped at 4096 tokens. Vision
+actual context capacity, and an output budget capped at 16384 tokens. Vision
 input is advertised only when the loaded model supports it. Thinking defaults
 to off. For templates detected as supporting native reasoning efforts, setup
 adds model variants and the `reasoning_content` compatibility mapping. In Desktop,
@@ -40,7 +40,7 @@ select the IronMLX model, then choose its variant beside the model selector:
 
 These are Qwen3.8's native template efforts, not fixed token budgets. `high` is
 not a supported Qwen3.8 effort. Unknown templates receive no inferred effort
-controls. Thinking and the final answer share the 4096-token output limit.
+controls. Thinking and the final answer share the 16384-token output limit.
 Chat Completions streams thoughts in `delta.reasoning_content` and keeps final
 text in `delta.content`; subsequent assistant messages replay `reasoning_content`.
 Reapplying setup restores these managed variants and keeps the default off.
@@ -74,7 +74,7 @@ OpenCode, change terminal environment variables, or override provider policies.
 
 Merge this provider into the configuration file OpenCode uses. Replace
 `your-model-id`, endpoint, context capacity, and output budget with the actual
-values from IronMLX; 32768 and 4096 below are illustrative. The Dashboard
+values from IronMLX; 32768 and 16384 below are illustrative. The Dashboard
 generates a copyable configuration after live capacities become available.
 
 ```json
@@ -97,7 +97,7 @@ generates a copyable configuration after live capacities become available.
             "input": ["text"],
             "output": ["text"]
           },
-          "limit": { "context": 32768, "output": 4096 }
+          "limit": { "context": 32768, "output": 16384 }
         }
       }
     }

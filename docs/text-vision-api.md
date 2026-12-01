@@ -285,9 +285,9 @@ The JSON Schema contract is defined in [Common constraints](#json-schema).
 | `service_tier` | string | No | `default` | auto/default for foreground; flex for background priority in ordinary causal and DFlash2 serving. See [Request priority](#request-priority). |
 | `temperature` | number | No | Model sampling default | Finite value in [0,2]. |
 | `top_p` | number | No | Model sampling default | Finite value in (0,1]. |
-| `seed` | integer | No | — | IronMLX extension: unsigned request seed. |
+| `seed` | integer | No | Random per request | IronMLX extension: unsigned request seed. Requests that omit it sample independently; the same seed replays the same sample. |
 | `ignore_eos` | boolean | No | `false` | IronMLX extension: continue to the effective output budget despite EOS, for controlled measurements. |
-| `reasoning_effort` | string | No | Native template default | Qwen3.8 low/medium/xhigh; requires matching template. |
+| `reasoning_effort` | string | No | Native template default; Inkling `medium` | Qwen3.8 low/medium/xhigh; Inkling none/minimal/low/medium/high/xhigh/max; requires matching template. |
 | `chat_template_kwargs` | object | No | — | IronMLX extension: supported template parameters such as enable_thinking. |
 
 When both budget fields are omitted or null, App and CLI multi-model serving use the selected model’s `default_max_output_tokens` (App **MAX OUTPUT TOKENS**), then fall back to 256. Fixed single-model CLI serving falls back to 256. Both supplied fields must be positive integers, even when the preferred field takes precedence. Input plus the effective output budget must fit the context capacity or the server returns 413. These budgets do not change **MAX CONTEXT TOKENS**. Penalties apply only to the current request and do not change model defaults; DiffusionGemma rejects nonzero penalties.

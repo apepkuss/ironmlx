@@ -63,9 +63,9 @@ DFlash2 服务（带 `--dflash2-model-dir` 的 `ironmlx serve`，App 运行 DFla
 能够可靠确定容量时，causal 模型条目还会返回以下 IronMLX 扩展字段：
 
 - `context_window`：有效总 token 容量，取模型上下文容量与部署配置 `max_cache_cap`（App 的 **MAX CONTEXT TOKENS**）中的较小值。
-- `max_output_tokens`：建议客户端采用的输出预算，包含 reasoning、答案正文和工具调用。优先使用模型配置的 **MAX OUTPUT TOKENS**，未配置时为 4096；最多取有效上下文窗口的一半（至少 1 token）。它不是独立的输出硬上限；请求可以显式指定更大的预算，只要剩余上下文容量允许。
+- `max_output_tokens`：建议客户端采用的输出预算，包含 reasoning、答案正文和工具调用。优先使用模型配置的 **MAX OUTPUT TOKENS**，未配置时为 16384；最多取有效上下文窗口的一半（至少 1 token）。它不是独立的输出硬上限；请求可以显式指定更大的预算，只要剩余上下文容量允许。
 
-例如，部署后 `context_window:65536` 且未配置输出预算的模型会公布 `max_output_tokens:4096`；将 **MAX OUTPUT TOKENS** 配置为 8192 后会公布 8192。Chat Completions 与 Responses 在请求省略预算时采用模型配置值；模型也未配置时回退到 256。客户端仍需考虑输入占用，并遵守准入和内存检查。
+例如，部署后 `context_window:65536` 且未配置输出预算的模型会公布 `max_output_tokens:16384`；将 **MAX OUTPUT TOKENS** 配置为 8192 后会公布 8192。Chat Completions 与 Responses 在请求省略预算时采用模型配置值；模型也未配置时回退到 256。客户端仍需考虑输入占用，并遵守准入和内存检查。
 
 已加载模型使用实际准入容量；未加载的 causal 模型使用 checkpoint 中明确的容量元数据
 与已注册的调度器配置，无需加载权重。容量缺失、无效或不受支持时省略字段，不返回零，

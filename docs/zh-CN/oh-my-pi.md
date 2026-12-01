@@ -17,7 +17,7 @@ oh-my-pi（OMP）可通过 Responses API 将 IronMLX App 用作推理服务。�
 
 一键配置面向默认配置目录 `~/.omp/agent`，要求 IronMLX 处于本地模式。它使用 `models.yml`；仅当该文件不存在时才使用 `models.yaml`。旧版 `models.json` 需先由 OMP 启动完成迁移。命名 profile、CLI 参数和 Shell 环境指定的自定义配置目录请使用手动配置。
 
-适配器合并 `ironmlx` Provider，并为所选模型设置当前上下文容量和最多 4096 token 的默认输出预算，关闭可配置思考。其他 Provider 和模型设置会保留。修改前在原文件旁备份为 `*.ironmlx-backup-<UUID>`；YAML 排版和注释可能被规范化，原文保留在备份中。重复应用相同配置不会重写文件或生成额外备份。不会改动默认模型角色或启动 OMP 会话。
+适配器合并 `ironmlx` Provider，并为所选模型设置当前上下文容量和最多 16384 token 的默认输出预算，关闭可配置思考。其他 Provider 和模型设置会保留。修改前在原文件旁备份为 `*.ironmlx-backup-<UUID>`；YAML 排版和注释可能被规范化，原文保留在备份中。重复应用相同配置不会重写文件或生成额外备份。不会改动默认模型角色或启动 OMP 会话。
 
 配置后重新启动已打开的 OMP 会话，使用下方命令刷新模型并验证连接。手动配置信息默认折叠，验证命令始终可见。
 

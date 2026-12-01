@@ -775,11 +775,16 @@ fn a_dropped_segment_the_row_only_partly_holds_is_not_rebuilt() {
 const WINDOW: i32 = 200;
 
 fn windowed_pair(n: i32) -> Vec<LayerCache> {
+    windowed_pair_holding(n, 8192)
+}
+
+/// [`windowed_pair`] with room for `capacity` tokens.
+fn windowed_pair_holding(n: i32, capacity: i32) -> Vec<LayerCache> {
     let mut caches: Vec<LayerCache> = [0, WINDOW]
         .into_iter()
         .map(|window| {
             LayerCache::Full(
-                KVCache::new(1, HEADS, DIM, DIM, Dtype::Float32, 8192)
+                KVCache::new(1, HEADS, DIM, DIM, Dtype::Float32, capacity)
                     .with_step(BS)
                     .with_window(window, 0),
             )
@@ -930,14 +935,39 @@ fn sliding_window_layers_keep_only_their_window_and_share_it_between_saves() {
         let LayerCache::Full(kv) = &restored[1] else {
             unreachable!()
         };
-        assert_eq!(
-            (kv.offsets(), kv.bases()),
-            (&[830][..], &[830 - (WINDOW - 1)][..])
-        );
+        // The row keeps the stored run from its block boundary on: the
+        // next save of this row exports from that boundary or after it.
+        assert_eq!((kv.offsets(), kv.bases()), (&[830][..], &[512][..]));
         let mut live_copy = windowed_pair(700);
         extend(&mut live_copy, 130, 0.7);
         assert_eq!(next_keys(&mut restored), next_keys(&mut live_copy));
     }
+
+    // A row restored from disk saves a short next turn without the hot
+    // cache: the stored run it kept starts where that save's window does.
+    let mut resumed = windowed_pair(0);
+    ironmlx_lm::core::cache::prefix_segments::restore_segmented_prefix_entry_for_rows(
+        &mut resumed,
+        &loaded,
+        &[0],
+        830,
+        BS,
+    )
+    .unwrap();
+    ironmlx_lm::core::cache::layer::set_row_prefix_lineage(
+        &mut resumed,
+        0,
+        Some(segmented_entry_lineage(
+            &loaded,
+            prefix_segment_layout(&spec_b),
+        )),
+    );
+    extend(&mut resumed, 5, 0.9);
+    let spec_next = windowed_spec(&resumed, 835);
+    let (next, _) = export_segmented_prefix_for_row(None, &resumed, 0, &spec_next)
+        .unwrap()
+        .unwrap();
+    assert_eq!((next.aligned_len, next.window_start), (768, 512));
 
     // C far beyond: nothing of the earlier windows is referenced.
     ironmlx_lm::core::cache::layer::set_row_prefix_lineage(
@@ -1070,16 +1100,18 @@ fn stored_checkpoints_of_sliding_window_entries_are_thinned_out() {
         .filter(|spec| stored(&store, spec))
         .map(|spec| spec.cached_len)
         .collect();
-    assert_eq!(held, vec![512, 1024, 2048, 4096, 5120, 5632, 6144]);
+    // The three newest, and the shortest of each 4096-token stretch below
+    // them: [0, 4096), [4096, 8192).
+    assert_eq!(held, vec![512, 4096, 5120, 5632, 6144]);
 
     // Every head segment is still referenced (the longest entry reaches back
     // to 0); only the windows of the entries kept remain: 12 head files and
-    // 7 window files.
+    // 5 window files.
     let layout_dir = wp8_layout_dir(&root, &prefix_segment_layout(specs.last().unwrap()));
     let segment_files = fs::read_dir(layout_dir.join(WP8_SEGMENTS_DIR))
         .unwrap()
         .count();
-    assert_eq!(segment_files, 12 + 7);
+    assert_eq!(segment_files, 12 + 5);
 
     // The longest entry restores from a store opened afresh.
     let reopened = PagedPrefixStore::new(&root);
@@ -1098,6 +1130,87 @@ fn stored_checkpoints_of_sliding_window_entries_are_thinned_out() {
     )
     .unwrap();
     assert_eq!(next_keys(&mut restored), next_keys(&mut caches));
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A conversation stored turn by turn keeps a boundary on disk for every
+/// stretch of its length, so a prompt forked from an earlier turn restores
+/// within a stretch of the fork instead of from far back.
+#[test]
+#[serial_test::serial(mlx_metal)]
+fn a_forked_sliding_window_conversation_restores_within_a_stretch() {
+    const TURN: i32 = 1536;
+    const TURNS: i32 = 27;
+    let root = temp_root("wp8-window-fork");
+    let store = PagedPrefixStore::new(&root);
+    let mut caches = windowed_pair_holding(0, TURN * TURNS + BS);
+    let mut specs = Vec::new();
+    for turn in 1..=TURNS {
+        extend(&mut caches, TURN, turn as f32);
+        let spec = windowed_spec(&caches, turn * TURN);
+        let (entry, _) = export_segmented_prefix_for_row(None, &caches, 0, &spec)
+            .unwrap()
+            .unwrap();
+        ironmlx_lm::core::cache::layer::set_row_prefix_lineage(
+            &mut caches,
+            0,
+            Some(segmented_entry_lineage(
+                &entry,
+                prefix_segment_layout(&spec),
+            )),
+        );
+        store.save_segmented(&spec, &entry).unwrap();
+        specs.push(spec);
+    }
+    let store = PagedPrefixStore::new(&root);
+    let held: Vec<i32> = specs
+        .iter()
+        .filter(|spec| {
+            store.load_segmented_observed(spec, None).unwrap().status == PagedPrefixLoadStatus::Hit
+        })
+        .map(|spec| spec.cached_len)
+        .collect();
+    let newest = TURN * TURNS;
+    // One per 8192 tokens far from the end, one per 4096 within 32768 of
+    // it, and the three newest: far fewer than the turns stored.
+    assert_eq!(
+        held,
+        vec![1536, 9216, 12288, 16896, 21504, 24576, 29184, 33792, 36864, 38400, 39936, 41472]
+    );
+    for fork in specs.iter().map(|spec| spec.cached_len) {
+        let restored = *held.iter().rfind(|len| **len <= fork).expect("a boundary");
+        let stretch = if fork + 32768 > newest { 4096 } else { 8192 };
+        assert!(
+            fork - restored < stretch,
+            "fork at {fork} restores {restored}"
+        );
+    }
+
+    // A fork after the 17th turn restores the boundary kept for its stretch
+    // with the window the live row had there.
+    let fork = specs
+        .iter()
+        .find(|spec| spec.cached_len == 24576)
+        .expect("the boundary of the fork's stretch");
+    let loaded = store
+        .load_segmented_observed(fork, None)
+        .unwrap()
+        .entry
+        .expect("the stored boundary");
+    let mut restored = windowed_pair_holding(0, TURN * TURNS + BS);
+    ironmlx_lm::core::cache::prefix_segments::restore_segmented_prefix_entry_for_rows(
+        &mut restored,
+        &loaded,
+        &[0],
+        24576,
+        BS,
+    )
+    .unwrap();
+    let mut reference = windowed_pair_holding(0, TURN * TURNS + BS);
+    for turn in 1..=16 {
+        extend(&mut reference, TURN, turn as f32);
+    }
+    assert_eq!(next_keys(&mut restored), next_keys(&mut reference));
     fs::remove_dir_all(root).unwrap();
 }
 

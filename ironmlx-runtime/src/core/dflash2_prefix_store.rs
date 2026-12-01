@@ -43,6 +43,13 @@ const FORMAT_VERSION: u32 = 2;
 const MAX_RANGE_FILES: usize = 256;
 /// Newest boundaries a conversation always keeps.
 pub(crate) const RECENT_BOUNDARIES: usize = 3;
+/// The store keeps one older boundary per this many tokens, so a prompt that
+/// rewinds (a forked or edited conversation) recomputes about that much...
+const STORED_BOUNDARY_SPACING: usize = 8192;
+/// ...and one per this many within [`STORED_NEAR_TOKENS`] of the
+/// conversation's end, where most rewinds land.
+const STORED_NEAR_BOUNDARY_SPACING: usize = 4096;
+const STORED_NEAR_TOKENS: usize = 32768;
 /// Another identity's store (another model, build or numeric configuration)
 /// is removed when it has not been opened for this long.
 const STALE_IDENTITY_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
@@ -143,7 +150,7 @@ fn token_hash(token_ids: &[u32]) -> u64 {
     })
 }
 
-fn artifact_key(token_ids: &[u32], fingerprint: &str) -> String {
+pub(crate) fn artifact_key(token_ids: &[u32], fingerprint: &str) -> String {
     let hash = fnv1a_extend(token_hash(token_ids), fingerprint.as_bytes());
     format!("{hash:016x}")
 }
@@ -171,6 +178,48 @@ pub(crate) fn superseded_boundaries<T: Copy>(boundaries: &mut [(usize, T)]) -> V
             dropped.push(id);
         } else {
             kept_range = Some(range);
+        }
+    }
+    dropped
+}
+
+/// The stretch of a conversation of `newest` tokens that position `len`
+/// falls in; the store keeps the first boundary of each. A prefill stores a
+/// position of its own whenever it enters one (the conversation's end is
+/// then the prompt's), so a prompt computed in one go can be rewound like
+/// one that grew turn by turn.
+pub(crate) fn stored_boundary_stretch(len: usize, newest: usize) -> (usize, usize) {
+    let spacing = if len.saturating_add(STORED_NEAR_TOKENS) > newest {
+        STORED_NEAR_BOUNDARY_SPACING
+    } else {
+        STORED_BOUNDARY_SPACING
+    };
+    (spacing, len / spacing)
+}
+
+/// Of one conversation's stored boundaries `(tokens, id)`, the ones the
+/// store no longer needs. What a stored boundary keeps to itself is small
+/// next to a disk, so the store keeps them closer together than the cache
+/// (see [`superseded_boundaries`]): the [`RECENT_BOUNDARIES`] newest, and of
+/// the older ones the shortest in each [`STORED_BOUNDARY_SPACING`] tokens,
+/// in each [`STORED_NEAR_BOUNDARY_SPACING`] near the conversation's end.
+pub(crate) fn superseded_stored_boundaries<T: Copy>(boundaries: &mut [(usize, T)]) -> Vec<T> {
+    boundaries.sort_unstable_by_key(|(len, _)| *len);
+    let Some(&(newest, _)) = boundaries.last() else {
+        return Vec::new();
+    };
+    let older = boundaries.len().saturating_sub(RECENT_BOUNDARIES);
+    let mut dropped = Vec::new();
+    // Shortest first: the boundary kept for a stretch stays the one kept
+    // when the conversation grows and the stretch is no longer near its end
+    // (two near stretches make one far stretch).
+    let mut kept_stretch = None;
+    for &(len, id) in &boundaries[..older] {
+        let stretch = stored_boundary_stretch(len, newest);
+        if kept_stretch == Some(stretch) {
+            dropped.push(id);
+        } else {
+            kept_stretch = Some(stretch);
         }
     }
     dropped
@@ -935,7 +984,7 @@ impl DFlash2DiskStore {
             })
             .map(|entry| (entry.meta.token_ids.len(), entry.key.as_str()))
             .collect();
-        let superseded: Vec<String> = superseded_boundaries(&mut boundaries)
+        let superseded: Vec<String> = superseded_stored_boundaries(&mut boundaries)
             .into_iter()
             .map(str::to_owned)
             .collect();
@@ -1910,8 +1959,20 @@ pub(crate) mod tests {
         tokens: &[u32],
         with_state: bool,
     ) -> DFlash2DiskSave {
+        test_save_after(
+            store.lineage(tokens, &|_| "runtime".to_owned()),
+            tokens,
+            with_state,
+        )
+    }
+
+    /// [`test_save`] extending `lineage`.
+    pub(crate) fn test_save_after(
+        lineage: DFlash2DiskLineage,
+        tokens: &[u32],
+        with_state: bool,
+    ) -> DFlash2DiskSave {
         let len = i32::try_from(tokens.len()).expect("len");
-        let lineage = store.lineage(tokens, &|_| "runtime".to_owned());
         let tail = TAIL.min(len);
         let context_start = lineage.parent_len.max(len - tail);
         let mut layers = vec![DFlash2DiskLayer::Dense];
@@ -2376,6 +2437,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn superseded_stored_boundaries_keeps_one_per_stretch_closer_near_the_end() {
+        // A boundary every 1000 tokens up to 100000.
+        let all: Vec<(usize, usize)> = (1..=100).map(|turn| (turn * 1000, turn * 1000)).collect();
+        let kept = |boundaries: &[(usize, usize)]| {
+            let mut boundaries = boundaries.to_vec();
+            let dropped = superseded_stored_boundaries(&mut boundaries);
+            boundaries
+                .into_iter()
+                .map(|(len, _)| len)
+                .filter(|len| !dropped.contains(len))
+                .collect::<Vec<_>>()
+        };
+        let lens = kept(&all);
+        // The three newest, the first boundary of every 4096 tokens in the
+        // last 32768, of every 8192 before that.
+        assert_eq!(
+            lens,
+            vec![
+                1000, 9000, 17000, 25000, 33000, 41000, 50000, 58000, 66000, 68000, 70000, 74000,
+                78000, 82000, 87000, 91000, 95000, 98000, 99000, 100000
+            ]
+        );
+        // A rewind to any boundary restores a kept one at most a stretch
+        // (and the turn that crosses into it) earlier.
+        for &(len, _) in &all {
+            let restored = lens.iter().rev().find(|kept| **kept <= len).expect("kept");
+            let limit = if len + STORED_NEAR_TOKENS > 100000 {
+                STORED_NEAR_BOUNDARY_SPACING
+            } else {
+                STORED_BOUNDARY_SPACING
+            };
+            assert!(len - restored < limit, "{len} restores {restored}");
+        }
+        // Growing the conversation keeps boundaries it already kept: what
+        // survives pruning at every turn is what one pruning at the end keeps
+        // of it.
+        let mut grown: Vec<(usize, usize)> = Vec::new();
+        for &boundary in &all {
+            grown.push(boundary);
+            let now = kept(&grown);
+            grown.retain(|(len, _)| now.contains(len));
+        }
+        let grown: Vec<usize> = grown.into_iter().map(|(len, _)| len).collect();
+        for &(len, _) in &all {
+            let restored = grown.iter().rev().find(|kept| **kept <= len).expect("kept");
+            assert!(
+                len - restored < STORED_BOUNDARY_SPACING,
+                "{len} restores {restored}"
+            );
+        }
+    }
+
+    #[test]
     #[serial_test::serial(mlx_metal)]
     fn disk_store_drops_boundaries_a_conversation_supersedes() {
         let dir = temp_root("dflash2-store-retain");
@@ -2389,7 +2503,7 @@ pub(crate) mod tests {
             .map(|entry| entry.meta.cached_len)
             .collect();
         lens.sort_unstable();
-        assert_eq!(lens, vec![100, 300, 320, 330, 340]);
+        assert_eq!(lens, vec![100, 320, 330, 340]);
         // What the dropped boundaries added is still part of the survivors.
         let key = artifact_key(&(0..340).collect::<Vec<u32>>(), "runtime");
         let loaded = load(&mut store, &key);
