@@ -9,7 +9,7 @@
       "type": "application",
       "bom-ref": "application:ironmlx",
       "name": "IronMLX",
-      "version": "0.6.1",
+      "version": "0.6.2",
       "licenses": [
         {
           "expression": "Apache-2.0"
