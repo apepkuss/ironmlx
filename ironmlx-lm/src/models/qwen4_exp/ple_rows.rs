@@ -12,6 +12,11 @@ use std::{
 };
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
 
+/// Row reads advised and then read together. Lookup rows are scattered over a
+/// table several times larger than memory, so almost every one is a cold
+/// page; the window bounds how many of those page reads are in flight.
+const READAHEAD_REQUESTS: usize = 3 * 1024;
+
 // Packed row payload lives in one slab (no allocation per row). The charge
 // bounds the hash entry, ordered-map node and allocator overhead together.
 const ENTRY_OVERHEAD: usize = 256;
@@ -164,10 +169,17 @@ impl PleRows {
                     .map(|suffix| (format!("{}.{suffix}", self.shards[*shard]), *local, *count))
             })
             .collect();
-        let mut parts = self
-            .files
-            .read_rows_batch(&requests, rows.len() * self.row_bytes)?
-            .into_iter();
+        let mut parts = Vec::with_capacity(requests.len());
+        for window in requests.chunks(READAHEAD_REQUESTS) {
+            // Without the advice the two readers fetch one cold page at a
+            // time, a device round trip per read.
+            self.files.advise_rows_batch(window)?;
+            parts.extend(
+                self.files
+                    .read_rows_batch(window, rows.len() * self.row_bytes)?,
+            );
+        }
+        let mut parts = parts.into_iter();
         let sizes = [self.width / 2, self.width / 32 * 2, self.width / 32 * 2];
         let mut output = Vec::with_capacity(rows.len());
         for (_, _, row, count) in runs {

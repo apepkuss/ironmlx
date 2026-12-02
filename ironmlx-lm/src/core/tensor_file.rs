@@ -65,6 +65,8 @@ pub struct TensorFile {
     stamp: FileStamp,
     payload: u64,
     tensors: BTreeMap<String, TensorInfo>,
+    /// Reads go through the file cache, so read-ahead advice applies.
+    cached: bool,
 }
 
 impl TensorFile {
@@ -77,10 +79,8 @@ impl TensorFile {
     }
     pub fn open(path: &Path) -> Result<Self> {
         let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        match std::env::var("IRONMLX_FLASH_IO_POLICY")
-            .unwrap_or_else(|_| "cached".into())
-            .as_str()
-        {
+        let policy = std::env::var("IRONMLX_FLASH_IO_POLICY").unwrap_or_else(|_| "cached".into());
+        match policy.as_str() {
             "cached" => {}
             "no_cache" => {
                 #[cfg(target_os = "macos")]
@@ -160,6 +160,7 @@ impl TensorFile {
             stamp,
             payload,
             tensors,
+            cached: policy == "cached",
         })
     }
 
@@ -185,6 +186,12 @@ impl TensorFile {
         count: u64,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
+        let (offset, bytes) = self.row_range(name, start, count)?;
+        self.read(offset, bytes, max_bytes)
+    }
+
+    /// Payload offset and byte length of consecutive dimension-zero rows.
+    fn row_range(&self, name: &str, start: u64, count: u64) -> Result<(u64, u64)> {
         let info = self
             .tensors
             .get(name)
@@ -208,7 +215,33 @@ impl TensorFile {
         let bytes = count
             .checked_mul(row_bytes)
             .ok_or_else(|| anyhow!("tensor read size overflow"))?;
-        self.read(offset, bytes, max_bytes)
+        Ok((offset, bytes))
+    }
+
+    /// Asks the kernel to start loading a row range into the file cache
+    /// without waiting for it. A batch of scattered small reads issued after
+    /// its ranges are advised finds the pages in flight together; unadvised,
+    /// each read pays its own device round trip. This is a hint: it changes
+    /// no bytes, a refusal is ignored, and the `no_cache` policy skips it.
+    pub fn advise_rows(&self, name: &str, start: u64, count: u64) -> Result<()> {
+        let (offset, bytes) = self.row_range(name, start, count)?;
+        #[cfg(target_os = "macos")]
+        if self.cached {
+            use std::os::fd::AsRawFd;
+            if let (Some(Ok(ra_offset)), Ok(ra_count)) = (
+                self.payload.checked_add(offset).map(i64::try_from),
+                i32::try_from(bytes),
+            ) {
+                let advisory = libc::radvisory {
+                    ra_offset,
+                    ra_count,
+                };
+                unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_RDADVISE, &advisory) };
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (offset, bytes, self.cached);
+        Ok(())
     }
 
     /// Materialize selected rows through MLX's safetensors decoder without
@@ -405,6 +438,18 @@ impl ModelTensorFiles {
         info.shape[0] = count;
         Ok(RawRows { info, data })
     }
+    /// Read-ahead advice for every range of a batch of small row reads. See
+    /// [`TensorFile::advise_rows`].
+    pub fn advise_rows_batch(&self, requests: &[(String, u64, u64)]) -> Result<()> {
+        for (name, start, count) in requests {
+            self.tensors
+                .get(name)
+                .context("missing tensor")?
+                .advise_rows(name, *start, *count)?;
+        }
+        Ok(())
+    }
+
     /// Bounded CPU-only parallel reads. No MLX value crosses a worker boundary.
     pub fn read_rows_batch(
         &self,
@@ -553,6 +598,25 @@ mod tests {
         assert!(files.read_rows_batch(&requests, 15).is_err());
         std::fs::write(d.0.join("model.safetensors"), [0u8; 32]).unwrap();
         assert!(files.read_rows_batch(&requests, 16).is_err());
+    }
+
+    #[test]
+    fn read_ahead_advice_checks_ranges_and_leaves_reads_unchanged() {
+        let d = Directory::new();
+        d.file(
+            serde_json::json!({"w":{"dtype":"U32","shape":[3,2],"data_offsets":[0,24]}}),
+            &(0u8..24).collect::<Vec<_>>(),
+        );
+        let files = ModelTensorFiles::open(&d.0).unwrap();
+        let requests = vec![("w".into(), 2, 1), ("w".into(), 0, 1)];
+        files.advise_rows_batch(&requests).unwrap();
+        let rows = files.read_rows_batch(&requests, 16).unwrap();
+        assert_eq!(rows[0].data, (16u8..24).collect::<Vec<_>>());
+        assert_eq!(rows[1].data, (0u8..8).collect::<Vec<_>>());
+        assert!(files.advise_rows_batch(&[("w".into(), 2, 2)]).is_err());
+        assert!(files
+            .advise_rows_batch(&[("missing".into(), 0, 1)])
+            .is_err());
     }
 
     #[test]
