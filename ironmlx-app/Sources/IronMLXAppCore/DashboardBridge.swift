@@ -17,6 +17,7 @@ private struct ModelImportDashboardPreview: Encodable {
     let totalBytes: Int64
     let availableBytes: Int64?
     let modelType: String
+    let downloadOnly: Bool
 }
 
 @MainActor
@@ -68,6 +69,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     private var runtimeRelayToken: RuntimeRelayToken?
     private var isDashboardWindowVisible = false
     private var isDashboardPageLoaded = false
+    private var modelImportRecoveryTask: Task<Void, Never>?
+    private var attemptedImportRecovery = false
     private lazy var diagnosticExportCoordinator = DiagnosticExportCoordinator(
         window: webView?.window,
         service: DiagnosticBundleService(
@@ -148,6 +151,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         huggingFaceSearchTask?.cancel()
         modelImportInspectionTask?.cancel()
         modelImportTask?.cancel()
+        modelImportRecoveryTask?.cancel()
         notificationCenter.removeObserver(self)
         // The download service is shared with the starter download flow and
         // owned by the App, which cancels its downloads at quit.
@@ -158,6 +162,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         diagnosticExportCoordinator.cancel()
         modelImportInspectionTask?.cancel()
         modelImportTask?.cancel()
+        modelImportRecoveryTask?.cancel()
         Task {
             await downloadService.cancelAllDownloads()
         }
@@ -195,6 +200,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         "chooseModelImport",
         "confirmModelImport",
         "cancelModelImport",
+        "recoverModelImports",
         "cancelModelDownload",
         "searchHF",
         "cancelHFSearch",
@@ -262,9 +268,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                 applyTheme(theme)
             }
         case "setDefaultModel":
-            let model = stringBody(body).trimmingCharacters(in: .whitespacesAndNewlines)
-            updateConfig { $0.defaultModel = model }
-            setBackendDefaultModelIfLoaded(model)
+            setDefaultModel(stringBody(body))
         case "deleteModels":
             deleteModels(json: stringBody(body))
         case "verifyModelIntegrity":
@@ -288,9 +292,14 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         case "retryBackendRecovery":
             restartBackend()
         case "loadModel", "forceLoadModel":
-            loadBackendModel(instruction: Self.modelLoadInstruction(from: body), callback: .modelLoaded)
+            let instruction = Self.modelLoadInstruction(from: body)
+            loadBackendModel(
+                instruction: instruction,
+                callback: .modelLoaded(model: instruction.modelReference)
+            )
         case "unloadModel":
-            unloadBackendModel(modelReference: stringBody(body), callback: .modelUnloaded)
+            let model = stringBody(body)
+            unloadBackendModel(modelReference: model, callback: .modelUnloaded(model: model))
         case "downloadModel":
             startHuggingFaceDownload(json: stringBody(body))
         case "cancelModelDownload":
@@ -301,12 +310,18 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             cancelHuggingFaceSearch()
         case "scanLocalModels":
             sendScannedModels()
+            if !attemptedImportRecovery {
+                attemptedImportRecovery = true
+                recoverModelImports()
+            }
         case "chooseModelImport":
             chooseModelImport()
         case "confirmModelImport":
-            confirmModelImport()
+            confirmModelImport(allowUnsupported: message.body as? Bool == true)
         case "cancelModelImport":
             cancelModelImport()
+        case "recoverModelImports":
+            recoverModelImports()
         case "syncLoadedModels":
             syncLoadedModels()
         case "exportRuntimeLog":
@@ -392,7 +407,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                     let healthz = try await client.fetchHealthz()
                     var legacy = LegacyHealthAdapter(statusNow: Date()).legacyStatus(from: healthz)
                     if healthz.dflash2?.enabled == true,
-                       let target = config.defaultModelReference,
+                       let target = AppConfig.normalizedModelReference(healthz.model.name),
                        let draft = self.parameterStore.parameters(for: target)?.dflash2ModelID,
                        !legacy.runtimeModels.isEmpty {
                         legacy.runtimeModels[0].dflash2DraftModel = draft
@@ -1484,10 +1499,9 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         do {
             let result = try deletionService.deleteModels(modelIDs)
             let resultJSON = (try? Self.jsonString(result)) ?? "{}"
-            let defaultSync = result.clearedDefault ? "window.__DEFAULT_MODEL__ = '';" : ""
             syncLoadedModels()
             sendScannedModels(
-                afterScanJavaScript: "\(defaultSync)onModelsDeleted(\(Self.jsStringLiteral(resultJSON)))"
+                afterScanJavaScript: "onModelsDeleted(\(Self.jsStringLiteral(resultJSON)))"
             )
         } catch {
             let result = Self.modelOperationErrorJSON(
@@ -1929,6 +1943,11 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         ),
                         decision: self.parameterStore.parameters(for: model)?.decision
                     )
+                    // The Flash plan is shown when available; a failed preview
+                    // does not stop the load.
+                    if let plan = try? await client.previewLoadPlan(request) {
+                        self.sendJavaScript("onModelLoadPlan(\(Self.jsStringLiteral(plan)))")
+                    }
                     let response = try await loadActivity.loadThroughBackend(ticket, request: request)
                     return (response, loadMtpRuntime)
                 }
@@ -2690,6 +2709,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         config.memModelAuto = boolValue(object, "mem_model_auto") ?? config.memModelAuto
         config.memModel = intValue(object, "mem_model") ?? config.memModel
         config.hotCache = intValue(object, "hot_cache") ?? config.hotCache
+        config.prefixSaveMode = stringValue(object, "prefix_save_mode") ?? config.prefixSaveMode
         config.coldCache = intValue(object, "cold_cache") ?? config.coldCache
         config.cacheEnable = boolValue(object, "cache_enable") ?? config.cacheEnable
         config.cacheDir = stringValue(object, "cache_dir") ?? config.cacheDir
@@ -2773,6 +2793,20 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             return bool ? "true" : "false"
         }
         return nil
+    }
+
+    private func setDefaultModel(_ modelReference: String) {
+        let model = modelReference.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A fixed DFlash2 actor serves only its target, so no other model can be
+        // registered as the default while it runs.
+        if let target = configuredDFlash2Target(in: configStore.load()) {
+            if target != model {
+                sendJavaScript("onDefaultModelRejected(\(Self.jsStringLiteral(target)))")
+            }
+            return
+        }
+        updateConfig { $0.defaultModel = model }
+        setBackendDefaultModelIfLoaded(model)
     }
 
     private func setBackendDefaultModelIfLoaded(_ modelReference: String) {
@@ -2911,16 +2945,19 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                     useDFlash2: true,
                     dflash2ModelID: parameters.dflash2ModelID
                 ),
-                callback: .modelLoaded,
+                callback: .modelLoaded(model: model),
                 rollbackConfig: config,
                 rollbackParameters: previousParameters
             )
             return true
         }
-        guard configuredDFlash2Target(in: config) == nil,
-              previousParameters?.dflash2Enabled == true,
-              config.defaultModelReference == model
-        else {
+        // Restart only when this edit turned off the running target.
+        let previousTarget = config.configuredDFlash2Target { reference in
+            reference == model
+                ? previousParameters?.dflash2Enabled == true
+                : parameterStore.parameters(for: reference)?.dflash2Enabled == true
+        }
+        guard previousTarget == model else {
             sendScannedModels()
             return true
         }
@@ -3156,7 +3193,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             let client = modelStatusClientFactory(config.host, config.port)
             // The DFlash2 server has no model admin routes; its health names the model it serves.
             if backend.launchServesDFlash2 {
-                return await recoverDFlash2ModelState(config: config, client: client)
+                return await recoverDFlash2ModelState(client: client)
                     ?? persistedModelState(config: config)
             }
             do {
@@ -3167,10 +3204,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                 }
                 guard canSyncBackendModelState,
                       backend.currentLaunchID == launchID,
-                      Self.modelStatusQueryRemainsCurrent(
-                    queriedConfig: config,
-                    currentConfig: currentConfig
-                ) else {
+                      config.hasSameModelIntent(as: currentConfig)
+                else {
                     return persistedModelState(config: currentConfig)
                 }
                 syncPersistedLoadedModelsIfNeeded(models)
@@ -3190,10 +3225,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                 return (loaded, pinned, mtpEnabled, dflash2Enabled)
             } catch {
                 IronMLXAppLogger.error("Failed to fetch loaded models: \(error)")
-                if let recovered = await recoverDFlash2ModelState(
-                    config: config,
-                    client: client
-                ) {
+                if let recovered = await recoverDFlash2ModelState(client: client) {
                     return recovered
                 }
             }
@@ -3207,17 +3239,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         backend.isRunning && (backend.state == .running || backend.state == .degraded)
     }
 
-    private static func modelStatusQueryRemainsCurrent(
-        queriedConfig: AppConfig,
-        currentConfig: AppConfig
-    ) -> Bool {
-        queriedConfig.restoredModelReferences == currentConfig.restoredModelReferences
-            && queriedConfig.pinnedModelReferences == currentConfig.pinnedModelReferences
-            && queriedConfig.defaultModelReference == currentConfig.defaultModelReference
-    }
-
     private func recoverDFlash2ModelState(
-        config: AppConfig,
         client: any DashboardModelStatusFetching
     ) async -> (
         references: Set<String>,
@@ -3225,20 +3247,17 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         mtpEnabledModels: Set<String>,
         dflash2EnabledModels: Set<String>
     )? {
-        guard let target = preferredDFlash2Target(in: config) else {
-            return nil
-        }
         do {
             let health = try await client.fetchHealthz()
+            // The running actor names its target; accept it only while that
+            // model's own setting still enables DFlash2.
             guard health.dflash2?.enabled == true,
-                  AppConfig.normalizedModelReference(health.model.name) == target
+                  let target = AppConfig.normalizedModelReference(health.model.name),
+                  parameterStore.parameters(for: target)?.dflash2Enabled == true
             else {
                 return nil
             }
             let currentConfig = configStore.load()
-            guard preferredDFlash2Target(in: currentConfig) == target else {
-                return nil
-            }
             if !currentConfig.restoredModelReferences.contains(target) {
                 guard updateConfig({ $0.recordLoadedModel(target, setDefault: true) }) else {
                     return nil
@@ -3280,6 +3299,9 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func syncPersistedLoadedModelsIfNeeded(_ models: [BackendLoadedModelInfo]) {
+        if parameterStore.clearDFlash2Setting(forOrdinaryModels: models) {
+            sendModelParameters()
+        }
         let backendLoaded = AppConfig.normalizedModelReferences(models.map(\.id))
         let backendPinned = AppConfig.normalizedModelReferences(models.filter(\.pinned).map(\.id))
         let config = configStore.load()
@@ -3301,6 +3323,9 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         preferredDefaultModel: String? = nil,
         parameterConfirmedModelIDs: Set<String> = []
     ) {
+        if parameterStore.clearDFlash2Setting(forOrdinaryModels: models) {
+            sendModelParameters()
+        }
         let loaded = models.map(\.id)
         let backendDefault = models.first(where: \.isDefault)?.id
         let currentDefault = configStore.load().defaultModelReference
@@ -3339,7 +3364,11 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             let json = (try? Self.jsonString(dashboardModels)) ?? "[]"
             await MainActor.run {
                 self.sendModelParameters()
-                let scanJavaScript = "onLocalModelsScanned(\(Self.jsStringLiteral(json)))"
+                // The configuration can change without the page: DFlash2 activation
+                // moves the default, and its failure path rolls the default back.
+                let defaultModel = Self.jsStringLiteral(config.defaultModelReference ?? "")
+                let scanJavaScript = "window.__DEFAULT_MODEL__ = \(defaultModel);"
+                    + "onLocalModelsScanned(\(Self.jsStringLiteral(json)))"
                 self.sendJavaScript(afterScanJavaScript.map { "\(scanJavaScript);\($0)" } ?? scanJavaScript)
             }
             if self.canSyncBackendModelState,
@@ -3352,7 +3381,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func chooseModelImport() {
-        guard modelImportTask == nil, modelImportInspectionTask == nil else { return }
+        guard modelImportTask == nil, modelImportInspectionTask == nil, modelImportRecoveryTask == nil else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -3378,7 +3407,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         fileCount: preview.fileCount,
                         totalBytes: preview.totalBytes,
                         availableBytes: preview.availableBytes,
-                        modelType: preview.compatibility.modelType
+                        modelType: preview.compatibility.modelType,
+                        downloadOnly: preview.downloadOnly
                     )
                     let json = try Self.jsonString(payload)
                     self.sendJavaScript("onModelImportPreview(\(Self.jsStringLiteral(json)))")
@@ -3399,12 +3429,12 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
-    private func confirmModelImport() {
-        guard modelImportTask == nil, let preview = pendingModelImport else { return }
+    private func confirmModelImport(allowUnsupported: Bool) {
+        guard modelImportTask == nil, modelImportRecoveryTask == nil, let preview = pendingModelImport else { return }
         pendingModelImport = nil
         let service = importService
         let task = Task.detached(priority: .userInitiated) {
-            try await service.importModel(preview) { status in
+            try await service.importModel(preview, allowUnsupported: allowUnsupported) { status in
                 Task { @MainActor in
                     guard let json = try? Self.jsonString(status) else { return }
                     self.sendJavaScript("onModelImportProgress(\(Self.jsStringLiteral(json)))")
@@ -3433,7 +3463,62 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     private func cancelModelImport() {
         modelImportInspectionTask?.cancel()
         modelImportTask?.cancel()
+        modelImportRecoveryTask?.cancel()
         pendingModelImport = nil
+    }
+
+    private func recoverModelImports() {
+        guard modelImportRecoveryTask == nil, modelImportTask == nil,
+              modelImportInspectionTask == nil, pendingModelImport == nil else { return }
+        let service = importService
+        modelImportRecoveryTask = Task { [weak self] in
+            guard let self else { return }
+            var completed: [String] = []
+            var errors: [String] = []
+            do {
+                let pending = try await Task.detached { try service.interruptedImports() }.value
+                try Task.checkCancellation()
+                if !pending.isEmpty { sendJavaScript("onModelImportRecoveryStarted()") }
+                for interrupted in pending {
+                    try Task.checkCancellation()
+                    IronMLXAppLogger.info("Recovering interrupted model import: \(interrupted.staging.path)")
+                    let task = Task.detached(priority: .utility) {
+                        try await service.recoverImport(interrupted) { status in
+                            Task { @MainActor [weak self] in
+                                guard let json = try? Self.jsonString(status) else { return }
+                                self?.sendJavaScript("onModelImportProgress(\(Self.jsStringLiteral(json)))")
+                            }
+                        }
+                    }
+                    modelImportTask = task
+                    do {
+                        let result = try await task.value
+                        modelImportTask = nil
+                        completed.append(result.repoID)
+                        IronMLXAppLogger.info("Recovered model import: \(result.repoID)")
+                    } catch {
+                        modelImportTask = nil
+                        if error is CancellationError { throw error }
+                        errors.append(error.localizedDescription)
+                        IronMLXAppLogger.error("Model import recovery failed: \(error.localizedDescription)")
+                    }
+                }
+                try Task.checkCancellation()
+            } catch {
+                modelImportTask = nil
+                if error is CancellationError {
+                    modelImportRecoveryTask = nil
+                    sendJavaScript("onModelImportCancelled()")
+                    return
+                }
+                errors.append(error.localizedDescription)
+                IronMLXAppLogger.error("Model import recovery failed: \(error.localizedDescription)")
+            }
+            modelImportRecoveryTask = nil
+            let payload = ["completed": completed, "errors": errors]
+            guard let json = try? Self.jsonString(payload) else { return }
+            sendScannedModels(afterScanJavaScript: "onModelImportRecoveryFinished(\(Self.jsStringLiteral(json)))")
+        }
     }
 
     private func modelsWithEffectiveMaxTokens(
@@ -3445,7 +3530,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             model.effectiveMaxTokens = ModelLoadParameters.effectiveMaxCacheCap(
                 savedMaxCacheCap: parameterStore.parameters(for: model.id)?.maxCacheCap,
                 contextWindow: model.maxPositionEmbeddings,
-                activeKvOffloadEnabled: activeKvOffloadEnabled
+                activeKvOffloadEnabled: activeKvOffloadEnabled && scanner.supportsActiveKvOffload(for: model.id)
             )
             return model
         }
@@ -3507,29 +3592,19 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func configuredDFlash2Target(in config: AppConfig) -> String? {
-        guard let target = preferredDFlash2Target(in: config),
-              config.restoredModelReferences.contains(target)
-        else {
-            return nil
-        }
-        return target
-    }
-
-    private func preferredDFlash2Target(in config: AppConfig) -> String? {
-        guard let target = config.defaultModelReference,
-              parameterStore.parameters(for: target)?.dflash2Enabled == true
-        else {
-            return nil
-        }
-        return target
+        config.configuredDFlash2Target(parameterStore: parameterStore)
     }
 
     private func deliverModelOperationResult(jsonString: String, callback: ModelOperationCallback) {
         switch callback {
-        case .modelLoaded:
-            sendJavaScript("onModelLoaded(\(Self.jsStringLiteral(jsonString)))")
-        case .modelUnloaded:
-            sendJavaScript("onModelUnloaded(\(Self.jsStringLiteral(jsonString)))")
+        case .modelLoaded(let model):
+            sendJavaScript(
+                "onModelLoaded(\(Self.jsStringLiteral(jsonString)), \(Self.jsStringLiteral(model)))"
+            )
+        case .modelUnloaded(let model):
+            sendJavaScript(
+                "onModelUnloaded(\(Self.jsStringLiteral(jsonString)), \(Self.jsStringLiteral(model)))"
+            )
         case .fetch(let path):
             sendFetchResult(path: path, jsonString: jsonString)
         case .none:
@@ -3908,6 +3983,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
            object === self {
             return
         }
+        // Another owner can have changed the settings a page edits along with the list.
+        sendModelParameters()
         sendScannedModels()
     }
 
@@ -4079,8 +4156,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     }
 
     private enum ModelOperationCallback {
-        case modelLoaded
-        case modelUnloaded
+        case modelLoaded(model: String)
+        case modelUnloaded(model: String)
         case fetch(path: String)
         case none
     }

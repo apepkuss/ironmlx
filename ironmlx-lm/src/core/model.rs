@@ -80,6 +80,34 @@ pub trait Model {
     ) -> Option<std::sync::Arc<ironmlx_core::m1_profile::M1ExecutionPlan>> {
         None
     }
+    fn paging_telemetry(&self) -> Option<std::sync::Arc<super::paging_stats::PagingTelemetry>> {
+        None
+    }
+    /// Distinguish arithmetic-changing backends in persistent prefix caches.
+    fn execution_cache_fingerprint(&self) -> Option<String> {
+        None
+    }
+    /// Lazy, model-owned accelerator workspace reserved before first use.
+    fn auxiliary_memory_bytes(&self) -> usize {
+        0
+    }
+
+    /// Architecture-specific reservation including recurrent/auxiliary state
+    /// and transactional overlap. None preserves the ordinary GQA estimate.
+    fn scheduler_cache_cost() -> Option<(usize, usize)>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Instance-specific RAM cost for architectures with model-owned tiering.
+    fn scheduler_resident_cache_cost(&self) -> Option<(usize, usize)>
+    where
+        Self: Sized,
+    {
+        Self::scheduler_cache_cost()
+    }
 
     fn make_cache(&self, batch: i32, cap: i32, dtype: Dtype) -> Result<Vec<LayerCache>>;
 
@@ -186,6 +214,25 @@ pub trait Model {
     /// Whether single-row prefill can project the final position directly
     /// from the last chunk, without forwarding that position separately.
     fn prefers_unsplit_b1_prefill(&self) -> bool {
+        false
+    }
+
+    /// Keep B1 chunk boundaries and the final-token split while batching text.
+    fn requires_b1_prefill_partition(&self) -> bool {
+        false
+    }
+
+    /// Extend split-batch prefill to image rows, preserving each row's B1
+    /// chunk boundaries before assembling the scheduler cache. Has an effect
+    /// only when `requires_split_batched_prefill_for_token_parity` is true.
+    /// Long image rows preserve B1 arithmetic with accelerators on or off.
+    /// Compatible fixed-row accelerators run before cache rows are combined.
+    /// Short prompts retain ordinary batching.
+    fn prefers_row_isolated_prefill(&self, _prompt_tokens: usize) -> bool {
+        false
+    }
+
+    fn requires_row_isolated_multimodal_prefill(&self) -> bool {
         false
     }
 

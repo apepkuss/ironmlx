@@ -97,7 +97,7 @@ impl NativeOutputDialect {
         {
             return Some(Self::Inkling2);
         }
-        if matches!(model_type, "qwen3_5" | "qwen3_5_moe") {
+        if matches!(model_type, "qwen3_5" | "qwen3_5_moe" | "qwen4_exp") {
             let qwen38 = [
                 "message.reasoning_content is string",
                 "reasoning_effort|default('xhigh')",

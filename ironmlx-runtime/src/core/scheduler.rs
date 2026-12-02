@@ -1258,6 +1258,8 @@ fn first_full_layer_offsets(cache: &[LayerCache]) -> Result<&[i32]> {
         .find_map(|c| match c {
             LayerCache::Full(kv) => Some(kv.offsets()),
             LayerCache::Mla(mla) => Some(mla.offsets()),
+            #[cfg(unix)]
+            LayerCache::Flash(cache)=>Some(cache.offsets()),
             _ => None,
         })
         .ok_or_else(|| {
@@ -1278,6 +1280,8 @@ fn cache_row_cached_len(cache: &[LayerCache], row: usize) -> Result<Option<i32>>
             LayerCache::Full(kv) => kv.offsets(),
             LayerCache::Linear(gd) => gd.offsets(),
             LayerCache::Mla(mla) => mla.offsets(),
+            #[cfg(unix)]
+            LayerCache::Flash(cache) => cache.offsets(),
         };
         let layer_cached_len = *layer_offsets.get(row).ok_or_else(|| {
             anyhow!(
@@ -1329,6 +1333,8 @@ fn cache_cap_and_dtype(cache: &[LayerCache]) -> Result<(i32, Dtype)> {
         match layer {
             LayerCache::Full(kv) => return Ok((kv.cap(), kv.dtype())),
             LayerCache::Mla(mla) => return Ok((mla.cap(), mla.dtype())),
+            #[cfg(unix)]
+            LayerCache::Flash(cache) => return Ok((cache.cap(), cache.dtype())),
             LayerCache::Linear(gd) => {
                 linear_cap.get_or_insert(gd.cap());
             }
@@ -1950,6 +1956,11 @@ fn active_kv_entry_supported(entry: &PagedPrefixEntry) -> bool {
         && entry.gemma4_drafter_last_hidden.is_none()
         && ActiveKvEntryChunkReader::new(entry)
             .chunks()
+            .filter(|chunk| chunk.is_main_layer)
+            .count()
+            == entry.main_layers.len()
+        && ActiveKvEntryChunkReader::new(entry)
+            .chunks()
             .all(|chunk| chunk.kind.is_supported_for_active_offload())
 }
 
@@ -2096,6 +2107,10 @@ fn adopt_cache_row_layers(
             (LayerCache::Mla(dst_mla), LayerCache::Mla(src_mla)) => {
                 dst_mla.adopt_row_from(src_mla, dst_row, src_row)?;
             }
+            #[cfg(unix)]
+            (LayerCache::Flash(dst), LayerCache::Flash(src)) => {
+                dst.adopt_row_from(src, dst_row, src_row)?
+            }
             _ => return Err(anyhow!("{context}: cache layer kind mismatch")),
         }
     }
@@ -2129,6 +2144,10 @@ fn adopt_cache_row_layers_skipping_reused_paged(
             (LayerCache::Mla(dst_mla), LayerCache::Mla(src_mla)) => {
                 dst_mla.adopt_row_from(src_mla, dst_row, src_row)?;
             }
+            #[cfg(unix)]
+            (LayerCache::Flash(dst), LayerCache::Flash(src)) => {
+                dst.adopt_row_from(src, dst_row, src_row)?;
+            }
             _ => return Err(anyhow!("{context}: cache layer kind mismatch")),
         }
     }
@@ -2154,6 +2173,8 @@ fn reuse_full_paged_storage(
             }
             (LayerCache::Linear(_), LayerCache::Linear(_))
             | (LayerCache::Mla(_), LayerCache::Mla(_)) => {}
+            #[cfg(unix)]
+            (LayerCache::Flash(_), LayerCache::Flash(_)) => {}
             _ => return Err(anyhow!("{context}: cache layer kind mismatch")),
         }
     }
@@ -2165,6 +2186,8 @@ fn reuse_full_paged_storage(
             }
             (LayerCache::Linear(_), LayerCache::Linear(_))
             | (LayerCache::Mla(_), LayerCache::Mla(_)) => {}
+            #[cfg(unix)]
+            (LayerCache::Flash(_), LayerCache::Flash(_)) => {}
             _ => return Err(anyhow!("{context}: cache layer kind mismatch")),
         }
     }
@@ -2350,6 +2373,8 @@ fn full_paged_page_bytes(cache: &[LayerCache]) -> usize {
     cache.iter().fold(0_usize, |total, layer| match layer {
         LayerCache::Full(kv) => total.saturating_add(kv.paged_page_bytes().unwrap_or(0)),
         LayerCache::Linear(_) | LayerCache::Mla(_) => total,
+        #[cfg(unix)]
+        LayerCache::Flash(_) => total,
     })
 }
 
@@ -2358,6 +2383,8 @@ fn cache_is_fullpaged_only(cache: &[LayerCache]) -> bool {
         && cache.iter().all(|layer| match layer {
             LayerCache::Full(kv) => kv.paged().is_some(),
             LayerCache::Linear(_) | LayerCache::Mla(_) => false,
+            #[cfg(unix)]
+            LayerCache::Flash(_) => false,
         })
 }
 
@@ -2372,6 +2399,8 @@ fn full_paged_available_unique_pages(cache: &[LayerCache]) -> Option<usize> {
                 }));
             }
             LayerCache::Linear(_) | LayerCache::Mla(_) => return None,
+            #[cfg(unix)]
+            LayerCache::Flash(_) => return None,
         }
     }
     available
@@ -2447,6 +2476,8 @@ fn paged_adopt_page_copies(cache: &[LayerCache]) -> u64 {
         .filter_map(|layer| match layer {
             LayerCache::Full(kv) => kv.paged_physical_stats(),
             LayerCache::Linear(_) | LayerCache::Mla(_) => None,
+            #[cfg(unix)]
+            LayerCache::Flash(_) => None,
         })
         .fold(0_u64, |total, stats| {
             total.saturating_add(stats.adopt_page_copies)
@@ -3331,8 +3362,10 @@ fn try_restore_paged_prefix_for_prompt(
 /// its next turn shares, see [`PagedPrefixCacheConfig::turn_reusable_len`])
 /// unless the prefill starts past it, else before the last token. A chunked
 /// prefill passes `start` = where it began or any later chunk start: once at
-/// the boundary it no longer splits. Every prefill path splits there, so
-/// speculative paths reproduce the ordinary cache.
+/// the boundary it no longer splits. Speculative paths split at the turn
+/// boundary too, but not before the last token, so without a turn boundary
+/// their chunks can differ from these and shape-sensitive arithmetic can
+/// diverge.
 fn prefix_split_point(
     config: Option<&PagedPrefixCacheConfig>,
     prompt_ids: &[u32],
@@ -3405,7 +3438,7 @@ fn try_save_turn_boundary_prefix(
         fingerprint,
     ) {
         Ok(Some(key)) => {
-            tracing::debug!("paged SSD prefix cache saved turn boundary: row={row} key={key}");
+            tracing::debug!("prefix cache turn boundary accepted: row={row} key={key}");
         }
         Ok(None) => {}
         Err(err) => {
@@ -3683,6 +3716,125 @@ fn submit_prefix_store_entry(
     }
 }
 
+/// Restore candidates; a Flash cache recomputes when its prefix directory
+/// cannot be read instead of failing the request.
+fn flash_tolerant_restore_candidates(
+    store: Option<&PagedPrefixStore>,
+    prefix_lru_cache: Option<&PrefixLruCacheHandle>,
+    config: &PagedPrefixCacheConfig,
+    cache: &[LayerCache],
+    prompt_ids: &[u32],
+    whole: bool,
+) -> Result<Option<Vec<(usize, i32)>>> {
+    match paged_prefix_restore_candidates_up_to(store, prefix_lru_cache, config, prompt_ids, whole)
+    {
+        Ok(candidates) => Ok(Some(candidates)),
+        #[cfg(unix)]
+        Err(error)
+            if cache
+                .iter()
+                .any(|layer| matches!(layer, LayerCache::Flash(_))) =>
+        {
+            tracing::warn!(%error, "Flash prefix directory unavailable; recomputing");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A Flash prefix that does not restore is dropped from the hot cache and the
+/// store, and the prompt is recomputed; any other restore error stays an error.
+fn reject_flash_prefix(
+    store: Option<&PagedPrefixStore>,
+    prefix_lru_cache: Option<&PrefixLruCacheHandle>,
+    spec: &PagedPrefixKeySpec,
+    entry: &SegmentedPrefixEntry,
+    error: anyhow::Error,
+) -> Result<()> {
+    let flash = entry.private.main_layers.iter().any(|layer| {
+        matches!(
+            layer,
+            ironmlx_lm::core::cache::prefix_payload::PrefixLayerPayload::Flash { .. }
+        )
+    });
+    if !flash {
+        return Err(error);
+    }
+    tracing::warn!(%error, "Flash prefix restore rejected; recomputing");
+    if let Some(store) = store {
+        if let Err(error) = store.invalidate(spec) {
+            tracing::warn!(%error, "failed to invalidate Flash prefix");
+        }
+    }
+    if let Some(lru) = prefix_lru_cache {
+        if let Ok(mut lru) = lock_prefix_lru_cache(lru) {
+            lru.remove(spec);
+        }
+    }
+    Ok(())
+}
+
+/// Flash state is saved whole at the boundary (see [`crate::core::cache::prefix_save`]),
+/// outside the async write queue: a long prefix is not limited by its byte cap.
+#[allow(clippy::too_many_arguments)]
+fn save_flash_prefix_for_row(
+    store: Option<PagedPrefixStore>,
+    prefix_lru_cache: Option<&PrefixLruCacheHandle>,
+    cache: &[LayerCache],
+    cache_row: usize,
+    spec: PagedPrefixKeySpec,
+    cached_len: i32,
+    save_mode: crate::core::cache::prefix_save::PrefixSaveMode,
+    preferred: bool,
+) -> Result<Option<String>> {
+    use crate::core::cache::prefix_save::PrefixSaveMode;
+    let Some((entry, _)) = prefix_entry_for_row(cache, cache_row)? else {
+        return Ok(None);
+    };
+    let key = PagedPrefixStore::key_for(&spec);
+    let mut kept = false;
+    if let Some(store) = &store {
+        let save_started = Instant::now();
+        // Sync commits now; Auto hands an owned snapshot to the bounded
+        // background writer, or skips when that cannot be done safely.
+        match crate::core::cache::prefix_save::save(
+            store,
+            &spec,
+            &entry,
+            save_mode,
+            preferred || save_mode == PrefixSaveMode::Sync,
+        ) {
+            Ok(Some(_)) => {
+                kept = true;
+                if save_mode == PrefixSaveMode::Sync {
+                    log_paged_prefix_save(
+                        "saved",
+                        &key,
+                        cache_row,
+                        None,
+                        entry.observability_stats(cached_len),
+                        save_started.elapsed().as_micros(),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "Flash prefix save failed; continuing inference");
+            }
+        }
+    }
+    let segmented = SegmentedPrefixEntry {
+        segments: Vec::new(),
+        window_refs: 0,
+        window_start: 0,
+        aligned_len: 0,
+        private: entry,
+    };
+    kept |=
+        try_insert_prefix_lru_entry(prefix_lru_cache, spec, segmented, cache_row, None)?.is_some();
+    Ok(kept.then_some(key))
+}
+
 fn try_restore_paged_prefix_for_prompt_row(
     config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
@@ -3738,15 +3890,20 @@ fn restore_paged_prefix_for_prompt_row(
         return Ok(None);
     }
     let store = config.store();
-    for (restore_len, cached_len) in paged_prefix_restore_candidates_up_to(
+    let Some(candidates) = flash_tolerant_restore_candidates(
         store.as_ref(),
         prefix_lru_cache,
         config,
+        cache,
         prompt_ids,
         whole,
     )?
-    .into_iter()
-    .take_while(|&(restore_len, _)| restore_len >= min_restore_len)
+    else {
+        return Ok(None);
+    };
+    for (restore_len, cached_len) in candidates
+        .into_iter()
+        .take_while(|&(restore_len, _)| restore_len >= min_restore_len)
     {
         let whole_prompt = restore_len == prompt_ids.len();
         let usable = |entry: &SegmentedPrefixEntry| -> Option<Option<Array>> {
@@ -3768,13 +3925,22 @@ fn restore_paged_prefix_for_prompt_row(
         };
         if let Some(hit) = try_load_prefix_lru_entry(prefix_lru_cache, &spec)? {
             if let Some(whole_prompt_logits) = usable(&hit.entry) {
-                restore_segmented_prefix_entry_for_rows(
+                if let Err(error) = restore_segmented_prefix_entry_for_rows(
                     cache,
                     &hit.entry,
                     &[cache_row],
                     cached_len,
                     config.block_size,
-                )?;
+                ) {
+                    reject_flash_prefix(
+                        store.as_ref(),
+                        prefix_lru_cache,
+                        &spec,
+                        &hit.entry,
+                        error,
+                    )?;
+                    continue;
+                }
                 set_row_prefix_lineage(cache, cache_row, hit.lineage);
                 log_prefix_lru_hit(
                     "hit",
@@ -3817,18 +3983,21 @@ fn restore_paged_prefix_for_prompt_row(
         };
         try_insert_prefix_lru_entry(
             prefix_lru_cache,
-            spec,
+            spec.clone(),
             hit.segmented.clone(),
             cache_row,
             None,
         )?;
-        restore_segmented_prefix_entry_for_rows(
+        if let Err(error) = restore_segmented_prefix_entry_for_rows(
             cache,
             &hit.segmented,
             &[cache_row],
             cached_len,
             config.block_size,
-        )?;
+        ) {
+            reject_flash_prefix(Some(store), prefix_lru_cache, &spec, &hit.segmented, error)?;
+            continue;
+        }
         set_row_prefix_lineage(cache, cache_row, hit.lineage);
         log_paged_prefix_hit(
             "hit",
@@ -3880,10 +4049,20 @@ fn try_restore_paged_prefix_for_prompt_rows(
         return Ok(None);
     }
     let store = config.store();
-    for (restore_len, cached_len) in
-        paged_prefix_restore_candidates(store.as_ref(), prefix_lru_cache, config, prompt_ids)?
-            .into_iter()
-            .take_while(|&(restore_len, _)| restore_len >= min_restore_len)
+    let Some(candidates) = flash_tolerant_restore_candidates(
+        store.as_ref(),
+        prefix_lru_cache,
+        config,
+        cache,
+        prompt_ids,
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
+    for (restore_len, cached_len) in candidates
+        .into_iter()
+        .take_while(|&(restore_len, _)| restore_len >= min_restore_len)
     {
         let Some(spec) = prefix_key_spec_for_caches(
             &config.model_id,
@@ -3897,13 +4076,16 @@ fn try_restore_paged_prefix_for_prompt_rows(
             return Ok(None);
         };
         if let Some(hit) = try_load_prefix_lru_entry(prefix_lru_cache, &spec)? {
-            restore_segmented_prefix_entry_for_rows(
+            if let Err(error) = restore_segmented_prefix_entry_for_rows(
                 cache,
                 &hit.entry,
                 cache_rows,
                 cached_len,
                 config.block_size,
-            )?;
+            ) {
+                reject_flash_prefix(store.as_ref(), prefix_lru_cache, &spec, &hit.entry, error)?;
+                continue;
+            }
             for (idx, &cache_row) in cache_rows.iter().enumerate() {
                 set_row_prefix_lineage(cache, cache_row, hit.lineage.clone());
                 let row_load_us = if idx == 0 { hit.load_us } else { 0 };
@@ -3940,18 +4122,21 @@ fn try_restore_paged_prefix_for_prompt_rows(
         let key = observed.key;
         try_insert_prefix_lru_entry(
             prefix_lru_cache,
-            spec,
+            spec.clone(),
             hit.segmented.clone(),
             cache_rows[0],
             None,
         )?;
-        restore_segmented_prefix_entry_for_rows(
+        if let Err(error) = restore_segmented_prefix_entry_for_rows(
             cache,
             &hit.segmented,
             cache_rows,
             cached_len,
             config.block_size,
-        )?;
+        ) {
+            reject_flash_prefix(Some(store), prefix_lru_cache, &spec, &hit.segmented, error)?;
+            continue;
+        }
         for (idx, &cache_row) in cache_rows.iter().enumerate() {
             set_row_prefix_lineage(cache, cache_row, hit.lineage.clone());
             let row_load_us = if idx == 0 { load_us } else { 0 };
@@ -4004,6 +4189,7 @@ fn try_save_paged_prefix_for_prompt_row(
         fingerprint,
         true,
         None,
+        true,
     )
 }
 
@@ -4027,11 +4213,14 @@ fn try_save_whole_prompt_with_logits(
         fingerprint,
         true,
         Some(logits),
+        true,
     )
 }
 
 /// Save a prefill checkpoint of row 0: in the prefix LRU cache, and on disk
 /// unless [`prefill_checkpoint_goes_to_disk`] says the store would drop it.
+/// `preferred` marks the prompt's split point, the boundary a Flash prefix
+/// keeps when its save budget allows only some.
 fn try_save_prefill_checkpoint(
     config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
@@ -4039,6 +4228,7 @@ fn try_save_prefill_checkpoint(
     prompt_ids: &[u32],
     fingerprint: &PrefixFingerprint,
     to_disk: bool,
+    preferred: bool,
 ) -> Result<Option<String>> {
     save_paged_prefix_for_prompt_row(
         config,
@@ -4049,6 +4239,7 @@ fn try_save_prefill_checkpoint(
         fingerprint,
         to_disk,
         None,
+        preferred,
     )
 }
 
@@ -4091,6 +4282,7 @@ fn save_paged_prefix_for_prompt_row(
     fingerprint: &PrefixFingerprint,
     to_disk: bool,
     last_logits: Option<&Array>,
+    preferred: bool,
 ) -> Result<Option<String>> {
     let Some(config) = config else {
         return Ok(None);
@@ -4125,6 +4317,22 @@ fn save_paged_prefix_for_prompt_row(
         return Ok(None);
     };
     let store = config.store().filter(|_| to_disk);
+    if spec
+        .main_layers
+        .iter()
+        .any(|layer| layer.kind == ironmlx_lm::core::cache::prefix_payload::PrefixLayerKind::Flash)
+    {
+        return save_flash_prefix_for_row(
+            store,
+            prefix_lru_cache,
+            cache,
+            cache_row,
+            spec,
+            cached_len,
+            config.save_mode,
+            preferred,
+        );
+    }
     let Some((key, permit)) =
         try_admit_prefix_store_entry(store, prefix_lru_cache, &spec, cache_row, None)?
     else {
@@ -4498,7 +4706,7 @@ fn log_paged_prefix_hit(
 ) {
     match mtp_row {
         Some(mtp_row) => tracing::info!(
-            "paged SSD prefix cache {label}: key={} main_row={} mtp_row={} tokens={} restored={} load_us={} payload_bytes={} tensors={} main_layers={} full_layers={} linear_layers={} mla_layers={} mtp_layers={} full_pages={}",
+            "paged prefix cache {label}: key={} main_row={} mtp_row={} tokens={} restored={} load_us={} payload_bytes={} tensors={} main_layers={} full_layers={} linear_layers={} mla_layers={} mtp_layers={} full_pages={}",
             key,
             main_row,
             mtp_row,
@@ -4515,7 +4723,7 @@ fn log_paged_prefix_hit(
             stats.full_paged_pages,
         ),
         None => tracing::info!(
-            "paged SSD prefix cache {label}: key={} row={} tokens={} restored={} load_us={} payload_bytes={} tensors={} main_layers={} full_layers={} linear_layers={} mla_layers={} mtp_layers={} full_pages={}",
+            "paged prefix cache {label}: key={} row={} tokens={} restored={} load_us={} payload_bytes={} tensors={} main_layers={} full_layers={} linear_layers={} mla_layers={} mtp_layers={} full_pages={}",
             key,
             main_row,
             stats.cached_len,
@@ -4543,7 +4751,7 @@ fn log_paged_prefix_save(
 ) {
     match mtp_row {
         Some(mtp_row) => tracing::info!(
-            "paged SSD prefix cache {label}: key={} main_row={} mtp_row={} tokens={} save_us={} payload_bytes={} tensors={} main_layers={} full_layers={} linear_layers={} mla_layers={} mtp_layers={} full_pages={}",
+            "paged prefix cache {label}: key={} main_row={} mtp_row={} tokens={} save_us={} payload_bytes={} tensors={} main_layers={} full_layers={} linear_layers={} mla_layers={} mtp_layers={} full_pages={}",
             key,
             main_row,
             mtp_row,
@@ -4559,7 +4767,7 @@ fn log_paged_prefix_save(
             stats.full_paged_pages,
         ),
         None => tracing::info!(
-            "paged SSD prefix cache {label}: key={} row={} tokens={} save_us={} payload_bytes={} tensors={} main_layers={} full_layers={} linear_layers={} mla_layers={} mtp_layers={} full_pages={}",
+            "paged prefix cache {label}: key={} row={} tokens={} save_us={} payload_bytes={} tensors={} main_layers={} full_layers={} linear_layers={} mla_layers={} mtp_layers={} full_pages={}",
             key,
             main_row,
             stats.cached_len,
@@ -4884,7 +5092,43 @@ fn forward_batched_text_prefill<M: Model>(
     max_len: i32,
     cache: Option<&mut [LayerCache]>,
     target: mlx::StreamOrDevice,
+    complete_prompt: bool,
 ) -> Result<Array> {
+    let _paging_prefill = ironmlx_lm::core::paging_stats::PhaseGuard::enter(
+        ironmlx_lm::core::paging_stats::PagingPhase::Prefill,
+    );
+    if complete_prompt && model.requires_b1_prefill_partition() && max_len > 1 {
+        let mut cache = cache;
+        let batch = per_row_lens.len() as i32;
+        let prefix_lens: Vec<_> = per_row_lens.iter().map(|&n| (n - 1).max(0)).collect();
+        let prefix_ids = input_ids.slice(&[0, 0][..], &[batch, max_len - 1][..])?;
+        let prefix_positions = position_ids.slice(&[0, 0, 0][..], &[3, batch, max_len - 1][..])?;
+        let prefix_mask = build_batch_linear_mask(&prefix_lens, max_len - 1)?;
+        model
+            .forward_text_hidden(
+                &prefix_ids,
+                &prefix_positions,
+                Some(&prefix_lens),
+                Some(&prefix_mask),
+                cache.as_deref_mut(),
+                target,
+            )?
+            .eval()?;
+        let indices = Array::try_from((prefix_lens.as_slice(), [batch, 1]))?;
+        let last_ids = mlx::ops::indexing::take_along_axis_on(input_ids, &indices, 1, target)?;
+        let positions_indices = Array::try_from((prefix_lens.repeat(3).as_slice(), [3, batch, 1]))?;
+        let last_positions =
+            mlx::ops::indexing::take_along_axis_on(position_ids, &positions_indices, 2, target)?;
+        let last_lens: Vec<_> = per_row_lens.iter().map(|&n| i32::from(n > 0)).collect();
+        return model.forward_on(
+            &last_ids,
+            &last_positions,
+            Some(&last_lens),
+            None,
+            cache,
+            target,
+        );
+    }
     if per_row_lens.iter().all(|&len| len == max_len) {
         return model.batched_prefill_causal(input_ids, position_ids, per_row_lens, cache, target);
     }
@@ -4920,7 +5164,7 @@ fn try_save_batched_text_prefix_row(
     ) {
         Ok(Some(key)) => {
             tracing::debug!(
-                "paged SSD prefix cache saved batched text {label}: row={row} key={key}"
+                "prefix cache batched text boundary accepted ({label}): row={row} key={key}"
             );
         }
         Ok(None) => {}
@@ -4983,6 +5227,7 @@ fn forward_batched_text_cold_miss_with_paged_prefix<M: Model>(
         max_prefix_len,
         Some(&mut *cache),
         mlx::StreamOrDevice::default(),
+        false,
     )?;
     mlx::transforms::eval(&[&prefix_logits])?;
 
@@ -5174,7 +5419,7 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
                 ) {
                     Ok(Some(key)) => {
                         tracing::debug!(
-                            "paged SSD prefix cache saved batched text prefix: row={row} key={key}"
+                            "prefix cache batched text prefix accepted: row={row} key={key}"
                         );
                     }
                     Ok(None) => {}
@@ -5345,7 +5590,9 @@ fn try_save_batched_vl_prefix_row(
         fingerprint,
     ) {
         Ok(Some(key)) => {
-            tracing::debug!("paged SSD prefix cache saved batched VL {label}: row={row} key={key}");
+            tracing::debug!(
+                "prefix cache batched VL boundary accepted ({label}): row={row} key={key}"
+            );
         }
         Ok(None) => {}
         Err(err) => {
@@ -5875,7 +6122,7 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
                 ) {
                     Ok(Some(key)) => {
                         tracing::debug!(
-                            "paged SSD prefix cache saved batched VL prefix: row={row} key={key}"
+                            "prefix cache batched VL prefix accepted: row={row} key={key}"
                         );
                     }
                     Ok(None) => {}
@@ -6125,6 +6372,9 @@ pub struct Scheduler<M: Model> {
     steps_since_decode_release: u32,
     cold_materialization_tracker:
         Arc<OnceLock<Arc<crate::core::process_memory::ColdMaterializationTracker>>>,
+    /// The outer synchronous prefill owns these cold-component permits.
+    /// Chunked/mid-admission helpers must borrow that scope, not wait on it.
+    cold_materialization_scope: Option<crate::core::process_memory::MaterializationComponents>,
     runtime_usage: Arc<crate::core::runtime_usage::ModelRuntimeUsageCounters>,
     governor_admission_reservations: HashMap<RequestId, AdmissionReservation>,
     _marker: PhantomData<fn(&M) -> ()>,
@@ -6142,14 +6392,15 @@ struct AdmissionReservation {
 
 impl AdmissionReservation {
     /// Reserve only the K/V beyond the first `resident` tokens, which the
-    /// process footprint already holds.
-    fn settle_resident(&mut self, resident: usize, meta: &ironmlx_lm::core::model::ModelMeta) {
+    /// process footprint already holds, at the cost admission charged.
+    fn settle_resident(
+        &mut self,
+        resident: usize,
+        budget: &crate::core::memory_budget::BudgetState,
+        meta: &ironmlx_lm::core::model::ModelMeta,
+    ) {
         self.reservation
-            .shrink_to(crate::core::memory_budget::kv_cache_bytes(
-                1,
-                self.charged_tokens.saturating_sub(resident),
-                meta,
-            ));
+            .shrink_to(budget.request_bytes(self.charged_tokens.saturating_sub(resident), meta));
     }
 }
 
@@ -6199,8 +6450,17 @@ impl<M: Model> Scheduler<M> {
         effective_cap_max: usize,
         meta: ironmlx_lm::core::model::ModelMeta,
     ) -> Result<Self, crate::core::memory_budget::MemoryBudgetError> {
-        let budget_state =
-            crate::core::memory_budget::validate_startup_budget(b_max, effective_cap_max, &meta)?;
+        let budget_state = if let Some((per_token, fixed)) = M::scheduler_cache_cost() {
+            crate::core::memory_budget::validate_startup_budget_with_cost(
+                b_max,
+                effective_cap_max,
+                &meta,
+                per_token,
+                fixed,
+            )?
+        } else {
+            crate::core::memory_budget::validate_startup_budget(b_max, effective_cap_max, &meta)?
+        };
         let memory_budget_exceeded_count =
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         Self::new_with_state(
@@ -6271,6 +6531,7 @@ impl<M: Model> Scheduler<M> {
             buffer_release_in: None,
             steps_since_decode_release: u32::MAX,
             cold_materialization_tracker: Arc::new(OnceLock::new()),
+            cold_materialization_scope: None,
             runtime_usage: Arc::new(
                 crate::core::runtime_usage::ModelRuntimeUsageCounters::default(),
             ),
@@ -6354,6 +6615,15 @@ impl<M: Model> Scheduler<M> {
         &self,
         components: crate::core::process_memory::MaterializationComponents,
     ) -> Result<Option<crate::core::process_memory::ColdMaterializationGuard>> {
+        if let Some(owned) = self.cold_materialization_scope {
+            anyhow::ensure!(
+                (!components.text || owned.text)
+                    && (!components.vision || owned.vision)
+                    && (!components.speculative || owned.speculative),
+                "nested prefill exceeds its cold-materialization scope"
+            );
+            return Ok(None);
+        }
         let (Some(tracker), Some(governor)) = (
             self.cold_materialization_tracker.get(),
             self.process_memory_governor.as_ref(),
@@ -6608,7 +6878,7 @@ impl<M: Model> Scheduler<M> {
         let Some(admission) = self.governor_admission_reservations.get_mut(&id) else {
             return;
         };
-        admission.settle_resident(restored, &self.meta);
+        admission.settle_resident(restored, &self.budget_state, &self.meta);
         admission.planned_kv_len = Some(restored);
     }
 
@@ -6627,7 +6897,7 @@ impl<M: Model> Scheduler<M> {
             .planned_kv_len
             .is_some_and(|planned| kv_len > planned)
         {
-            admission.settle_resident(kv_len, &self.meta);
+            admission.settle_resident(kv_len, &self.budget_state, &self.meta);
         }
         admission.planned_kv_len = Some(kv_len);
     }
@@ -6841,13 +7111,7 @@ impl<M: Model> Scheduler<M> {
             ) else {
                 continue;
             };
-            let charge = |tokens: usize| {
-                crate::core::memory_budget::kv_cache_bytes(
-                    1,
-                    self.budget_state.resident_charge_cap(tokens),
-                    &self.meta,
-                )
-            };
+            let charge = |tokens: usize| self.budget_state.request_bytes(tokens, &self.meta);
             let delta = charge(extended).saturating_sub(charge(state.kv_charged_tokens));
             // Growing a dense buffer copies what it holds once.
             let transient = if dense {
@@ -6996,6 +7260,11 @@ impl<M: Model> Scheduler<M> {
             self.budget_state.logical_cap(),
             self.budget_state.resident_cap(),
             self.budget_state.policy(),
+        )
+        .with_custom_cost(
+            self.budget_state
+                .custom_cost()
+                .or(T::scheduler_cache_cost()),
         );
         let mut scheduler = Scheduler::<T>::new_with_state(
             1,
@@ -8274,8 +8543,7 @@ impl<M: Model> Scheduler<M> {
             row_charge
         };
         let charged_cap = self.budget_state.resident_charge_cap(physical_cap);
-        let requested_bytes =
-            crate::core::memory_budget::kv_cache_bytes(1, charged_cap, &self.meta);
+        let requested_bytes = self.budget_state.request_bytes(charged_cap, &self.meta);
         let allowance = if req.priority.is_background() {
             0
         } else {
@@ -8308,8 +8576,7 @@ impl<M: Model> Scheduler<M> {
         } else {
             0
         };
-        let governor_bytes = crate::core::memory_budget::kv_cache_bytes(
-            1,
+        let governor_bytes = self.budget_state.request_bytes(
             charged_cap.saturating_sub(resident_prefix_tokens),
             &self.meta,
         );
@@ -13699,9 +13966,12 @@ impl<M: Model> Scheduler<M> {
         M: MtpSpeculativeModel + DenseVlMethods,
     {
         self.ensure_not_poisoned()?;
-        let cold_materialization =
-            self.begin_cold_materialization(self.active_materialization_components(true))?;
-        match self.prefill_admitted_mtp_batch_inner(model, mtp, cfg, projection) {
+        let components = self.active_materialization_components(true);
+        let cold_materialization = self.begin_cold_materialization(components)?;
+        let previous_scope = self.cold_materialization_scope.replace(components);
+        let result = self.prefill_admitted_mtp_batch_inner(model, mtp, cfg, projection);
+        self.cold_materialization_scope = previous_scope;
+        match result {
             Ok(events) => {
                 self.commit_all_governor_admissions();
                 if let Some(guard) = cold_materialization {
@@ -16171,10 +16441,16 @@ impl<M: Model> Scheduler<M> {
     where
         M: DenseVlMethods,
     {
+        let _paging_prefill = ironmlx_lm::core::paging_stats::PhaseGuard::enter(
+            ironmlx_lm::core::paging_stats::PagingPhase::Prefill,
+        );
         self.ensure_not_poisoned()?;
-        let cold_materialization =
-            self.begin_cold_materialization(self.active_materialization_components(false))?;
-        match self.prefill_admitted_inner(model) {
+        let components = self.active_materialization_components(false);
+        let cold_materialization = self.begin_cold_materialization(components)?;
+        let previous_scope = self.cold_materialization_scope.replace(components);
+        let result = self.prefill_admitted_inner(model);
+        self.cold_materialization_scope = previous_scope;
+        match result {
             Ok(events) => {
                 self.commit_all_governor_admissions();
                 if let Some(guard) = cold_materialization {
@@ -16325,13 +16601,37 @@ impl<M: Model> Scheduler<M> {
             return Err(anyhow!("prefill_admitted: no admitted requests to prefill"));
         }
 
+        let any_multimodal = active_rows.iter().any(|&row| {
+            self.slots[row]
+                .as_ref()
+                .is_some_and(|state| state.pixel_values.is_some())
+        });
+        // Native text batching must not bypass the independent image-prefill
+        // partition contract (including each row's final text token).
         if active_rows.len() > 1
-            && model.requires_split_batched_prefill_for_token_parity()
-            && active_rows.iter().all(|&row| {
-                self.slots[row]
-                    .as_ref()
-                    .is_some_and(|state| state.pixel_values.is_none())
-            })
+            && ((any_multimodal && model.requires_row_isolated_multimodal_prefill())
+                || (model.requires_b1_prefill_partition()
+                    && (self.paged_prefix_cache.is_some()
+                        || active_rows.iter().any(|&row| {
+                            self.slots[row].as_ref().is_some_and(|state| {
+                                state.prefill_chunk_size > 0
+                                    && state.prompt_ids.len() > state.prefill_chunk_size as usize
+                            })
+                        })))
+                || (model.requires_split_batched_prefill_for_token_parity()
+                    && (model.requires_row_isolated_multimodal_prefill()
+                        || active_rows.iter().any(|&row| {
+                            model.prefers_row_isolated_prefill(
+                                self.slots[row]
+                                    .as_ref()
+                                    .map_or(0, |state| state.prompt_ids.len()),
+                            )
+                        })
+                        || active_rows.iter().all(|&row| {
+                            self.slots[row]
+                                .as_ref()
+                                .is_some_and(|state| state.pixel_values.is_none())
+                        }))))
         {
             return self.prefill_admitted_row_isolated(model, &active_rows);
         }
@@ -16832,9 +17132,7 @@ impl<M: Model> Scheduler<M> {
                             &vl_prefix_fingerprint,
                         ) {
                             Ok(Some(key)) => {
-                                tracing::debug!(
-                                    "paged SSD prefix cache saved VL prefix: key={key}"
-                                );
+                                tracing::debug!("prefix cache VL boundary accepted: key={key}");
                             }
                             Ok(None) => {}
                             Err(err) => {
@@ -17051,7 +17349,7 @@ impl<M: Model> Scheduler<M> {
                         &PrefixFingerprint::text(),
                     ) {
                         Ok(Some(key)) => {
-                            tracing::debug!("paged SSD prefix cache saved prefix: key={key}");
+                            tracing::debug!("prefix cache boundary accepted: key={key}");
                         }
                         Ok(None) => {}
                         Err(err) => {
@@ -17131,6 +17429,7 @@ impl<M: Model> Scheduler<M> {
                     max_len,
                     Some(prefill_cache),
                     mlx::StreamOrDevice::default(),
+                    true,
                 )?
             };
             Ok(logits)
@@ -17181,7 +17480,7 @@ impl<M: Model> Scheduler<M> {
                 };
                 match saved {
                     Ok(Some(key)) => {
-                        tracing::debug!("paged SSD prefix cache saved: key={key}");
+                        tracing::debug!("prefix cache boundary accepted: key={key}");
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -17359,6 +17658,9 @@ impl<M: Model> Scheduler<M> {
     where
         M: DenseVlMethods,
     {
+        let _paging_prefill = ironmlx_lm::core::paging_stats::PhaseGuard::enter(
+            ironmlx_lm::core::paging_stats::PagingPhase::Prefill,
+        );
         let id = self.slots[row_idx]
             .as_ref()
             .ok_or_else(|| anyhow!("adaptive prefill row is absent"))?
@@ -18116,6 +18418,7 @@ impl<M: Model> Scheduler<M> {
         let memory_governor = self.process_memory_governor.clone();
         let immutable_restored_start = if can_restore_in_place {
             let meta = &self.meta;
+            let budget = &self.budget_state;
             let mut admission = self.governor_admission_reservations.get_mut(&id);
             match (self.immutable_prefix_blocks.as_mut(), self.cache.as_mut()) {
                 (Some(pool), Some(cache)) => restore_immutable_prefix_blocks(
@@ -18129,7 +18432,7 @@ impl<M: Model> Scheduler<M> {
                     // admission reserved it too.
                     |resident| {
                         if let Some(admission) = admission.as_deref_mut() {
-                            admission.settle_resident(resident, meta);
+                            admission.settle_resident(resident, budget, meta);
                         }
                     },
                 )?,
@@ -18397,6 +18700,9 @@ impl<M: Model> Scheduler<M> {
     where
         M: DenseVlMethods,
     {
+        let _paging_prefill = ironmlx_lm::core::paging_stats::PhaseGuard::enter(
+            ironmlx_lm::core::paging_stats::PagingPhase::Prefill,
+        );
         self.ensure_not_poisoned()?;
         if handle.restored_whole_prompt {
             return Ok(true);
@@ -18634,10 +18940,11 @@ impl<M: Model> Scheduler<M> {
                 &handle.prompt_ids[..chunk_end as usize],
                 &handle.prefix_fingerprint,
                 to_disk,
+                chunk_end as usize == split,
             ) {
                 Ok(Some(key)) => {
                     tracing::debug!(
-                        "paged SSD prefix cache saved during mid-admit chunk: key={key}"
+                        "prefix cache boundary accepted during mid-admit chunk: key={key}"
                     );
                 }
                 Ok(None) => {}
@@ -20040,9 +20347,12 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
         cfg: MtpSpeculativeConfig,
     ) -> Result<Vec<StepEvent>> {
         self.ensure_not_poisoned()?;
-        let cold_materialization =
-            self.begin_cold_materialization(self.active_materialization_components(true))?;
-        match self.prefill_admitted_gemma4_drafter_batch_inner(model, drafter, cfg) {
+        let components = self.active_materialization_components(true);
+        let cold_materialization = self.begin_cold_materialization(components)?;
+        let previous_scope = self.cold_materialization_scope.replace(components);
+        let result = self.prefill_admitted_gemma4_drafter_batch_inner(model, drafter, cfg);
+        self.cold_materialization_scope = previous_scope;
+        match result {
             Ok(events) => {
                 self.commit_all_governor_admissions();
                 if let Some(guard) = cold_materialization {
@@ -23854,6 +24164,76 @@ mod tests {
     }
 
     #[test]
+    #[serial(mlx_metal)]
+    fn cold_vision_chunked_prefill_borrows_outer_permit_without_waiting_on_it() {
+        use crate::core::process_memory::{
+            ComponentMaterializationState, HostVmStatistics, MaterializationComponent,
+            MemoryGovernorConfig, MemoryTelemetry, ProcessMemoryGovernor, StaticMemoryEstimate,
+        };
+
+        let gib = 1024 * 1024 * 1024;
+        let governor = Arc::new(
+            ProcessMemoryGovernor::new(MemoryGovernorConfig {
+                static_reserve_bytes: 4 * gib,
+                minimum_prefill_chunk_tokens: 1,
+                ..MemoryGovernorConfig::default()
+            })
+            .expect("governor"),
+        );
+        governor.update(MemoryTelemetry {
+            total_ram_bytes: 32 * gib,
+            phys_footprint_bytes: Some(4 * gib),
+            vm: Some(HostVmStatistics {
+                free_bytes: 8 * gib,
+                inactive_bytes: 2 * gib,
+                active_bytes: 8 * gib,
+                wired_bytes: 8 * gib,
+            }),
+            mlx_active_bytes: Some(4 * gib),
+            mlx_cache_bytes: Some(0),
+            metal_limit_bytes: Some(24 * gib),
+        });
+        let tracker =
+            crate::core::process_memory::ColdMaterializationTracker::new(StaticMemoryEstimate {
+                text_cold_bytes: 8_192,
+                vision_cold_bytes: 4_096,
+                ..StaticMemoryEstimate::default()
+            });
+        let tracker_slot = Arc::new(OnceLock::new());
+        tracker_slot
+            .set(Arc::clone(&tracker))
+            .expect("install tracker");
+        let mut scheduler = Scheduler::<ScriptedMtpSchedulerModel>::new(
+            1,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .expect("scheduler");
+        scheduler.process_memory_governor = Some(Arc::clone(&governor));
+        scheduler.share_cold_materialization_tracker(tracker_slot);
+        let mut request = mk_req(vec![1, 248056, 2, 3]);
+        request.prefill_chunk_size = 2;
+        request.pixel_values = Some(vec![mlx::Array::zeros([1, 1], mlx::Dtype::Float32).unwrap()]);
+        request.image_grid_thw = Some(vec![(1, 2, 2)]);
+        scheduler.admit(request).expect("admit");
+        let model = ScriptedMtpSchedulerModel::new(3, Vec::new(), Vec::new());
+        scheduler
+            .prefill_admitted(&model)
+            .expect("chunked vision prefill");
+        assert_eq!(
+            tracker.state(MaterializationComponent::Vision),
+            ComponentMaterializationState::Warm
+        );
+        assert!(scheduler.cold_materialization_scope.is_none());
+
+        assert_eq!(
+            tracker.state(MaterializationComponent::Text),
+            ComponentMaterializationState::Warm
+        );
+        assert_eq!(governor.snapshot().reserved_bytes, 0);
+    }
+
+    #[test]
     fn process_governor_prefill_failure_rolls_back_admission_reservation() {
         use crate::core::process_memory::{
             HostVmStatistics, MemoryGovernorConfig, MemoryTelemetry, ProcessMemoryGovernor,
@@ -24093,6 +24473,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingPrefillModel {
         split_batched_prefill: bool,
+        isolated_multimodal_prefill: bool,
+        b1_prefill_partition: bool,
         make_cache_batches: std::sync::Mutex<Vec<i32>>,
         text_forward_batches: std::sync::Mutex<Vec<i32>>,
         text_forward_seq_lens: std::sync::Mutex<Vec<i32>>,
@@ -24256,6 +24638,12 @@ mod tests {
         fn requires_split_batched_prefill_for_token_parity(&self) -> bool {
             self.split_batched_prefill
         }
+        fn requires_row_isolated_multimodal_prefill(&self) -> bool {
+            self.isolated_multimodal_prefill
+        }
+        fn requires_b1_prefill_partition(&self) -> bool {
+            self.b1_prefill_partition
+        }
     }
 
     impl DenseVlMethods for RecordingPrefillModel {
@@ -24360,6 +24748,7 @@ mod tests {
         /// Derives positions from the cache, like Gemma4: the scheduler
         /// passes dummy position ids.
         cache_positions: bool,
+        b1_prefill_partition: bool,
         decode_lens_seen: std::sync::Mutex<Vec<Vec<i32>>>,
         decode_positions_seen: std::sync::Mutex<Vec<Vec<i32>>>,
         decode_mask_seen: std::sync::Mutex<Vec<bool>>,
@@ -24412,6 +24801,10 @@ mod tests {
                     }
                     ironmlx_lm::core::cache::layer::LayerCache::Linear(gd) => gd.advance(lens)?,
                     ironmlx_lm::core::cache::layer::LayerCache::Mla(_) => {}
+                    #[cfg(unix)]
+                    ironmlx_lm::core::cache::layer::LayerCache::Flash(_) => {
+                        panic!("test model did not create Flash cache")
+                    }
                 }
             }
             Ok(())
@@ -24447,6 +24840,10 @@ mod tests {
     }
 
     impl ironmlx_lm::core::model::Model for StepDecodeMaskModel {
+        fn requires_b1_prefill_partition(&self) -> bool {
+            self.b1_prefill_partition
+        }
+
         fn make_cache(
             &self,
             batch: i32,
@@ -24829,6 +25226,10 @@ mod tests {
                         gd.advance(lens)?;
                     }
                     ironmlx_lm::core::cache::layer::LayerCache::Mla(_) => {}
+                    #[cfg(unix)]
+                    ironmlx_lm::core::cache::layer::LayerCache::Flash(_) => {
+                        panic!("test model did not create Flash cache")
+                    }
                 }
             }
             Ok(())
@@ -27596,6 +27997,8 @@ mod tests {
                 LayerCache::Full(kv) => assert_eq!(kv.offsets(), &[expected_offset]),
                 LayerCache::Linear(gd) => assert_eq!(gd.offsets(), &[expected_offset]),
                 LayerCache::Mla(_) => panic!("unexpected MLA cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("test model did not create Flash cache"),
             }
         }
     }
@@ -27659,6 +28062,8 @@ mod tests {
                 LayerCache::Full(kv) => assert_eq!(kv.offsets(), &[expected_offset]),
                 LayerCache::Linear(gd) => assert_eq!(gd.offsets(), &[expected_offset]),
                 LayerCache::Mla(_) => panic!("unexpected MLA cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("test model did not create Flash cache"),
             }
         }
     }
@@ -27701,6 +28106,8 @@ mod tests {
                 LayerCache::Full(kv) => assert_eq!(kv.offsets(), &[expected_offset]),
                 LayerCache::Linear(gd) => assert_eq!(gd.offsets(), &[expected_offset]),
                 LayerCache::Mla(_) => panic!("unexpected MLA cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("test model did not create Flash cache"),
             }
         }
         let stats = scheduler
@@ -27740,6 +28147,8 @@ mod tests {
                 LayerCache::Full(kv) => kv.offsets().to_vec(),
                 LayerCache::Linear(gd) => gd.offsets().to_vec(),
                 LayerCache::Mla(_) => panic!("unexpected MLA cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("test model did not create Flash cache"),
             })
             .collect::<Vec<_>>();
         let prng_before = scheduler.prng_state.to_vec::<u32>().expect("PRNG before");
@@ -27760,6 +28169,8 @@ mod tests {
                 LayerCache::Full(kv) => kv.offsets().to_vec(),
                 LayerCache::Linear(gd) => gd.offsets().to_vec(),
                 LayerCache::Mla(_) => panic!("unexpected MLA cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("test model did not create Flash cache"),
             })
             .collect::<Vec<_>>();
         assert_eq!(offsets_after, offsets_before);
@@ -27843,6 +28254,8 @@ mod tests {
                 LayerCache::Full(kv) => assert_eq!(kv.offsets(), &[11, 8]),
                 LayerCache::Linear(gd) => assert_eq!(gd.offsets(), &[11, 8]),
                 LayerCache::Mla(_) => panic!("unexpected MLA cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("test model did not create Flash cache"),
             }
         }
 
@@ -27932,6 +28345,8 @@ mod tests {
                 LayerCache::Full(kv) => kv.offsets()[1],
                 LayerCache::Linear(gd) => gd.offsets()[1],
                 LayerCache::Mla(_) => panic!("unexpected MLA cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("test model did not create Flash cache"),
             })
             .collect::<Vec<_>>();
         model.clear_text_hidden_trace();
@@ -27975,6 +28390,8 @@ mod tests {
                 LayerCache::Full(kv) => kv.offsets()[1],
                 LayerCache::Linear(gd) => gd.offsets()[1],
                 LayerCache::Mla(_) => panic!("unexpected MLA cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("test model did not create Flash cache"),
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -28695,6 +29112,8 @@ mod tests {
             match &scheduler.cache.as_ref().expect("main cache before rebase")[0] {
                 LayerCache::Full(cache) => cache.offsets()[0],
                 LayerCache::Linear(_) | LayerCache::Mla(_) => panic!("expected full cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("expected full cache"),
             };
 
         scheduler
@@ -28725,6 +29144,8 @@ mod tests {
             match &scheduler.cache.as_ref().expect("main cache after rebase")[0] {
                 LayerCache::Full(cache) => cache.offsets()[0],
                 LayerCache::Linear(_) | LayerCache::Mla(_) => panic!("expected full cache"),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => panic!("expected full cache"),
             };
         assert_eq!(
             main_cache_offset_after, main_cache_offset_before,
@@ -30953,7 +31374,15 @@ mod tests {
         let stats = scheduler.request_owned_kv_stats().immutable_prefix;
         assert_eq!(stats.ssd_blocks_pending, 0);
         assert_eq!(
-            std::fs::read_dir(&root).expect("prefix cache dir").count(),
+            std::fs::read_dir(&root)
+                .expect("prefix cache dir")
+                .filter(|entry| entry
+                    .as_ref()
+                    .expect("prefix entry")
+                    .file_type()
+                    .expect("prefix file type")
+                    .is_dir())
+                .count(),
             published as usize
         );
         scheduler
@@ -33501,6 +33930,99 @@ mod tests {
     }
 
     #[test]
+    fn native_prefill_preserves_b1_prefix_and_final_token() {
+        let model = RecordingPrefillModel {
+            b1_prefill_partition: true,
+            ..RecordingPrefillModel::default()
+        };
+        let mut scheduler = Scheduler::<RecordingPrefillModel>::new(
+            2,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .unwrap();
+        scheduler.admit(mk_req(vec![1, 2, 3])).unwrap();
+        scheduler.admit(mk_req(vec![4, 5, 6, 7, 8])).unwrap();
+        scheduler.prefill_admitted(&model).unwrap();
+        assert_eq!(model.text_hidden_shapes(), vec![(2, 4)]);
+        assert_eq!(model.text_forward_batches(), vec![2]);
+        assert_eq!(model.text_forward_seq_lens(), vec![1]);
+    }
+
+    #[test]
+    fn native_prefill_preserves_request_chunk_boundaries() {
+        let model = StepDecodeMaskModel {
+            b1_prefill_partition: true,
+            ..StepDecodeMaskModel::default()
+        };
+        let mut scheduler = Scheduler::<StepDecodeMaskModel>::new(
+            2,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .unwrap();
+        for tokens in [vec![1, 2, 3, 4, 5], vec![6, 7, 8, 9, 10]] {
+            let mut request = mk_req(tokens);
+            request.prefill_chunk_size = 2;
+            scheduler.admit(request).unwrap();
+        }
+        scheduler.prefill_admitted(&model).unwrap();
+        assert!(model.batched_prefill_batches().is_empty());
+        assert!(model.hidden_seq_lens().iter().all(|&n| n <= 2));
+        assert!(model.forward_seq_lens().iter().all(|&n| n <= 2));
+        let LayerCache::Full(cache) = &scheduler.cache.as_ref().unwrap()[0] else {
+            panic!("expected full test cache");
+        };
+        assert_eq!(cache.offsets(), &[5, 5]);
+    }
+
+    #[test]
+    fn native_text_prefill_keeps_independent_multimodal_isolation() {
+        use ironmlx_lm::core::model_input::IMAGE_TOKEN_ID;
+        let model = RecordingPrefillModel {
+            split_batched_prefill: false,
+            isolated_multimodal_prefill: true,
+            ..RecordingPrefillModel::default()
+        };
+        let mut mixed = Scheduler::<RecordingPrefillModel>::new(
+            2,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .unwrap();
+        mixed.admit(mk_req(vec![1, 2, 3])).unwrap();
+        let mut image = mk_req(vec![1, IMAGE_TOKEN_ID as u32, 2]);
+        image.pixel_values = Some(vec![
+            mlx::Array::zeros([1, 4], mlx::Dtype::Bfloat16).unwrap()
+        ]);
+        image.image_grid_thw = Some(vec![(1, 2, 2)]);
+        image.image_spatial_merge_size = 2;
+        image.image_token_id = IMAGE_TOKEN_ID;
+        mixed.admit(image).unwrap();
+        assert_eq!(mixed.prefill_admitted(&model).unwrap().len(), 2);
+        assert!(model.vl_prefill_batches().is_empty());
+        assert_eq!(model.vl_hidden_shapes(), vec![(1, 2)]);
+        assert_eq!(model.vl_chunk_batches(), vec![1]);
+        assert_eq!(model.make_cache_batches(), vec![2, 1, 1]);
+
+        let text_model = RecordingPrefillModel {
+            split_batched_prefill: false,
+            isolated_multimodal_prefill: true,
+            ..RecordingPrefillModel::default()
+        };
+        let mut text = Scheduler::<RecordingPrefillModel>::new(
+            2,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .unwrap();
+        text.admit(mk_req(vec![1, 2, 3])).unwrap();
+        text.admit(mk_req(vec![4, 5, 6])).unwrap();
+        text.prefill_admitted(&text_model).unwrap();
+        assert_eq!(text_model.text_forward_batches(), vec![2]);
+    }
+
+    #[test]
     fn phase_starts_idle() {
         let s = TestScheduler::new(4, 32768, crate::core::memory_budget::test_meta_qwen35())
             .expect("scheduler startup");
@@ -34471,6 +34993,8 @@ mod tests {
                 }
                 LayerCache::Linear(gd) => gd.advance(&[n]).expect("advance linear"),
                 LayerCache::Mla(_) => unreachable!(),
+                #[cfg(unix)]
+                LayerCache::Flash(_) => unreachable!(),
             }
         }
     }

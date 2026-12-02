@@ -383,7 +383,7 @@ private func snapshot(_ webView: WKWebView, named name: String) async throws {
     let missing = try await webView.evaluateJavaScript("""
     JSON.stringify(Object.entries(I18N).flatMap(([lang, dict]) =>
       ['ane_acceleration', 'ane_acceleration_desc', 'ane_help_title', 'ane_help_body', 'ane_help_label',
-       'ane_requires_m5_profile', 'runtime_ane', 'ane_status_active', 'ane_status_disabled', 'ane_status_inactive']
+       'ane_requires_m5_profile', 'ane_machine_unqualified', 'ane_hardware_unknown', 'ane_runtime_unavailable', 'ane_model_not_adapted', 'runtime_ane', 'ane_status_active', 'ane_status_disabled', 'ane_status_inactive']
         .filter(key => !dict[key]).map(key => lang + ':' + key)))
     """) as? String
     #expect(missing == "[]")
@@ -400,7 +400,7 @@ private func snapshot(_ webView: WKWebView, named name: String) async throws {
 }
 
 @MainActor
-@Test func dashboardRuntimeStatusShowsAneStatusExceptWhenNotApplicable() async throws {
+@Test func dashboardLegacyDflashMetadataDoesNotOwnAneStatus() async throws {
     let messages = CapturedSettingsMessages()
     let webView = try await loadedDashboard(config: AppConfig(), messages: messages)
     defer { webView.configuration.userContentController.removeAllScriptMessageHandlers() }
@@ -421,10 +421,10 @@ private func snapshot(_ webView: WKWebView, named name: String) async throws {
         })()
         """) as? String
     }
-    #expect(try await meta(ane: "active", language: "en")?.contains("M5 profile active · ANE on") == true)
-    #expect(try await meta(ane: "disabled", language: "en")?.contains("ANE off") == true)
+    #expect(try await meta(ane: "active", language: "en")?.contains("M5 profile active") == true)
+    #expect(try await meta(ane: "disabled", language: "en")?.contains("ANE") == false)
     #expect(try await meta(ane: "not_applicable", language: "en")?.contains("ANE") == false)
-    #expect(try await meta(ane: "disabled", language: "zh")?.contains("神经引擎：已关闭") == true)
+    #expect(try await meta(ane: "disabled", language: "zh")?.contains("神经引擎") == false)
 }
 
 @MainActor

@@ -149,9 +149,18 @@ impl<M: Model + DenseVlMethods + Send + 'static> CausalEngine<M> {
         started_at: std::time::Instant,
         endpoint: &'static str,
     ) -> crate::core::runtime_usage::ModelRuntimeRequestTracker {
-        let tracker =
-            self.runtime_usage
-                .start_request(u64::from(input_tokens), started_at, Some(endpoint));
+        let tracker = self
+            .runtime_usage
+            .start_request(u64::from(input_tokens), started_at, Some(endpoint))
+            .with_persistence_context(
+                &self.model_id,
+                if self.request_execution.is_dflash2() {
+                    "dflash2"
+                } else {
+                    "ordinary"
+                },
+                self.request_execution.active_and_queued().0,
+            );
         if self.paged_prefix_cache_enabled && !self.request_execution.is_dflash2() {
             self.runtime_usage
                 .record_prefix_cache_eligible_tokens(u64::from(input_tokens.saturating_sub(1)));
@@ -902,6 +911,11 @@ where
     S: SchedulerActorSpawner<M>,
 {
     let m1_plan = model.m1_execution_plan();
+    let mut static_memory_estimate = static_memory_estimate;
+    static_memory_estimate.text_cold_bytes = static_memory_estimate
+        .text_cold_bytes
+        .saturating_add(model.auxiliary_memory_bytes());
+    let paging_telemetry = model.paging_telemetry();
     let kv_cache_turboquant_bits =
         supported_turboquant_bits(&model, &model_id, kv_cache_turboquant_bits);
     let model = Arc::new(Mutex::new(model));
@@ -1024,7 +1038,7 @@ where
             )
         })
         .unwrap_or_else(health::PromptLookupHealthConfig::disabled);
-    let health_collector = build_health_collector(
+    let mut health_collector = build_health_collector(
         model_id.clone(),
         model_max_context,
         b_max,
@@ -1034,6 +1048,9 @@ where
         prompt_lookup_health,
         m1_plan,
     );
+    Arc::get_mut(&mut health_collector)
+        .expect("new health collector")
+        .paging = paging_telemetry;
     let runtime_usage = scheduler_handle.runtime_usage.clone();
 
     Ok(CausalEngine {
@@ -1079,6 +1096,7 @@ pub(crate) fn build_health_collector(
 ) -> Arc<health::SchedulerHealthCollector> {
     Arc::new(health::SchedulerHealthCollector {
         m1_plan,
+        paging: None,
         start_time: std::time::Instant::now(),
         b_max,
         queue_max: admission_queue_max,
@@ -1181,6 +1199,11 @@ where
         crate::core::dflash2::resolve_dflash2_block_size(Some(block_size), checkpoint_block_size)?
             .block_size;
     let m1_plan = model.m1_execution_plan();
+    let mut static_memory_estimate = static_memory_estimate;
+    static_memory_estimate.text_cold_bytes = static_memory_estimate
+        .text_cold_bytes
+        .saturating_add(model.auxiliary_memory_bytes());
+    let paging_telemetry = model.paging_telemetry();
     let model = Arc::new(Mutex::new(model));
     let (
         mut meta,
@@ -1270,6 +1293,7 @@ where
     };
     let cold_materialization_tracker =
         crate::core::process_memory::ColdMaterializationTracker::new(static_memory_estimate);
+    let prefix_cache_enabled = prefix_cache.is_some() || prefix_cache_disk.is_some();
     let dflash2_handle = dflash2_actor::spawn_dflash2_actor(
         Arc::clone(&model),
         draft,
@@ -1296,6 +1320,7 @@ where
     );
     let health_collector = Arc::new(health::SchedulerHealthCollector {
         m1_plan,
+        paging: paging_telemetry,
         start_time: std::time::Instant::now(),
         b_max,
         queue_max: admission_queue_max,
@@ -1392,7 +1417,7 @@ where
         prefill_chunk_size,
         vision_input,
         request_execution: RequestExecutionHandle::DFlash2(Arc::new(dflash2_handle)),
-        paged_prefix_cache_enabled: prefix_cache.is_some(),
+        paged_prefix_cache_enabled: prefix_cache_enabled,
         b_max,
         admission_deadline_ms: 0,
         admission_queue_max,

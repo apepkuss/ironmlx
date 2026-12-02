@@ -19,6 +19,8 @@ pub enum LayerCache {
     Full(KVCache),
     Linear(GatedDeltaCache),
     Mla(crate::models::glm4_moe_lite::mla_cache::MlaLatentCache),
+    #[cfg(unix)]
+    Flash(crate::models::qwen4_exp::cache::FlashLayerCache),
 }
 
 /// Per-layer cache checkpoint used by speculative decoding rollback.
@@ -27,6 +29,8 @@ pub enum LayerCacheSnapshot {
     Full(KVCacheSnapshot),
     Linear(GatedDeltaCacheSnapshot),
     Mla(MlaLatentCacheSnapshot),
+    #[cfg(unix)]
+    Flash(crate::models::qwen4_exp::cache::FlashLayerSnapshot),
 }
 
 impl LayerCache {
@@ -37,6 +41,8 @@ impl LayerCache {
             LayerCache::Full(kv) => kv.diagnostic_buffers(),
             LayerCache::Linear(gd) => vec![gd.conv_state(), gd.recurrent_state()],
             LayerCache::Mla(_) => Vec::new(),
+            #[cfg(unix)]
+            LayerCache::Flash(cache) => cache.state_arrays(),
         }
     }
 
@@ -51,6 +57,8 @@ impl LayerCache {
         match self {
             LayerCache::Full(_) => Ok(()),
             LayerCache::Linear(cache) => cache.begin_speculative_prefix_capture(),
+            #[cfg(unix)]
+            LayerCache::Flash(cache) => cache.begin_speculative_prefix_capture(),
             LayerCache::Mla(_) => {
                 anyhow::bail!("speculative prefix capture does not support MLA cache")
             }
@@ -58,12 +66,21 @@ impl LayerCache {
     }
 
     pub fn discard_speculative_prefix_capture(&mut self) {
+        #[cfg(unix)]
+        if let LayerCache::Flash(cache) = self {
+            cache.discard_speculative_prefix_capture();
+        }
         if let LayerCache::Linear(cache) = self {
             cache.discard_speculative_prefix_capture();
         }
     }
 
     pub fn enable_turboquant(&mut self, bits: TurboQuantKVBits) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        anyhow::ensure!(
+            !matches!(self, LayerCache::Flash(_)),
+            "Flash text requires BF16 KV; TurboQuant is not qualified"
+        );
         if let LayerCache::Full(kv) = self {
             kv.enable_turboquant(bits)?;
         }
@@ -91,6 +108,8 @@ impl LayerCache {
         match self {
             LayerCache::Full(kv) => kv.shrink_paged_hot_window(hot_window_pages),
             LayerCache::Linear(_) | LayerCache::Mla(_) => Ok(0),
+            #[cfg(unix)]
+            LayerCache::Flash(_) => Ok(0),
         }
     }
 
@@ -98,6 +117,8 @@ impl LayerCache {
         match self {
             LayerCache::Full(kv) => kv.restore_configured_paged_hot_window(),
             LayerCache::Linear(_) | LayerCache::Mla(_) => false,
+            #[cfg(unix)]
+            LayerCache::Flash(_) => false,
         }
     }
 
@@ -111,6 +132,8 @@ impl LayerCache {
             }
             LayerCache::Linear(gd) => gd.reset(),
             LayerCache::Mla(c) => c.reset(),
+            #[cfg(unix)]
+            LayerCache::Flash(c) => c.reset(),
         }
     }
 
@@ -120,6 +143,8 @@ impl LayerCache {
             LayerCache::Full(kv) => LayerCacheSnapshot::Full(kv.snapshot()),
             LayerCache::Linear(gd) => LayerCacheSnapshot::Linear(gd.snapshot()),
             LayerCache::Mla(c) => LayerCacheSnapshot::Mla(c.snapshot()),
+            #[cfg(unix)]
+            LayerCache::Flash(c) => LayerCacheSnapshot::Flash(c.snapshot()),
         }
     }
 
@@ -127,6 +152,8 @@ impl LayerCache {
     pub fn append_snapshot(&self) -> anyhow::Result<LayerCacheSnapshot> {
         match self {
             LayerCache::Full(kv) => Ok(LayerCacheSnapshot::Full(kv.append_snapshot())),
+            #[cfg(unix)]
+            LayerCache::Flash(c) => Ok(LayerCacheSnapshot::Flash(c.snapshot())),
             LayerCache::Linear(_) => {
                 anyhow::bail!("LayerCache::append_snapshot does not support Linear cache")
             }
@@ -147,6 +174,8 @@ impl LayerCache {
         match self {
             LayerCache::Full(kv) => Ok(LayerCacheSnapshot::Full(kv.append_snapshot())),
             LayerCache::Linear(gd) => Ok(LayerCacheSnapshot::Linear(gd.snapshot())),
+            #[cfg(unix)]
+            LayerCache::Flash(c) => Ok(LayerCacheSnapshot::Flash(c.snapshot())),
             LayerCache::Mla(_) => {
                 anyhow::bail!("DFlash2 transaction snapshots do not support MLA cache")
             }
@@ -159,6 +188,12 @@ impl LayerCache {
             (LayerCache::Full(kv), LayerCacheSnapshot::Full(s)) => kv.restore(s),
             (LayerCache::Linear(gd), LayerCacheSnapshot::Linear(s)) => gd.restore(s),
             (LayerCache::Mla(c), LayerCacheSnapshot::Mla(s)) => c.restore(s),
+            #[cfg(unix)]
+            (LayerCache::Flash(c), LayerCacheSnapshot::Flash(s)) => c.restore(s),
+            #[cfg(unix)]
+            (LayerCache::Flash(_), _) => {
+                anyhow::bail!("Flash cache received another architecture's snapshot")
+            }
             (LayerCache::Full(_), _) => {
                 anyhow::bail!("LayerCache::restore: Full cache received non-Full snapshot")
             }
@@ -293,6 +328,10 @@ pub fn adopt_layer_cache_rows(
             (LayerCache::Mla(dst), LayerCache::Mla(src)) => {
                 dst.adopt_row_from(src, dst_row, src_row)?;
             }
+            #[cfg(unix)]
+            (LayerCache::Flash(dst), LayerCache::Flash(src)) => {
+                dst.adopt_row_from(src, dst_row, src_row)?
+            }
             _ => anyhow::bail!("cache layer kind mismatch"),
         }
     }
@@ -330,6 +369,59 @@ pub fn enable_paged_hot_cold_tiering_caches(
     Ok(())
 }
 
+// Optional durable saves must not reconstruct an unbounded active SSD history
+// in RAM. The same metadata-only gate protects lookup and direct exports.
+fn flash_active_prefix_export_allowed(caches: &[LayerCache], len: i32) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        if len <= 0 {
+            return Ok(true);
+        }
+        if !caches.iter().any(|cache| matches!(cache, LayerCache::Flash(flash) if flash.active_prefix_budget().is_some())) { return Ok(true); }
+        let mut total = 0usize;
+        let mut active = None;
+        let mut fits = true;
+        for cache in caches {
+            if let LayerCache::Flash(cache) = cache {
+                let spec = cache.durable_prefix_spec(len)?;
+                let bytes = |t: &crate::core::cache::prefix_payload::PrefixTensorSpec| -> anyhow::Result<usize> {
+                    t.shape.iter().try_fold(t.dtype.byte_size(), |n, &d| n.checked_mul(usize::try_from(d)?).ok_or_else(|| anyhow::anyhow!("Flash prefix size overflow")))
+                };
+                for tensor in &spec.tensors {
+                    total = total
+                        .checked_add(bytes(tensor)?)
+                        .ok_or_else(|| anyhow::anyhow!("Flash prefix size overflow"))?;
+                }
+                if let Some((limit, stats)) = cache.active_prefix_budget() {
+                    fits &= bytes(&spec.tensors[1])?
+                        .checked_add(bytes(&spec.tensors[2])?)
+                        .is_some_and(|n| n <= limit);
+                    active = Some(stats);
+                }
+            }
+        }
+        if let Some(stats) = active {
+            if !fits || total > 512 << 20 {
+                stats
+                    .prefix_export_skips
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::debug!(
+                    len,
+                    bytes = total,
+                    reason = "active_state_prefix_budget",
+                    "Flash optional prefix export skipped"
+                );
+                return Ok(false);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (caches, len);
+    }
+    Ok(true)
+}
+
 pub fn prefix_key_spec_for_caches(
     model_id: &str,
     token_ids: &[u32],
@@ -355,10 +447,21 @@ pub fn prefix_key_spec_for_caches(
         anyhow::bail!("prefix_key_spec_for_caches: block_size must be > 0");
     }
 
+    if !flash_active_prefix_export_allowed(caches, cached_len)? {
+        return Ok(None);
+    }
     let mut main_layers = Vec::with_capacity(caches.len());
     let mut kv_cache_profile: Option<String> = None;
     for cache in caches {
         match cache {
+            #[cfg(unix)]
+            LayerCache::Flash(cache) => {
+                remember_kv_cache_profile(
+                    &mut kv_cache_profile,
+                    Some(cache.durable_prefix_contract()?),
+                )?;
+                main_layers.push(cache.durable_prefix_spec(cached_len)?);
+            }
             LayerCache::Full(kv) => {
                 if let Some(paged) = kv.paged() {
                     remember_kv_cache_profile(&mut kv_cache_profile, kv.prefix_cache_profile())?;
@@ -500,6 +603,18 @@ pub fn prefix_entry_for_row(
     if caches.is_empty() {
         return Ok(None);
     }
+    #[cfg(unix)]
+    if let Some(len) = caches.iter().find_map(|c| {
+        if let LayerCache::Flash(c) = c {
+            c.offsets().get(row).copied()
+        } else {
+            None
+        }
+    }) {
+        if !flash_active_prefix_export_allowed(caches, len)? {
+            return Ok(None);
+        }
+    }
     let mut layers = Vec::with_capacity(caches.len());
     let mut cached_len = LayerLen::default();
     for (idx, cache) in caches.iter().enumerate() {
@@ -525,6 +640,11 @@ pub fn prefix_entry_for_row(
                     },
                     packed_cached_len,
                 )
+            }
+            #[cfg(unix)]
+            LayerCache::Flash(cache) => {
+                let (tensors, len) = cache.durable_prefix_for_row(row)?;
+                (PrefixLayerPayload::Flash { tensors }, len)
             }
             other => unshared_layer_payload(other, row)?,
         };
@@ -592,6 +712,10 @@ fn unshared_layer_payload(
         LayerCache::Mla(mla) => {
             let (c_kv, k_pe, len) = mla.prefix_latent_for_row_on(row, ())?;
             (PrefixLayerPayload::Mla { c_kv, k_pe }, len)
+        }
+        #[cfg(unix)]
+        LayerCache::Flash(_) => {
+            anyhow::bail!("Flash auxiliary state is not a legacy persistent prefix payload")
         }
     })
 }
@@ -791,6 +915,7 @@ pub fn restore_prefix_entry_for_row(
     cached_len: i32,
 ) -> anyhow::Result<()> {
     check_prefix_restore_target(caches, entry, &[row], "restore_prefix_entry_for_row")?;
+    validate_flash_prefix_payloads(caches, entry, &[row], cached_len)?;
     for (idx, (cache, layer)) in caches.iter_mut().zip(entry.main_layers.iter()).enumerate() {
         restore_prefix_layer_for_rows(
             cache,
@@ -817,6 +942,7 @@ pub fn restore_prefix_entry_for_rows(
         return restore_prefix_entry_for_row(caches, entry, rows[0], cached_len);
     }
     check_prefix_restore_target(caches, entry, rows, "restore_prefix_entry_for_rows")?;
+    validate_flash_prefix_payloads(caches, entry, rows, cached_len)?;
     for (idx, (cache, layer)) in caches.iter_mut().zip(entry.main_layers.iter()).enumerate() {
         restore_prefix_layer_for_rows(
             cache,
@@ -827,6 +953,30 @@ pub fn restore_prefix_entry_for_rows(
             "restore_prefix_entry_for_rows",
         )?;
     }
+    Ok(())
+}
+
+/// A Flash layer restores only from a complete Flash payload that matches it;
+/// checked for every Flash layer before any layer is restored.
+fn validate_flash_prefix_payloads(
+    caches: &[LayerCache],
+    entry: &PagedPrefixEntry,
+    rows: &[usize],
+    cached_len: i32,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    for (cache, layer) in caches.iter().zip(&entry.main_layers) {
+        if let LayerCache::Flash(cache) = cache {
+            let PrefixLayerPayload::Flash { tensors } = layer else {
+                anyhow::bail!("expected complete Flash prefix payload")
+            };
+            for &row in rows {
+                cache.validate_durable_prefix(tensors, row, cached_len)?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (caches, entry, rows, cached_len);
     Ok(())
 }
 
@@ -918,6 +1068,16 @@ pub(crate) fn restore_prefix_layer_for_rows(
             for &row in rows {
                 mla.restore_prefix_latent_for_row_on(c_kv, k_pe, row, cached_len, ())?;
             }
+        }
+        #[cfg(unix)]
+        (LayerCache::Flash(cache), PrefixLayerPayload::Flash { tensors }) => {
+            for &row in rows {
+                cache.restore_durable_prefix(tensors, row, cached_len)?;
+            }
+        }
+        #[cfg(unix)]
+        (LayerCache::Flash(_), _) => {
+            anyhow::bail!("{what}: layer {idx} expected complete Flash prefix payload")
         }
         (LayerCache::Full(_), _) => {
             anyhow::bail!(

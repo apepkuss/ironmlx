@@ -1,4 +1,6 @@
 //! Model loading, input, output, and computation contracts.
+#[cfg(unix)]
+pub mod active_pages;
 pub mod audio_input;
 pub mod cache;
 pub mod chat_template;
@@ -12,11 +14,16 @@ pub mod loader;
 pub mod model;
 pub mod model_input;
 pub mod native_output;
+#[cfg(unix)]
+pub mod paged_experts;
+pub mod paging_stats;
 pub mod reasoning_budget;
 pub mod residency;
 pub mod sampler;
 mod semantic_constraint;
 pub mod speculative_model;
+#[cfg(unix)]
+pub mod tensor_file;
 pub mod tokenizer;
 pub mod tool_calling;
 mod tool_prompt_cache;
@@ -45,3 +52,5 @@ pub(crate) use weights::logical_width_from_packed;
 pub mod speculative_ops;
 
 pub mod prompt_images;
+
+pub mod artifact_identity;

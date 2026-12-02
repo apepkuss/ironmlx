@@ -187,8 +187,8 @@ pub struct ServeArgs {
     #[arg(long = "mtp-draft-tokens")]
     pub mtp_draft_tokens: Option<usize>,
 
-    /// Official DFlash2 draft checkpoint directory. Selects the isolated,
-    /// text-only DFlash2 request actor for this server.
+    /// Official DFlash2 draft checkpoint directory. Selects the isolated
+    /// DFlash2 actor for text and qualified image requests.
     #[arg(long = "dflash2-model-dir")]
     pub dflash2_model_dir: Option<PathBuf>,
 
@@ -199,8 +199,8 @@ pub struct ServeArgs {
     pub dflash2_block_size: Option<usize>,
 
     /// Runtime affine quantization for the official BF16 DFlash2 draft.
-    /// Pass 0 to keep the draft in BF16. Default: 4. Qwen3.6 MoE targets
-    /// support 4 and 0 (BF16) only.
+    /// Pass 0 to keep the draft in BF16. Default: 4; Flash-Next defaults to BF16 (0) and requires it. Qwen3.6 MoE
+    /// targets support 4 and 0 (BF16) only.
     #[arg(long = "dflash2-draft-bits")]
     pub dflash2_draft_bits: Option<i32>,
 
@@ -220,7 +220,7 @@ pub struct ServeArgs {
     /// their own table (tensor-unit affine4 expert and projection kernels,
     /// batched drafting and verify, NAX attention and split-K verify for
     /// long prompts; the startup log's `effective_settings` shows what is
-    /// on). `off` keeps the generic defaults.
+    /// on). Flash-Next uses its own group-32 profile with batched drafting and request-private verification; it does not inherit the Dense/MoE weight layouts. `off` keeps the generic defaults.
     #[arg(
         long = "m5-dflash2-profile",
         default_value = "auto",
@@ -232,10 +232,10 @@ pub struct ServeArgs {
     #[arg(long = "m1-profile", default_value = "off", value_parser = parse_m1_profile_mode)]
     pub m1_profile: ironmlx_core::m1_profile::M1ProfileMode,
 
-    /// Neural Engine use. `auto` follows the M5 DFlash2 profile: Dense
-    /// targets' prefill MLPs of full 2048-token chunks share part of their
-    /// channels with the Neural Engine (MoE targets have no dense MLP and
-    /// never use it). `off` keeps all computation on the GPU.
+    /// Neural Engine use, independent of the M5 DFlash2 profile. On qualified
+    /// Apple M5 Max machines, `auto` accelerates eligible full 2048-token
+    /// prefill chunks of Qwen3.8-27B affine4/group64 models in ordinary and
+    /// DFlash2 inference. `off` keeps all computation on the GPU.
     #[arg(long = "ane", default_value = "auto", value_parser = parse_ane_mode)]
     pub ane: ironmlx_core::m5_profile::AneMode,
 
@@ -289,7 +289,10 @@ pub struct ServeArgs {
 
     /// Enable paged SSD prefix cache under this directory. Without --kv-quant,
     /// this also switches full-attention KV caches to paged storage and decode
-    /// to the paged attention kernel when supported. With TurboQuant, runtime
+    /// to the paged attention kernel when supported. Flash persists its complete
+    /// prefix state in ordinary and DFlash2 inference. With --active-kv-offload,
+    /// Flash reads selected historical KV blocks from bounded SSD storage.
+    /// With TurboQuant, runtime
     /// K/V stays quantized while prefix cache entries are persisted as packed
     /// TurboQuant tensors. When passed without a value, defaults to
     /// <data-root>/cache/paged_prefix_cache (~/.ironmlx/cache/paged_prefix_cache).
@@ -320,6 +323,11 @@ pub struct ServeArgs {
     #[arg(long = "ssd-prefix-cache-max-gb")]
     pub ssd_prefix_cache_max_gb: Option<usize>,
 
+    /// Flash prefix persistence: auto uses a bounded hardware-adaptive background
+    /// writer; sync waits for durable commit. Cache enable settings still apply.
+    #[arg(long = "prefix-save-mode", default_value = "sync")]
+    pub prefix_save_mode: ironmlx_runtime::core::cache::prefix_save::PrefixSaveMode,
+
     /// Maximum bytes for the in-process cross-request prefix LRU cache. Disabled
     /// by default. Alone it is a memory-only prefix cache; add
     /// --paged-prefix-cache-dir to also keep prefixes on SSD. Ordinary/MTP
@@ -331,6 +339,9 @@ pub struct ServeArgs {
     /// still be parked to SSD when the scheduler is full; paged full-attention
     /// KV caches also use transparent hot/cold page residency so older decode
     /// pages can be offloaded and streamed back in chunks during attention.
+    /// Flash-Next uses selected sparse KV history paging during ordinary and
+    /// DFlash2 inference; indexer and recurrent state remain in RAM. Disposable
+    /// active pages do not resume a request after a process crash.
     #[arg(long = "active-kv-offload", default_value_t = false)]
     pub active_kv_offload: bool,
 
@@ -403,7 +414,7 @@ pub(crate) fn resolve_paged_prefix_cache_config(
         ),
         None => PagedPrefixCacheConfig::memory_only(model_id.to_string(), block_size, max_pages),
     }
-    .map(Some)
+    .map(|config| Some(config.with_save_mode(args.prefix_save_mode)))
 }
 
 fn resolve_ssd_prefix_cache_max_bytes(args: &ServeArgs) -> Result<Option<usize>> {
@@ -435,6 +446,7 @@ pub(crate) fn resolve_engine_paged_prefix_cache_settings(
     let max_disk_bytes = resolve_ssd_prefix_cache_max_bytes(args)?;
     Ok(Some(
         ironmlx_runtime::core::engine_pool::EnginePagedPrefixCacheSettings {
+            save_mode: args.prefix_save_mode,
             root,
             block_size,
             max_pages: args.paged_prefix_cache_max_pages,
@@ -713,7 +725,10 @@ fn ensure_dflash2_serve_supported(
     if resolve_prompt_lookup_config(args)?.is_some() {
         bail!("--dflash2-model-dir cannot be combined with PromptLookup");
     }
-    if args.kv_quant.turboquant_bits().is_some() || args.active_kv_offload {
+    // Flash-Next pages its sparse KV history to SSD; other targets do not.
+    if args.kv_quant.turboquant_bits().is_some()
+        || (args.active_kv_offload && family != DFlash2TargetFamily::Qwen38FlashNext)
+    {
         bail!("--dflash2-model-dir has not qualified KV quantization or active KV offload");
     }
     if args.paged_prefix_cache_dir.is_some() && args.prefix_lru_cache_max_bytes.is_none() {
@@ -763,6 +778,19 @@ fn install_m5_profile(args: &mut ServeArgs, dflash2: bool, family: Option<DFlash
             .map(DFlash2TargetFamily::m5_profile_target)
             .unwrap_or(m5_profile::M5ProfileTarget::Unqualified),
     );
+    if let Some(path) = args.model.as_deref() {
+        ironmlx_core::ane::set_fixed_model(
+            ironmlx_runtime::core::runtime_health::ane_model_from_snapshot(std::path::Path::new(
+                path,
+            )),
+        );
+    }
+    let ane_hw = ironmlx_core::ane::hardware();
+    tracing::info!(mode = args.ane.as_str(), chip = ?ane_hw.chip,
+        qualified = ane_hw.qualified, available = ane_hw.available, reason = ane_hw.reason, runtime_error = ?ane_hw.runtime_error,
+        model_family = ?ironmlx_core::ane::fixed_model().map(|m|m.as_str()),
+        model_reason = ?ironmlx_core::ane::fixed_model().map(ironmlx_core::ane::reason),
+        "Independent ANE hardware policy");
     apply_m5_profile_defaults(
         args,
         dflash2,
@@ -1248,6 +1276,35 @@ impl DFlash2Startup {
 
 /// Serve `--model` with `--dflash2-model-dir`: bind and report progress
 /// first, then load the target and draft on this thread.
+/// Flash-Next load plan for `model_dir`, or `None` for other architectures.
+/// `extra_bytes` reserves room for a DFlash2 drafter beside the target.
+fn flash_load_plan(
+    args: &ServeArgs,
+    model_dir: &Path,
+    architecture: ironmlx_lm::models::ModelArchitecture,
+    scheduler_config: SchedulerServeConfig,
+    extra_bytes: u64,
+) -> Result<Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>> {
+    if architecture != ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        args.kv_quant.turboquant_bits().is_none(),
+        "Flash currently requires BF16 KV caches"
+    );
+    // A just-stopped Flash process may still be releasing memory.
+    Ok(Some(
+        ironmlx_runtime::core::flash_load::plan_waiting_for_host_recovery(
+            model_dir,
+            scheduler_config.b_max,
+            scheduler_config.max_cache_cap,
+            scheduler_config.prefill_chunk_size,
+            extra_bytes,
+            &resolve_active_kv_offload_config(args)?,
+        )?,
+    ))
+}
+
 fn run_dflash2(
     args: &ServeArgs,
     model_dir: &Path,
@@ -1291,9 +1348,13 @@ fn load_dflash2_router(
     } = resolved_scheduler;
     startup.enter_stage(LoadStage::ReadingWeights)?;
     let observer = startup.observer();
+    let flash_plan = flash_load_plan(args, model_dir, architecture, scheduler_config, 1536 << 20)?;
     // open_multimodal so Qwen VL checkpoints retain vision_tower.* keys.
-    let mut loader =
-        Loader::open_multimodal_with(model_dir, &observer).context("Loader::open_multimodal")?;
+    let mut loader = if let Some(plan) = &flash_plan {
+        plan.open_loader(model_dir)?
+    } else {
+        Loader::open_multimodal_with(model_dir, &observer).context("Loader::open_multimodal")?
+    };
     load_timer.finish("main_weights");
     startup.enter_stage(LoadStage::BuildingModel)?;
     let component_bytes = loader.loaded_tensor_component_bytes();
@@ -1348,6 +1409,30 @@ fn load_dflash2_router(
                 startup,
             )
         }
+        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
+            let plan = flash_plan.as_ref().context("Flash load plan missing")?;
+            let model = plan.build_model(&loader)?;
+            // Flash's retained weights were read and evaluated on the load
+            // thread; only the deferred vision tower remains cold.
+            let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
+                component_bytes.text,
+                plan.vision_weight_bytes as usize,
+            );
+            static_memory_estimate.allocated.vision = false;
+            drop(loader);
+            load_dflash2_model_router(
+                model,
+                family,
+                tokenizer,
+                args,
+                scheduler_config,
+                scheduler_runtime_profile,
+                static_memory_estimate,
+                vision_input,
+                load_timer,
+                startup,
+            )
+        }
         other => bail!("DFlash2 does not support the {other:?} target architecture"),
     }
 }
@@ -1382,9 +1467,9 @@ where
         .with_context(|| format!("Loader::open_dflash2 {}", draft_dir.display()))?;
     let draft_bits_value = family.resolve_draft_bits(args.dflash2_draft_bits)?;
     let draft_bits = (draft_bits_value != 0).then_some(draft_bits_value);
-    let mut draft = ironmlx_lm::models::DFlash2DraftModel::from_loader(
+    let mut draft = ironmlx_lm::models::DFlash2DraftModel::from_loader_for_target(
         &draft_loader,
-        model.dflash2_target_spec(),
+        &model,
         draft_bits,
     )
     .context("DFlash2DraftModel::from_loader")?;
@@ -1869,15 +1954,29 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             load_timer,
         );
     }
+    let flash_plan = flash_load_plan(
+        &args,
+        &model_dir,
+        architecture,
+        resolved_scheduler.scheduler_config,
+        0,
+    )?;
     // open_multimodal so Qwen VL checkpoints retain vision_tower.* keys.
-    let loader = Loader::open_multimodal(&model_dir).context("Loader::open_multimodal")?;
+    let loader = if let Some(plan) = &flash_plan {
+        plan.open_loader(&model_dir)?
+    } else {
+        Loader::open_multimodal(&model_dir).context("Loader::open_multimodal")?
+    };
     load_timer.finish("main_weights");
-    ironmlx_runtime::core::resident_weights::pin_loaded_weights(
-        args.resident_weights,
-        &single_model_id(&args)?,
-        loader.loaded_tensors(),
-        loader.loaded_tensor_bytes(),
-    );
+    if flash_plan.is_none() {
+        // Flash keeps its own bounded residency for the weights it retains.
+        ironmlx_runtime::core::resident_weights::pin_loaded_weights(
+            args.resident_weights,
+            &single_model_id(&args)?,
+            loader.loaded_tensors(),
+            loader.loaded_tensor_bytes(),
+        );
+    }
     let component_bytes = loader.loaded_tensor_component_bytes();
     let static_memory_estimate =
         StaticMemoryEstimate::from_allocated_weights(component_bytes.text, component_bytes.vision);
@@ -2048,6 +2147,31 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                     load_timer,
                 )
             }
+        }
+        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
+            let plan = flash_plan.as_ref().context("Flash load plan missing")?;
+            let model = plan.build_model(&loader)?;
+            // Flash's retained weights were read and evaluated on the load
+            // thread; only the deferred vision tower remains cold.
+            let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
+                component_bytes.text,
+                plan.vision_weight_bytes as usize,
+            );
+            static_memory_estimate.allocated.vision = false;
+            drop(loader);
+            // Flash pages its own history; the generic active-KV offload does not apply.
+            let mut flash_args = args.clone();
+            flash_args.active_kv_offload = false;
+            serve_with_model(
+                model,
+                tokenizer,
+                &flash_args,
+                scheduler_config,
+                scheduler_runtime_profile,
+                vision_input,
+                static_memory_estimate,
+                load_timer,
+            )
         }
         ironmlx_lm::models::ModelArchitecture::Glm4MoeLite => {
             let model = ironmlx_lm::models::Glm4MoeLiteModel::from_loader(&loader)
@@ -2316,6 +2440,7 @@ mod scheduler_profile_tests {
             paged_prefix_cache_block_size:
                 ironmlx_runtime::core::cache::prefix_store::DEFAULT_PAGED_PREFIX_CACHE_BLOCK_SIZE,
             paged_prefix_cache_max_pages: None,
+            prefix_save_mode: Default::default(),
             ssd_prefix_cache_max_gb: None,
             prefix_lru_cache_max_bytes: None,
             model_ttl_minutes: None,

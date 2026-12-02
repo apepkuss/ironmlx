@@ -654,6 +654,7 @@ fn app_router(manager: ModelManager, voices: super::voices::VoiceStore) -> Route
             "/admin/api/models/loads/:load_id/cancel",
             post(cancel_load_handler),
         )
+        .route("/admin/api/models/load-plan", post(load_plan_handler))
         .route("/admin/api/models/mtp/validate", post(validate_mtp_handler))
         .route("/admin/api/models/unload", post(unload_model_handler))
         .route(
@@ -814,6 +815,24 @@ async fn update_asr_settings_handler(
     match apply {
         Ok(response) => response.into_response(),
         Err(error) => error.into_response(ApiProtocol::OpenAi),
+    }
+}
+
+async fn load_plan_handler(
+    State(manager): State<ModelManager>,
+    Json(request): Json<LoadModelRequest>,
+) -> Response {
+    let parsed = match parse_load_model_request(request) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    if manager.pool.is_model_loaded(&parsed.model_reference).await {
+        return Json(serde_json::json!({"flash":null,"advisory":true,"reason":"already_loaded"}))
+            .into_response();
+    }
+    match manager.management.preview_load(parsed).await {
+        Ok(plan) => Json(serde_json::json!({"flash":plan,"advisory":true})).into_response(),
+        Err(error) => AdminError::from_load_error(error).into_response(),
     }
 }
 
@@ -1119,6 +1138,8 @@ impl ReasoningCapabilityInfo {
 
 #[derive(Debug, Clone, Serialize)]
 struct LoadedModelInfo {
+    paging: Option<ironmlx_lm::core::paging_stats::PagingSnapshot>,
+    ane: ironmlx_runtime::core::runtime_health::AneModelHealth,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<ironmlx_decision::DecisionSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1178,6 +1199,8 @@ struct AppHealthSnapshot {
 impl From<EngineLoadedModelInfo> for LoadedModelInfo {
     fn from(info: EngineLoadedModelInfo) -> Self {
         Self {
+            paging: info.paging,
+            ane: info.ane,
             id: info.id.clone(),
             model: info.id,
             path: info.path,
@@ -1586,6 +1609,9 @@ fn aggregate_health(start_time: Instant, snapshots: Vec<HealthSnapshot>) -> Heal
 
     HealthSnapshot {
         m1_profiles,
+        prefix_persistence: ironmlx_runtime::core::cache::prefix_save::snapshot(),
+        paging: None,
+        ane: ironmlx_runtime::core::runtime_health::AneHealth::current(),
         status,
         degraded_reasons,
         uptime_secs: start_time.elapsed().as_secs(),
@@ -1623,6 +1649,7 @@ fn aggregate_health(start_time: Instant, snapshots: Vec<HealthSnapshot>) -> Heal
             mlx_memory_limit_bytes: mlx_memory.memory_limit_bytes,
             kv_growth_denied_total: ironmlx_runtime::core::kv_growth::kv_growth_denied_total(),
             resident_weights: ironmlx_runtime::core::resident_weights::health(),
+            weight_residency: ironmlx_runtime::core::runtime_health::WeightResidencyInfo::current(),
             process_governor,
             prefix_store,
             prefix_lru: ironmlx_runtime::core::cache::prefix_store::process_prefix_lru_health(),
@@ -2110,6 +2137,10 @@ mod tests {
     fn loaded_models_report_their_scheduler_configuration() {
         use ironmlx_runtime::core::scheduler_resolution::SchedulerProfileKind;
         let info = |scheduler_profile| EngineLoadedModelInfo {
+            paging: None,
+            ane: ironmlx_runtime::core::runtime_health::AneModelHealth::for_model(
+                ironmlx_core::ane::Model::Other,
+            ),
             decision: None,
             decision_metrics: None,
             embedding_metrics: None,
@@ -2156,6 +2187,10 @@ mod tests {
     fn loaded_models_report_reasoning_capability() {
         use ironmlx_lm::core::native_output::NativeOutputDialect;
         let info = |dialect| EngineLoadedModelInfo {
+            paging: None,
+            ane: ironmlx_runtime::core::runtime_health::AneModelHealth::for_model(
+                ironmlx_core::ane::Model::Other,
+            ),
             decision: None,
             decision_metrics: None,
             embedding_metrics: None,
@@ -2207,6 +2242,10 @@ mod tests {
         active_stats.set_parked_requests(2);
         active_stats.record_error();
         let mut info = EngineLoadedModelInfo {
+            paging: None,
+            ane: ironmlx_runtime::core::runtime_health::AneModelHealth::for_model(
+                ironmlx_core::ane::Model::Other,
+            ),
             decision: None,
             decision_metrics: None,
             embedding_metrics: None,
@@ -2599,6 +2638,9 @@ mod tests {
     fn aggregate_health_reports_loaded_mtp_state() {
         let snapshot = HealthSnapshot {
             m1_profiles: Vec::new(),
+            prefix_persistence: ironmlx_runtime::core::cache::prefix_save::snapshot(),
+            paging: None,
+            ane: ironmlx_runtime::core::runtime_health::AneHealth::current(),
             status: ironmlx_runtime::core::runtime_health::HealthStatus::Healthy,
             degraded_reasons: Vec::new(),
             uptime_secs: 0,
@@ -2636,6 +2678,7 @@ mod tests {
                 mlx_memory_limit_bytes: 0,
                 kv_growth_denied_total: 0,
                 resident_weights: Default::default(),
+                weight_residency: Default::default(),
                 process_governor:
                     ironmlx_runtime::core::process_memory::MemoryGovernorSnapshot::default(),
                 prefix_store:
@@ -2981,6 +3024,39 @@ mod tests {
     }
 
     #[test]
+    fn load_error_maps_memory_shortage_to_gpu_memory_code() {
+        let reservation =
+            ironmlx_runtime::core::process_memory::MemoryReservationError::InsufficientHeadroom {
+                purpose: "model load",
+                requested_bytes: 2,
+                projected_bytes: 3,
+                target_bytes: 1,
+            };
+        for message in [
+            reservation.to_string(),
+            ModelManagementError::GpuMemoryLow.to_string(),
+            "Metal command buffer failed: OOM".to_owned(),
+            "[metal] out of memory".to_owned(),
+        ] {
+            let error = AdminError::from_load_error(anyhow::anyhow!("{message}"));
+            assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE, "{message}");
+            assert_eq!(error.code, Some(GPU_MEMORY_INSUFFICIENT_CODE), "{message}");
+        }
+    }
+
+    #[test]
+    fn load_error_does_not_read_memory_shortage_from_unrelated_words() {
+        for message in [
+            "failed to read /models/bloom-560m/config.json",
+            "failed to read /Users/broom/model/config.json",
+            "memory governor prefill headroom ratio must satisfy 0 < ratio <= 1",
+        ] {
+            let error = AdminError::from_load_error(anyhow::anyhow!("{message}"));
+            assert_ne!(error.code, Some(GPU_MEMORY_INSUFFICIENT_CODE), "{message}");
+        }
+    }
+
+    #[test]
     fn load_error_serializes_engine_pool_capacity_code() {
         let error = AdminError::from_load_error(anyhow::anyhow!(
             "engine pool capacity reached: max_loaded_models=3, unload an existing model before loading `delta`"
@@ -3102,6 +3178,7 @@ mod tests {
             paged_prefix_cache_block_size:
                 ironmlx_runtime::core::cache::prefix_store::DEFAULT_PAGED_PREFIX_CACHE_BLOCK_SIZE,
             paged_prefix_cache_max_pages: None,
+            prefix_save_mode: Default::default(),
             ssd_prefix_cache_max_gb: None,
             prefix_lru_cache_max_bytes: None,
             model_ttl_minutes: None,

@@ -119,6 +119,7 @@ impl DFlash2DraftCache {
 }
 
 struct NativeDraft {
+    artifact_identity: String,
     instance: super::DFlash2Instance,
     config: DFlash2Config,
     fc: Linear,
@@ -140,6 +141,7 @@ enum DraftKind {
         draft: Box<super::dspark::DSparkDraft>,
         config: Box<DFlash2Config>,
         instance: super::DFlash2Instance,
+        artifact_identity: String,
     },
 }
 
@@ -152,6 +154,26 @@ impl DFlash2DraftModel {
         Ok(Self(DraftKind::Native(Box::new(NativeDraft::from_loader(
             loader, target, bits,
         )?))))
+    }
+
+    pub fn from_loader_for_target<T: DFlash2Target>(
+        loader: &Loader,
+        target: &T,
+        draft_bits: Option<i32>,
+    ) -> Result<Self> {
+        Ok(Self(DraftKind::Native(Box::new(
+            NativeDraft::from_loader_for_target(loader, target, draft_bits)?,
+        ))))
+    }
+
+    pub fn from_loader_for_flash(
+        loader: &Loader,
+        target: &crate::models::qwen4_exp::config::FlashTextConfig,
+        draft_bits: Option<i32>,
+    ) -> Result<Self> {
+        Ok(Self(DraftKind::Native(Box::new(
+            NativeDraft::from_loader_for_flash(loader, target, draft_bits)?,
+        ))))
     }
 
     pub fn from_inkling_sidecar(loader: &Loader, path: &std::path::Path) -> Result<Self> {
@@ -199,10 +221,12 @@ impl DFlash2DraftModel {
                 target_layer_ids: c.target_layer_ids.clone(),
             },
         };
+        let artifact_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
         Ok(Self(DraftKind::Inkling {
             draft: Box::new(draft),
             config: Box::new(config),
             instance: super::DFlash2Instance::new(),
+            artifact_identity: crate::core::artifact_identity::artifact_identity(artifact_dir)?,
         }))
     }
 
@@ -221,6 +245,16 @@ impl DFlash2DraftModel {
         match &self.0 {
             DraftKind::Native(d) => d.config(),
             DraftKind::Inkling { config, .. } => config,
+        }
+    }
+
+    /// Identity of the checkpoint files the drafter was loaded from.
+    pub fn artifact_identity(&self) -> &str {
+        match &self.0 {
+            DraftKind::Native(d) => d.artifact_identity(),
+            DraftKind::Inkling {
+                artifact_identity, ..
+            } => artifact_identity,
         }
     }
 
@@ -380,6 +414,18 @@ pub struct DFlash2TreeSpec {
 }
 
 impl NativeDraft {
+    pub fn from_loader_for_target<T: DFlash2Target>(
+        loader: &Loader,
+        target: &T,
+        draft_bits: Option<i32>,
+    ) -> Result<Self> {
+        if loader.quant_meta().is_some() {
+            anyhow::bail!("DFlash2 requires the original BF16 draft checkpoint");
+        }
+        let config = DFlash2Config::from_loader(loader)?;
+        target.dflash2_validate_draft_config(&config)?;
+        Self::from_validated_config(loader, config, draft_bits)
+    }
     pub fn from_loader(
         loader: &Loader,
         target: impl Into<DFlash2TargetSpec>,
@@ -392,6 +438,27 @@ impl NativeDraft {
         }
         let config = DFlash2Config::from_loader(loader)?;
         config.ensure_target_compatible(&target.into())?;
+        Self::from_validated_config(loader, config, draft_bits)
+    }
+
+    pub fn from_loader_for_flash(
+        loader: &Loader,
+        target: &crate::models::qwen4_exp::config::FlashTextConfig,
+        draft_bits: Option<i32>,
+    ) -> Result<Self> {
+        if loader.quant_meta().is_some() {
+            anyhow::bail!("Flash DFlash2 requires the original BF16 draft checkpoint");
+        }
+        let config = DFlash2Config::from_loader(loader)?;
+        config.ensure_flash_next_compatible(target)?;
+        Self::from_validated_config(loader, config, draft_bits)
+    }
+
+    fn from_validated_config(
+        loader: &Loader,
+        config: DFlash2Config,
+        draft_bits: Option<i32>,
+    ) -> Result<Self> {
         validate_tensor_manifest(loader, &config)?;
         let mut layers = Vec::with_capacity(config.num_hidden_layers as usize);
         for index in 0..config.num_hidden_layers {
@@ -401,6 +468,9 @@ impl NativeDraft {
         }
         Ok(Self {
             instance: super::DFlash2Instance::new(),
+            artifact_identity: crate::core::artifact_identity::artifact_identity(
+                loader.model_dir(),
+            )?,
             fc: load_linear(loader, "fc", draft_bits)?,
             hidden_norm: RmsNorm::from_loader(loader, "hidden_norm", config.rms_norm_eps)?,
             norm: RmsNorm::from_loader(loader, "norm", config.rms_norm_eps)?,
@@ -430,6 +500,10 @@ impl NativeDraft {
 
     fn m5_scope(&self, requested: bool) -> Option<crate::nn::m5_affine4::Scope> {
         (self.m5_resident || requested).then(crate::nn::m5_affine4::scope)
+    }
+
+    pub fn artifact_identity(&self) -> &str {
+        &self.artifact_identity
     }
 
     pub fn config(&self) -> &DFlash2Config {

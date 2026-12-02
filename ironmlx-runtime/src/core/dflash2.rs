@@ -760,6 +760,14 @@ impl DFlash2PrefixCache {
         self.hits = self.hits.saturating_add(1);
         let generation = self.next_generation();
         self.entries[hit_index].generation = generation;
+        if self.entries[hit_index].layers.iter().any(|layer| {
+            matches!(
+                layer,
+                DFlash2ArtifactLayer::State(PrefixLayerPayload::Flash { .. })
+            )
+        }) {
+            crate::core::cache::prefix_save::hot_hit();
+        }
         Some(self.entries[hit_index].clone())
     }
 
@@ -940,6 +948,17 @@ impl DFlash2PrefixCache {
                     layers.push(DFlash2DiskLayer::State(PrefixLayerPayload::Linear {
                         conv_state,
                         recurrent_state,
+                    }));
+                }
+                PrefixLayerPayload::Flash { tensors } => {
+                    // Flash keeps its whole per-layer state, K/V included.
+                    let tensors = tensors
+                        .iter()
+                        .map(|tensor| tensor.contiguous(false))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    written.extend(tensors.iter().cloned());
+                    layers.push(DFlash2DiskLayer::State(PrefixLayerPayload::Flash {
+                        tensors,
                     }));
                 }
                 _ => anyhow::bail!("DFlash2 prefix store cannot hold this layer's state"),
@@ -1862,6 +1881,9 @@ fn confident_prefix_len(confidence: &[f32], threshold: f32) -> usize {
     prefix.max(1).min(confidence.len())
 }
 
+/// Fixed draft budget; capped at the certified maximum. The M5 profile's
+/// budget is a full 8-token block, and a smaller configured block size lowers
+/// the maximum without changing the profile.
 fn experimental_fixed_budget(maximum: usize) -> Result<Option<usize>> {
     let Some(raw) =
         ironmlx_core::m5_profile::setting(ironmlx_core::m5_profile::settings::DFLASH2_FIXED_BUDGET)
@@ -1871,11 +1893,7 @@ fn experimental_fixed_budget(maximum: usize) -> Result<Option<usize>> {
     let value: usize = raw
         .parse()
         .map_err(|_| anyhow!("fixed DFlash2 budget must be a non-negative integer"))?;
-    anyhow::ensure!(
-        value <= maximum,
-        "fixed DFlash2 budget {value} exceeds supported {maximum}"
-    );
-    Ok(Some(value))
+    Ok(Some(value.min(maximum)))
 }
 
 /// Text-only, single-request DFlash2 stream with greedy and exact sampled decoding.
@@ -1911,6 +1929,7 @@ where
     /// Shared budget of a ragged linear batch (see [`ragged_group_budget`]).
     ragged_budget: Option<usize>,
     ragged_solo_budget: Option<usize>,
+    adaptive_group_cost: bool,
     prng_state: Array,
     block_size: usize,
     emitted_new_tokens: usize,
@@ -2751,12 +2770,16 @@ where
                     )?,
                     max_draft_tokens,
                     policy_domain(model, draft),
-                ),
+                )
+                .with_sequential_calibration(model.dflash2_sequential_verify_cost()),
                 dspark_policy: None,
                 experimental_fixed_budget: experimental_fixed_budget(max_draft_tokens)?,
                 confidence_verify: confidence_verify(max_draft_tokens)?,
                 ragged_budget: ragged_group_budget(max_draft_tokens)?,
                 ragged_solo_budget: ragged_solo_budget(max_draft_tokens)?,
+                adaptive_group_cost: super::dflash2_group_cost::enabled(
+                    model.dflash2_group_cost_policy(),
+                )?,
                 prng_state,
                 block_size,
                 emitted_new_tokens: 0,
@@ -3027,6 +3050,7 @@ where
                 prefill_execution,
                 turn_boundary,
                 vl.as_ref().map(|vl| vl.image_token_id),
+                model.requires_row_isolated_multimodal_prefill(),
             );
             let start = position as usize;
             let stop = start + chunk_len as usize;
@@ -3293,7 +3317,8 @@ where
             )?,
             max_draft_tokens,
             policy_domain(model, draft),
-        );
+        )
+        .with_sequential_calibration(model.dflash2_sequential_verify_cost());
         if draft.is_inkling_dspark() {
             draft_policy.start_inkling();
         }
@@ -3317,6 +3342,9 @@ where
             confidence_verify: confidence_verify(max_draft_tokens)?,
             ragged_budget: ragged_group_budget(max_draft_tokens)?,
             ragged_solo_budget: ragged_solo_budget(max_draft_tokens)?,
+            adaptive_group_cost: super::dflash2_group_cost::enabled(
+                model.dflash2_group_cost_policy(),
+            )?,
             prng_state,
             block_size,
             emitted_new_tokens: 0,
@@ -3568,6 +3596,16 @@ where
         self.target_cache_tokens()
     }
 
+    pub(crate) fn ragged_context_tokens(&self) -> usize {
+        self.history.len().saturating_sub(1)
+    }
+
+    pub(crate) fn ragged_remaining_tokens(&self) -> usize {
+        self.request
+            .max_new_tokens
+            .saturating_sub(self.emitted_new_tokens)
+    }
+
     /// Token capacity of this row's target cache, verify scratch included.
     pub(crate) fn target_cache_tokens(&self) -> usize {
         dflash2_target_cache_tokens(
@@ -3669,6 +3707,30 @@ where
     }
 
     fn fill_next_window(&mut self, current_token: u32) -> Result<()> {
+        // A request's first windows carry any process-level first-use cost.
+        const LOGGED_WINDOWS: usize = 4;
+        if self.counters.windows >= LOGGED_WINDOWS || !tracing::enabled!(tracing::Level::DEBUG) {
+            return self.fill_routed_window(current_token);
+        }
+        let before = self.counters.clone();
+        let started = Instant::now();
+        let result = self.fill_routed_window(current_token);
+        tracing::debug!(
+            window = before.windows,
+            elapsed_us = elapsed_us(started),
+            draft_build_us = self.counters.draft_build_us - before.draft_build_us,
+            draft_schedule_us = self.counters.draft_schedule_us - before.draft_schedule_us,
+            verify_build_us = self.counters.verify_build_us - before.verify_build_us,
+            verify_schedule_us = self.counters.verify_schedule_us - before.verify_schedule_us,
+            host_sync_us = self.counters.host_sync_us - before.host_sync_us,
+            rollback_us = self.counters.rollback_us - before.rollback_us,
+            drafted = self.counters.drafted_tokens - before.drafted_tokens,
+            "DFlash2 early window timing"
+        );
+        result
+    }
+
+    fn fill_routed_window(&mut self, current_token: u32) -> Result<()> {
         if self.current_draft_budget() == 0
             || self.dspark_window_policy().is_some_and(|p| p.paused())
         {
@@ -3789,6 +3851,18 @@ where
                     feed_array(&mut hash, gdn.recurrent_state())?;
                 }
                 LayerCache::Mla(_) => anyhow::bail!("MLA cache digest is not supported"),
+                #[cfg(unix)]
+                LayerCache::Flash(cache) => {
+                    for offset in cache.offsets() {
+                        feed(&mut hash, &offset.to_le_bytes());
+                    }
+                    for token in cache.diagnostic_tokens() {
+                        feed(&mut hash, &token.to_le_bytes());
+                    }
+                    for array in cache.state_arrays() {
+                        feed_array(&mut hash, array)?;
+                    }
+                }
             }
             out.push(format!("{hash:016x}"));
         }
@@ -3826,6 +3900,12 @@ where
                     total += count(gdn.conv_state())? + count(gdn.recurrent_state())?;
                 }
                 LayerCache::Mla(_) => anyhow::bail!("MLA cache check is not supported"),
+                #[cfg(unix)]
+                LayerCache::Flash(cache) => {
+                    for array in cache.state_arrays() {
+                        total += count(array)?;
+                    }
+                }
             }
         }
         Ok(total)
@@ -6263,6 +6343,7 @@ where
         self.experimental_fixed_budget.or_else(|| {
             self.ragged_solo_budget
                 .filter(|_| self.counters.ragged_linear_windows > 0)
+                .filter(|_| !self.adaptive_group_cost)
         })
     }
 
@@ -7440,6 +7521,10 @@ fn dflash2_prefill_chunk_len(
 /// saved for the next turn. An image prompt's chunk never splits an image's
 /// pad run and absorbs a short final text tail, except across that boundary:
 /// the tail there is the generation suffix, and no pad run reaches into it.
+///
+/// `preserve_scheduler_split` (Flash) keeps the ordinary scheduler's
+/// `[N-1] + [1]` image prefill: absorbing the final token would silently turn
+/// that single-chunk split into `[N]`.
 fn dflash2_next_prefill_chunk_len(
     prompt_ids: &[u32],
     position: i32,
@@ -7447,29 +7532,40 @@ fn dflash2_next_prefill_chunk_len(
     execution: DFlash2PrefillExecution,
     turn_boundary: Option<i32>,
     image_token_id: Option<i32>,
+    preserve_scheduler_split: bool,
 ) -> i32 {
     let prompt_len = i32::try_from(prompt_ids.len()).unwrap_or(i32::MAX);
     let up_to_boundary = |chunk_len: i32| match turn_boundary {
         Some(boundary) if position < boundary => chunk_len.min(boundary - position),
         _ => chunk_len,
     };
+    let remaining = prompt_len - position;
     let chunk_len = up_to_boundary(dflash2_prefill_chunk_len(
-        prompt_len - position,
+        remaining,
         requested_chunk_size,
         position,
         execution,
     ));
-    match image_token_id {
-        Some(image_token_id) => up_to_boundary(
-            extend_vl_chunk_end_for_image_pad(
-                prompt_ids,
-                image_token_id,
-                position,
-                position + chunk_len,
-            ) - position,
-        ),
-        None => chunk_len,
+    let Some(image_token_id) = image_token_id else {
+        return chunk_len;
+    };
+    if preserve_scheduler_split
+        && execution == DFlash2PrefillExecution::SchedulerB1
+        && position == 0
+        && remaining > 1
+        && chunk_len == remaining - 1
+        && (requested_chunk_size == 0 || remaining as usize <= requested_chunk_size)
+    {
+        return chunk_len;
     }
+    up_to_boundary(
+        extend_vl_chunk_end_for_image_pad(
+            prompt_ids,
+            image_token_id,
+            position,
+            position + chunk_len,
+        ) - position,
+    )
 }
 
 fn should_cache_dflash2_prefill_boundary(
@@ -7520,6 +7616,47 @@ mod tests {
         assert_eq!(prompt_continuation(&prompt, &[1, 2, 3, 4], 1), None);
         assert_eq!(prompt_continuation(&prompt, &[4, 21, 22, 23], 7), None);
         assert_eq!(prompt_continuation(&prompt, &[1, 2, 3], 7), None);
+    }
+
+    #[test]
+    fn flash_image_prefill_keeps_scheduler_tail_but_retains_chunked_absorption() {
+        let mut prompt = vec![1; 91];
+        prompt[4..68].fill(42);
+        let plan = |requested, execution, preserve| {
+            dflash2_next_prefill_chunk_len(
+                &prompt,
+                0,
+                requested,
+                execution,
+                None,
+                Some(42),
+                preserve,
+            )
+        };
+        assert_eq!(plan(2048, DFlash2PrefillExecution::SchedulerB1, true), 90);
+        assert_eq!(plan(0, DFlash2PrefillExecution::SchedulerB1, true), 90);
+        assert_eq!(plan(16, DFlash2PrefillExecution::SchedulerB1, true), 91);
+        assert_eq!(plan(2048, DFlash2PrefillExecution::SchedulerB1, false), 91);
+        assert_eq!(
+            plan(90, DFlash2PrefillExecution::GenerationStream, true),
+            91
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn fixed_budget_is_capped_by_the_configured_block_size() {
+        let name = ironmlx_core::m5_profile::settings::DFLASH2_FIXED_BUDGET;
+        let previous = std::env::var(name).ok();
+        std::env::set_var(name, "7");
+        let small_block = experimental_fixed_budget(3);
+        let full_block = experimental_fixed_budget(7);
+        match previous {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+        assert_eq!(small_block.expect("block 4"), Some(3));
+        assert_eq!(full_block.expect("block 8"), Some(7));
     }
 
     #[test]
@@ -8820,6 +8957,7 @@ mod tests {
                 DFlash2PrefillExecution::SchedulerB1,
                 boundary,
                 image,
+                false,
             )
         };
         let ids = prompt(30);

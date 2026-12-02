@@ -16,6 +16,8 @@ product.
 | MLX C++ with bundled JACCL | `1179c47e71a99a635af1b37ce7a6c72a1407a9d2` | MIT | `THIRD_PARTY_LICENSES/native-mlx-mit.txt` | https://github.com/apepkuss/mlx.git |
 | MLX Metal kernel headers (vendored, IronMLX fork) | `ab6328fa3685511ba575ce05d78c540ebd352309` | MIT | `THIRD_PARTY_LICENSES/native-mlx-kernel-headers-fork-mit.txt` | https://github.com/apepkuss/mlx.git |
 | MLX Metal kernel headers (vendored, upstream v0.32.3) | `64ea011cb65f14d9ce2737e60db9a4ae91ed7441` | MIT | `THIRD_PARTY_LICENSES/native-mlx-kernel-headers-v0.32.3-mit.txt` | https://github.com/ml-explore/mlx.git |
+| MLX-VLM GDN prefill reference kernel (vendored) | `ff788e98d82f6a931992a6a8ee0e74c7a7e6925e` | MIT | `THIRD_PARTY_LICENSES/native-mlx-vlm-mit.txt` | https://github.com/Blaizzy/mlx-vlm.git |
+| MLX-VLM QSA reference kernel (vendored) | `ff788e98d82f6a931992a6a8ee0e74c7a7e6925e` | MIT | `THIRD_PARTY_LICENSES/native-mlx-vlm-mit.txt` | https://github.com/Blaizzy/mlx-vlm.git |
 | nlohmann/json | `3.11.3` | MIT | `THIRD_PARTY_LICENSES/native-nlohmann-json-mit.txt` | https://github.com/nlohmann/json.git |
 
 The MLX entry identifies the non-official IronMLX fork and its exact
@@ -338,6 +340,7 @@ development dependencies excluded, build dependencies retained.
 | serde_urlencoded | 0.7.1 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-b9eb266294324f67.txt` | https://github.com/nox/serde_urlencoded |
 | sha1 | 0.10.7 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-b4eb00df6e2a4d22.txt` | https://github.com/RustCrypto/hashes |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-b4eb00df6e2a4d22.txt` | https://github.com/RustCrypto/hashes |
+| sha2-asm | 0.6.4 | MIT | `THIRD_PARTY_LICENSES/rust-license-85010e75aef5bdcd.txt` | https://github.com/RustCrypto/asm-hashes |
 | sharded-slab | 0.1.7 | MIT | `THIRD_PARTY_LICENSES/rust-license-eafbfa606bc005ed.txt` | https://github.com/hawkw/sharded-slab |
 | shlex | 2.0.1 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-4455bf75a9115410.txt` | https://github.com/comex/rust-shlex |
 | simd-adler32 | 0.3.10 | MIT | `THIRD_PARTY_LICENSES/rust-license-42a35170233e83e1.txt` | https://github.com/mcountryman/simd-adler32 |

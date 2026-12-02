@@ -40,6 +40,7 @@ public struct BackendLaunchOptions: Equatable {
     public var pagedPrefixCacheDir: String?
     public var prefixLruCacheMaxBytes: Int?
     public var ssdPrefixCacheMaxGB: Int?
+    public var prefixSaveMode: String?
     public var activeKvOffload: Bool
     /// M5 DFlash2 profile (`--m5-dflash2-profile auto`); false passes `off`.
     public var m5DFlash2Profile: Bool
@@ -63,6 +64,7 @@ public struct BackendLaunchOptions: Equatable {
         pagedPrefixCacheDir: String? = nil,
         prefixLruCacheMaxBytes: Int? = nil,
         ssdPrefixCacheMaxGB: Int? = nil,
+        prefixSaveMode: String? = nil,
         activeKvOffload: Bool = false,
         m5DFlash2Profile: Bool = true,
         ane: Bool = true,
@@ -83,6 +85,7 @@ public struct BackendLaunchOptions: Equatable {
         self.pagedPrefixCacheDir = Self.normalizedPath(pagedPrefixCacheDir)
         self.prefixLruCacheMaxBytes = prefixLruCacheMaxBytes
         self.ssdPrefixCacheMaxGB = ssdPrefixCacheMaxGB
+        self.prefixSaveMode = prefixSaveMode == "auto" ? "auto" : "sync"
         self.activeKvOffload = activeKvOffload
         self.m5DFlash2Profile = m5DFlash2Profile
         self.ane = ane
@@ -123,6 +126,7 @@ public struct BackendLaunchOptions: Equatable {
             pagedPrefixCacheDir: prefixCacheDir,
             prefixLruCacheMaxBytes: prefixLruCacheMaxBytes,
             ssdPrefixCacheMaxGB: ssdPrefixCacheMaxGB,
+            prefixSaveMode: config.prefixSaveMode,
             activeKvOffload: config.activeKvOffload == true,
             m5DFlash2Profile: config.m5Dflash2Profile != false,
             ane: config.ane != false,
@@ -279,6 +283,9 @@ public struct BackendLaunchConfiguration: Equatable {
             "--active-kv-offload-dir",
             dataRootURL.appendingPathComponent("cache/active_kv_offload", isDirectory: true).path,
         ]
+        // Settings present ANE under the M5 DFlash2 optimization: either off
+        // keeps every path on the GPU.
+        if !options.ane || !options.m5DFlash2Profile { arguments += ["--ane", "off"] }
         if let dflash2Runtime {
             arguments += [
                 "--model", dflash2Runtime.targetModelDir,
@@ -308,12 +315,10 @@ public struct BackendLaunchConfiguration: Equatable {
             if let pagedPrefixCacheDir = options.pagedPrefixCacheDir, options.prefixLruCacheMaxBytes != nil {
                 arguments += ["--paged-prefix-cache-dir", pagedPrefixCacheDir]
                 appendIntegerFlag("--ssd-prefix-cache-max-gb", options.ssdPrefixCacheMaxGB, to: &arguments)
+                if options.pagedPrefixCacheDir != nil { arguments += ["--prefix-save-mode", options.prefixSaveMode ?? "sync"] }
             }
             if !options.m5DFlash2Profile {
                 arguments += ["--m5-dflash2-profile", "off"]
-            }
-            if !options.ane {
-                arguments += ["--ane", "off"]
             }
             return arguments
         }
@@ -335,6 +340,7 @@ public struct BackendLaunchConfiguration: Equatable {
         }
         appendIntegerFlag("--prefix-lru-cache-max-bytes", options.prefixLruCacheMaxBytes, to: &arguments)
         appendIntegerFlag("--ssd-prefix-cache-max-gb", options.ssdPrefixCacheMaxGB, to: &arguments)
+        if options.pagedPrefixCacheDir != nil { arguments += ["--prefix-save-mode", options.prefixSaveMode ?? "sync"] }
         appendIntegerFlag("--max-loaded-models", options.maxLoadedModels, to: &arguments)
         appendIntegerFlag("--model-ttl-minutes", options.modelTtlMinutes, to: &arguments)
         appendIntegerFlag("--memory-limit-total-gb", options.memoryLimitTotalGB, to: &arguments)

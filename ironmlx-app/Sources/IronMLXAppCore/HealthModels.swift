@@ -9,6 +9,9 @@ public struct HealthzSnapshot: Codable, Equatable, Sendable {
     public var scheduler: SchedulerInfo
     public var memory: MemoryInfo
     public var dflash2: DFlash2Info?
+    public var paging: BackendPagingInfo? = nil
+    public var prefixPersistence: PrefixPersistenceInfo? = nil
+    public var ane: AneInfo? = nil
     public var activeKvOffload: ActiveKvOffloadInfo
     public var deviceName: String?
     public var version: String
@@ -22,9 +25,39 @@ public struct HealthzSnapshot: Codable, Equatable, Sendable {
         case scheduler
         case memory
         case dflash2
+        case paging
+        case prefixPersistence = "prefix_persistence"
+        case ane
         case activeKvOffload = "active_kv_offload"
         case deviceName = "device_name"
         case version
+    }
+
+    public struct AneInfo: Codable, Equatable, Sendable {
+        public var runtimeError: String? = nil
+        public var currentModel: AneModelInfo? = nil
+        public var mode: String
+        public var chip: String?
+        public var qualified: Bool
+        public var available: Bool
+        public var reason: String
+        public var models: [AneModelInfo]
+        enum CodingKeys: String, CodingKey {
+            case runtimeError = "runtime_error"
+            case currentModel = "current_model"
+            case mode, chip, qualified, available, reason, models
+        }
+    }
+    public struct AneModelInfo: Codable, Equatable, Sendable {
+        public var liveSurfaceBytes: UInt64? = nil
+        public var model: String
+        public var reason: String
+        public var completedJobs: UInt64
+        enum CodingKeys: String, CodingKey {
+            case model, reason
+            case completedJobs = "completed_jobs"
+            case liveSurfaceBytes = "live_surface_bytes"
+        }
     }
 
     public struct ModelInfo: Codable, Equatable, Sendable {
@@ -233,6 +266,8 @@ public struct LegacyHealthStatus: Codable, Equatable, Sendable {
     public var cacheHitRate: Double
     public var activeKvOffload: HealthzSnapshot.ActiveKvOffloadInfo
     public var dflash2: HealthzSnapshot.DFlash2Info?
+    public var prefixPersistence: PrefixPersistenceInfo? = nil
+    public var ane: HealthzSnapshot.AneInfo? = nil
     public var deviceName: String?
     public var runtimeModels: [BackendLoadedModelInfo]
 
@@ -245,6 +280,8 @@ public struct LegacyHealthStatus: Codable, Equatable, Sendable {
         case cacheHitRate = "cache_hit_rate"
         case activeKvOffload = "active_kv_offload"
         case dflash2
+        case ane
+        case prefixPersistence = "prefix_persistence"
         case deviceName = "device_name"
         case runtimeModels = "runtime_models"
     }
@@ -283,6 +320,8 @@ public struct LegacyHealthAdapter {
             runtimeModels = [
                 BackendLoadedModelInfo(
                     id: snapshot.model.name,
+                    ane: snapshot.ane?.currentModel,
+                    paging: snapshot.paging,
                     model: snapshot.model.name,
                     path: "",
                     architecture: "qwen3_5",
@@ -328,6 +367,8 @@ public struct LegacyHealthAdapter {
             cacheHitRate: 0,
             activeKvOffload: snapshot.activeKvOffload,
             dflash2: snapshot.dflash2,
+            prefixPersistence: snapshot.prefixPersistence,
+            ane: snapshot.ane,
             deviceName: snapshot.deviceName,
             runtimeModels: runtimeModels
         )
@@ -335,5 +376,131 @@ public struct LegacyHealthAdapter {
 
     private func bytesToMegabytes(_ bytes: UInt64) -> Double {
         Double(bytes) / 1_048_576.0
+    }
+}
+
+public struct BackendPagingPhase: Codable, Equatable, Sendable {
+    public var arithmeticSplits: UInt64? = nil
+    public var requestWidth: UInt64? = nil
+    public var budgetSplits: UInt64? = nil
+    public var prefetchScheduled: UInt64? = nil
+    public var prefetchUnused: UInt64? = nil
+    public var phase: String
+    public var hitRate: Double?
+    public var hits: UInt64
+    public var misses: UInt64
+    public var evictions: UInt64
+    public var readBytes: UInt64
+    public var readUs: UInt64
+    public var packUs: UInt64
+    public var lockWaitUs: UInt64
+    public var routeCount: UInt64
+    public var batches: UInt64
+    public var microbatches: UInt64
+    public var maxWidth: UInt64
+    public var scanAdmissions: UInt64
+    public var prefetchHits: UInt64
+    enum CodingKeys: String, CodingKey {
+        case arithmeticSplits = "arithmetic_splits"
+        case requestWidth = "request_width"
+        case budgetSplits = "budget_splits"
+        case prefetchScheduled = "prefetch_scheduled"
+        case prefetchUnused = "prefetch_unused"
+        case phase
+        case hitRate = "hit_rate"
+        case hits
+        case misses
+        case evictions
+        case readBytes = "read_bytes"
+        case readUs = "read_us"
+        case packUs = "pack_us"
+        case lockWaitUs = "lock_wait_us"
+        case routeCount = "route_count"
+        case batches
+        case microbatches
+        case maxWidth = "max_width"
+        case scanAdmissions = "scan_admissions"
+        case prefetchHits = "prefetch_hits"
+    }
+}
+public struct BackendPagingCache: Codable, Equatable, Sendable {
+    public var pendingBytes: UInt64? = nil
+    public var budgetBytes: UInt64
+    public var chargedBytes: UInt64
+    public var payloadBytes: UInt64
+    public var peakChargedBytes: UInt64
+    public var entries: UInt64
+    public var pinnedBytes: UInt64
+    public var phases: [BackendPagingPhase]
+    enum CodingKeys: String, CodingKey {
+        case pendingBytes = "pending_bytes"
+        case budgetBytes = "budget_bytes"
+        case chargedBytes = "charged_bytes"
+        case payloadBytes = "payload_bytes"
+        case peakChargedBytes = "peak_charged_bytes"
+        case entries
+        case pinnedBytes = "pinned_bytes"
+        case phases
+    }
+}
+public struct BackendPagingFallback: Codable, Equatable, Sendable {
+    public var reason: String
+    public var calls: UInt64
+}
+public struct BackendPagingInfo: Codable, Equatable, Sendable {
+    public var fallbacks: [BackendPagingFallback]? = nil
+    public var instanceId: String
+    public var mode: String
+    public var startedUnixMs: UInt64
+    public var sampledUnixMs: UInt64
+    public var elapsedMs: UInt64
+    public var experts: BackendPagingCache
+    public var ple: BackendPagingCache
+    enum CodingKeys: String, CodingKey {
+        case fallbacks
+        case instanceId = "instance_id"
+        case mode
+        case startedUnixMs = "started_unix_ms"
+        case sampledUnixMs = "sampled_unix_ms"
+        case elapsedMs = "elapsed_ms"
+        case experts
+        case ple
+    }
+}
+
+/// Process-wide optional snapshot; older backends omit this field.
+public struct PrefixPersistenceInfo: Codable, Equatable, Sendable {
+    public struct Profile: Codable, Equatable, Sendable {
+        public var tier: String
+        public var budgetBytes: UInt64
+        public var maxJobs: Int
+        public var chunkBytes: UInt64
+        enum CodingKeys: String, CodingKey { case tier; case budgetBytes = "budget_bytes"; case maxJobs = "max_jobs"; case chunkBytes = "chunk_bytes" }
+    }
+    public var profile: Profile
+    public var scope: String
+    public var pendingJobs: Int
+    public var reservedPeakBytes: UInt64
+    public var frozenBytes: UInt64
+    public var queuedTotal: UInt64
+    public var committedTotal: UInt64
+    public var skippedTotal: UInt64
+    public var cancelledTotal: UInt64
+    public var failedTotal: UInt64
+    public var hotMemoryHits: UInt64
+    public var pendingSnapshotHits: UInt64
+    public var ssdHits: UInt64
+    public var lastStatus: String
+    public var lastReason: String
+    public var lastMode: String
+    public var lastModel: String
+    public var throttled: Bool
+    enum CodingKeys: String, CodingKey {
+        case profile, scope, throttled
+        case pendingJobs = "pending_jobs", reservedPeakBytes = "reserved_peak_bytes", frozenBytes = "frozen_bytes"
+        case queuedTotal = "queued_total", committedTotal = "committed_total", skippedTotal = "skipped_total"
+        case cancelledTotal = "cancelled_total", failedTotal = "failed_total"
+        case hotMemoryHits = "hot_memory_hits", pendingSnapshotHits = "pending_snapshot_hits", ssdHits = "ssd_hits"
+        case lastStatus = "last_status", lastReason = "last_reason", lastMode = "last_mode", lastModel = "last_model"
     }
 }

@@ -124,6 +124,23 @@ import Testing
     #expect(legacy.activeKvOffload.parkedRequests == 1)
     #expect(legacy.activeKvOffload.swapOutCount == 4)
     #expect(legacy.deviceName == "Apple M3 Max")
+    #expect(snapshot.prefixPersistence == nil) // older backend remains compatible
+    let persistence: [String: Any] = [
+        "scope": "process", "profile": ["tier": "conservative", "budget_bytes": 536870912, "max_jobs": 1, "chunk_bytes": 8388608],
+        "pending_jobs": 1, "reserved_peak_bytes": 1000, "frozen_bytes": 400,
+        "queued_total": 2, "committed_total": 1, "skipped_total": 0, "cancelled_total": 0, "failed_total": 0,
+        "hot_memory_hits": 3, "pending_snapshot_hits": 4, "ssd_hits": 5,
+        "last_status": "queued", "last_reason": "", "last_mode": "auto", "last_model": "flash", "throttled": false,
+    ]
+    var withPersistence = snapshot
+    withPersistence.prefixPersistence = try JSONDecoder().decode(PrefixPersistenceInfo.self, from: JSONSerialization.data(withJSONObject: persistence))
+    let bridged = LegacyHealthAdapter(statusNow: Date()).legacyStatus(from: withPersistence)
+    #expect(bridged.prefixPersistence?.pendingJobs == 1)
+    #expect(bridged.prefixPersistence?.committedTotal == 1)
+    #expect(bridged.prefixPersistence?.pendingSnapshotHits == 4)
+    let encoded = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(bridged)) as? [String: Any])
+    #expect((encoded["prefix_persistence"] as? [String: Any])?["last_status"] as? String == "queued")
+
 
     var dflash2Snapshot = snapshot
     dflash2Snapshot.models = []
@@ -291,7 +308,7 @@ import Testing
     #expect(html.contains(#"<button type="button" class="profile-help-trigger" id="active-kv-help-trigger" aria-describedby="active-kv-help-tooltip" aria-label="Active KV offload help">?</button>"#))
     #expect(!html.contains("profile-help-trigger warning"))
     #expect(html.contains(#"data-i18n="active_kv_offload_help_not_applicable""#))
-    #expect(html.contains("不适用：DFlash2 模型、MTP 推测解码缓存。"))
+    #expect(html.contains("不适用：Qwen3.8-Flash-Next 以外的 DFlash2 模型、MTP 推测解码缓存。"))
     #expect(!html.contains("active_kv_offload_help_trigger"))
     #expect(!html.contains("active_kv_offload_help_applicable"))
 }
@@ -362,4 +379,20 @@ import Testing
     #expect(olderDecoded.schedulerProfile == nil)
     let olderEncoded = try #require(String(data: JSONEncoder().encode(olderDecoded), encoding: .utf8))
     #expect(!olderEncoded.contains("scheduler_profile"))
+}
+
+@Test func independentAneHealthRoundTripsWithoutDflashMetadata() throws {
+    let data=Data("""
+    {"mode":"auto","chip":"Apple M5 Max","qualified":true,"available":true,"reason":"eligible","runtime_error":null,"current_model":{"model":"qwen38-27b","reason":"eligible","completed_jobs":64,"live_surface_bytes":103186432},"models":[{"model":"qwen38-27b","reason":"eligible","completed_jobs":64,"live_surface_bytes":103186432}]}
+    """.utf8)
+    let value=try JSONDecoder().decode(HealthzSnapshot.AneInfo.self,from:data)
+    #expect(value.currentModel?.completedJobs==64)
+    #expect(value.currentModel?.liveSurfaceBytes==103186432)
+    #expect(value.models.first?.model=="qwen38-27b")
+    #expect(value.models.first?.reason=="eligible")
+    #expect(try JSONDecoder().decode(HealthzSnapshot.AneInfo.self,from:JSONEncoder().encode(value))==value)
+    let unavailable=Data("""
+    {"mode":"off","chip":"Apple M5 Max","qualified":true,"available":false,"reason":"runtime_unavailable","runtime_error":"ABI probe rejected","models":[]}
+    """.utf8)
+    #expect(try JSONDecoder().decode(HealthzSnapshot.AneInfo.self,from:unavailable).runtimeError=="ABI probe rejected")
 }

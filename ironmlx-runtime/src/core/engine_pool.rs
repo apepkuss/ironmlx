@@ -29,6 +29,7 @@ use ironmlx_core::sampler::Sampler;
 use ironmlx_image::models::QwenImage21Pipeline;
 use ironmlx_lm::core::model::Model;
 use ironmlx_lm::core::speculative_model::MtpSpeculativeModel;
+use ironmlx_lm::models::qwen4_exp::text_model::FlashTextModel;
 use {ironmlx_lm::core::loader::Loader, ironmlx_lm::core::tokenizer::Tokenizer};
 use {
     ironmlx_lm::models::DiffusionGemmaConfig, ironmlx_lm::models::DiffusionGemmaGenerationConfig,
@@ -145,6 +146,8 @@ pub struct EnginePoolState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineLoadedModelInfo {
+    pub paging: Option<ironmlx_lm::core::paging_stats::PagingSnapshot>,
+    pub ane: health::AneModelHealth,
     pub decision: Option<ironmlx_decision::DecisionSettings>,
     pub decision_metrics: Option<crate::core::decision_execution::DecisionMetricsSnapshot>,
     pub embedding_metrics: Option<crate::core::embedding_execution::EmbeddingMetricsSnapshot>,
@@ -222,6 +225,7 @@ impl EnginePoolInner {
 }
 
 struct EngineSlot {
+    ane_model: ironmlx_core::ane::Model,
     /// Cached at registration; loaded engines supply their actual admission cap.
     configured_context_window: Option<usize>,
     model: EngineModelConfig,
@@ -488,6 +492,9 @@ enum EngineSlotState {
         request_count: u64,
     },
     Draining {
+        /// Keep the bounded Flash plan alive while external request leases
+        /// still own the engine after the slot releases its Arc.
+        flash_peak_bytes: usize,
         started_unix_ms: u64,
         load_attempts: u64,
         request_count: u64,
@@ -681,6 +688,7 @@ impl EngineSlotState {
                 started_unix_ms,
                 load_attempts,
                 request_count,
+                ..
             } => EngineSlotRuntimeSnapshot {
                 state: EngineRuntimeState::Draining,
                 unload_reason: Some(EngineUnloadReason::Manual),
@@ -739,6 +747,7 @@ pub enum EngineVariant {
     Qwen35(AppState<Qwen35Model>),
     Qwen35Moe(AppState<Qwen35MoeModel>),
     Qwen36Moe(AppState<Qwen36MoeModel>),
+    Qwen38FlashNext(AppState<FlashTextModel>),
     Gemma4(AppState<Gemma4Model>),
     Gemma4Drafter(Box<Gemma4DrafterAppState>),
     Glm4MoeLite(AppState<Glm4MoeLiteModel>),
@@ -1355,6 +1364,44 @@ impl EnginePoolState {
         }
     }
 
+    /// Metadata-only preview: no registration, eviction, reservation or MLX load.
+    /// Admission is checked again at load time because host pressure may change.
+    pub async fn preview_flash_load(
+        &self,
+        model: &EngineModelConfig,
+    ) -> Result<Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>> {
+        if !model.path.join("config.json").is_file() || !super::flash_load::is_flash(&model.path)? {
+            return Ok(None);
+        }
+        let (_, occupied) = self
+            .inner
+            .planned_memory_envelope_excluding(&model.id)
+            .await;
+        let cfg = model
+            .scheduler_runtime_profile
+            .as_ref()
+            .context("Flash scheduler profile missing")?
+            .config;
+        let path = model.path.clone();
+        let limit = self.inner.runtime.memory_limits.model_memory_limit_bytes;
+        let active = self.inner.runtime.active_kv_offload.clone();
+        tokio::task::spawn_blocking(move || {
+            super::flash_load::plan_with_active_occupied(
+                &path,
+                cfg.b_max,
+                cfg.max_cache_cap,
+                cfg.prefill_chunk_size,
+                0,
+                limit,
+                occupied,
+                &active,
+            )
+            .map(Some)
+        })
+        .await
+        .context("Flash plan preview task")?
+    }
+
     pub async fn load_model(&self, requested: &str) -> Result<EngineModelControlResult> {
         self.load_model_with(
             requested,
@@ -1877,6 +1924,11 @@ impl EnginePoolState {
                 ),
             };
             models.push(EngineLoadedModelInfo {
+                paging: match &health {
+                    LoadedEngineHealth::Causal(s) => s.paging.clone(),
+                    _ => None,
+                },
+                ane: health::AneModelHealth::for_model(slot.ane_model),
                 decision: slot.model.decision,
                 decision_metrics,
                 embedding_metrics,
@@ -2095,6 +2147,7 @@ impl EnginePoolState {
         let (status, degraded_reasons) =
             health::classify_process_status(&process_governor, initial_reasons);
         EnginePoolHealth {
+            ane: health::AneHealth::current(),
             status,
             degraded_reasons,
             mode: "engine_pool",
@@ -2177,9 +2230,58 @@ impl EnginePoolInner {
     async fn ensure_capacity_for(
         &self,
         model: &EngineModelConfig,
-    ) -> Result<Option<MemoryReservation>> {
+        tracker: &LoadTracker,
+    ) -> Result<(
+        Option<MemoryReservation>,
+        Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>,
+    )> {
         let target_id = model.id.as_str();
-        let estimated_weight_bytes = estimated_engine_weight_bytes(model)?;
+        let (pool_has_flash, planned_occupied) =
+            self.planned_memory_envelope_excluding(target_id).await;
+        let flash_plan = if super::flash_load::is_flash(&model.path).unwrap_or(false) {
+            let cfg = model
+                .scheduler_runtime_profile
+                .as_ref()
+                .context("Flash scheduler profile missing")?
+                .config;
+            let request = super::flash_load::FlashPlanRequest {
+                path: &model.path,
+                batch: cfg.b_max,
+                cap: cfg.max_cache_cap,
+                chunk: cfg.prefill_chunk_size,
+                draft_bytes: 0,
+                limit: self.runtime.memory_limits.model_memory_limit_bytes,
+                minimum_occupied: planned_occupied,
+                active: &self.runtime.active_kv_offload,
+            };
+            let mut admission = request.admission();
+            // The load shows as preparing memory while host memory recovers;
+            // a cancel ends the wait.
+            Some(loop {
+                match admission.poll() {
+                    super::flash_load::AdmissionStep::Done(plan) => break plan?,
+                    super::flash_load::AdmissionStep::Wait(delay) => {
+                        tracker.checkpoint()?;
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let estimated_weight_bytes = if let Some(plan) = &flash_plan {
+            plan.residency.peak_bytes as usize
+        } else {
+            estimated_engine_weight_bytes(model)?
+        };
+        if pool_has_flash && flash_plan.is_none() {
+            let available = super::flash_load::available_bytes(
+                planned_occupied,
+                self.runtime.memory_limits.total_memory_limit_bytes,
+            )?;
+            anyhow::ensure!(estimated_weight_bytes <= available,
+                "model load `{target_id}` exceeds capacity reserved for loaded Flash engines: needed={estimated_weight_bytes}, available={available}; unload an idle model or reduce its configured capacity");
+        }
         // A target that cannot fit by itself must not evict existing models
         // while attempting to reclaim capacity for an impossible load.
         self.runtime
@@ -2236,12 +2338,46 @@ impl EnginePoolInner {
                         retry_snapshot.pressure_level
                     );
                 }
-                match governor.try_reserve_model_load(estimated_weight_bytes) {
-                    Ok(reservation) => Some(reservation),
-                    Err(retry_error) => {
+                let room = |snapshot: &super::process_memory::MemoryGovernorSnapshot| {
+                    snapshot
+                        .effective_ceiling_bytes
+                        .saturating_sub(snapshot.current_usage_bytes)
+                };
+                let mut wait = flash_plan.is_some().then(|| {
+                    super::flash_load::RecoveryWait::new(
+                        room(&retry_snapshot),
+                        std::time::Instant::now(),
+                    )
+                });
+                loop {
+                    let retry_error = match governor.try_reserve_model_load(estimated_weight_bytes)
+                    {
+                        Ok(reservation) => break Some(reservation),
+                        Err(error) => error,
+                    };
+                    // A just-unloaded Flash model's footprint keeps falling for
+                    // a moment after its buffers are released.
+                    let Some(wait) = wait.as_mut() else {
                         bail!(
                             "process memory governor rejected model load `{target_id}` after one reclaim retry: first={first_error}; retry={retry_error}"
                         )
+                    };
+                    tracing::debug!(%retry_error, "Flash load waiting for its memory reservation");
+                    tracker.checkpoint()?;
+                    tokio::time::sleep(super::flash_load::ADMISSION_POLL).await;
+                    let snapshot = governor.refresh_process();
+                    let verdict = wait.observe(
+                        room(&snapshot),
+                        super::flash_load::ADMISSION_PATIENCE_REJECTED,
+                        std::time::Instant::now(),
+                    );
+                    if snapshot.pressure_level != PressureLevel::Normal
+                        || verdict == super::flash_load::WaitVerdict::Expired
+                    {
+                        bail!(
+                            "process memory governor rejected model load `{target_id}` while waiting for memory to recover: first={first_error}; retry={retry_error}; pressure={:?}",
+                            snapshot.pressure_level
+                        );
                     }
                 }
             }
@@ -2297,7 +2433,7 @@ impl EnginePoolInner {
                 .memory_limits
                 .check_total_memory_limit(target_id, estimated_active_bytes)?;
         }
-        Ok(memory_reservation)
+        Ok((memory_reservation, flash_plan))
     }
 
     async fn loaded_count(&self) -> usize {
@@ -2332,6 +2468,36 @@ impl EnginePoolInner {
             .memory_limits
             .check_total_memory_limit(target_id, mlx_active_bytes)?;
         Ok(())
+    }
+
+    async fn planned_memory_envelope_excluding(&self, exclude_id: &str) -> (bool, usize) {
+        let slots = self.slots.lock().await.clone();
+        let mut has_flash = false;
+        let mut total = 0usize;
+        for (id, slot) in slots {
+            if id == exclude_id {
+                continue;
+            }
+            let state = slot.state.lock().await;
+            match &*state {
+                EngineSlotState::Loaded { engine, .. } => {
+                    if let Some(peak) = engine.flash_peak_bytes() {
+                        has_flash = true;
+                        total = total.saturating_add(peak);
+                    } else {
+                        total = total.saturating_add(engine.model_weight_bytes());
+                    }
+                }
+                EngineSlotState::Draining {
+                    flash_peak_bytes, ..
+                } if *flash_peak_bytes > 0 && slot.active_requests.load(Ordering::SeqCst) > 0 => {
+                    has_flash = true;
+                    total = total.saturating_add(*flash_peak_bytes);
+                }
+                _ => {}
+            }
+        }
+        (has_flash, total)
     }
 
     async fn loaded_model_weight_bytes_excluding(&self, exclude_id: &str) -> usize {
@@ -2434,6 +2600,7 @@ impl EngineSlot {
         metrics: Arc<RuntimeMetricsHub>,
     ) -> Self {
         Self {
+            ane_model: health::ane_model_from_snapshot(&model.path),
             configured_context_window: super::model_capacity::configured_context_window(&model),
             model,
             runtime,
@@ -2812,25 +2979,26 @@ impl EngineSlot {
         };
         tracker.enter_stage(LoadStage::PreparingMemory);
 
-        let load_reservation = match pool.ensure_capacity_for(&self.model).await {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                let message = format!("{error:#}");
-                let load_attempts = self.state.lock().await.load_attempts();
-                settler
-                    .settle(
-                        EngineSlotState::Unloaded {
-                            reason: EngineUnloadReason::CapacityRejected,
-                            last_error: Some(message),
-                            changed_unix_ms: unix_time_ms(),
-                            load_attempts,
-                        },
-                        SlotLoadOutcome::failed(&error),
-                    )
-                    .await;
-                return Err(error);
-            }
-        };
+        let (load_reservation, flash_plan) =
+            match pool.ensure_capacity_for(&self.model, tracker).await {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    let load_attempts = self.state.lock().await.load_attempts();
+                    settler
+                        .settle(
+                            EngineSlotState::Unloaded {
+                                reason: EngineUnloadReason::CapacityRejected,
+                                last_error: Some(message),
+                                changed_unix_ms: unix_time_ms(),
+                                load_attempts,
+                            },
+                            SlotLoadOutcome::failed(&error),
+                        )
+                        .await;
+                    return Err(error);
+                }
+            };
         #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = pool.test_load_hook() {
             hook.pause(TestLoadPause::AfterPreparingMemory).await;
@@ -2864,10 +3032,10 @@ impl EngineSlot {
         #[cfg(any(test, feature = "test-support"))]
         let loaded = match pool.test_load_hook() {
             Some(hook) => hook.load(&self.model, tracker).await,
-            None => load_engine_variant(&self.model, &self.runtime, tracker).await,
+            None => load_engine_variant(&self.model, &self.runtime, tracker, flash_plan).await,
         };
         #[cfg(not(any(test, feature = "test-support")))]
-        let loaded = load_engine_variant(&self.model, &self.runtime, tracker).await;
+        let loaded = load_engine_variant(&self.model, &self.runtime, tracker, flash_plan).await;
         // Every engine passes this point before it counts as loaded, so an
         // accepted cancel never ends in a loaded slot.
         let loaded = loaded.and_then(|engine| {
@@ -2886,6 +3054,13 @@ impl EngineSlot {
                 return Err(error);
             }
         };
+        tracing::info!(
+            model_id = %self.model.id,
+            ane_family = self.ane_model.as_str(),
+            ane_mode = ironmlx_core::ane::mode().as_str(),
+            ane_reason = ironmlx_core::ane::reason(self.ane_model),
+            "model ANE execution policy"
+        );
         if let Err(error) = pool
             .check_memory_limits_after_load(&self.model.id, &engine)
             .await
@@ -2987,9 +3162,14 @@ impl EngineSlot {
         let mut state = self.state.lock().await;
         let load_attempts = state.load_attempts();
         match &*state {
-            EngineSlotState::Loaded { request_count, .. } => {
+            EngineSlotState::Loaded {
+                engine,
+                request_count,
+                ..
+            } => {
                 if self.active_requests.load(Ordering::SeqCst) > 0 {
                     *state = EngineSlotState::Draining {
+                        flash_peak_bytes: engine.flash_peak_bytes().unwrap_or(0),
                         started_unix_ms: unix_time_ms(),
                         load_attempts,
                         request_count: *request_count,
@@ -3119,12 +3299,41 @@ impl EngineSlot {
     }
 }
 
+fn flash_reserved_peak(
+    weights: usize,
+    batch: usize,
+    cap: usize,
+    paging: Option<&ironmlx_lm::core::paging_stats::PagingTelemetry>,
+) -> usize {
+    let active = paging.is_some_and(|p| p.active_state_enabled());
+    let (token, fixed) = ironmlx_lm::models::qwen4_exp::load_plan::flash_cache_cost(active);
+    weights.saturating_add(
+        batch.saturating_mul(
+            cap.saturating_mul(token as usize)
+                .saturating_add(fixed as usize),
+        ),
+    )
+}
+
 impl EngineVariant {
+    fn flash_peak_bytes(&self) -> Option<usize> {
+        let Self::Qwen38FlashNext(state) = self else {
+            return None;
+        };
+        Some(flash_reserved_peak(
+            state.model_weight_bytes,
+            state.b_max,
+            state.effective_cap_max,
+            state.health_collector.paging.as_deref(),
+        ))
+    }
+
     fn context_window(&self) -> Option<usize> {
         let cap = match self {
             Self::Qwen35(state) => state.effective_cap_max,
             Self::Qwen35Moe(state) => state.effective_cap_max,
             Self::Qwen36Moe(state) => state.effective_cap_max,
+            Self::Qwen38FlashNext(state) => state.effective_cap_max,
             Self::Gemma4(state) => state.effective_cap_max,
             Self::Gemma4Drafter(state) => state.base.effective_cap_max,
             Self::Glm4MoeLite(state) => state.effective_cap_max,
@@ -3150,6 +3359,9 @@ impl EngineVariant {
             Self::Qwen35(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Qwen35Moe(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Qwen36Moe(state) => state.request_execution.clear_shared_prompt_lookup().await,
+            Self::Qwen38FlashNext(state) => {
+                state.request_execution.clear_shared_prompt_lookup().await
+            }
             Self::Gemma4(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Gemma4Drafter(state) => {
                 state
@@ -3242,6 +3454,9 @@ impl EngineVariant {
             Self::Qwen36Moe(state) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
+            Self::Qwen38FlashNext(state) => {
+                LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
+            }
             Self::Gemma4(state) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
@@ -3301,6 +3516,7 @@ impl EngineVariant {
             Self::Llama(state) => state.tokenizer.native_output_dialect(),
             Self::Inkling2(state) => state.tokenizer.native_output_dialect(),
             Self::MiniCpmV46(state) => state.tokenizer.native_output_dialect(),
+            Self::Qwen38FlashNext(state) => state.tokenizer.native_output_dialect(),
             Self::DiffusionGemma(state) => state.tokenizer.native_output_dialect(),
             Self::QwenImage(_)
             | Self::Audio(_)
@@ -3319,6 +3535,7 @@ impl EngineVariant {
             Self::Qwen35(_) => "qwen3_5",
             Self::Qwen35Moe(_) => "qwen3_5_moe",
             Self::Qwen36Moe(_) => "qwen3_6_moe",
+            Self::Qwen38FlashNext(_) => "qwen4_exp",
             Self::Gemma4(_) => "gemma4",
             Self::Gemma4Drafter(_) => "gemma4",
             Self::Glm4MoeLite(_) => "glm4_moe_lite",
@@ -3343,6 +3560,7 @@ impl EngineVariant {
             Self::Qwen35(state) => state.model_weight_bytes,
             Self::Qwen35Moe(state) => state.model_weight_bytes,
             Self::Qwen36Moe(state) => state.model_weight_bytes,
+            Self::Qwen38FlashNext(state) => state.model_weight_bytes,
             Self::Gemma4(state) => state.model_weight_bytes,
             Self::Gemma4Drafter(state) => state.base.model_weight_bytes,
             Self::Glm4MoeLite(state) => state.model_weight_bytes,
@@ -3391,6 +3609,7 @@ impl EngineVariant {
             Self::Qwen35(state) => causal_pending_requests(state),
             Self::Qwen35Moe(state) => causal_pending_requests(state),
             Self::Qwen36Moe(state) => causal_pending_requests(state),
+            Self::Qwen38FlashNext(state) => causal_pending_requests(state),
             Self::Gemma4(state) => causal_pending_requests(state),
             Self::Gemma4Drafter(state) => causal_pending_requests(&state.base),
             Self::Glm4MoeLite(state) => causal_pending_requests(state),
@@ -3415,6 +3634,7 @@ impl EngineVariant {
             Self::Qwen35(state) => state.runtime_usage.snapshot(true),
             Self::Qwen35Moe(state) => state.runtime_usage.snapshot(true),
             Self::Qwen36Moe(state) => state.runtime_usage.snapshot(true),
+            Self::Qwen38FlashNext(state) => state.runtime_usage.snapshot(true),
             Self::Gemma4(state) => state.runtime_usage.snapshot(true),
             Self::Gemma4Drafter(state) => state.base.runtime_usage.snapshot(true),
             Self::Glm4MoeLite(state) => state.runtime_usage.snapshot(true),
@@ -3472,6 +3692,7 @@ impl EngineVariant {
             Self::Llama(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Inkling2(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::MiniCpmV46(state) => causal(&state.health_collector, &state.runtime_usage),
+            Self::Qwen38FlashNext(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Diarization(state) => queue(
                 Box::new(state.queue_counter()),
                 super::diarization_execution::DIARIZATION_QUEUE_CAPACITY,
@@ -3708,8 +3929,11 @@ async fn load_engine_variant(
     model: &EngineModelConfig,
     runtime: &EngineRuntimeOptions,
     tracker: &LoadTracker,
+    flash_plan: Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>,
 ) -> Result<EngineVariant> {
     tracker.enter_stage(LoadStage::ReadingWeights);
+    #[cfg(test)]
+    run_load_section(|| tests::hold_load(&model.path));
     if model.capabilities.runtime_kind == "diarization" {
         return Ok(EngineVariant::Diarization(
             super::diarization_execution::DiarizationRuntime::load(model.path.clone()).await?,
@@ -3756,10 +3980,17 @@ async fn load_engine_variant(
             ),
         ));
     }
+    if flash_plan.is_some() {
+        anyhow::ensure!(model.mtp.is_none(), "Flash uses its DFlash2 draft, not MTP");
+    }
     plan_weight_progress(model, tracker);
     let observer = tracker.observer();
-    let loader = run_load_section(|| Loader::open_multimodal_with(&model.path, &observer))
-        .with_context(|| format!("Loader::open_multimodal {}", model.path.display()))?;
+    let loader = if let Some(plan) = &flash_plan {
+        run_load_section(|| plan.open_loader_with(&model.path, &observer))?
+    } else {
+        run_load_section(|| Loader::open_multimodal_with(&model.path, &observer))
+            .with_context(|| format!("Loader::open_multimodal {}", model.path.display()))?
+    };
     after_main_weights(tracker);
     let component_bytes = loader.loaded_tensor_component_bytes();
     let static_memory_estimate =
@@ -3933,6 +4164,37 @@ async fn load_engine_variant(
                 .await?;
                 Ok(EngineVariant::Gemma4(state))
             }
+        }
+        ModelArchitecture::Qwen38FlashNext => {
+            let plan = flash_plan.as_ref().context("Flash load plan missing")?;
+            let model_impl = plan.build_model(&loader)?;
+            // The Flash loader already materialized the retained weights;
+            // only the deferred vision tower remains cold.
+            let mut estimate = StaticMemoryEstimate::from_allocated_weights(
+                component_bytes.text,
+                plan.vision_weight_bytes as usize,
+            );
+            estimate.allocated.vision = false;
+            drop(loader);
+            // Global App KV settings apply only to architectures whose
+            // complete auxiliary state has qualified those storage formats.
+            let mut flash_runtime = runtime.clone();
+            flash_runtime.kv_cache_turboquant_bits = None;
+            flash_runtime.active_kv_offload = crate::core::cache::ActiveKvOffloadConfig::disabled();
+            let state = build_plain_or_prompt_lookup_causal_state(
+                model_impl,
+                tokenizer,
+                model,
+                &flash_runtime,
+                estimate,
+                paged_prefix_cache,
+                prefix_lru_cache,
+                prompt_lookup,
+                vision_input,
+                tracker,
+            )
+            .await?;
+            Ok(EngineVariant::Qwen38FlashNext(state))
         }
         ModelArchitecture::Glm4MoeLite => {
             let model_impl = run_load_section(|| Glm4MoeLiteModel::from_loader(&loader))
@@ -4507,6 +4769,7 @@ pub struct EngineModelControlResult {
 
 #[derive(Debug, Serialize)]
 pub struct EnginePoolHealth {
+    ane: health::AneHealth,
     status: health::HealthStatus,
     degraded_reasons: Vec<health::HealthDegradedReason>,
     mode: &'static str,
@@ -4732,6 +4995,25 @@ impl TestLoadHook {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loaded_flash_reservation_uses_active_storage_contract() {
+        use ironmlx_lm::core::{active_pages::ActivePagesStats, paging_stats::PagingTelemetry};
+        let paging = PagingTelemetry::new(false);
+        assert_eq!(
+            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging)),
+            20usize << 30
+        );
+        paging.attach_active_state(std::sync::Arc::new(ActivePagesStats::default()));
+        assert_eq!(
+            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging)),
+            11usize << 30
+        );
+        assert_eq!(
+            super::flash_reserved_peak(4usize << 30, 2, 32768, None),
+            20usize << 30
+        );
+    }
+
     use super::EngineModelCapabilities;
     use ironmlx_lm::models::ModelArchitecture;
     use std::fs::OpenOptions;
@@ -5638,16 +5920,205 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flash_capacity_liability_survives_slot_draining_until_request_release() {
+        let pool = EnginePoolState::new_dynamic(runtime_config(), Some(3)).expect("pool");
+        let model_dir = write_minimal_model_config("qwen3_5");
+        pool.register_dynamic_model(
+            model_config("flash", &model_dir, EngineLoadPolicy::Lazy),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let slot = pool.inner.slots.lock().await["flash"].clone();
+        slot.active_requests
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        *slot.state.lock().await = EngineSlotState::Draining {
+            flash_peak_bytes: 24usize << 30,
+            started_unix_ms: 0,
+            load_attempts: 1,
+            request_count: 1,
+        };
+        assert_eq!(
+            pool.inner.planned_memory_envelope_excluding("other").await,
+            (true, 24usize << 30)
+        );
+        assert_eq!(
+            pool.inner.planned_memory_envelope_excluding("flash").await,
+            (false, 0)
+        );
+        slot.active_requests
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            pool.inner.planned_memory_envelope_excluding("other").await,
+            (false, 0)
+        );
+        std::fs::remove_dir_all(model_dir).unwrap();
+    }
+
+    /// Blocks `load_engine_variant` for one model, as slow weight reads would.
+    static LOAD_HOLD: std::sync::Mutex<Option<(PathBuf, std::sync::Arc<LoadHold>)>> =
+        std::sync::Mutex::new(None);
+
+    #[derive(Default)]
+    struct LoadHold {
+        released: std::sync::Mutex<bool>,
+        changed: std::sync::Condvar,
+    }
+
+    impl LoadHold {
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.changed.notify_all();
+        }
+    }
+
+    pub(super) fn hold_load(path: &Path) {
+        let hold = LOAD_HOLD
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(held, _)| held == path)
+            .map(|(_, hold)| std::sync::Arc::clone(hold));
+        if let Some(hold) = hold {
+            let mut released = hold.released.lock().unwrap();
+            while !*released {
+                released = hold.changed.wait(released).unwrap();
+            }
+        }
+    }
+
+    async fn wait_for_state(pool: &EnginePoolState, id: &str, state: EngineRuntimeState) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let snapshots = pool.model_snapshots().await;
+                if snapshots.iter().any(|m| m.id == id && m.state == state) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("model `{id}` never reached {state:?}"));
+    }
+
+    // One worker: a load blocking it would starve every other request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial(engine_pool_load_hold)]
+    async fn queries_do_not_wait_for_a_blocked_load_and_failure_is_reported() {
+        let pool = EnginePoolState::new_dynamic(runtime_config(), None).expect("pool");
+        let model_dir = write_minimal_model_config("qwen3_5");
+        std::fs::write(model_dir.join("model.safetensors"), vec![0_u8; 512]).unwrap();
+        let hold = std::sync::Arc::new(LoadHold::default());
+        *LOAD_HOLD.lock().unwrap() = Some((model_dir.clone(), std::sync::Arc::clone(&hold)));
+        pool.register_dynamic_model(
+            model_config("alpha", &model_dir, EngineLoadPolicy::Lazy),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let loading = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.load_model("alpha").await.map(|_| ()) })
+        };
+        wait_for_state(&pool, "alpha", EngineRuntimeState::Loading).await;
+
+        // Concurrent state readers finish while the load stays blocked.
+        let started = std::time::Instant::now();
+        for _ in 0..32 {
+            let readers = (0..8).map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let models = pool.model_snapshots().await;
+                    let health = pool.health_snapshot().await;
+                    let loaded = pool.loaded_model_infos().await;
+                    (models, health, loaded)
+                })
+            });
+            for reader in readers {
+                let (models, health, loaded) = reader.await.unwrap();
+                assert_eq!(models[0].state, EngineRuntimeState::Loading);
+                assert_eq!(models[0].last_error, None);
+                assert_eq!(health.models[0].state, EngineRuntimeState::Loading);
+                assert_eq!(health.loaded_models, 0);
+                assert!(loaded.is_empty(), "a loading model must not look ready");
+            }
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "state queries waited for the load: {:?}",
+            started.elapsed()
+        );
+        assert!(!loading.is_finished());
+
+        hold.release();
+        let error = loading
+            .await
+            .unwrap()
+            .expect_err("invalid weights must fail");
+        assert!(format!("{error:#}").contains("alpha"));
+        let models = pool.model_snapshots().await;
+        assert_eq!(models[0].state, EngineRuntimeState::Failed);
+        assert!(models[0].last_error.is_some());
+        assert!(pool.loaded_model_infos().await.is_empty());
+        *LOAD_HOLD.lock().unwrap() = None;
+        std::fs::remove_dir_all(model_dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(engine_pool_load_hold)]
+    async fn caller_disconnect_cannot_strand_a_load_in_loading() {
+        let pool = EnginePoolState::new_dynamic(runtime_config(), None).expect("pool");
+        let model_dir = write_minimal_model_config("qwen3_5");
+        std::fs::write(model_dir.join("model.safetensors"), vec![0_u8; 512]).unwrap();
+        let hold = std::sync::Arc::new(LoadHold::default());
+        *LOAD_HOLD.lock().unwrap() = Some((model_dir.clone(), std::sync::Arc::clone(&hold)));
+        pool.register_dynamic_model(
+            model_config("alpha", &model_dir, EngineLoadPolicy::Lazy),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let caller = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.load_model("alpha").await.map(|_| ()) })
+        };
+        wait_for_state(&pool, "alpha", EngineRuntimeState::Loading).await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        // The load gate stays held by the running load, not by the dead caller.
+        let second = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.load_model("alpha").await.map(|_| ()) })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!second.is_finished());
+        hold.release();
+        wait_for_state(&pool, "alpha", EngineRuntimeState::Failed).await;
+        second
+            .await
+            .unwrap()
+            .expect_err("invalid weights must fail");
+        *LOAD_HOLD.lock().unwrap() = None;
+        std::fs::remove_dir_all(model_dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn draining_model_rejects_new_request_until_unload_finishes() {
         let pool = EnginePoolState::new_dynamic(runtime_config(), Some(3)).expect("pool");
         let model_dir = write_minimal_model_config("qwen3_5");
         let slot = std::sync::Arc::new(EngineSlot {
+            ane_model: ironmlx_core::ane::Model::Other,
             configured_context_window: None,
             model: model_config("alpha", &model_dir, EngineLoadPolicy::Lazy),
             runtime: runtime_config(),
             active_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             pinned: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(EngineSlotState::Draining {
+                flash_peak_bytes: 0,
                 started_unix_ms: unix_time_ms(),
                 load_attempts: 1,
                 request_count: 1,

@@ -168,6 +168,25 @@ func menuBarReflectsConfigurationRecoveryAndForwardsRecoveryAction() throws {
     #expect(recovery.presentationCount == 1)
 }
 
+@Test
+func dflash2TargetComesFromModelSettingsNotTheDefaultModel() throws {
+    let root = try menuTemporaryDirectory()
+    let parameters = ModelParameterStore(url: root.appendingPathComponent("model_params.json"))
+    try parameters.recordDFlash2LoadPreference(modelID: "b", enabled: true, dflash2ModelID: "draft-b")
+    try parameters.recordDFlash2LoadPreference(modelID: "c", enabled: true, dflash2ModelID: "draft-c")
+
+    // The default model neither selects nor vetoes the target.
+    #expect(AppConfig(defaultModel: "a", loadedModels: ["a", "b"])
+        .configuredDFlash2Target(parameterStore: parameters) == "b")
+    #expect(AppConfig(defaultModel: "c", loadedModels: ["a"])
+        .configuredDFlash2Target(parameterStore: parameters) == nil)
+    // Several loaded candidates: the earliest in the persisted load order wins.
+    #expect(AppConfig(defaultModel: "b", loadedModels: ["c", "b"])
+        .configuredDFlash2Target(parameterStore: parameters) == "c")
+    #expect(AppConfig(defaultModel: "c", loadedModels: ["b", "c"])
+        .configuredDFlash2Target(parameterStore: parameters) == "b")
+}
+
 @Test @MainActor
 func toggleMenuBarSpeedFlipsPreference() throws {
     let root = try menuTemporaryDirectory()
@@ -327,6 +346,35 @@ func statusCardRefitsWhenMenuOpens() throws {
     #expect(card.frame.height > oneLineHeight + 100)
 }
 
+@Test @MainActor
+func menuBarBackendListCannotEraseDFlash2StartupIntent() throws {
+    let root = try menuTemporaryDirectory()
+    let parameters = ModelParameterStore(url: root.appendingPathComponent("model_params.json"))
+    let model = "standalone/flash"
+    try parameters.recordDFlash2LoadPreference(modelID: model, enabled: true, dflash2ModelID: "draft")
+    let idle = AppConfig(defaultModel: "other", loadedModels: [])
+    let dflash2 = AppConfig(defaultModel: model, loadedModels: [model])
+
+    // The query started before the DFlash2 intent was saved.
+    #expect(!MenuBarController.backendModelListCanReplacePersistedState(
+        queriedConfig: idle,
+        currentConfig: dflash2,
+        parameterStore: parameters
+    ))
+    // The query started after the save, while the old daemon still answers.
+    #expect(!MenuBarController.backendModelListCanReplacePersistedState(
+        queriedConfig: dflash2,
+        currentConfig: dflash2,
+        parameterStore: parameters
+    ))
+    // Ordinary daemons stay authoritative for their loaded-model list.
+    #expect(MenuBarController.backendModelListCanReplacePersistedState(
+        queriedConfig: idle,
+        currentConfig: idle,
+        parameterStore: parameters
+    ))
+}
+
 @MainActor
 private final class MenuLoadedModelsNotificationProbe: NSObject {
     private(set) var notified = false
@@ -375,7 +423,10 @@ private func menuTemporaryDirectory() throws -> URL {
 
 @MainActor
 private func waitForMenuCondition(
-    timeoutSeconds: TimeInterval = 2.0,
+    // Hundreds of WebKit tests share MainActor in the full suite. A two
+    // second scheduling deadline was flaky under build/UI load; keep the
+    // condition unchanged and allow a bounded five second wait.
+    timeoutSeconds: TimeInterval = 5.0,
     condition: @escaping () -> Bool
 ) async throws {
     let deadline = Date().addingTimeInterval(timeoutSeconds)

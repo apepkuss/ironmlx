@@ -80,11 +80,34 @@ pub struct MemoryInfo {
     /// Rows whose output budget shrank because K/V growth was refused.
     pub kv_growth_denied_total: u64,
     pub resident_weights: crate::core::resident_weights::ResidentWeightsHealth,
+    pub weight_residency: WeightResidencyInfo,
     pub process_governor: crate::core::process_memory::MemoryGovernorSnapshot,
     pub prefix_store: crate::core::cache::AsyncPrefixStoreStats,
     /// The process-wide hot prefix cache: shared segments counted once.
     pub prefix_lru: crate::core::cache::PrefixLruHealth,
     pub immutable_prefix_blocks: crate::core::scheduler_actor::ImmutablePrefixBlockHealth,
+}
+
+/// Process-wide owned weight requests; Metal may defer physical residency.
+/// These bytes already belong to model weights, not an extra RAM reservation.
+#[derive(Debug, Default, Serialize)]
+pub struct WeightResidencyInfo {
+    pub leases: usize,
+    pub owned_bytes: usize,
+    pub requested_bytes: usize,
+    pub queue_attachments: usize,
+}
+
+impl WeightResidencyInfo {
+    pub fn current() -> Self {
+        let stats = mlx::memory::weight_residency_stats();
+        Self {
+            leases: stats.leases,
+            owned_bytes: stats.reserved_bytes,
+            requested_bytes: stats.requested_bytes,
+            queue_attachments: stats.queue_attachments,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -305,6 +328,12 @@ impl DFlash2PrefixDiskCounters {
 /// window boundary together run width-8 linear windows as one ragged batch.
 #[derive(Debug, Default, Serialize)]
 pub struct DFlash2RaggedLinearHealth {
+    pub group_cost_enabled: bool,
+    pub group_cost_windows: u64,
+    pub group_cost_shape_fallback_windows: u64,
+    pub group_cost_ordinary_windows: u64,
+    pub group_cost_probe_windows: u64,
+    pub group_cost_resets: u64,
     pub enabled: bool,
     pub max_width_limit: usize,
     /// Batched windows, and windows by batch width 2/3/4.
@@ -342,6 +371,12 @@ pub struct DFlash2RaggedLinearHealth {
 
 #[derive(Clone, Default)]
 pub struct DFlash2RaggedLinearCounters {
+    pub group_cost_enabled: Arc<AtomicU64>,
+    pub group_cost_windows: Arc<AtomicU64>,
+    pub group_cost_shape_fallback_windows: Arc<AtomicU64>,
+    pub group_cost_ordinary_windows: Arc<AtomicU64>,
+    pub group_cost_probe_windows: Arc<AtomicU64>,
+    pub group_cost_resets: Arc<AtomicU64>,
     pub enabled: bool,
     pub max_width_limit: usize,
     pub windows: Arc<AtomicU64>,
@@ -370,6 +405,14 @@ pub struct DFlash2RaggedLinearCounters {
 impl DFlash2RaggedLinearCounters {
     pub fn snapshot(&self) -> DFlash2RaggedLinearHealth {
         DFlash2RaggedLinearHealth {
+            group_cost_enabled: self.group_cost_enabled.load(Ordering::Relaxed) != 0,
+            group_cost_windows: self.group_cost_windows.load(Ordering::Relaxed),
+            group_cost_shape_fallback_windows: self
+                .group_cost_shape_fallback_windows
+                .load(Ordering::Relaxed),
+            group_cost_ordinary_windows: self.group_cost_ordinary_windows.load(Ordering::Relaxed),
+            group_cost_probe_windows: self.group_cost_probe_windows.load(Ordering::Relaxed),
+            group_cost_resets: self.group_cost_resets.load(Ordering::Relaxed),
             enabled: self.enabled,
             max_width_limit: self.max_width_limit,
             windows: self.windows.load(Ordering::Relaxed),
@@ -1357,6 +1400,88 @@ impl PromptLookupHealthConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AneModelHealth {
+    pub model: &'static str,
+    pub reason: &'static str,
+    pub completed_jobs: u64,
+    pub live_surface_bytes: u64,
+}
+impl AneModelHealth {
+    pub fn for_model(model: ironmlx_core::ane::Model) -> Self {
+        Self {
+            model: model.as_str(),
+            reason: ironmlx_core::ane::reason(model),
+            completed_jobs: ironmlx_core::ane::completed(model),
+            live_surface_bytes: ironmlx_core::ane::surface_bytes(model),
+        }
+    }
+}
+pub fn ane_model_from_snapshot(path: &std::path::Path) -> ironmlx_core::ane::Model {
+    use ironmlx_core::ane::Model;
+    let Some(config) = std::fs::read(path.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_slice::<serde_json::Value>(&s).ok())
+    else {
+        return Model::Other;
+    };
+    ane_model_from_config(&config)
+}
+fn ane_model_from_config(config: &serde_json::Value) -> ironmlx_core::ane::Model {
+    use ironmlx_core::ane::Model;
+    let text = config.get("text_config").unwrap_or(config);
+    let quant = config
+        .get("quantization")
+        .or_else(|| config.get("quantization_config"));
+    if config["model_type"] == "qwen3_5"
+        && text["hidden_size"] == 5120
+        && text["intermediate_size"] == 17408
+        && text["num_hidden_layers"] == 64
+        && text["full_attention_interval"] == 4
+        && text
+            .get("dtype")
+            .or_else(|| text.get("torch_dtype"))
+            .is_some_and(|d| d == "bfloat16")
+        && quant.is_some_and(|q| {
+            q["bits"] == 4 && q["group_size"] == 64 && q.get("mode").is_none_or(|m| m == "affine")
+        })
+    {
+        Model::Dense27B
+    } else {
+        Model::Other
+    }
+}
+#[derive(Debug, Serialize)]
+pub struct AneHealth {
+    pub current_model: Option<AneModelHealth>,
+    pub mode: &'static str,
+    pub chip: Option<String>,
+    pub qualified: bool,
+    pub available: bool,
+    pub runtime_error: Option<String>,
+    pub reason: &'static str,
+    pub models: Vec<AneModelHealth>,
+}
+impl AneHealth {
+    pub fn current() -> Self {
+        use ironmlx_core::ane::{self, Model};
+        let hw = ane::hardware();
+        Self {
+            current_model: ane::fixed_model().map(AneModelHealth::for_model),
+            mode: ane::mode().as_str(),
+            chip: hw.chip.clone(),
+            qualified: hw.qualified,
+            available: hw.available,
+            runtime_error: hw.runtime_error.clone(),
+            reason: hw.reason,
+            models: [Model::Dense27B]
+                .into_iter()
+                .map(AneModelHealth::for_model)
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct M1HealthInfo {
     pub model: String,
@@ -1368,6 +1493,9 @@ pub struct M1HealthInfo {
 pub struct HealthSnapshot {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub m1_profiles: Vec<M1HealthInfo>,
+    pub prefix_persistence: crate::core::cache::prefix_save::PrefixPersistenceSnapshot,
+    pub paging: Option<ironmlx_lm::core::paging_stats::PagingSnapshot>,
+    pub ane: AneHealth,
     pub status: HealthStatus,
     pub degraded_reasons: Vec<HealthDegradedReason>,
     pub uptime_secs: u64,
@@ -1384,6 +1512,7 @@ pub struct HealthSnapshot {
 
 pub struct SchedulerHealthCollector {
     pub m1_plan: Option<Arc<ironmlx_core::m1_profile::M1ExecutionPlan>>,
+    pub paging: Option<Arc<ironmlx_lm::core::paging_stats::PagingTelemetry>>,
     pub start_time: Instant,
     pub b_max: usize,
     pub queue_max: usize,
@@ -1426,7 +1555,24 @@ impl SchedulerHealthCollector {
         let prefix_store = crate::core::cache::process_async_prefix_store_queue().stats();
         let prefix_lru = crate::core::cache::prefix_store::process_prefix_lru_health();
 
+        let paging = self.paging.as_ref().map(|p| p.snapshot());
         let active_kv_offload = self.active_kv_offload.snapshot();
+        #[cfg(unix)]
+        let active_kv_offload =
+            if let Some(active) = paging.as_ref().and_then(|p| p.active_state.as_ref()) {
+                active_kv_offload.with_flash_active(active)
+            } else {
+                active_kv_offload
+            };
+        #[cfg(unix)]
+        let resident_cap = paging
+            .as_ref()
+            .and_then(|p| p.active_state.as_ref())
+            .and_then(|s| s.hot_window_tokens)
+            .map(|n| (n as usize).min(self.kv_cache_logical_cap_tokens))
+            .unwrap_or(self.kv_cache_resident_cap_tokens);
+        #[cfg(not(unix))]
+        let resident_cap = self.kv_cache_resident_cap_tokens;
         let prefix_store_backpressured =
             crate::core::cache::process_async_prefix_store_queue().is_backpressured();
         let (status, degraded_reasons) = classify_status(
@@ -1448,6 +1594,9 @@ impl SchedulerHealthCollector {
                 })
                 .into_iter()
                 .collect(),
+            prefix_persistence: crate::core::cache::prefix_save::snapshot(),
+            paging,
+            ane: AneHealth::current(),
             status,
             degraded_reasons,
             uptime_secs,
@@ -1475,8 +1624,12 @@ impl SchedulerHealthCollector {
                 kv_cache_active_bytes: kv_active,
                 kv_cache_soft_limit_bytes: self.kv_cache_soft_limit_bytes,
                 kv_cache_logical_cap_tokens: self.kv_cache_logical_cap_tokens,
-                kv_cache_resident_cap_tokens: self.kv_cache_resident_cap_tokens,
-                kv_cache_budget_policy: self.kv_cache_budget_policy.clone(),
+                kv_cache_resident_cap_tokens: resident_cap,
+                kv_cache_budget_policy: if active_kv_offload.mode == "flash_sparse_history" {
+                    "flash_sparse_ssd".into()
+                } else {
+                    self.kv_cache_budget_policy.clone()
+                },
                 mlx_total_bytes: mlx_memory.total_bytes,
                 mlx_max_recommended_bytes: mlx_memory.max_recommended_bytes,
                 mlx_active_bytes: mlx_memory.active_bytes,
@@ -1485,6 +1638,7 @@ impl SchedulerHealthCollector {
                 mlx_memory_limit_bytes: mlx_memory.memory_limit_bytes,
                 kv_growth_denied_total: crate::core::kv_growth::kv_growth_denied_total(),
                 resident_weights: crate::core::resident_weights::health(),
+                weight_residency: WeightResidencyInfo::current(),
                 process_governor,
                 prefix_store,
                 prefix_lru,
@@ -1742,6 +1896,7 @@ mod tests {
     ) -> SchedulerHealthCollector {
         SchedulerHealthCollector {
             m1_plan: None,
+            paging: None,
             start_time: Instant::now(),
             b_max: 1,
             queue_max: 8,
@@ -2415,6 +2570,9 @@ mod tests {
     fn health_memory_serializes_mlx_allocator_fields() {
         let snapshot = HealthSnapshot {
             m1_profiles: Vec::new(),
+            prefix_persistence: crate::core::cache::prefix_save::snapshot(),
+            paging: None,
+            ane: AneHealth::current(),
             status: HealthStatus::Healthy,
             degraded_reasons: Vec::new(),
             uptime_secs: 7,
@@ -2452,6 +2610,7 @@ mod tests {
                 mlx_memory_limit_bytes: 44,
                 kv_growth_denied_total: 0,
                 resident_weights: Default::default(),
+                weight_residency: WeightResidencyInfo::default(),
                 process_governor: crate::core::process_memory::MemoryGovernorSnapshot::default(),
                 prefix_store: crate::core::cache::AsyncPrefixStoreStats::default(),
                 prefix_lru: crate::core::cache::PrefixLruHealth::default(),
@@ -2504,9 +2663,46 @@ mod tests {
         assert_eq!(value["memory"]["mlx_cache_bytes"], 22);
         assert_eq!(value["memory"]["mlx_peak_bytes"], 33);
         assert_eq!(value["memory"]["mlx_memory_limit_bytes"], 44);
+        assert_eq!(value["memory"]["weight_residency"]["leases"], 0);
+        assert_eq!(value["memory"]["weight_residency"]["requested_bytes"], 0);
         assert_eq!(value["memory"]["kv_cache_logical_cap_tokens"], 128);
         assert_eq!(value["memory"]["kv_cache_resident_cap_tokens"], 64);
         assert_eq!(value["memory"]["kv_cache_budget_policy"], "full_resident");
         assert_eq!(value["device_name"], "Apple Test GPU");
+    }
+}
+
+#[cfg(test)]
+mod ane_contract_tests {
+    use super::*;
+    #[test]
+    fn only_the_adapted_dense_geometry_and_precision_are_eligible() {
+        let mut c = serde_json::json!({"model_type":"qwen3_5","text_config":{"hidden_size":5120,"intermediate_size":17408,"num_hidden_layers":64,"full_attention_interval":4,"dtype":"bfloat16"},"quantization":{"bits":4,"group_size":64,"mode":"affine"}});
+        assert_eq!(
+            ane_model_from_config(&c),
+            ironmlx_core::ane::Model::Dense27B
+        );
+        for (path, value) in [
+            ("/text_config/dtype", serde_json::json!("float16")),
+            ("/quantization/group_size", serde_json::json!(32)),
+            ("/text_config/hidden_size", serde_json::json!(4096)),
+            ("/quantization/mode", serde_json::json!("mxfp4")),
+        ] {
+            let old = c.pointer(path).unwrap().clone();
+            *c.pointer_mut(path).unwrap() = value;
+            assert_eq!(ane_model_from_config(&c), ironmlx_core::ane::Model::Other);
+            *c.pointer_mut(path).unwrap() = old;
+        }
+        assert_eq!(
+            ane_model_from_config(&serde_json::json!({"model_type":"qwen4_exp"})),
+            ironmlx_core::ane::Model::Other
+        );
+        let health = AneHealth::current();
+        assert_eq!(health.models.len(), 1);
+        assert_eq!(health.models[0].model, "qwen38-27b");
+        let unsupported = AneModelHealth::for_model(ironmlx_core::ane::Model::Other);
+        assert_eq!(unsupported.model, "unadapted");
+        assert_eq!(unsupported.completed_jobs, 0);
+        assert_eq!(unsupported.live_surface_bytes, 0);
     }
 }

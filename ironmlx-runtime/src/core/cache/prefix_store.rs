@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::core::chat_prefix::ChatTurnBoundary;
 use crate::Result;
 
-const SCHEMA_VERSION: u32 = 7;
+pub(super) const SCHEMA_VERSION: u32 = 7;
 const META_FILE: &str = "meta.json";
+const CHECKSUM_FILE: &str = "payload.sha256";
 const PAYLOAD_FILE: &str = "payload.safetensors";
 
 use ironmlx_lm::core::cache::layer::{
@@ -53,10 +54,18 @@ pub enum PagedPrefixLoadStatus {
     EntryInvalid,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixLoadSource {
+    HotMemory,
+    PendingSnapshot,
+    Ssd,
+}
+
 #[derive(Debug, Clone)]
 pub struct PagedPrefixLoadResult {
     pub key: String,
     pub status: PagedPrefixLoadStatus,
+    pub source: Option<PrefixLoadSource>,
     pub entry: Option<PagedPrefixEntry>,
     pub stats: Option<PagedPrefixEntryStats>,
 }
@@ -72,6 +81,7 @@ pub struct PagedPrefixCacheConfig {
     pub block_size: i32,
     pub max_pages: i32,
     pub max_disk_bytes: Option<usize>,
+    pub save_mode: super::prefix_save::PrefixSaveMode,
     /// Where a chat prompt's next turn diverges: a prompt ending in its
     /// template's generation suffix is saved without it (see
     /// [`ChatTurnBoundary`]).
@@ -101,6 +111,7 @@ impl PagedPrefixCacheConfig {
             block_size,
             max_pages,
             max_disk_bytes,
+            save_mode: Default::default(),
             turn_boundary: None,
         };
         config.validate()?;
@@ -121,6 +132,7 @@ impl PagedPrefixCacheConfig {
             max_pages,
             max_disk_bytes: None,
             turn_boundary: None,
+            save_mode: Default::default(),
         };
         config.validate()?;
         Ok(config)
@@ -137,6 +149,11 @@ impl PagedPrefixCacheConfig {
         self.turn_boundary
             .as_ref()
             .and_then(|boundary| boundary.reusable_len(prompt_ids))
+    }
+
+    pub fn with_save_mode(mut self, mode: super::prefix_save::PrefixSaveMode) -> Self {
+        self.save_mode = mode;
+        self
     }
 
     /// The SSD store, when this cache has one.
@@ -1308,6 +1325,7 @@ impl AsyncPrefixStoreQueue {
         Some(PagedPrefixLoadResult {
             key,
             status: PagedPrefixLoadStatus::Hit,
+            source: Some(PrefixLoadSource::PendingSnapshot),
             stats: Some(cached_entry.observability_stats(spec.cached_len)),
             entry: Some(cached_entry),
         })
@@ -1394,6 +1412,16 @@ impl AsyncPrefixStoreQueue {
     }
 
     fn reserve_pending(&self, bytes: usize) -> bool {
+        if PROCESS_PREFIX_STORE_QUEUE
+            .get()
+            .is_some_and(|q| Arc::ptr_eq(&q.0, &self.0))
+        {
+            super::prefix_save::admit_legacy(|| self.reserve_pending_inner(bytes))
+        } else {
+            self.reserve_pending_inner(bytes)
+        }
+    }
+    fn reserve_pending_inner(&self, bytes: usize) -> bool {
         if self.0.counters.pending_jobs.load(Ordering::Acquire) >= self.0.capacity {
             return false;
         }
@@ -1523,18 +1551,29 @@ pub fn process_async_prefix_store_queue() -> &'static AsyncPrefixStoreQueue {
 }
 
 pub fn cancel_process_async_prefix_store_model(model_id: &str) -> usize {
-    PROCESS_PREFIX_STORE_QUEUE
-        .get()
-        .map_or(0, |queue| queue.cancel_model(model_id))
+    let flash = super::prefix_save::cancel_model(model_id);
+    flash
+        + PROCESS_PREFIX_STORE_QUEUE
+            .get()
+            .map_or(0, |queue| queue.cancel_model(model_id))
 }
 
 pub fn shutdown_process_async_prefix_store_queue() {
+    if !super::prefix_save::wait_idle(std::time::Duration::from_secs(2)) {
+        super::prefix_save::preempt_for_foreground();
+    }
     if let Some(queue) = PROCESS_PREFIX_STORE_QUEUE.get() {
         queue.shutdown();
     }
 }
 
 impl PrefixLruCache {
+    pub fn invalidate(&mut self, spec: &PagedPrefixKeySpec) {
+        if let Some(entry) = self.entries.remove(&PagedPrefixStore::key_for(spec)) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.stats.payload_bytes);
+        }
+    }
+
     pub fn new(config: PrefixLruCacheConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self {
@@ -1608,6 +1647,7 @@ impl PrefixLruCache {
             return Ok(PagedPrefixLoadResult {
                 key,
                 status: PagedPrefixLoadStatus::MissingEntry,
+                source: None,
                 entry: None,
                 stats: None,
             });
@@ -1616,9 +1656,17 @@ impl PrefixLruCache {
             return Ok(PagedPrefixLoadResult {
                 key,
                 status: PagedPrefixLoadStatus::MetadataMismatch,
+                source: None,
                 entry: None,
                 stats: Some(entry.stats),
             });
+        }
+        if spec
+            .main_layers
+            .iter()
+            .any(|l| l.kind == PrefixLayerKind::Flash)
+        {
+            super::prefix_save::hot_hit();
         }
         let cached_entry =
             materialize_prefix_entry(&entry.segmented, spec.cached_len, spec.block_size)?;
@@ -1627,6 +1675,7 @@ impl PrefixLruCache {
         Ok(PagedPrefixLoadResult {
             key,
             status: PagedPrefixLoadStatus::Hit,
+            source: Some(PrefixLoadSource::HotMemory),
             entry: Some(cached_entry),
             stats: Some(stats),
         })
@@ -1944,8 +1993,8 @@ impl PrefixLruCache {
         covered
     }
 
-    /// Drop exactly this entry (tests evict one entry without the LRU order).
-    #[cfg(test)]
+    /// Drop exactly this entry, outside the LRU order: an entry that failed to
+    /// restore, or a test evicting one entry.
     pub(crate) fn remove(&mut self, spec: &PagedPrefixKeySpec) -> bool {
         self.remove_entry(&PagedPrefixStore::key_for(spec))
             .is_some()
@@ -2065,6 +2114,11 @@ struct MtpLayerSpecMetadata {
 struct KeyMaterial<'a> {
     schema_version: u32,
     entry_kind: PrefixEntryKind,
+    // Conservative process-wide partition: ANE changes arithmetic, so even
+    // ordinary SSD entries must not cross auto/off execution contracts. Model
+    // ownership stays unchanged for cancellation and the shared disk quota.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_policy: Option<String>,
     model_id: &'a str,
     token_ids: &'a [i32],
     cached_len: i32,
@@ -2096,6 +2150,32 @@ struct PrefixMetadata {
 }
 
 impl PagedPrefixStore {
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+    pub(super) fn max_bytes(&self) -> Option<usize> {
+        self.max_bytes
+    }
+    pub fn invalidate(&self, spec: &PagedPrefixKeySpec) -> Result<()> {
+        super::prefix_save::invalidated(&self.root, spec);
+        if !self.root.is_dir() {
+            return Ok(());
+        }
+        let _writer = PrefixWriterLock::acquire(&self.root)?;
+        // Whole prefixes live under `wp8/`; older entries under `<root>/<key>/`.
+        for path in [
+            self.wp8_entry_dir(spec),
+            self.root.join(Self::key_for(spec)),
+        ] {
+            match fs::remove_dir_all(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(root: impl AsRef<Path>) -> Self {
         Self {
             root: root.as_ref().to_path_buf(),
@@ -2114,7 +2194,20 @@ impl PagedPrefixStore {
     }
 
     pub fn key_for(spec: &PagedPrefixKeySpec) -> String {
+        let policy = if spec
+            .main_layers
+            .iter()
+            .any(|layer| layer.kind == PrefixLayerKind::Flash)
+        {
+            None // Flash has no ANE execution path.
+        } else {
+            ironmlx_core::ane::dense_execution_fingerprint()
+        };
+        Self::key_for_policy(spec, policy)
+    }
+    fn key_for_policy(spec: &PagedPrefixKeySpec, execution_policy: Option<String>) -> String {
         let material = KeyMaterial {
+            execution_policy,
             schema_version: SCHEMA_VERSION,
             entry_kind: spec.entry_kind,
             model_id: &spec.model_id,
@@ -2133,7 +2226,16 @@ impl PagedPrefixStore {
         };
         let json = serde_json::to_string(&material)
             .expect("PagedPrefixStore::key_for serializes fixed metadata");
-        stable_hex_hash(&json)
+        if spec
+            .main_layers
+            .iter()
+            .any(|layer| layer.kind == PrefixLayerKind::Flash)
+        {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(json.as_bytes()))
+        } else {
+            stable_hex_hash(&json)
+        }
     }
 
     /// Save `entry`. A whole prefix is written in the `wp8` format as one
@@ -2163,16 +2265,61 @@ impl PagedPrefixStore {
     ) -> Result<String> {
         self.validate_spec(spec)?;
         self.validate_entry(spec, entry)?;
-
-        if let Some(max_bytes) = self.max_bytes {
-            let payload_bytes = entry.observability_stats(spec.cached_len).payload_bytes;
-            if payload_bytes > max_bytes {
-                anyhow::bail!(
-                    "PagedPrefixStore: entry payload_bytes {payload_bytes} exceeds max_bytes {max_bytes}"
-                );
+        let control = super::prefix_stream::WriteControl::sync();
+        self.save_transaction(spec, &control, |path| {
+            if spec
+                .main_layers
+                .iter()
+                .any(|layer| layer.kind == PrefixLayerKind::Flash)
+            {
+                super::prefix_stream::write_entry(path, spec, entry, &control).map(Some)
+            } else {
+                let tensors = entry_tensors(entry);
+                let metadata = HashMap::from([
+                    ("ironmlx.prefix_cache.key".into(), Self::key_for(spec)),
+                    (
+                        "ironmlx.prefix_cache.schema_version".into(),
+                        SCHEMA_VERSION.to_string(),
+                    ),
+                ]);
+                mlx::io::save_safetensors(&path.to_string_lossy(), &tensors, &metadata)?;
+                Ok(None)
             }
+        })
+    }
+    pub(super) fn validate_capture(
+        &self,
+        spec: &PagedPrefixKeySpec,
+        entry: &PagedPrefixEntry,
+    ) -> Result<()> {
+        self.validate_spec(spec)?;
+        self.validate_entry(spec, entry)
+    }
+    pub(super) fn save_frozen(
+        &self,
+        frozen: &super::prefix_stream::FrozenPrefix,
+        control: &super::prefix_stream::WriteControl<'_>,
+    ) -> Result<String> {
+        if frozen.spec.entry_kind == PrefixEntryKind::WholePrefix {
+            return self.save_frozen_wp8(frozen, control);
         }
-
+        self.save_transaction(&frozen.spec, control, |path| {
+            frozen.write(path, control).map(Some)
+        })
+    }
+    fn save_transaction(
+        &self,
+        spec: &PagedPrefixKeySpec,
+        control: &super::prefix_stream::WriteControl<'_>,
+        writer: impl FnOnce(&Path) -> Result<Option<String>>,
+    ) -> Result<String> {
+        self.validate_spec(spec)?;
+        if let Some(max) = self.max_bytes {
+            anyhow::ensure!(
+                spec.payload_bytes() <= max,
+                "prefix payload exceeds disk quota"
+            );
+        }
         let key = Self::key_for(spec);
         let metadata = metadata_for(spec, &key)?;
         let final_dir = self.root.join(&key);
@@ -2198,17 +2345,33 @@ impl PagedPrefixStore {
             fs::write(&meta_path, meta_bytes)
                 .with_context(|| format!("write prefix cache metadata {}", meta_path.display()))?;
 
-            let mut tensors = HashMap::new();
-            insert_entry_tensors(entry, &mut tensors);
-            let mut safetensors_meta = HashMap::new();
-            safetensors_meta.insert("ironmlx.prefix_cache.key".to_owned(), key.clone());
-            safetensors_meta.insert(
-                "ironmlx.prefix_cache.schema_version".to_owned(),
-                SCHEMA_VERSION.to_string(),
-            );
-            let payload_path = payload_path.to_string_lossy().into_owned();
-            mlx::io::save_safetensors(&payload_path, &tensors, &safetensors_meta)
-                .with_context(|| format!("save prefix cache payload {payload_path}"))?;
+            let checksum = writer(&payload_path)?;
+            if spec
+                .main_layers
+                .iter()
+                .any(|layer| layer.kind == PrefixLayerKind::Flash)
+            {
+                fs::write(
+                    tmp_dir.join(CHECKSUM_FILE),
+                    checksum.context("Flash streaming writer did not produce checksum")?,
+                )?;
+                for name in [META_FILE, PAYLOAD_FILE, CHECKSUM_FILE] {
+                    control.check(0)?;
+                    fs::File::open(tmp_dir.join(name))?.sync_all()?;
+                }
+                if let Some(limit) = self.max_bytes {
+                    let bytes = fs::read_dir(&tmp_dir)?.try_fold(
+                        0u64,
+                        |sum, entry| -> std::io::Result<_> {
+                            Ok(sum.saturating_add(entry?.metadata()?.len()))
+                        },
+                    )?;
+                    anyhow::ensure!(
+                        bytes <= limit as u64,
+                        "Flash prefix entry including metadata exceeds disk quota"
+                    );
+                }
+            }
             Ok(())
         })();
 
@@ -2217,6 +2380,10 @@ impl PagedPrefixStore {
             return Err(err);
         }
 
+        if let Err(error) = control.check(0) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(error);
+        }
         if final_dir.exists() {
             fs::remove_dir_all(&final_dir)
                 .with_context(|| format!("replace prefix cache dir {}", final_dir.display()))?;
@@ -2228,6 +2395,8 @@ impl PagedPrefixStore {
                 final_dir.display()
             )
         })?;
+        #[cfg(unix)]
+        fs::File::open(&self.root)?.sync_all()?;
         if let Some(max_bytes) = self.max_bytes {
             self.evict_to_disk_capacity(&key, max_bytes)?;
         }
@@ -2243,6 +2412,7 @@ impl PagedPrefixStore {
         self.validate_entry(spec, entry)?;
 
         let key = Self::key_for(spec);
+        // A Flash entry's digest is checked when it is loaded.
         if self.entry_metadata_matches(spec, &key)? {
             return Ok((key, false));
         }
@@ -2268,6 +2438,10 @@ impl PagedPrefixStore {
             .map_or_else(Vec::new, |queue| {
                 queue.pending_cached_lengths(self, max_cached_len)
             });
+        lengths.extend(super::prefix_save::pending_lengths(
+            self.root(),
+            max_cached_len,
+        ));
         // Whole prefixes live under `wp8/`; `<root>/<key>/` holds immutable
         // blocks and legacy whole-prefix entries, which are not read.
         lengths.extend(self.wp8_cached_lengths(max_cached_len)?);
@@ -2288,6 +2462,9 @@ impl PagedPrefixStore {
         {
             return Ok(true);
         }
+        if super::prefix_save::contains_pending(self.root(), spec) {
+            return Ok(true);
+        }
         self.contains_persisted(spec)
     }
 
@@ -2300,6 +2477,9 @@ impl PagedPrefixStore {
     pub fn load_observed(&self, spec: &PagedPrefixKeySpec) -> Result<PagedPrefixLoadResult> {
         self.validate_spec(spec)?;
         if spec.entry_kind == PrefixEntryKind::WholePrefix {
+            if let Ok(Some(hit)) = super::prefix_save::pending(self, spec) {
+                return Ok(hit);
+            }
             let observed = self.load_segmented_observed(spec, None)?;
             let entry = observed
                 .entry
@@ -2307,6 +2487,8 @@ impl PagedPrefixStore {
                 .transpose()?;
             return Ok(PagedPrefixLoadResult {
                 key: observed.key,
+                source: (observed.status == PagedPrefixLoadStatus::Hit)
+                    .then_some(PrefixLoadSource::Ssd),
                 status: observed.status,
                 entry,
                 stats: observed.stats,
@@ -2327,12 +2509,20 @@ impl PagedPrefixStore {
         {
             return Ok(observed);
         }
+        match super::prefix_save::pending(self, spec) {
+            Ok(Some(hit)) => return Ok(hit),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "pending Flash snapshot unavailable; trying SSD or recomputing")
+            }
+        }
         let key = Self::key_for(spec);
         let entry_dir = self.root.join(&key);
         if !entry_dir.is_dir() {
             return Ok(PagedPrefixLoadResult {
                 key,
                 status: PagedPrefixLoadStatus::MissingEntry,
+                source: None,
                 entry: None,
                 stats: None,
             });
@@ -2349,6 +2539,7 @@ impl PagedPrefixStore {
                 return Ok(PagedPrefixLoadResult {
                     key,
                     status: PagedPrefixLoadStatus::InvalidMetadata,
+                    source: None,
                     entry: None,
                     stats: None,
                 });
@@ -2358,12 +2549,31 @@ impl PagedPrefixStore {
             return Ok(PagedPrefixLoadResult {
                 key,
                 status: PagedPrefixLoadStatus::MetadataMismatch,
+                source: None,
                 entry: None,
                 stats: None,
             });
         }
 
         let payload_path = entry_dir.join(PAYLOAD_FILE);
+        if spec
+            .main_layers
+            .iter()
+            .any(|layer| layer.kind == PrefixLayerKind::Flash)
+            && !fs::read_to_string(entry_dir.join(CHECKSUM_FILE))
+                .ok()
+                .zip(payload_digest(&payload_path).ok())
+                .is_some_and(|(expected, actual)| expected == actual)
+        {
+            super::prefix_save::invalidated(&self.root, spec);
+            return Ok(PagedPrefixLoadResult {
+                key,
+                status: PagedPrefixLoadStatus::PayloadInvalid,
+                source: None,
+                entry: None,
+                stats: None,
+            });
+        }
         let payload_path_string = payload_path.to_string_lossy().into_owned();
         let (mut tensors, _metadata) = match mlx::io::load_safetensors(&payload_path_string) {
             Ok(loaded) => loaded,
@@ -2371,6 +2581,7 @@ impl PagedPrefixStore {
                 return Ok(PagedPrefixLoadResult {
                     key,
                     status: PagedPrefixLoadStatus::PayloadReadFailed,
+                    source: None,
                     entry: None,
                     stats: None,
                 });
@@ -2382,6 +2593,7 @@ impl PagedPrefixStore {
                 return Ok(PagedPrefixLoadResult {
                     key,
                     status: PagedPrefixLoadStatus::PayloadInvalid,
+                    source: None,
                     entry: None,
                     stats: None,
                 });
@@ -2391,6 +2603,7 @@ impl PagedPrefixStore {
             return Ok(PagedPrefixLoadResult {
                 key,
                 status: PagedPrefixLoadStatus::PayloadInvalid,
+                source: None,
                 entry: None,
                 stats: None,
             });
@@ -2399,14 +2612,25 @@ impl PagedPrefixStore {
             return Ok(PagedPrefixLoadResult {
                 key,
                 status: PagedPrefixLoadStatus::EntryInvalid,
+                source: None,
                 entry: None,
                 stats: None,
             });
         }
         let stats = entry.observability_stats(spec.cached_len);
+        if spec
+            .main_layers
+            .iter()
+            .any(|l| l.kind == PrefixLayerKind::Flash)
+        {
+            super::prefix_save::disk_hit(&self.root, spec);
+        }
+        // Recency is advisory: an unwritable cache must still be usable.
+        let _ = fs::write(entry_dir.join(".access"), []);
         Ok(PagedPrefixLoadResult {
             key,
             status: PagedPrefixLoadStatus::Hit,
+            source: Some(PrefixLoadSource::Ssd),
             entry: Some(entry),
             stats: Some(stats),
         })
@@ -2861,6 +3085,25 @@ fn validate_layer_spec(
         validate_tensor_spec(&format!("layer {idx} tensor {tensor_idx}"), tensor)?;
     }
     match spec.kind {
+        PrefixLayerKind::DFlash2 => {
+            require_tensor_count(idx, spec, 2)?;
+            for tensor in &spec.tensors {
+                anyhow::ensure!(
+                    tensor.shape.len() == 3 && tensor.shape[0] == 1,
+                    "invalid DFlash2 prefix context layout"
+                );
+            }
+        }
+        PrefixLayerKind::Flash => {
+            anyhow::ensure!(
+                (5..=6).contains(&spec.tensors.len()),
+                "invalid Flash tensor count"
+            );
+            anyhow::ensure!(
+                spec.tensors[0].dtype == Dtype::Int32 && spec.tensors[0].shape == [6],
+                "invalid Flash metadata layout"
+            );
+        }
         PrefixLayerKind::FullDense => {
             require_tensor_count(idx, spec, 2)?;
             for (name, tensor) in ["K", "V"].iter().zip(spec.tensors.iter()) {
@@ -2983,6 +3226,25 @@ fn validate_layer_payload(
     payload: &PrefixLayerPayload,
 ) -> Result<()> {
     match (spec.kind, payload) {
+        (PrefixLayerKind::Flash, PrefixLayerPayload::Flash { tensors }) => {
+            anyhow::ensure!(
+                tensors.len() == spec.tensors.len(),
+                "Flash tensor count mismatch"
+            );
+            for (i, (expected, tensor)) in spec.tensors.iter().zip(tensors).enumerate() {
+                validate_tensor_payload(&format!("layer {idx} Flash {i}"), expected, tensor)?;
+            }
+        }
+        (
+            PrefixLayerKind::DFlash2,
+            PrefixLayerPayload::DFlash2 {
+                context_hidden,
+                last_hidden,
+            },
+        ) => {
+            validate_tensor_payload("DFlash2 context", &spec.tensors[0], context_hidden)?;
+            validate_tensor_payload("DFlash2 final hidden", &spec.tensors[1], last_hidden)?;
+        }
         (PrefixLayerKind::FullDense, PrefixLayerPayload::FullDense { k, v }) => {
             validate_tensor_payload(&format!("layer {idx} dense K"), &spec.tensors[0], k)?;
             validate_tensor_payload(&format!("layer {idx} dense V"), &spec.tensors[1], v)?;
@@ -3127,9 +3389,30 @@ fn tensor_metadata(spec: &PrefixTensorSpec) -> TensorSpecMetadata {
     }
 }
 
+pub(super) fn entry_tensors(entry: &PagedPrefixEntry) -> HashMap<String, Array> {
+    let mut tensors = HashMap::new();
+    insert_entry_tensors(entry, &mut tensors);
+    tensors
+}
+
 fn insert_entry_tensors(entry: &PagedPrefixEntry, tensors: &mut HashMap<String, Array>) {
     for (idx, layer) in entry.main_layers.iter().enumerate() {
         match layer {
+            PrefixLayerPayload::DFlash2 {
+                context_hidden,
+                last_hidden,
+            } => {
+                tensors.insert(
+                    format!("main_{idx:04}_dflash2_context"),
+                    context_hidden.clone(),
+                );
+                tensors.insert(format!("main_{idx:04}_dflash2_last"), last_hidden.clone());
+            }
+            PrefixLayerPayload::Flash { tensors: arrays } => {
+                for (i, tensor) in arrays.iter().enumerate() {
+                    tensors.insert(format!("main_{idx:04}_flash_{i}"), tensor.clone());
+                }
+            }
             PrefixLayerPayload::FullDense { k, v } => {
                 tensors.insert(main_dense_k_name(idx), k.clone());
                 tensors.insert(main_dense_v_name(idx), v.clone());
@@ -3177,13 +3460,22 @@ fn insert_entry_tensors(entry: &PagedPrefixEntry, tensors: &mut HashMap<String, 
     }
 }
 
-fn entry_from_tensors(
+pub(super) fn entry_from_tensors(
     spec: &PagedPrefixKeySpec,
     tensors: &mut HashMap<String, Array>,
 ) -> Result<PagedPrefixEntry> {
     let mut main_layers = Vec::with_capacity(spec.main_layers.len());
     for (idx, layer_spec) in spec.main_layers.iter().enumerate() {
         let layer = match layer_spec.kind {
+            PrefixLayerKind::DFlash2 => PrefixLayerPayload::DFlash2 {
+                context_hidden: take_tensor(tensors, format!("main_{idx:04}_dflash2_context"))?,
+                last_hidden: take_tensor(tensors, format!("main_{idx:04}_dflash2_last"))?,
+            },
+            PrefixLayerKind::Flash => PrefixLayerPayload::Flash {
+                tensors: (0..layer_spec.tensors.len())
+                    .map(|i| take_tensor(tensors, format!("main_{idx:04}_flash_{i}")))
+                    .collect::<Result<_>>()?,
+            },
             PrefixLayerKind::FullDense => PrefixLayerPayload::FullDense {
                 k: take_tensor(tensors, main_dense_k_name(idx))?,
                 v: take_tensor(tensors, main_dense_v_name(idx))?,
@@ -3360,6 +3652,23 @@ mod tests {
             mtp_last_hidden,
             gemma4_drafter_last_hidden: None,
         }
+    }
+
+    #[test]
+    fn arithmetic_backends_partition_disk_keys_without_changing_model_ownership() {
+        let spec = spec(vec![1, 2], 2, None, vec![], vec![], None);
+        let gpu = PagedPrefixStore::key_for_policy(&spec, None);
+        let ane = PagedPrefixStore::key_for_policy(
+            &spec,
+            Some("ane-dense-w8a8-v2;units=9;pipeline=0".into()),
+        );
+        let other = PagedPrefixStore::key_for_policy(
+            &spec,
+            Some("ane-dense-w8a8-v2;units=12;pipeline=1".into()),
+        );
+        assert_ne!(gpu, ane);
+        assert_ne!(ane, other);
+        assert_eq!(spec.model_id, "qwen3-test");
     }
 
     #[test]
@@ -5082,5 +5391,202 @@ mod tests {
                 &format!("{kind} segment"),
             );
         }
+    }
+}
+
+fn payload_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+struct PrefixWriterLock(fs::File);
+impl PrefixWriterLock {
+    fn acquire(root: &Path) -> Result<Self> {
+        Self::acquire_controlled(root, &super::prefix_stream::WriteControl::sync())
+    }
+    fn acquire_controlled(
+        root: &Path,
+        control: &super::prefix_stream::WriteControl<'_>,
+    ) -> Result<Self> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(".writer.lock"))?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            loop {
+                control.check(0)?;
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::WouldBlock
+                    && error.kind() != std::io::ErrorKind::Interrupted
+                {
+                    return Err(error.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Ok(Self(file))
+    }
+}
+impl Drop for PrefixWriterLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod flash_durable_tests {
+    use super::*;
+    pub(crate) fn fixture(root: &Path) -> (PagedPrefixStore, PagedPrefixKeySpec, PagedPrefixEntry) {
+        let tensors = vec![
+            Array::try_from(([1, 0, 0, 1, 0, 0].as_slice(), [6])).unwrap(),
+            Array::zeros([1, 3, 8], Dtype::Bfloat16).unwrap(),
+            Array::zeros([1, 1, 2, 32], Dtype::Float32).unwrap(),
+            Array::zeros([1], Dtype::Uint32).unwrap(),
+            Array::zeros([1], Dtype::Bfloat16).unwrap(),
+        ];
+        let entry = PagedPrefixEntry {
+            main_layers: vec![PrefixLayerPayload::Flash { tensors }],
+            ..Default::default()
+        };
+        let spec = PagedPrefixKeySpec {
+            entry_kind: PrefixEntryKind::WholePrefix,
+            model_id: "flash-test-artifact".into(),
+            token_ids: vec![1],
+            cached_len: 1,
+            fingerprint: Some("flash-text-v1".into()),
+            block_size: 128,
+            kv_cache_profile: Some("weights-v1;affine4g32".into()),
+            main_layers: entry.main_layer_specs(),
+            mtp_layers: vec![],
+            mtp_last_hidden: None,
+            gemma4_drafter_last_hidden: None,
+        };
+        (
+            PagedPrefixStore::new(root).with_max_bytes(1024 * 1024),
+            spec,
+            entry,
+        )
+    }
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn flash_durable_checksum_detects_bitrot_and_recompute_repairs_it() {
+        let root = std::env::temp_dir().join(format!("flash-durable-{}", uuid::Uuid::new_v4()));
+        let (store, spec, entry) = fixture(&root);
+        let key = store.save(&spec, &entry).unwrap();
+        assert_eq!(
+            store.load_observed(&spec).unwrap().status,
+            PagedPrefixLoadStatus::Hit
+        );
+        let _ = key;
+        let path = store.wp8_entry_dir(&spec).join("private.safetensors");
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            store.load_observed(&spec).unwrap().status,
+            PagedPrefixLoadStatus::PayloadInvalid
+        );
+        assert!(store.save_if_absent(&spec, &entry).unwrap().1);
+        assert_eq!(
+            store.load_observed(&spec).unwrap().status,
+            PagedPrefixLoadStatus::Hit
+        );
+        let mut foreign = spec.clone();
+        foreign.kv_cache_profile = Some("weights-v2".into());
+        assert_ne!(
+            PagedPrefixStore::key_for(&spec),
+            PagedPrefixStore::key_for(&foreign)
+        );
+        assert!(store.load(&foreign).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn flash_disk_lru_retains_reused_record_and_evicts_older_record() {
+        let root = std::env::temp_dir().join(format!("flash-lru-{}", uuid::Uuid::new_v4()));
+        let (store, first, entry) = fixture(&root);
+        store.save(&first, &entry).unwrap();
+        let first_dir = store.wp8_entry_dir(&first);
+        let bytes = directory_disk_bytes(&first_dir).unwrap() as usize;
+        let store = PagedPrefixStore::new(&root).with_max_bytes(bytes * 2 + 128);
+        let mut second = first.clone();
+        second.token_ids = vec![2];
+        store.save(&second, &entry).unwrap();
+        let second_dir = store.wp8_entry_dir(&second);
+        // Force a deterministic old recency independent of filesystem clock
+        // granularity, then verify that loading first refreshes its recency.
+        for (age, dir) in [&first_dir, &second_dir].into_iter().enumerate() {
+            let path = dir.join(".access");
+            fs::write(&path, []).unwrap();
+            fs::File::open(path)
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(age as u64)),
+                )
+                .unwrap();
+        }
+        assert!(store.load(&first).unwrap().is_some());
+        let mut third = first.clone();
+        third.token_ids = vec![3];
+        store.save(&third, &entry).unwrap();
+        assert!(first_dir.is_dir());
+        assert!(!second_dir.exists());
+        assert!(store.wp8_entry_dir(&third).is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn flash_quota_counts_headers_and_crashed_writes_are_invisible_and_reaped() {
+        let root = std::env::temp_dir().join(format!("flash-quota-{}", uuid::Uuid::new_v4()));
+        let (store, spec, entry) = fixture(&root);
+        let stale = store
+            .wp8_entry_dir(&spec)
+            .parent()
+            .unwrap()
+            .join(".tmp-crashed-writer");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(
+            stale.join(META_FILE),
+            serde_json::to_vec(&metadata_for(&spec, &PagedPrefixStore::key_for(&spec)).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(store.cached_lengths_descending(10).unwrap().is_empty());
+        let tiny = PagedPrefixStore::new(&root).with_max_bytes(spec.payload_bytes());
+        assert!(tiny.save(&spec, &entry).is_err());
+        assert!(store.load(&spec).unwrap().is_none());
+        assert!(store.cached_lengths_descending(10).unwrap().is_empty());
+        store.save(&spec, &entry).unwrap();
+        // The first write to this root reaps the crashed writer's remnant.
+        assert!(!stale.exists());
+        assert_eq!(store.cached_lengths_descending(10).unwrap(), [1]);
+        fs::remove_dir_all(root).unwrap();
     }
 }

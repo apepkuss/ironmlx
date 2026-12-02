@@ -32,6 +32,7 @@ pub mod runtime_config;
 pub(crate) mod adaptive_admission;
 pub(crate) mod dflash2_actor;
 pub(crate) mod dflash2_budget;
+pub(crate) mod dflash2_group_cost;
 pub(crate) mod dflash2_prefix_store;
 pub(crate) mod dflash2_prefix_writer;
 pub(crate) mod dflash2_step_diagnostic;
@@ -75,3 +76,5 @@ pub mod embedding_execution;
 
 pub mod alignment_execution;
 pub mod diarization_execution;
+
+pub mod flash_load;

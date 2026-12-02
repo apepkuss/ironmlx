@@ -29,7 +29,8 @@ fn weight_eval_chunk_bytes() -> u64 {
 }
 
 /// Storage bytes retained by the runtime after loader sanitization, split by
-/// the component that first touches the corresponding mmap-backed tensors.
+/// the runtime component that consumes them. This is a storage inventory,
+/// not a promise of additional first-use memory liability.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoadedTensorComponentBytes {
     pub text: usize,
@@ -185,6 +186,9 @@ pub fn preflight_model_metadata(model_dir: &Path) -> Result<ModelMetadataPreflig
             "gemma4_assistant" | "gemma4_unified_assistant" => "gemma4_drafter",
             _ => {
                 crate::models::ModelArchitecture::from_model_type(model_type)?;
+                if model_type == "qwen4_exp" {
+                    crate::models::qwen4_exp::config::FlashTextConfig::from_root(&config_raw)?;
+                }
                 "base"
             }
         }
@@ -312,7 +316,7 @@ impl TokenizerConfig {
     }
 }
 
-/// Mmap-eager safetensors model loader. Owns all tensor data + parsed config.
+/// Eagerly evaluated safetensors model loader. Owns tensor data and parsed config.
 pub struct Loader {
     weights: WeightMap,
     tokenizer_config: TokenizerConfig,
@@ -328,6 +332,11 @@ enum SanitizeMode {
     Mtp,
     Gemma4Drafter,
     DFlash2Draft,
+    #[cfg(unix)]
+    FlashText {
+        resident_budget_bytes: u64,
+        paged_experts: bool,
+    },
     /// Only the vision encoder's tensors (read and evaluated on their own).
     VisionOnly,
     Embedding {
@@ -340,7 +349,10 @@ impl SanitizeMode {
     fn weight_component(self) -> WeightComponent {
         match self {
             Self::Mtp | Self::Gemma4Drafter | Self::DFlash2Draft => WeightComponent::Draft,
-            Self::Text { .. } | Self::VisionOnly | Self::Embedding { .. } => WeightComponent::Main,
+            Self::Text { .. }
+            | Self::FlashText { .. }
+            | Self::VisionOnly
+            | Self::Embedding { .. } => WeightComponent::Main,
         }
     }
 }
@@ -364,9 +376,51 @@ impl WeightSource for Loader {
 }
 
 impl Loader {
+    /// Flash text loading. PLE remains in bounded positional-I/O
+    /// storage and vision/MTP are excluded before any eager evaluation.
+    /// Callers must compute a FlashLoadPlan before opening this loader.
+    #[cfg(unix)]
+    pub fn open_flash_text(model_dir: &Path, resident_budget_bytes: u64) -> Result<Self> {
+        Self::open_flash_text_with(
+            model_dir,
+            resident_budget_bytes,
+            false,
+            &LoadObserver::noop(),
+        )
+    }
+
+    #[cfg(unix)]
+    pub fn open_flash_text_paged(model_dir: &Path, resident_budget_bytes: u64) -> Result<Self> {
+        Self::open_flash_text_with(
+            model_dir,
+            resident_budget_bytes,
+            true,
+            &LoadObserver::noop(),
+        )
+    }
+
+    /// Flash text loading reporting weight progress to `observer`, and
+    /// stopping with [`super::LoadCancelled`] once it is cancelled.
+    /// `paged_experts` leaves the routed experts to bounded SSD paging.
+    #[cfg(unix)]
+    pub fn open_flash_text_with(
+        model_dir: &Path,
+        resident_budget_bytes: u64,
+        paged_experts: bool,
+        observer: &LoadObserver,
+    ) -> Result<Self> {
+        Self::open_impl(
+            model_dir,
+            SanitizeMode::FlashText {
+                resident_budget_bytes,
+                paged_experts,
+            },
+            observer,
+        )
+    }
     /// Open a directory containing `config.json`, `tokenizer_config.json`,
     /// and `model.safetensors` (single-file) or `model.safetensors.index.json`
-    /// (sharded). All weights are mmap-loaded eagerly.
+    /// (sharded). Retained weights are eagerly read/evaluated on the load thread.
     ///
     /// `vision_tower.*` keys are **dropped** during sanitize — use
     /// [`Loader::open_multimodal`] when the vision encoder weights are needed.
@@ -523,6 +577,23 @@ impl Loader {
         )
         .with_context(|| format!("parsing {}", config_path.display()))?;
 
+        #[cfg(unix)]
+        if let SanitizeMode::FlashText {
+            resident_budget_bytes,
+            paged_experts,
+        } = sanitize_mode
+        {
+            crate::models::qwen4_exp::config::FlashTextConfig::from_root(&config_raw)?;
+            let files = crate::core::tensor_file::ModelTensorFiles::open(model_dir)?;
+            let bytes = files
+                .tensors()
+                .filter(|(key, _)| flash_resident_tensor(key, paged_experts))
+                .try_fold(0u64, |n, (_, info)| n.checked_add(info.bytes()))
+                .context("Flash resident weight bytes overflow")?;
+            anyhow::ensure!(bytes <= resident_budget_bytes,
+                "Flash resident weights require {bytes} bytes, reservation is {resident_budget_bytes}");
+        }
+
         let tokenizer_config = TokenizerConfig::from_model_dir(model_dir)?;
 
         let optiq_metadata = load_optiq_metadata(model_dir)?;
@@ -545,6 +616,11 @@ impl Loader {
         }
 
         match sanitize_mode {
+            #[cfg(unix)]
+            SanitizeMode::FlashText { paged_experts, .. } => {
+                tensors.retain(|key, _| flash_resident_tensor(key, paged_experts));
+                Self::sanitize(&mut tensors, &config_raw, false)?;
+            }
             SanitizeMode::Embedding {
                 keep_vision_tower,
                 keep_audio_tower,
@@ -696,7 +772,7 @@ impl Loader {
 
     /// Storage bytes grouped by the runtime component that consumes them.
     /// This is metadata-only accounting and never evaluates or touches tensor
-    /// contents, so model loading retains its mmap-on-demand behavior.
+    /// contents; `open_impl` has already eagerly evaluated retained tensors.
     pub fn loaded_tensor_component_bytes(&self) -> LoadedTensorComponentBytes {
         tensor_component_storage_bytes(self.weights.tensors())
     }
@@ -955,6 +1031,14 @@ impl Loader {
 
 fn tensor_bytes(tensor: &Array) -> usize {
     tensor.size().saturating_mul(tensor.dtype().byte_size())
+}
+
+#[cfg(unix)]
+fn flash_resident_tensor(key: &str, paged_experts: bool) -> bool {
+    key.starts_with("language_model.")
+        && !key.contains(".ngram_embedding.")
+        && !key.contains("mtp.")
+        && (!paged_experts || !key.contains(".mlp.switch_mlp."))
 }
 
 fn tensor_storage_bytes(tensors: &HashMap<String, Array>) -> usize {
