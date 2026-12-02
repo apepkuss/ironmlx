@@ -14,6 +14,7 @@ mod mlp;
 mod model;
 mod moe;
 mod ops;
+pub(crate) mod precision;
 mod profile;
 mod quant_fusion;
 mod rope;

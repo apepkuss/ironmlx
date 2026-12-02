@@ -336,7 +336,7 @@ impl Gemma4TextModel {
                 seq,
                 None,
                 None,
-                Dtype::Bfloat16,
+                self.hidden_dtype(),
                 target,
             )?;
             profile::eval("gemma4_text_full_mask_build", &[&mask], t0, profile)?;
@@ -358,7 +358,7 @@ impl Gemma4TextModel {
                 seq,
                 Some(self.cfg.sliding_window),
                 image_blocks,
-                Dtype::Bfloat16,
+                self.hidden_dtype(),
                 target,
             )?;
             profile::eval("gemma4_text_sliding_mask_build", &[&mask], t0, profile)?;
@@ -579,7 +579,7 @@ impl Gemma4TextModel {
                 seq,
                 Some(self.cfg.sliding_window),
                 None,
-                Dtype::Bfloat16,
+                self.hidden_dtype(),
                 target,
             )?)
         } else {

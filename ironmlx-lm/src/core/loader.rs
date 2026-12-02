@@ -614,6 +614,22 @@ impl Loader {
         ) {
             load_optiq_vision_sidecar(model_dir, &config_raw, &mut tensors)?;
         }
+        if config_raw["model_type"]
+            .as_str()
+            .is_some_and(crate::models::gemma4::precision::is_gemma4_model_type)
+        {
+            if let Some(dtype) = crate::models::gemma4::precision::bf16_weight_load_dtype()? {
+                tracing::info!(
+                    ?dtype,
+                    "Gemma 4 BF16 weights load in the faster dtype for this GPU"
+                );
+                for tensor in tensors.values_mut() {
+                    if tensor.dtype() == mlx::Dtype::Bfloat16 {
+                        *tensor = mlx::ops::cast::astype(tensor, dtype)?;
+                    }
+                }
+            }
+        }
 
         match sanitize_mode {
             #[cfg(unix)]
