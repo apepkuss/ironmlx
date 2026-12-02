@@ -920,7 +920,15 @@ where
         {
             guard.keep_full_kv_history();
         }
-        guard.model_meta()
+        let mut meta = guard.model_meta();
+        // Quantized K/V costs what its packed form occupies, not the dense
+        // figure, wherever the model can say what that is.
+        if let Some(cost) =
+            kv_cache_turboquant_bits.and_then(|bits| guard.turboquant_cache_cost(bits))
+        {
+            meta.cache_cost = Some(cost);
+        }
+        meta
     };
     meta.weight_bytes =
         effective_model_weight_bytes(meta.weight_bytes, static_memory_estimate.total_cold_bytes());

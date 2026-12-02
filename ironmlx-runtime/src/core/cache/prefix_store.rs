@@ -1037,7 +1037,10 @@ impl AsyncPrefixStoreQueue {
                             .fetch_add(1, Ordering::Relaxed);
                     } else if let Err(error) = job.entry.save_if_absent(&job.store, &job.spec) {
                         worker_counters.failed_total.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(%error, "async paged prefix store write failed");
+                        tracing::warn!(
+                            error = %format_args!("{error:#}"),
+                            "async paged prefix store write failed"
+                        );
                     } else {
                         worker_counters
                             .completed_total

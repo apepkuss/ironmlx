@@ -3883,6 +3883,10 @@ async fn load_engine_variant(
         ModelArchitecture::Gemma4 => {
             let model_impl = run_load_section(|| Gemma4Model::from_loader(&loader))
                 .context("Gemma4Model::from_loader")?;
+            crate::core::resident_weights::pin_derived_weights(
+                &model.id,
+                model_impl.derived_weight_arrays(),
+            );
             if let Some(mtp_config) = mtp_config {
                 let state = build_gemma4_drafter_causal_state(
                     model_impl,

@@ -112,6 +112,20 @@ pub trait Model {
         true
     }
 
+    /// Cache cost of K/V stored as TurboQuant `bits`, from the model's own
+    /// layer geometry. `None`: the model offers none, and memory accounting
+    /// keeps [`ModelMeta::cache_cost`], the dense figure.
+    fn turboquant_cache_cost(&self, _bits: TurboQuantKVBits) -> Option<CacheCost> {
+        None
+    }
+
+    /// Weights the model built from the checkpoint while loading (fused
+    /// projections) and holds in place of the loader's tensors. Resident
+    /// pinning of the loader's tensors does not reach these buffers.
+    fn derived_weight_arrays(&self) -> Vec<&Array> {
+        Vec::new()
+    }
+
     /// Dtype expected by this model's KV cache tensors.
     fn cache_dtype(&self) -> Dtype {
         Dtype::Bfloat16

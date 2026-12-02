@@ -819,6 +819,30 @@ impl ImmutablePrefixBlockPool {
         }
     }
 
+    /// Leading tokens of `prompt_ids` that in-memory blocks hold, walked the
+    /// way [`restore_immutable_prefix_blocks`] walks them, without loading
+    /// any block from the store.
+    fn resident_prefix_tokens(&self, prompt_ids: &[u32]) -> usize {
+        if self.max_blocks == 0 || prompt_ids.len() <= 1 {
+            return 0;
+        }
+        let mut parent = None;
+        let mut blocks = 0;
+        for block_index in 0..(prompt_ids.len() - 1) / self.block_size {
+            let start = block_index * self.block_size;
+            let key = ImmutablePrefixBlockLookupKey {
+                parent,
+                tokens: prompt_ids[start..start + self.block_size].into(),
+            };
+            let Some(&id) = self.lookup.get(&key) else {
+                break;
+            };
+            parent = Some(id);
+            blocks += 1;
+        }
+        blocks * self.block_size
+    }
+
     fn touch(&mut self, id: u64) {
         self.access_clock = self.access_clock.saturating_add(1);
         if let Some(entry) = self.entries.get_mut(&id) {
@@ -964,6 +988,9 @@ pub struct AdmitMidHandle {
     /// B=1 temp KV cache; `temp_cache.offsets[0]` advances from `0` to
     /// `prompt_len` across the chunk loop.
     pub(crate) temp_cache: Vec<ironmlx_lm::core::cache::layer::LayerCache>,
+    /// A FullPaged text row: it prefills into the main page pool under its
+    /// own block table, after any restored immutable prefix, and
+    /// `temp_cache` stays empty.
     pub(crate) immutable_in_place: bool,
     pub(crate) prefix_fingerprint: PrefixFingerprint,
     pub(crate) is_vl: bool,
@@ -2772,32 +2799,35 @@ fn immutable_bundle_entry(
     cache: &[LayerCache],
     bundle: &ImmutablePrefixBlockBundle,
 ) -> Result<PagedPrefixEntry> {
-    let mut main_layers = Vec::with_capacity(bundle.handles.len());
-    let mut handle_index = 0_usize;
+    let mut pages = Vec::with_capacity(bundle.handles.len());
     for layer in cache {
         let LayerCache::Full(kv) = layer else {
             anyhow::bail!("immutable block export requires a FullPaged-only cache");
         };
         let handle = *bundle
             .handles
-            .get(handle_index)
+            .get(pages.len())
             .ok_or_else(|| anyhow!("immutable block export handle count mismatch"))?;
         let payload = kv
             .paged_immutable_block_prefix_on(bundle.pin, handle, ())?
             .ok_or_else(|| anyhow!("immutable block export layer is not FullPaged"))?;
-        main_layers.push(PrefixLayerPayload::FullPaged {
-            k_pages: payload.k_pages,
-            v_pages: payload.v_pages,
-        });
-        handle_index += 1;
+        pages.push((payload.k_pages, payload.v_pages));
     }
     anyhow::ensure!(
-        handle_index == bundle.handles.len(),
-        "immutable block export found {handle_index} layers for {} handles",
+        pages.len() == bundle.handles.len(),
+        "immutable block export found {} layers for {} handles",
+        pages.len(),
         bundle.handles.len()
     );
+    // Materialize the copies now: until evaluated they still read the page
+    // pool, and the next write to the pool would copy all of it.
+    let arrays: Vec<&Array> = pages.iter().flat_map(|(k, v)| [k, v]).collect();
+    mlx::transforms::eval(&arrays)?;
     Ok(PagedPrefixEntry {
-        main_layers,
+        main_layers: pages
+            .into_iter()
+            .map(|(k_pages, v_pages)| PrefixLayerPayload::FullPaged { k_pages, v_pages })
+            .collect(),
         ..PagedPrefixEntry::default()
     })
 }
@@ -3028,6 +3058,18 @@ fn try_load_immutable_block_from_store(
     );
     let pin = PagedKvBlockOwner::Immutable(id);
     let bundle = install_full_paged_immutable_block_from_entry(cache, pin, block_index, payload)?;
+    // The install writes the block into the page pool lazily. Evaluate it
+    // now: the load's reservation ends below, and the block then has to be
+    // in the footprint rather than waiting for the next forward to land.
+    let pools: Vec<&Array> = cache
+        .iter()
+        .filter_map(|layer| match layer {
+            LayerCache::Full(kv) => kv.paged(),
+            _ => None,
+        })
+        .flat_map(|paged| paged.k_pages().into_iter().chain(paged.v_pages()))
+        .collect();
+    mlx::transforms::eval(&pools)?;
     pool.next_id = pool.next_id.saturating_add(1);
     let chain_hash = immutable_prefix_chain_hash(&pool.model_id, parent_hash, tokens);
     pool.access_clock = pool.access_clock.saturating_add(1);
@@ -3058,6 +3100,8 @@ fn try_load_immutable_block_from_store(
     Ok(Some(id))
 }
 
+/// `on_resident(tokens)` runs after each block loaded from SSD, with the
+/// prefix length now resident: the caller settles what it reserved for it.
 fn restore_immutable_prefix_blocks(
     pool: &mut ImmutablePrefixBlockPool,
     cache: &mut [LayerCache],
@@ -3065,6 +3109,7 @@ fn restore_immutable_prefix_blocks(
     governor: Option<&crate::core::process_memory::SharedProcessMemoryGovernor>,
     destination: PagedKvBlockOwner,
     prompt_ids: &[u32],
+    mut on_resident: impl FnMut(usize),
 ) -> Result<Option<i32>> {
     if pool.max_blocks == 0 || prompt_ids.len() <= 1 {
         return Ok(None);
@@ -3104,6 +3149,7 @@ fn restore_immutable_prefix_blocks(
                 pool.stats.lookup_misses = pool.stats.lookup_misses.saturating_add(1);
                 break;
             };
+            on_resident(end);
             id
         };
         let entry = pool
@@ -6080,9 +6126,31 @@ pub struct Scheduler<M: Model> {
     cold_materialization_tracker:
         Arc<OnceLock<Arc<crate::core::process_memory::ColdMaterializationTracker>>>,
     runtime_usage: Arc<crate::core::runtime_usage::ModelRuntimeUsageCounters>,
-    governor_admission_reservations:
-        HashMap<RequestId, crate::core::process_memory::MemoryReservation>,
+    governor_admission_reservations: HashMap<RequestId, AdmissionReservation>,
     _marker: PhantomData<fn(&M) -> ()>,
+}
+
+/// A request's admission reservation with the K/V it was charged for.
+#[derive(Debug)]
+struct AdmissionReservation {
+    reservation: crate::core::process_memory::MemoryReservation,
+    /// K/V tokens the admission charged.
+    charged_tokens: usize,
+    /// `kv_len` of the request's latest prefill chunk plan.
+    planned_kv_len: Option<usize>,
+}
+
+impl AdmissionReservation {
+    /// Reserve only the K/V beyond the first `resident` tokens, which the
+    /// process footprint already holds.
+    fn settle_resident(&mut self, resident: usize, meta: &ironmlx_lm::core::model::ModelMeta) {
+        self.reservation
+            .shrink_to(crate::core::memory_budget::kv_cache_bytes(
+                1,
+                self.charged_tokens.saturating_sub(resident),
+                meta,
+            ));
+    }
 }
 
 impl<M: Model> std::fmt::Debug for Scheduler<M> {
@@ -6519,16 +6587,49 @@ impl<M: Model> Scheduler<M> {
     /// Plan a chunk of request `id`'s single-row prefill, leaving its own
     /// admission reservation out of the baseline.
     fn plan_prefill_chunk_for(
-        &self,
+        &mut self,
         id: RequestId,
         requested_tokens: usize,
         kv_len: usize,
     ) -> Result<Option<crate::core::process_memory::PrefillChunkPlan>> {
+        self.settle_materialized_admission(id, kv_len);
         let own = self
             .governor_admission_reservations
             .get(&id)
-            .map_or(0, |reservation| reservation.bytes());
+            .map_or(0, |admission| admission.reservation.bytes());
         self.plan_prefill_chunk_owned(requested_tokens, kv_len, 1, own)
+    }
+
+    /// A prefix restored in place from immutable blocks is resident: those
+    /// blocks were in memory, or were loaded from SSD and evaluated as each
+    /// was installed. Keep reserving only the K/V request `id` will add, as
+    /// admission does for the blocks already resident when it ran.
+    fn settle_restored_admission(&mut self, id: RequestId, restored: usize) {
+        let Some(admission) = self.governor_admission_reservations.get_mut(&id) else {
+            return;
+        };
+        admission.settle_resident(restored, &self.meta);
+        admission.planned_kv_len = Some(restored);
+    }
+
+    /// Keep reserving only the K/V request `id` has yet to write. A plan at
+    /// a `kv_len` past the previous plan's means a chunk ran in between, and
+    /// running it evaluated all of the row's K/V up to `kv_len`, the prefix
+    /// restored before the first chunk included: the process footprint
+    /// shows those bytes now, and keeping them reserved as well would count
+    /// them twice in the pressure level. The first plan settles nothing:
+    /// what was restored before it may not be evaluated yet.
+    fn settle_materialized_admission(&mut self, id: RequestId, kv_len: usize) {
+        let Some(admission) = self.governor_admission_reservations.get_mut(&id) else {
+            return;
+        };
+        if admission
+            .planned_kv_len
+            .is_some_and(|planned| kv_len > planned)
+        {
+            admission.settle_resident(kv_len, &self.meta);
+        }
+        admission.planned_kv_len = Some(kv_len);
     }
 
     fn plan_prefill_chunk_owned(
@@ -6857,16 +6958,16 @@ impl<M: Model> Scheduler<M> {
     }
 
     fn commit_governor_admission(&mut self, id: RequestId) {
-        if let Some(reservation) = self.governor_admission_reservations.remove(&id) {
-            reservation.commit();
+        if let Some(admission) = self.governor_admission_reservations.remove(&id) {
+            admission.reservation.commit();
         }
     }
 
     fn commit_governor_admission_after_materialization(&mut self, id: RequestId) {
-        let Some(reservation) = self.governor_admission_reservations.remove(&id) else {
+        let Some(admission) = self.governor_admission_reservations.remove(&id) else {
             return;
         };
-        reservation.commit();
+        admission.reservation.commit();
         if let Some(governor) = self.process_memory_governor.as_ref() {
             // Admission reserves the full KV cap before the first model step.
             // Once that step has been evaluated, one-shot KV buffers are part
@@ -6877,8 +6978,8 @@ impl<M: Model> Scheduler<M> {
     }
 
     fn commit_all_governor_admissions(&mut self) {
-        for (_, reservation) in self.governor_admission_reservations.drain() {
-            reservation.commit();
+        for (_, admission) in self.governor_admission_reservations.drain() {
+            admission.reservation.commit();
         }
     }
 
@@ -8193,10 +8294,29 @@ impl<M: Model> Scheduler<M> {
             }));
         }
 
+        // A prompt prefix restored in place from immutable blocks shares pages
+        // the process footprint already holds: the governor reserves only
+        // what this row adds. (The per-chunk prefill guard still checks the
+        // live footprint should those blocks be reclaimed before prefill.)
+        let resident_prefix_tokens = if req.pixel_values.is_none()
+            && req.kv_cache_turboquant_bits.is_none()
+            && self.cache.as_deref().is_some_and(cache_is_fullpaged_only)
+        {
+            self.immutable_prefix_blocks
+                .as_ref()
+                .map_or(0, |pool| pool.resident_prefix_tokens(&req.prompt_ids))
+        } else {
+            0
+        };
+        let governor_bytes = crate::core::memory_budget::kv_cache_bytes(
+            1,
+            charged_cap.saturating_sub(resident_prefix_tokens),
+            &self.meta,
+        );
         let governor_reservation = if let Some(governor) = self.process_memory_governor.as_ref() {
             let need = crate::core::process_memory::ReservationNeed::Admission;
             let mut snapshot = governor.sample_process();
-            if governor.reservation_blocked(&snapshot, requested_bytes, need) {
+            if governor.reservation_blocked(&snapshot, governor_bytes, need) {
                 let model_id = self
                     .paged_prefix_cache
                     .as_ref()
@@ -8209,7 +8329,7 @@ impl<M: Model> Scheduler<M> {
                     self.prefix_lru_cache.as_ref(),
                     model_id,
                     "scheduler_admission",
-                    requested_bytes,
+                    governor_bytes,
                     need,
                 );
             }
@@ -8221,7 +8341,7 @@ impl<M: Model> Scheduler<M> {
                     ceiling_bytes: snapshot.effective_ceiling_bytes,
                 }));
             }
-            match governor.try_reserve(requested_bytes, "scheduler_admission") {
+            match governor.try_reserve(governor_bytes, "scheduler_admission") {
                 Ok(reservation) => Some(reservation),
                 Err(error) => {
                     self.budget_state.release(requested_bytes);
@@ -8301,7 +8421,14 @@ impl<M: Model> Scheduler<M> {
         self.request_block_tables
             .insert(id, RequestBlockTable::new(id));
         if let Some(reservation) = governor_reservation {
-            self.governor_admission_reservations.insert(id, reservation);
+            self.governor_admission_reservations.insert(
+                id,
+                AdmissionReservation {
+                    reservation,
+                    charged_tokens: charged_cap,
+                    planned_kv_len: None,
+                },
+            );
         }
         // Seed this row's PRNG state from the request's sampler seed.
         if let Err(err) = self.init_row_prng(row_idx, seed) {
@@ -16440,6 +16567,7 @@ impl<M: Model> Scheduler<M> {
                         memory_governor.as_ref(),
                         *owner,
                         prompt_ids,
+                        |_| {},
                     )? {
                         self.runtime_usage
                             .record_prefix_cache_hit_tokens(restored as u64);
@@ -17987,6 +18115,8 @@ impl<M: Model> Scheduler<M> {
         let prefix_config = self.paged_prefix_cache.clone();
         let memory_governor = self.process_memory_governor.clone();
         let immutable_restored_start = if can_restore_in_place {
+            let meta = &self.meta;
+            let mut admission = self.governor_admission_reservations.get_mut(&id);
             match (self.immutable_prefix_blocks.as_mut(), self.cache.as_mut()) {
                 (Some(pool), Some(cache)) => restore_immutable_prefix_blocks(
                     pool,
@@ -17995,6 +18125,13 @@ impl<M: Model> Scheduler<M> {
                     memory_governor.as_ref(),
                     destination_owner,
                     &prompt_ids,
+                    // Each block from SSD is in the footprint once loaded;
+                    // admission reserved it too.
+                    |resident| {
+                        if let Some(admission) = admission.as_deref_mut() {
+                            admission.settle_resident(resident, meta);
+                        }
+                    },
                 )?,
                 _ => None,
             }
@@ -18003,6 +18140,7 @@ impl<M: Model> Scheduler<M> {
         };
         if let Some(restored) = immutable_restored_start {
             tracing::info!(row_idx, restored, "FullPaged immutable prefix block hit");
+            self.settle_restored_admission(id, usize::try_from(restored).unwrap_or(0));
             if let (Some(pool), Some(cache)) =
                 (self.immutable_prefix_blocks.as_mut(), self.cache.as_mut())
             {
@@ -18013,7 +18151,13 @@ impl<M: Model> Scheduler<M> {
                 )?;
             }
         }
-        let immutable_in_place = immutable_restored_start.is_some();
+        // A FullPaged text row prefills straight into the main page pool,
+        // restored or not. A detached cache would hold the whole prompt's
+        // K/V a second time while finalize copies it into the main pool,
+        // and FullPaged text has no whole-prefix restore or save that would
+        // need one (`restore_paged_prefix_for_prompt_row` and
+        // `save_paged_prefix_for_prompt_row` skip it).
+        let immutable_in_place = can_restore_in_place;
         let mut temp_cache = if immutable_in_place {
             Vec::new()
         } else {
@@ -18021,8 +18165,8 @@ impl<M: Model> Scheduler<M> {
         };
         let keeps_whole_prompt_logits = model.prefers_unsplit_b1_prefill() && !is_vl;
         let mut whole_prompt_logits = None;
-        let prefix_restored_start = if let Some(restored) = immutable_restored_start {
-            restored
+        let prefix_restored_start = if immutable_in_place {
+            immutable_restored_start.unwrap_or(0)
         } else {
             restore_paged_prefix_for_prompt_row(
                 self.paged_prefix_cache.as_ref(),
@@ -18352,8 +18496,9 @@ impl<M: Model> Scheduler<M> {
             handle.position_ids_full.clone()
         };
         if handle.immutable_in_place {
-            drop(prefill_plan);
-            return self.admit_mid_chunk_immutable_in_place(
+            // The plan's reservation covers the chunk's peak: hold it until
+            // the chunk has run.
+            let result = self.admit_mid_chunk_immutable_in_place(
                 handle,
                 model,
                 &input_ids,
@@ -18361,6 +18506,8 @@ impl<M: Model> Scheduler<M> {
                 chunk_end,
                 is_last,
             );
+            drop(prefill_plan);
+            return result;
         }
 
         // Forward via the B=1 single-stream API (same path GS chunked
@@ -22395,6 +22542,26 @@ mod tests {
     }
 
     #[test]
+    fn resident_prefix_tokens_counts_the_leading_in_memory_chain() {
+        let mut pool = ImmutablePrefixBlockPool::new("resident".into(), 4, 64, 1);
+        let prompt: Vec<u32> = (0..14).collect();
+        let key = |parent: Option<u64>, start: usize| ImmutablePrefixBlockLookupKey {
+            parent,
+            tokens: prompt[start..start + 4].into(),
+        };
+        assert_eq!(pool.resident_prefix_tokens(&prompt), 0);
+        pool.lookup.insert(key(None, 0), 10);
+        pool.lookup.insert(key(Some(10), 4), 11);
+        // The third block's tokens under a parent off the chain do not extend it.
+        pool.lookup.insert(key(Some(99), 8), 13);
+        assert_eq!(pool.resident_prefix_tokens(&prompt), 8);
+        pool.lookup.insert(key(Some(11), 8), 12);
+        // 13 tokens precede the last one: three whole blocks at most.
+        assert_eq!(pool.resident_prefix_tokens(&prompt), 12);
+        assert_eq!(pool.resident_prefix_tokens(&prompt[..12]), 8);
+    }
+
+    #[test]
     #[serial]
     fn immutable_reclaim_is_not_applicable_to_mixed_cache_layouts() {
         let mut pool = ImmutablePrefixBlockPool::new("mixed".into(), 128, 64, 1);
@@ -23404,6 +23571,119 @@ mod tests {
         assert!(governor.snapshot().sample_sequence > sample_sequence);
         assert!(!scheduler.governor_admission_reservations.contains_key(&id));
         assert!(scheduler.budget_state.active_bytes() > 0);
+    }
+
+    #[test]
+    fn process_governor_admission_releases_kv_as_prefill_chunks_write_it() {
+        use crate::core::process_memory::{
+            HostVmStatistics, MemoryGovernorConfig, MemoryTelemetry, ProcessMemoryGovernor,
+        };
+
+        let gib = 1024 * 1024 * 1024;
+        let governor = Arc::new(
+            ProcessMemoryGovernor::new(MemoryGovernorConfig {
+                static_reserve_bytes: 4 * gib,
+                minimum_prefill_chunk_tokens: 1,
+                ..MemoryGovernorConfig::default()
+            })
+            .expect("governor"),
+        );
+        governor.update(MemoryTelemetry {
+            total_ram_bytes: 32 * gib,
+            phys_footprint_bytes: Some(4 * gib),
+            vm: Some(HostVmStatistics {
+                free_bytes: 8 * gib,
+                inactive_bytes: 2 * gib,
+                active_bytes: 8 * gib,
+                wired_bytes: 8 * gib,
+            }),
+            mlx_active_bytes: Some(4 * gib),
+            mlx_cache_bytes: Some(0),
+            metal_limit_bytes: Some(24 * gib),
+        });
+
+        let mut scheduler = Scheduler::<FinishedPhaseFakeModel>::new(
+            1,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .expect("scheduler");
+        scheduler.process_memory_governor = Some(Arc::clone(&governor));
+        let id = scheduler.admit(mk_req(vec![1_u32; 4096])).expect("admit");
+        let own = |scheduler: &Scheduler<FinishedPhaseFakeModel>| {
+            scheduler.governor_admission_reservations[&id]
+                .reservation
+                .bytes()
+        };
+        let charged = scheduler.governor_admission_reservations[&id].charged_tokens;
+        let remaining = |kv_len: usize| {
+            crate::core::memory_budget::kv_cache_bytes(
+                1,
+                charged - kv_len,
+                &crate::core::memory_budget::test_meta_qwen35(),
+            )
+        };
+        let admitted = own(&scheduler);
+        assert_eq!(admitted, remaining(0));
+
+        // The first plan settles nothing: K/V restored before it (here at
+        // 1024) need not be evaluated yet.
+        drop(
+            scheduler
+                .plan_prefill_chunk_for(id, 1024, 1024)
+                .expect("plan"),
+        );
+        assert_eq!(own(&scheduler), admitted);
+        // A chunk ran: what it and the restore wrote is in the footprint.
+        drop(
+            scheduler
+                .plan_prefill_chunk_for(id, 1024, 2048)
+                .expect("plan"),
+        );
+        assert_eq!(own(&scheduler), remaining(2048));
+        assert_eq!(governor.snapshot().reserved_bytes, remaining(2048));
+        // Planning the same chunk again (a re-plan) settles nothing more.
+        drop(
+            scheduler
+                .plan_prefill_chunk_for(id, 1024, 2048)
+                .expect("plan"),
+        );
+        assert_eq!(own(&scheduler), remaining(2048));
+        drop(
+            scheduler
+                .plan_prefill_chunk_for(id, 1024, 3072)
+                .expect("plan"),
+        );
+        assert_eq!(own(&scheduler), remaining(3072));
+
+        scheduler.evict(id).expect("evict");
+        assert_eq!(governor.snapshot().reserved_bytes, 0);
+
+        // A prefix restored in place is resident at once; the first plan
+        // then starts from it.
+        let id = scheduler.admit(mk_req(vec![1_u32; 4096])).expect("admit");
+        scheduler.settle_restored_admission(id, 1024);
+        assert_eq!(own_of(&scheduler, id), remaining(1024));
+        drop(
+            scheduler
+                .plan_prefill_chunk_for(id, 1024, 1024)
+                .expect("plan"),
+        );
+        assert_eq!(own_of(&scheduler, id), remaining(1024));
+        drop(
+            scheduler
+                .plan_prefill_chunk_for(id, 1024, 2048)
+                .expect("plan"),
+        );
+        assert_eq!(own_of(&scheduler, id), remaining(2048));
+        scheduler.evict(id).expect("evict");
+        assert_eq!(governor.snapshot().reserved_bytes, 0);
+    }
+
+    fn own_of(scheduler: &Scheduler<FinishedPhaseFakeModel>, id: RequestId) -> usize {
+        scheduler.governor_admission_reservations[&id]
+            .reservation
+            .bytes()
     }
 
     #[test]
@@ -31488,6 +31768,69 @@ mod tests {
         scheduler.evict(source).expect("evict source");
         scheduler.evict(destination).expect("evict destination");
         scheduler.evict_all().expect("reset after active hit");
+        scheduler.discard_retained_immutable_prefix_cache();
+        crate::core::cache::process_async_prefix_store_queue().wait_idle();
+        std::fs::remove_dir_all(root).expect("cleanup prefix cache");
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn fullpaged_cold_mid_admission_prefills_in_place_without_a_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "ironmlx-immutable-cold-mid-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let config =
+            crate::core::cache::PagedPrefixCacheConfig::new(&root, "immutable-cold", 2, 64)
+                .expect("prefix config");
+        let mut scheduler = Scheduler::<StepDecodeMaskModel>::new(
+            2,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .expect("scheduler startup");
+        scheduler
+            .enable_paged_prefix_cache(config)
+            .expect("enable paged prefix cache");
+        let source = scheduler
+            .admit(mk_req(vec![1, 2, 3, 4, 5]))
+            .expect("admit source");
+        let model = StepDecodeMaskModel::default();
+        scheduler.prefill_admitted(&model).expect("source prefill");
+        let before = scheduler.request_owned_kv_stats();
+
+        // Shares no block with the running request: nothing to restore.
+        let mut handle = scheduler
+            .admit_mid_begin(mk_req(vec![7, 8, 9, 10, 11]), &model)
+            .expect("begin cold mid-admit");
+        assert!(handle.immutable_in_place);
+        assert!(handle.temp_cache.is_empty());
+        assert_eq!(handle.chunk_start, 0);
+        while !scheduler
+            .admit_mid_chunk(&mut handle, &model)
+            .expect("prefill cold prompt")
+        {}
+        let (destination, event) = scheduler
+            .admit_mid_finalize(handle, &model)
+            .expect("finalize cold mid-admit");
+        assert_eq!(event.id, destination);
+
+        let after = scheduler.request_owned_kv_stats();
+        // No detached cache was copied into the main pool.
+        assert_eq!(
+            after.physical.adopt_page_copies,
+            before.physical.adopt_page_copies
+        );
+        assert_eq!(after.layout_rebuild_page_copies, 0);
+        assert_eq!(after.physical.orphan_pages, 0);
+        assert!(after.immutable_prefix.blocks > before.immutable_prefix.blocks);
+        scheduler
+            .validate_request_owned_kv_invariants()
+            .expect("cold in-place invariants");
+
+        scheduler.evict(source).expect("evict source");
+        scheduler.evict(destination).expect("evict destination");
+        scheduler.evict_all().expect("reset after cold mid-admit");
         scheduler.discard_retained_immutable_prefix_cache();
         crate::core::cache::process_async_prefix_store_queue().wait_idle();
         std::fs::remove_dir_all(root).expect("cleanup prefix cache");

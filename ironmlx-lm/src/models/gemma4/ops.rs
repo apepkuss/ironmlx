@@ -441,6 +441,16 @@ pub fn logit_softcap_on(
     Ok(&capped * softcap)
 }
 
+/// `x * scalar` in `x`'s own dtype. A Rust `f32` operand is a strong F32
+/// array, so `bf16 * 2.0_f32` promotes the product to F32; the reference
+/// treats the constant as weakly typed and keeps BF16. Gemma4's activations
+/// follow the checkpoint dtype, so every scaled activation goes through here.
+pub fn mul_scalar_like_on(x: &Array, scalar: f32, target: StreamOrDevice) -> Result<Array> {
+    let scalar: Array = (&[scalar][..], ()).try_into()?;
+    let scalar = mlx::ops::cast::astype_on(&scalar, x.dtype(), target)?;
+    Ok(x * &scalar)
+}
+
 #[cfg(test)]
 fn scalar_f32(v: f32) -> Result<Array> {
     Ok((&[v][..], ()).try_into()?)

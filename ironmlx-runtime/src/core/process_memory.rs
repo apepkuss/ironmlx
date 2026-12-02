@@ -570,6 +570,9 @@ impl Default for MemoryGovernorSnapshot {
 #[derive(Debug)]
 struct GovernorState {
     snapshot: MemoryGovernorSnapshot,
+    /// The transient part of the outstanding prefill reservations: a chunk's
+    /// estimated peak, which the footprint takes on while the chunk runs.
+    prefill_transient_reserved_bytes: usize,
     candidate_level: PressureLevel,
     candidate_samples: u32,
     recovery_samples: u32,
@@ -668,6 +671,7 @@ impl ProcessMemoryGovernor {
             sample_gate: Mutex::new(()),
             state: Mutex::new(GovernorState {
                 snapshot: MemoryGovernorSnapshot::default(),
+                prefill_transient_reserved_bytes: 0,
                 candidate_level: PressureLevel::Normal,
                 candidate_samples: 0,
                 recovery_samples: 0,
@@ -799,11 +803,18 @@ impl ProcessMemoryGovernor {
             || telemetry.metal_limit_bytes.is_none();
         let soft = ratio_bytes(effective_ceiling, self.config.soft_ratio);
         let hard = ratio_bytes(effective_ceiling, self.config.hard_ratio);
+        // Reservations whose buffers the footprint takes on progressively
+        // are left out, so a sample taken while they materialize does not
+        // count the same bytes twice: a model load, and a running prefill
+        // chunk (its plan already kept usage plus its peak under the prefill
+        // target, which is below the hard watermark).
         let pressure_usage = current.saturating_add(
             state
                 .snapshot
                 .reserved_bytes
-                .saturating_sub(state.snapshot.model_load_reserved_bytes),
+                .saturating_sub(state.snapshot.model_load_reserved_bytes)
+                .saturating_sub(state.prefill_transient_reserved_bytes)
+                .saturating_sub(state.snapshot.prefill_cache_growth_reserved_bytes),
         );
         let observed = classify_observed_pressure(
             pressure_usage,
@@ -992,6 +1003,8 @@ impl ProcessMemoryGovernor {
                 .cold_materialization_reservations
                 .saturating_add(1);
         } else if kind == ReservationKind::Prefill {
+            state.prefill_transient_reserved_bytes =
+                state.prefill_transient_reserved_bytes.saturating_add(bytes);
             state.snapshot.prefill_reservations =
                 state.snapshot.prefill_reservations.saturating_add(1);
             state.snapshot.prefill_cache_growth_reserved_bytes = state
@@ -1021,6 +1034,9 @@ impl ProcessMemoryGovernor {
             state.snapshot.reserved_bytes = state
                 .snapshot
                 .reserved_bytes
+                .saturating_sub(transient_bytes);
+            state.prefill_transient_reserved_bytes = state
+                .prefill_transient_reserved_bytes
                 .saturating_sub(transient_bytes);
             state.snapshot.prefill_reservations =
                 state.snapshot.prefill_reservations.saturating_sub(1);
@@ -1503,6 +1519,20 @@ impl MemoryReservation {
         self.governor
             .release_reservation(self.bytes, self.cache_growth_liability_bytes, self.kind);
         self.committed = true;
+    }
+
+    /// Keep only `bytes` of a general reservation and release the rest: the
+    /// part its holder has since allocated, which the process footprint now
+    /// shows. A reservation never grows this way, and only general
+    /// reservations (admission K/V) shrink: the others are accounted as a
+    /// whole.
+    pub fn shrink_to(&mut self, bytes: usize) {
+        if self.kind != ReservationKind::General || bytes >= self.bytes {
+            return;
+        }
+        self.governor
+            .release_reservation(self.bytes - bytes, 0, self.kind);
+        self.bytes = bytes;
     }
 }
 
@@ -2326,6 +2356,54 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
+        assert_eq!(governor.snapshot().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn running_prefill_chunk_is_not_counted_twice_in_the_pressure_level() {
+        // Ceiling 24 GiB: soft 21.6, hard 22.8, prefill target 21.6.
+        let governor = Arc::new(ProcessMemoryGovernor::new(config()).unwrap());
+        governor.update(telemetry(gib(12)));
+        governor.update(telemetry(gib(12)));
+        let chunk = governor
+            .try_reserve_inner(gib(8), "prefill_chunk", ReservationKind::Prefill, 0)
+            .expect("the chunk fits");
+        // The chunk runs: the footprint takes on its peak.
+        governor.update(telemetry(gib(19)));
+        let sample = governor.update(telemetry(gib(19)));
+        assert_eq!(sample.pressure_level, PressureLevel::Normal);
+        drop(chunk);
+        assert_eq!(governor.snapshot().reserved_bytes, 0);
+
+        // An admission's K/V is still counted until it is allocated.
+        governor.update(telemetry(gib(17)));
+        governor.update(telemetry(gib(17)));
+        let admission = governor
+            .try_reserve(gib(4), "scheduler_admission")
+            .expect("admission fits");
+        governor.update(telemetry(gib(19)));
+        let sample = governor.update(telemetry(gib(19)));
+        assert_eq!(sample.pressure_level, PressureLevel::Hard);
+        drop(admission);
+    }
+
+    #[test]
+    fn general_reservation_shrinks_to_what_is_left_unallocated() {
+        let governor = Arc::new(ProcessMemoryGovernor::new(config()).unwrap());
+        governor.update(telemetry(gib(8)));
+        let mut admission = governor
+            .try_reserve(gib(4), "scheduler_admission")
+            .expect("admission fits");
+        assert_eq!(governor.snapshot().reserved_bytes, gib(4));
+        // Never grows.
+        admission.shrink_to(gib(5));
+        assert_eq!(admission.bytes(), gib(4));
+        assert_eq!(governor.snapshot().reserved_bytes, gib(4));
+        admission.shrink_to(gib(1));
+        assert_eq!(admission.bytes(), gib(1));
+        assert_eq!(governor.snapshot().reserved_bytes, gib(1));
+        // Releasing it releases only what is left.
+        drop(admission);
         assert_eq!(governor.snapshot().reserved_bytes, 0);
     }
 

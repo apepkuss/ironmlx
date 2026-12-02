@@ -649,6 +649,17 @@ impl RoutedExperts {
         }
         mlx::transforms::eval(&to_eval)
             .context("RoutedExperts::fused_gate_up: eval fused tensors before releasing source")?;
+        // The split weights were pinned resident when the load decided so;
+        // the fused copies replacing them keep that residency.
+        let replaced: Vec<&Array> = [&source.gate, &source.up]
+            .into_iter()
+            .flat_map(|projection| {
+                [&projection.weight, &projection.scales]
+                    .into_iter()
+                    .chain(projection.biases.as_ref())
+            })
+            .collect();
+        crate::core::residency::carry_pin(&replaced, &to_eval);
         // Now safe to drop source — fused tensors are materialized and the
         // lazy graph no longer holds refs into source arrays.
         drop(source);

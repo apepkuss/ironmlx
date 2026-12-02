@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::core::cache::layer::LayerCache;
 use crate::core::cache::{KVCache, TurboQuantKVBits};
-use crate::core::model::ModelMeta;
+use crate::core::model::{CacheCost, ModelMeta};
 use crate::core::{Loader, Model, QuantMeta, QuantMode};
 use crate::Result;
 
@@ -502,10 +502,20 @@ impl Gemma4Model {
         embed + per_layer_embed + per_layer_projection + attn + mlp
     }
 
+    /// Dense K and V, per layer, in the cache dtype.
+    fn dense_cache_cost(&self) -> CacheCost {
+        CacheCost {
+            bytes_per_token: self
+                .config()
+                .dense_kv_bytes_per_token(Model::cache_dtype(self).byte_size()),
+            fixed_bytes_per_sequence: 0,
+        }
+    }
+
     pub fn model_meta(&self) -> ModelMeta {
         let cfg = self.config();
         ModelMeta {
-            cache_cost: None,
+            cache_cost: Some(self.dense_cache_cost()),
             prefill_peak: None,
             // Memory budget uses this as KV-bearing layer count.
             num_hidden_layers: cfg.first_kv_shared_layer_idx() as i32,
@@ -766,8 +776,20 @@ impl Model for Gemma4Model {
         Gemma4Model::make_cache(self, batch, cap, dtype)
     }
 
+    /// K/V keep the activation dtype (BF16 for the published weights).
     fn cache_dtype(&self) -> Dtype {
-        Dtype::Float32
+        self.hidden_dtype()
+    }
+
+    fn derived_weight_arrays(&self) -> Vec<&Array> {
+        self.text.derived_weight_arrays()
+    }
+
+    fn turboquant_cache_cost(&self, bits: TurboQuantKVBits) -> Option<CacheCost> {
+        Some(CacheCost {
+            bytes_per_token: self.config().turboquant_kv_bytes_per_token(bits),
+            fixed_bytes_per_sequence: 0,
+        })
     }
 
     fn forward_on(

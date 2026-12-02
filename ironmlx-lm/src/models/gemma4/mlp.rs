@@ -27,6 +27,14 @@ pub struct Gemma4GeGluMlp {
 }
 
 impl Gemma4GeGluMlp {
+    /// The fused gate/up projection built at load, if any.
+    pub(crate) fn derived_weight_arrays(&self) -> Vec<&Array> {
+        match &self.gate_up {
+            Gemma4GateUpProjection::Fused(gate_up) => gate_up.arrays(),
+            Gemma4GateUpProjection::Separate { .. } => Vec::new(),
+        }
+    }
+
     pub fn from_loader(
         loader: &Loader,
         prefix: &str,
@@ -271,5 +279,38 @@ fn load_fused_gate_up(
             })?;
         }
         Ok(Linear::new_fp(weight, bias))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linear() -> Linear {
+        Linear::new_fp(
+            Array::try_from((&[1.0_f32, 0.0, 0.0, 1.0][..], &[2, 2][..])).unwrap(),
+            None,
+        )
+    }
+
+    fn mlp(gate_up: Gemma4GateUpProjection) -> Gemma4GeGluMlp {
+        Gemma4GeGluMlp {
+            gate_up,
+            down: linear(),
+            intermediate_size: 1,
+            layer_idx: 0,
+            layer_kind: Gemma4LayerKind::Full,
+        }
+    }
+
+    #[test]
+    fn only_the_fused_gate_up_is_reported_as_derived() {
+        let fused = mlp(Gemma4GateUpProjection::Fused(linear()));
+        assert_eq!(fused.derived_weight_arrays().len(), 1);
+        let separate = mlp(Gemma4GateUpProjection::Separate {
+            gate: linear(),
+            up: linear(),
+        });
+        assert!(separate.derived_weight_arrays().is_empty());
     }
 }

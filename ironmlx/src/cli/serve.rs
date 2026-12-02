@@ -1921,6 +1921,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             let mut model = ironmlx_lm::models::Qwen35Model::from_loader(&loader)
                 .context("Qwen35Model::from_loader")?;
             model.configure_m1_profile(args.m1_profile);
+            drop(loader);
             if let Some(mtp_config) = mtp_config.clone() {
                 serve_with_mtp_model(
                     model,
@@ -2014,6 +2015,14 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         ironmlx_lm::models::ModelArchitecture::Gemma4 => {
             let model = ironmlx_lm::models::Gemma4Model::from_loader(&loader)
                 .context("Gemma4Model::from_loader")?;
+            ironmlx_runtime::core::resident_weights::pin_derived_weights(
+                &single_model_id(&args)?,
+                ironmlx_lm::core::Model::derived_weight_arrays(&model),
+            );
+            // The model holds its own Array refs; dropping the loader before
+            // serving frees the checkpoint tensors it replaced with derived
+            // copies (fused q/k/v and gate/up) instead of keeping both.
+            drop(loader);
             if let Some(mtp_config) = mtp_config.clone() {
                 serve_with_gemma4_drafter_model(
                     model,
@@ -2043,6 +2052,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         ironmlx_lm::models::ModelArchitecture::Glm4MoeLite => {
             let model = ironmlx_lm::models::Glm4MoeLiteModel::from_loader(&loader)
                 .context("Glm4MoeLiteModel::from_loader")?;
+            drop(loader);
             serve_with_model(
                 model,
                 tokenizer,
@@ -2057,6 +2067,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         ironmlx_lm::models::ModelArchitecture::Llama => {
             let model = ironmlx_lm::models::LlamaModel::from_loader(&loader)
                 .context("LlamaModel::from_loader")?;
+            drop(loader);
             serve_with_model(
                 model,
                 tokenizer,
@@ -2078,6 +2089,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 let path = mtp.model_dir.join("mtp.safetensors");
                 let draft =
                     ironmlx_lm::models::DFlash2DraftModel::from_inkling_sidecar(&loader, &path)?;
+                drop(loader);
                 let estimate = StaticMemoryEstimate::from_allocated_weights(
                     component_bytes
                         .text
@@ -2109,6 +2121,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 ))?;
                 return startup.serve(load, router);
             }
+            drop(loader);
             serve_with_model(
                 model,
                 tokenizer,
@@ -2124,6 +2137,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             // MiniCpmV46Model serves text + single-image VL (vision_input set above).
             let model = ironmlx_lm::models::minicpmv4_6::model_from_loader(&loader)
                 .context("minicpmv4_6::model_from_loader")?;
+            drop(loader);
             serve_with_model(
                 model,
                 tokenizer,
@@ -2150,6 +2164,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 .context("DiffusionGemmaModel::from_loader")?;
             load_timer.finish("model_build");
             let model_weight_bytes = loader.loaded_tensor_bytes();
+            drop(loader);
             serve_with_diffusion_gemma_model(
                 model,
                 tokenizer,

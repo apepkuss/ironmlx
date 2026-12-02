@@ -52,6 +52,13 @@ impl TurboQuantKVBits {
         self.value_bits
     }
 
+    /// Bytes one token of one K/V head occupies: the packed `u32` code words
+    /// of its key and value plus one `f32` norm each.
+    pub fn bytes_per_token_head(self, key_dim: i32, value_dim: i32) -> usize {
+        let words = packed_dim(key_dim, self.key_bits) + packed_dim(value_dim, self.value_bits);
+        usize::try_from(words).unwrap_or(0) * 4 + 2 * 4
+    }
+
     pub fn cache_profile(self) -> String {
         format!("turboquant-k{}v{}", self.key_bits, self.value_bits)
     }

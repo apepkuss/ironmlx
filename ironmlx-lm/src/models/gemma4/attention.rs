@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::core::cache::{KVCache, PagedDecodeView};
 use crate::core::Loader;
-use crate::nn::{Linear, RmsNorm};
+use crate::nn::{position_stable_qmm, Linear, RmsNorm};
 use crate::Result;
 
 use super::config::{Gemma4LayerKind, Gemma4TextConfig};
@@ -300,6 +300,14 @@ fn load_fused_qkv(
 }
 
 impl Gemma4Attention {
+    /// The fused q/k/v projection built at load, if any.
+    pub(crate) fn derived_weight_arrays(&self) -> Vec<&Array> {
+        match &self.projection {
+            Gemma4AttentionProjection::FusedQkv { qkv } => qkv.arrays(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn from_loader(
         loader: &Loader,
         prefix: &str,
@@ -738,7 +746,58 @@ impl Gemma4Attention {
             heads,
             head_dim: self.head_dim,
         };
+        let x_shape = x.shape();
+        let x_dims = x_shape.as_slice();
+        let seq = x_dims.get(1).copied().unwrap_or(0);
+        if x_dims.len() == 4 && x_dims[0] == 1 && seq > 1 && position_stable_qmm::is_armed() {
+            // A position-stable verify window must reproduce, row by row,
+            // the arithmetic of the one-token decode it stands in for. That
+            // decode runs this fused kernel, which keeps the normalized
+            // value unrounded into RoPE; the unfused path rounds it to the
+            // activation dtype first, which differs in BF16.
+            return self.decode_default_rope_rows_on(x, params, seq, target);
+        }
         rms_norm_default_rope_decode_on(x, params, target)
+    }
+
+    fn decode_default_rope_rows_on(
+        &self,
+        x: &Array,
+        params: RmsNormDefaultRopeDecode<'_>,
+        seq: i32,
+        target: StreamOrDevice,
+    ) -> Result<Option<Array>> {
+        let start = params.offsets.to_vec::<i32>()?;
+        let [start] = start.as_slice() else {
+            return Ok(None);
+        };
+        let heads = params.heads;
+        let head_dim = params.head_dim;
+        let mut rows = Vec::with_capacity(seq as usize);
+        for row in 0..seq {
+            let x_row = mlx::ops::indexing::slice_strided_on(
+                x,
+                &[0_i32, row, 0, 0][..],
+                &[1_i32, row + 1, heads, head_dim][..],
+                &[1_i32, 1, 1, 1][..],
+                target,
+            )?;
+            let offset: Array = (&[*start + row][..], &[1_i32][..]).try_into()?;
+            let Some(out) = rms_norm_default_rope_decode_on(
+                &x_row,
+                RmsNormDefaultRopeDecode {
+                    offsets: &offset,
+                    ..params
+                },
+                target,
+            )?
+            else {
+                return Ok(None);
+            };
+            rows.push(out);
+        }
+        let refs = rows.iter().collect::<Vec<_>>();
+        Ok(Some(mlx::ops::shape::concatenate_on(&refs, 2, target)?))
     }
 }
 
@@ -805,7 +864,7 @@ fn query_isolated_full_attention_on(
                 target,
             )?;
             if query_idx >= valid_queries {
-                row_outputs.push(&query * 0.0_f32);
+                row_outputs.push(Array::zeros_on(query.shape(), query.dtype(), target)?);
                 continue;
             }
             let key_end = offsets[row as usize] + query_idx + 1;
@@ -1071,13 +1130,16 @@ fn segment_stable_sliding_attention_on(
     if valid_query_len == query_len {
         return Ok(out);
     }
-    let padding = mlx::ops::indexing::slice_strided_on(
-        queries,
-        &[0_i32, 0, valid_query_len, 0][..],
-        &[1_i32, heads, query_len, head_dim][..],
-        &[1_i32, 1, 1, 1][..],
+    let padding = zeros_like_on(
+        &mlx::ops::indexing::slice_strided_on(
+            queries,
+            &[0_i32, 0, valid_query_len, 0][..],
+            &[1_i32, heads, query_len, head_dim][..],
+            &[1_i32, 1, 1, 1][..],
+            target,
+        )?,
         target,
-    )? * 0.0_f32;
+    )?;
     mlx::ops::shape::concatenate_on(&[&out, &padding], 2, target).map_err(Into::into)
 }
 
@@ -1125,15 +1187,16 @@ fn row_isolated_causal_attention_on(
             ));
         }
         if valid_query_len == 0 {
-            batch_outputs.push(
-                mlx::ops::indexing::slice_strided_on(
+            batch_outputs.push(zeros_like_on(
+                &mlx::ops::indexing::slice_strided_on(
                     queries,
                     &[row, 0, 0, 0][..],
                     &[row + 1, heads, query_len, head_dim][..],
                     &[1_i32, 1, 1, 1][..],
                     target,
-                )? * 0.0_f32,
-            );
+                )?,
+                target,
+            )?);
             continue;
         }
         let key_end = offsets[row as usize] + valid_query_len;
@@ -1211,13 +1274,16 @@ fn row_isolated_causal_attention_on(
             target,
         )?;
         if valid_query_len < query_len {
-            let padding = mlx::ops::indexing::slice_strided_on(
-                queries,
-                &[row, 0, valid_query_len, 0][..],
-                &[row + 1, heads, query_len, head_dim][..],
-                &[1_i32, 1, 1, 1][..],
+            let padding = zeros_like_on(
+                &mlx::ops::indexing::slice_strided_on(
+                    queries,
+                    &[row, 0, valid_query_len, 0][..],
+                    &[row + 1, heads, query_len, head_dim][..],
+                    &[1_i32, 1, 1, 1][..],
+                    target,
+                )?,
                 target,
-            )? * 0.0_f32;
+            )?;
             out = mlx::ops::shape::concatenate_on(&[&out, &padding], 2, target)?;
         }
         batch_outputs.push(out);
@@ -1240,6 +1306,12 @@ fn stable_sliding_query_window(
         ));
     }
     Ok((key_start, key_end))
+}
+
+/// Zeros shaped and typed like `x` (padding rows of an attention output),
+/// without `x * 0.0_f32`, which would promote a BF16 output to F32.
+fn zeros_like_on(x: &Array, target: StreamOrDevice) -> Result<Array> {
+    Ok(Array::zeros_on(x.shape(), x.dtype(), target)?)
 }
 
 fn sliding_attention_view_len(kv_len: i32, query_len: i32, window: i32) -> i32 {

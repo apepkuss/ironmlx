@@ -30,6 +30,12 @@ pub struct Gemma4DecoderLayer {
 }
 
 impl Gemma4DecoderLayer {
+    pub(crate) fn derived_weight_arrays(&self) -> Vec<&Array> {
+        let mut arrays = self.self_attn.derived_weight_arrays();
+        arrays.extend(self.feed_forward.derived_weight_arrays());
+        arrays
+    }
+
     pub fn from_loader(
         loader: &Loader,
         prefix: &str,

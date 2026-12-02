@@ -165,6 +165,25 @@ impl Linear {
         }
     }
 
+    /// Every array the layer holds: weight, quantization scales and
+    /// zero-points, bias.
+    pub fn arrays(&self) -> Vec<&Array> {
+        match &self.inner {
+            LinearImpl::Fp { weight, bias } => std::iter::once(weight).chain(bias).collect(),
+            LinearImpl::Quant {
+                weight,
+                scales,
+                biases,
+                bias,
+                ..
+            } => [weight, scales]
+                .into_iter()
+                .chain(biases)
+                .chain(bias)
+                .collect(),
+        }
+    }
+
     pub fn quantized_parts(&self) -> Option<QuantizedLinearParts<'_>> {
         match &self.inner {
             LinearImpl::Fp { .. } => None,
@@ -280,6 +299,19 @@ mod tests {
     use serial_test::serial;
     fn fp_linear(weight: Array, bias: Option<Array>) -> Linear {
         Linear::new_fp(weight, bias)
+    }
+
+    #[test]
+    fn arrays_lists_every_held_array() {
+        let w = Array::try_from((&[1.0_f32, 2.0, 3.0, 4.0][..], &[2, 2][..])).unwrap();
+        let b = Array::try_from((&[0.5_f32, 0.25][..], &[2][..])).unwrap();
+        assert_eq!(fp_linear(w.clone(), None).arrays().len(), 1);
+        assert_eq!(fp_linear(w.clone(), Some(b.clone())).arrays().len(), 2);
+        let packed = Array::try_from((&[0_u32, 0][..], &[2, 1][..])).unwrap();
+        let scales = Array::try_from((&[1.0_f32, 1.0][..], &[2, 1][..])).unwrap();
+        let zeros = Array::try_from((&[0.0_f32, 0.0][..], &[2, 1][..])).unwrap();
+        let quant = Linear::new_quant(packed, scales, Some(zeros), Some(b), 32, 4);
+        assert_eq!(quant.arrays().len(), 4);
     }
 
     fn assert_quantized_forward_matches_mlx(bits: i32, raw_dtype: mlx::Dtype, rows: i32) {

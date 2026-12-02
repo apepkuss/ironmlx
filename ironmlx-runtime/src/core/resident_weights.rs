@@ -210,6 +210,53 @@ pub fn pin_loaded_weights<'a>(
     })
 }
 
+/// Pin the weights `model_id` derived from its checkpoint while loading
+/// (fused projections, see `Model::derived_weight_arrays`) when its load
+/// made the weights resident: [`pin_loaded_weights`] pinned the loader's
+/// tensors, and the pins of those the derived copies replace end once the
+/// loader is dropped. Returns the bytes newly pinned; nothing for a model not
+/// recorded as resident.
+pub fn pin_derived_weights<'a>(
+    model_id: &str,
+    weights: impl IntoIterator<Item = &'a mlx::Array>,
+) -> usize {
+    if !is_resident(model_id) {
+        return 0;
+    }
+    let arrays: Vec<&mlx::Array> = weights.into_iter().collect();
+    if arrays.is_empty() {
+        return 0;
+    }
+    let started = std::time::Instant::now();
+    match mlx::memory::pin_resident(&arrays) {
+        Ok(bytes) => {
+            tracing::info!(
+                model = model_id,
+                arrays = arrays.len(),
+                newly_pinned_bytes = bytes,
+                pinned_bytes = mlx::memory::pinned_bytes(),
+                pin_us = started.elapsed().as_micros() as u64,
+                "derived weights made resident"
+            );
+            // `resident_bytes` keeps the first pin's figure: the derived
+            // copies take the place of loader tensors of the same size,
+            // whose pins end with the loader.
+            bytes
+        }
+        Err(error) => {
+            tracing::warn!(model = model_id, %error, "derived weights not made resident");
+            0
+        }
+    }
+}
+
+fn is_resident(model_id: &str) -> bool {
+    registry()
+        .models
+        .get(model_id)
+        .is_some_and(|model| model.decision == ResidentDecision::Resident)
+}
+
 /// Pin every buffer allocated now, after releasing the allocator cache: for
 /// a server whose only allocations at this point are its models' weights,
 /// including the copies they derived from the checkpoint at prewarm.
@@ -225,11 +272,7 @@ pub fn pin_all_allocated(mode: ResidentWeightsMode, model_id: &str) -> ResidentD
 /// buffers ended when they were freed. Nothing for a model not recorded as
 /// resident.
 pub fn repin_all_allocated(model_id: &str) {
-    let resident = registry()
-        .models
-        .get(model_id)
-        .is_some_and(|model| model.decision == ResidentDecision::Resident);
-    if !resident {
+    if !is_resident(model_id) {
         return;
     }
     mlx::clear_cache();
@@ -305,6 +348,37 @@ mod tests {
         assert_eq!(decide(Mode::Auto, 4 * GIB, 16 * GIB, max), Resident);
         assert_eq!(decide(Mode::On, 29 * GIB, 16 * GIB, max), Resident);
         assert_eq!(decide(Mode::Off, GIB, 0, max), Off);
+    }
+
+    #[test]
+    fn derived_weights_follow_the_load_decision() {
+        let off = "derived-weights-test-off";
+        record(
+            off,
+            ResidentWeightsMode::Off,
+            ResidentModel {
+                decision: ResidentDecision::Off,
+                weight_bytes: GIB,
+                resident_bytes: 0,
+            },
+        );
+        // Neither an unrecorded model nor one whose load was not made
+        // resident gets its derived weights pinned (MLX is not touched).
+        assert!(!is_resident("derived-weights-test-unknown"));
+        assert!(!is_resident(off));
+        assert_eq!(pin_derived_weights(off, std::iter::empty()), 0);
+        let resident = "derived-weights-test-resident";
+        record(
+            resident,
+            ResidentWeightsMode::On,
+            ResidentModel {
+                decision: ResidentDecision::Resident,
+                weight_bytes: GIB,
+                resident_bytes: GIB,
+            },
+        );
+        assert!(is_resident(resident));
+        assert_eq!(pin_derived_weights(resident, std::iter::empty()), 0);
     }
 
     #[test]

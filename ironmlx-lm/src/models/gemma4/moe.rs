@@ -39,6 +39,13 @@ struct Gemma4Router {
 }
 
 impl Gemma4FeedForward {
+    pub(crate) fn derived_weight_arrays(&self) -> Vec<&Array> {
+        match self {
+            Self::Dense(mlp) => mlp.derived_weight_arrays(),
+            Self::Moe(block) => block.dense_mlp.derived_weight_arrays(),
+        }
+    }
+
     pub(crate) fn from_loader(
         loader: &Loader,
         prefix: &str,
@@ -266,7 +273,7 @@ impl Gemma4Router {
         let flat = hidden
             .reshape_on((bs, hidden_size), target)
             .context("Gemma4Router: reshape hidden to [BS,H]")?;
-        let router_scale = &self.scale * self.hidden_root;
+        let router_scale = super::ops::mul_scalar_like_on(&self.scale, self.hidden_root, target)?;
         let flat = mlx::fast::rms_norm_on(&flat, Some(&router_scale), self.eps, target)
             .context("Gemma4Router: rms_norm")?;
         let logits = self.proj.forward_on(&flat, target)?;

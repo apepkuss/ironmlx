@@ -60,6 +60,16 @@ impl Linear {
             shared: None,
         }
     }
+    /// The arrays of the checkpoint layout this layer was built with
+    /// (empty for a layer routed through the shared weight store). Layouts
+    /// prepared later for a device (M5 affine4) are not included.
+    pub fn arrays(&self) -> Vec<&Array> {
+        if self.shared.is_some() {
+            return Vec::new();
+        }
+        self.inner.arrays()
+    }
+
     pub fn forward(&self, x: &Array) -> Result<Array> {
         self.forward_on(x, ())
     }

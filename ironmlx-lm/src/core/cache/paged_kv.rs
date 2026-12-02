@@ -767,6 +767,11 @@ impl PagedKVCache {
         self.immutable_pins.insert(pin_id, handle);
     }
 
+    /// The block's K/V page as a copy in its own buffer, not yet evaluated:
+    /// the caller evaluates it before writing to this cache again. A view of
+    /// the page pool, held while the block waits for its SSD store, would
+    /// leave the pool shared, and the next write to it would then copy the
+    /// whole pool.
     pub(super) fn immutable_block_prefix_on(
         &self,
         pin: PagedKvBlockOwner,
@@ -774,7 +779,9 @@ impl PagedKVCache {
         target: impl Into<StreamOrDevice>,
     ) -> Result<(Array, Array)> {
         self.validate_immutable_pin_handle(pin, handle)?;
-        self.page_slice_on(handle.page, self.block_size, target.into())
+        let target = target.into();
+        let (k, v) = self.page_slice_on(handle.page, self.block_size, target)?;
+        Ok((owned_copy_on(&k, target)?, owned_copy_on(&v, target)?))
     }
 
     pub(super) fn install_immutable_block_from_prefix_on(

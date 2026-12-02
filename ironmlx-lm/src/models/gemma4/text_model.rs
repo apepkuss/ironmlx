@@ -10,6 +10,7 @@ use crate::Result;
 use super::attention::SharedKv;
 use super::config::{Gemma4LayerKind, Gemma4TextConfig};
 use super::decoder_layer::Gemma4DecoderLayer;
+use super::ops::mul_scalar_like_on;
 use super::profile;
 use super::rope::RopeOffsets;
 
@@ -56,6 +57,13 @@ pub struct Gemma4TextModel {
 }
 
 impl Gemma4TextModel {
+    pub(crate) fn derived_weight_arrays(&self) -> Vec<&Array> {
+        self.layers
+            .iter()
+            .flat_map(Gemma4DecoderLayer::derived_weight_arrays)
+            .collect()
+    }
+
     pub fn from_loader(loader: &Loader, cfg: Gemma4TextConfig) -> Result<Self> {
         Self::from_loader_impl(loader, cfg, false)
     }
@@ -126,14 +134,16 @@ impl Gemma4TextModel {
         &self.cfg
     }
 
+    /// The checkpoint's activation dtype (BF16 for the published weights):
+    /// the embedding output, kept through every layer.
     pub fn hidden_dtype(&self) -> Dtype {
-        Dtype::Float32
+        self.embed_tokens.output_dtype()
     }
 
     pub fn embed_on(&self, input_ids: &Array, target: impl Into<StreamOrDevice>) -> Result<Array> {
         let target = target.into();
         let h = self.embed_tokens.forward_on(input_ids, target)?;
-        Ok(&h * (self.cfg.hidden_size as f32).sqrt())
+        mul_scalar_like_on(&h, (self.cfg.hidden_size as f32).sqrt(), target)
     }
 
     pub fn as_output_on(&self, hidden: &Array, target: impl Into<StreamOrDevice>) -> Result<Array> {
@@ -617,7 +627,11 @@ impl Gemma4TextModel {
             .as_ref()
             .ok_or_else(|| anyhow!("Gemma4TextModel: embed_tokens_per_layer missing"))?
             .forward_on(input_ids, target)?;
-        let token_inputs = &token_inputs * (self.cfg.hidden_size_per_layer_input as f32).sqrt();
+        let token_inputs = mul_scalar_like_on(
+            &token_inputs,
+            (self.cfg.hidden_size_per_layer_input as f32).sqrt(),
+            target,
+        )?;
         profile::eval(
             "gemma4_text_per_layer_token_inputs",
             &[&token_inputs],
@@ -638,7 +652,8 @@ impl Gemma4TextModel {
             .as_ref()
             .ok_or_else(|| anyhow!("Gemma4TextModel: per_layer_model_projection missing"))?
             .forward_on(hidden, target)?;
-        let projected = &projected * (self.cfg.hidden_size as f32).powf(-0.5);
+        let projected =
+            mul_scalar_like_on(&projected, (self.cfg.hidden_size as f32).powf(-0.5), target)?;
         let projected = projected.reshape_on((batch, seq, layers, pli), target)?;
         profile::eval(
             "gemma4_text_per_layer_model_projection",
@@ -652,7 +667,7 @@ impl Gemma4TextModel {
             .as_ref()
             .ok_or_else(|| anyhow!("Gemma4TextModel: per_layer_projection_norm missing"))?
             .forward_on(&projected, target)?;
-        let out = (&projected + &token_inputs) * 2.0_f32.powf(-0.5);
+        let out = mul_scalar_like_on(&(&projected + &token_inputs), 2.0_f32.powf(-0.5), target)?;
         profile::eval(
             "gemma4_text_per_layer_projection_norm",
             &[&out],

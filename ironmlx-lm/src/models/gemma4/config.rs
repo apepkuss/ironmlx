@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Context};
 use serde::Deserialize;
 
+use crate::core::cache::TurboQuantKVBits;
 use crate::core::Loader;
 use crate::Result;
 
@@ -709,6 +710,32 @@ impl Gemma4TextConfig {
         }
     }
 
+    /// `(kv_heads, head_dim)` of every layer that owns a K/V cache. Sliding
+    /// and full layers differ in both, and every owning layer keeps its whole
+    /// history (no rolling window), so each costs its own K and V per token.
+    pub fn kv_cache_layer_geometry(&self) -> impl Iterator<Item = (usize, i32)> + '_ {
+        (0..self.first_kv_shared_layer_idx()).map(move |layer| {
+            (
+                usize::try_from(self.kv_heads_for_layer(layer)).unwrap_or(0),
+                self.head_dim_for_layer(layer),
+            )
+        })
+    }
+
+    /// Dense K and V of every owning layer, `element_bytes` per value.
+    pub fn dense_kv_bytes_per_token(&self, element_bytes: usize) -> usize {
+        self.kv_cache_layer_geometry()
+            .map(|(heads, dim)| heads * usize::try_from(dim).unwrap_or(0) * 2 * element_bytes)
+            .sum()
+    }
+
+    /// K and V of every owning layer stored as TurboQuant `bits`.
+    pub fn turboquant_kv_bytes_per_token(&self, bits: TurboQuantKVBits) -> usize {
+        self.kv_cache_layer_geometry()
+            .map(|(heads, dim)| heads * bits.bytes_per_token_head(dim, dim))
+            .sum()
+    }
+
     pub fn vocab_size_per_layer_input(&self) -> i32 {
         self.vocab_size_per_layer_input.unwrap_or(self.vocab_size)
     }
@@ -771,6 +798,28 @@ mod tests {
         .unwrap();
         cfg.validate_and_finalize().unwrap();
         cfg
+    }
+
+    #[test]
+    fn kv_cache_cost_counts_each_layer_geometry() {
+        // 40 sliding layers (8 KV heads x 256) and 8 full layers (1 KV head x 512).
+        let cfg = unified_12b_like().text_config;
+        assert_eq!(
+            cfg.dense_kv_bytes_per_token(2),
+            40 * 8 * 256 * 4 + 8 * 512 * 4
+        );
+        assert_eq!(cfg.dense_kv_bytes_per_token(2), 344_064);
+        assert_eq!(cfg.dense_kv_bytes_per_token(4), 688_128);
+        // K3V4: 3-bit keys pack 10 values per u32, 4-bit values 8, plus an
+        // f32 norm each: 256 dims = (26 + 32) words, 512 dims = (52 + 64).
+        assert_eq!(
+            cfg.turboquant_kv_bytes_per_token(TurboQuantKVBits::K3V4),
+            40 * 8 * ((26 + 32) * 4 + 8) + 8 * ((52 + 64) * 4 + 8)
+        );
+        assert_eq!(
+            cfg.turboquant_kv_bytes_per_token(TurboQuantKVBits::K3V4),
+            80_576
+        );
     }
 
     fn unified_12b_like() -> Gemma4Config {
