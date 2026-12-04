@@ -95,6 +95,9 @@ pub fn default_mtp_draft_tokens_for_config(raw_config: &serde_json::Value) -> us
         .get("model_type")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    if model_type == "qwen4_moe" {
+        return 3;
+    }
     let text = raw_config
         .get("text_config")
         .and_then(serde_json::Value::as_object);

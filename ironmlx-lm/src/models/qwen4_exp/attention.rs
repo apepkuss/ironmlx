@@ -40,6 +40,16 @@ pub struct QsaState {
     cap: i32,
 }
 
+impl std::fmt::Debug for QsaState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QsaState")
+            .field("offset", &self.offset)
+            .field("cap", &self.cap)
+            .finish_non_exhaustive()
+    }
+}
+
 impl QsaState {
     pub fn reset(&mut self) {
         self.keys = None;

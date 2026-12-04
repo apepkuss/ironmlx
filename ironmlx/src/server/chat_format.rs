@@ -31,6 +31,9 @@ pub enum ContentPart {
 pub enum Content {
     Text(String),
     Parts(Vec<ContentPart>),
+    /// Internal prompt parts populated after native vision preprocessing.
+    #[serde(skip_deserializing)]
+    Prepared(Vec<serde_json::Value>),
 }
 
 impl Content {
@@ -49,6 +52,10 @@ impl Content {
     ) -> String {
         match self {
             Content::Text(t) => t.clone(),
+            Content::Prepared(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
             Content::Parts(parts) => {
                 let mut image_buf = String::new();
                 let mut text_buf = String::new();
@@ -157,12 +164,15 @@ pub fn render_and_encode(
             "tokenizer has no chat_template — cannot serve /v1/chat/completions or /v1/messages"
         ));
     }
+    if tokenizer.uses_qwen4_chat() {
+        return tokenizer.render_and_encode_generation_prompt(messages, chat_template_kwargs);
+    }
     let template_messages: Vec<ChatMessage> = messages
         .iter()
         .map(|m| {
             let text = match &m.content {
                 Content::Text(t) => t.clone(),
-                Content::Parts(_) => {
+                Content::Parts(_) | Content::Prepared(_) => {
                     // Callers should have expanded parts before calling render_and_encode.
                     // Fallback: flatten without image-count info.
                     m.content
@@ -174,9 +184,7 @@ pub fn render_and_encode(
             message
         })
         .collect();
-    let prompt =
-        tokenizer.apply_generation_chat_template(&template_messages, chat_template_kwargs)?;
-    tokenizer.encode(&prompt, /* add_special_tokens = */ false)
+    tokenizer.render_and_encode_generation_prompt(&template_messages, chat_template_kwargs)
 }
 
 #[cfg(test)]

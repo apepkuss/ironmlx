@@ -1900,6 +1900,7 @@ version = "0.6.2"
 dependencies = [
  "anyhow",
  "approx",
+ "base64 0.22.1",
  "clap",
  "ctor",
  "dirs",
@@ -1921,6 +1922,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "thiserror 2.0.19",
+ "tiktoken-rs",
  "tokenizers",
  "tracing",
  "turboquant",

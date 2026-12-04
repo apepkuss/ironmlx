@@ -21,6 +21,7 @@ pub enum NativeOutputDialect {
     Qwen35,
     Qwen36,
     Qwen38,
+    Qwen4,
     Glm,
     MiniCpmV46,
     MiniCpm5,
@@ -35,6 +36,7 @@ impl NativeOutputDialect {
         match self {
             Self::Inkling2 => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::Qwen38 => &["low", "medium", "xhigh"],
+            Self::Qwen4 => &["off", "low", "high", "xhigh"],
             Self::Qwen35
             | Self::Qwen36
             | Self::Glm
@@ -52,6 +54,7 @@ impl NativeOutputDialect {
     pub fn default_reasoning_effort(self) -> Option<&'static str> {
         match self {
             Self::Inkling2 => Some("medium"),
+            Self::Qwen4 => Some("high"),
             _ => None,
         }
     }
@@ -175,7 +178,7 @@ impl NativeOutputDialect {
     pub fn default_reasoning_enabled(self) -> bool {
         matches!(
             self,
-            Self::Qwen36 | Self::Qwen38 | Self::Glm | Self::Inkling2
+            Self::Qwen36 | Self::Qwen38 | Self::Qwen4 | Self::Glm | Self::Inkling2
         )
     }
 
@@ -187,6 +190,14 @@ impl NativeOutputDialect {
         let object = kwargs
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("chat_template_kwargs must be a JSON object"))?;
+        if self == Self::Qwen4
+            && object
+                .get("reasoning_effort")
+                .and_then(serde_json::Value::as_str)
+                == Some("off")
+        {
+            return Ok(false);
+        }
         if self == Self::Inkling2
             && object.get("reasoning_effort").is_some_and(|effort| {
                 effort.as_str() == Some("none") || effort.as_f64() == Some(0.0)
@@ -235,11 +246,11 @@ impl NativeOutputDialect {
         self.tool_grammar_keeps_reasoning()
     }
 
-    /// Gemma channel delimiters and GLM's `<think>` delimiters are special
+    /// Gemma, GLM, Inkling and Qwen4 use special reasoning delimiter
     /// tokens and must remain visible to the parser. The remaining tagged
     /// reasoning dialects encode their markers as ordinary text.
     pub fn skip_special_tokens(self) -> bool {
-        !matches!(self, Self::Gemma | Self::Glm | Self::Inkling2)
+        !matches!(self, Self::Gemma | Self::Glm | Self::Inkling2 | Self::Qwen4)
     }
 }
 
@@ -608,6 +619,18 @@ fn partial_marker_suffix_len(value: &str, marker: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_reasoning_matches_its_native_opening() {
+        let dialect = NativeOutputDialect::Qwen4;
+        assert!(dialect.reasoning_enabled(None).unwrap());
+        assert!(!dialect
+            .reasoning_enabled(Some(&serde_json::json!({"enable_thinking": false})))
+            .unwrap());
+        assert!(!dialect
+            .reasoning_enabled(Some(&serde_json::json!({"reasoning_effort": "off"})))
+            .unwrap());
+    }
 
     #[test]
     fn native_efforts_only_for_qwen38() {

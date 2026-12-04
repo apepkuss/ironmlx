@@ -585,6 +585,7 @@ pub fn decode_openai_messages(
                 budget.add_text(&t)?;
                 parts.push(DecodedPart::Text(t));
             }
+            Content::Prepared(_) => unreachable!("prepared content cannot be a wire input"),
             Content::Parts(ps) => {
                 for p in ps {
                     match p {
@@ -881,6 +882,9 @@ pub(crate) fn build_agent_messages(
     for (wire, flat) in original.iter().zip(flattened) {
         let content = match &flat.content {
             Content::Text(text) => text.clone(),
+            Content::Prepared(_) => flat
+                .content
+                .to_flat_string(&mut std::collections::VecDeque::new()),
             Content::Parts(_) => anyhow::bail!("message image parts were not flattened"),
         };
         match wire.role.as_str() {
@@ -974,13 +978,29 @@ pub(crate) fn build_agent_messages(
 pub(crate) fn render_tool_prompt(
     tokenizer: &ironmlx_lm::core::tokenizer::Tokenizer,
     messages: &[AgentMessage],
+    expanded: &[ChatMessage],
     kwargs: &serde_json::Value,
     prepared: &PreparedToolRequest,
 ) -> anyhow::Result<Vec<u32>> {
     let needs_envelope =
         ironmlx_lm::core::tool_calling::tool_schemas_need_envelope(&prepared.definitions);
+    let render = |messages: &[AgentMessage]| {
+        if tokenizer.uses_qwen4_chat() {
+            let mut native = Vec::with_capacity(messages.len());
+            for (message, expanded) in messages.iter().zip(expanded) {
+                let mut json = serde_json::to_value(message)?;
+                if let Content::Prepared(parts) = &expanded.content {
+                    json["content"] = serde_json::to_value(parts)?;
+                }
+                native.push(json);
+            }
+            tokenizer.render_and_encode_tool_prompt(&native, kwargs)
+        } else {
+            tokenizer.render_and_encode_tool_prompt(messages, kwargs)
+        }
+    };
     if prepared.dialect != ToolDialect::Gemma && !needs_envelope {
-        return tokenizer.render_and_encode_tool_prompt(messages, kwargs);
+        return render(messages);
     }
     let native_definitions =
         ironmlx_lm::core::tool_calling::lower_tool_definitions(&prepared.definitions)?;
@@ -1001,7 +1021,7 @@ pub(crate) fn render_tool_prompt(
             }
         }
     }
-    tokenizer.render_and_encode_tool_prompt(&lowered, kwargs)
+    render(&lowered)
 }
 
 /// Seed for a request that names none: different for every request, so
@@ -1162,7 +1182,13 @@ where
         );
         agent_messages.and_then(|messages| {
             let kwargs = tool_template_kwargs(chat_template_kwargs.clone(), prepared)?;
-            render_tool_prompt(&state.tokenizer, &messages, &kwargs, prepared)
+            render_tool_prompt(
+                &state.tokenizer,
+                &messages,
+                &flat_messages,
+                &kwargs,
+                prepared,
+            )
         })
     } else {
         render_and_encode(
@@ -1360,7 +1386,13 @@ pub(crate) async fn chat_completions_with_gemma4_drafter_state(
         )
         .and_then(|messages| {
             let kwargs = tool_template_kwargs(chat_template_kwargs.clone(), prepared)?;
-            render_tool_prompt(&state.base.tokenizer, &messages, &kwargs, prepared)
+            render_tool_prompt(
+                &state.base.tokenizer,
+                &messages,
+                &flat_messages,
+                &kwargs,
+                prepared,
+            )
         })
     } else {
         render_and_encode(

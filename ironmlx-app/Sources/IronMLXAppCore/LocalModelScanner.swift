@@ -729,8 +729,10 @@ public struct LocalModelScanner: Sendable {
             .map { artifact in
                 var model = artifact.model
                 if model.readiness?.isLoadable == true,
-                   let candidate = bundledInklingDraft(model: model, snapshot: artifact.path) {
+                   let candidate = bundledMtpDraft(model: model, snapshot: artifact.path) {
                     let enabled = mtpEnabledModels.contains(model.id)
+                    model.capabilities?.supportsMtp = true
+                    model.capabilities?.supportsSpeculativeDecoding = true
                     model.mtp = LocalModelMtpInfo(
                         status: enabled ? "enabled" : "available",
                         enabled: enabled, candidates: [candidate]
@@ -1016,7 +1018,7 @@ public struct LocalModelScanner: Sendable {
             let data = try? Data(contentsOf: URL(fileURLWithPath: path).appendingPathComponent("config.json")),
             let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return true }
-        return normalizedString(config["model_type"]) != "qwen4-exp"
+        return !["qwen4-exp", "qwen4-moe"].contains(normalizedString(config["model_type"]))
     }
 
     public func maxPositionEmbeddings(for reference: String) -> Int? {
@@ -1203,7 +1205,12 @@ public struct LocalModelScanner: Sendable {
         }
     }
 
-    private func bundledInklingDraft(model: LocalModel, snapshot: URL) -> LocalMtpCandidate? {
+    private func bundledMtpDraft(model: LocalModel, snapshot: URL) -> LocalMtpCandidate? {
+        if let bytes = qwen4MtpBytes(snapshot: snapshot) {
+            return LocalMtpCandidate(id: model.id, repoID: model.repoID, source: model.source,
+                                     sizeMB: Double(bytes) / 1_048_576.0, path: snapshot.path)
+        }
+
         guard let config = configJSON(in: snapshot),
               ["inkling2", "inkling2_loop"].contains(config["model_type"] as? String ?? ""),
               (config["mtp_config"] as? [String: Any])?["markov_head_type"] as? String == "rnn_hidden",
@@ -1212,6 +1219,34 @@ public struct LocalModelScanner: Sendable {
         else { return nil }
         return LocalMtpCandidate(id: model.id, repoID: model.repoID, source: model.source,
                                  sizeMB: Double(weights.size) / 1_048_576.0, path: snapshot.path)
+    }
+
+    private func qwen4MtpBytes(snapshot: URL) -> UInt64? {
+        guard let config = configJSON(in: snapshot), config["model_type"] as? String == "qwen4_moe",
+              let text = config["text_config"] as? [String: Any], intValue(text["mtp_num_hidden_layers"]) == 1,
+              let indexData = try? Data(contentsOf: snapshot.appendingPathComponent("model.safetensors.index.json")),
+              let index = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
+              let weights = index["weight_map"] as? [String: String],
+              weights["mtp.fc_hidden.weight"] != nil,
+              weights["mtp.layers.0.self_attn.indexer.index_qk_proj.weight"] != nil
+        else { return nil }
+        let draftWeights = weights.filter { $0.key.hasPrefix("mtp.") }
+        let byShard = Dictionary(grouping: draftWeights, by: \.value)
+        var total: UInt64 = 0
+        for (path, weights) in byShard {
+            guard let file = try? ModelSnapshotVerifier.safeFileURL(path: path, beneath: snapshot),
+                  let header = safetensorsHeader(file) else { return nil }
+            for (key, _) in weights {
+                guard let tensor = header[key] as? [String: Any],
+                      let offsets = tensor["data_offsets"] as? [Any], offsets.count == 2,
+                      let start = uint64Value(offsets[0]), let end = uint64Value(offsets[1]),
+                      end >= start else { return nil }
+                let sum = total.addingReportingOverflow(end - start)
+                guard !sum.overflow else { return nil }
+                total = sum.partialValue
+            }
+        }
+        return total > 0 ? total : nil
     }
 
     private func isSupportedInklingSnapshot(_ config: [String: Any], manifest: ModelSnapshotManifest) -> Bool {
@@ -1308,10 +1343,14 @@ public struct LocalModelScanner: Sendable {
         config: [String: Any],
         snapshot: URL
     ) -> LocalModelReasoningMetadata? {
-        guard let modelType = config["model_type"] as? String,
-              let template = chatTemplate(in: snapshot) else {
-            return nil
+        guard let modelType = config["model_type"] as? String else { return nil }
+        if modelType == "qwen4_moe" {
+            return LocalModelReasoningMetadata(
+                nativeEfforts: ["off", "low", "high", "xhigh"],
+                defaultEffort: "high", supportsDisable: true, source: "model_config"
+            )
         }
+        guard let template = chatTemplate(in: snapshot) else { return nil }
         if ["inkling2", "inkling2_loop"].contains(modelType),
            ["<|content_thinking|>", "<|message_model|>", "reasoning_effort"].allSatisfy(template.contains) {
             return LocalModelReasoningMetadata(
@@ -1448,7 +1487,7 @@ public struct LocalModelScanner: Sendable {
                 signals: modelCapabilitySignals(config: config)
             ),
             supportsMtp: !isDiffusion && mtpCompatibilitySignature(config)?.supportsMtp == true,
-            supportsPromptLookup: !isDiffusion && !["inkling2", "inkling2-loop", "qwen4-exp"].contains(modelType),
+            supportsPromptLookup: !isDiffusion && !["inkling2", "inkling2-loop", "qwen4-exp", "qwen4-moe"].contains(modelType),
             supportsSpeculativeDecoding: !isDiffusion
                 && (modelType == "qwen4-exp" || mtpCompatibilitySignature(config)?.supportsMtp == true),
             supportsKvCache: !isDiffusion,
@@ -2194,6 +2233,11 @@ public struct LocalModelScanner: Sendable {
                 !FileManager.default.isReadableFile(atPath: url.appendingPathComponent($0).path)
             })
         }
+        if configJSON["model_type"] as? String == "qwen4_moe" {
+            missingFiles.append(contentsOf: ["tiktoken.model", "tokenizer_config.json"].filter {
+                !FileManager.default.isReadableFile(atPath: url.appendingPathComponent($0).path)
+            })
+        }
         if configJSON["model_type"] as? String == "breeze_tts" {
             missingFiles.append(contentsOf: BreezeTTSModelSupport.missingFiles(in: url))
         }
@@ -2518,20 +2562,7 @@ public struct LocalModelScanner: Sendable {
             .sorted { $0.path < $1.path }
         var bytesByDtype: [String: UInt64] = [:]
         for file in files {
-            guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
-            defer { try? handle.close() }
-            guard let lengthData = try? handle.read(upToCount: MemoryLayout<UInt64>.size),
-                  lengthData.count == MemoryLayout<UInt64>.size
-            else { continue }
-            let headerLength = lengthData.withUnsafeBytes {
-                UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self))
-            }
-            guard headerLength > 0, headerLength <= 64 * 1_024 * 1_024,
-                  let headerData = try? handle.read(upToCount: Int(headerLength)),
-                  headerData.count == Int(headerLength),
-                  let json = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any]
-            else { continue }
-
+            guard let json = safetensorsHeader(file) else { continue }
             for (name, value) in json where name != "__metadata__" {
                 guard let tensor = value as? [String: Any],
                       let dtype = normalizedDtype(tensor["dtype"] as? String),
@@ -2545,6 +2576,23 @@ public struct LocalModelScanner: Sendable {
         return bytesByDtype.max { lhs, rhs in
             lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value
         }?.key
+    }
+
+    private func safetensorsHeader(_ file: URL) -> [String: Any]? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard let lengthData = try? handle.read(upToCount: MemoryLayout<UInt64>.size),
+              lengthData.count == MemoryLayout<UInt64>.size
+        else { return nil }
+        let headerLength = lengthData.withUnsafeBytes {
+            UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self))
+        }
+        guard headerLength > 0, headerLength <= 64 * 1_024 * 1_024,
+              let headerData = try? handle.read(upToCount: Int(headerLength)),
+              headerData.count == Int(headerLength),
+              let json = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any]
+        else { return nil }
+        return json
     }
 
     private func uint64Value(_ value: Any?) -> UInt64? {

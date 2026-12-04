@@ -3049,7 +3049,7 @@ where
         meta,
         paged_prefix_cache,
         prefix_lru_cache,
-        AdaptiveAdmissionPolicy::qwen_mtp(),
+        AdaptiveAdmissionPolicy::qwen_mtp_with_batch_limit(M::MTP_ADMISSION_BATCH_LIMIT),
         ActiveKvOffloadConfig::disabled(),
     )?)
 }
@@ -3168,7 +3168,7 @@ where
         meta,
         paged_prefix_cache,
         prefix_lru_cache,
-        AdaptiveAdmissionPolicy::qwen_mtp(),
+        AdaptiveAdmissionPolicy::qwen_mtp_with_batch_limit(M::MTP_ADMISSION_BATCH_LIMIT),
         active_kv_offload,
     )?)
 }

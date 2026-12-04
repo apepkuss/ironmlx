@@ -55,6 +55,7 @@ fn context_window_from_config(config: &Value, cache_cap: usize) -> Option<usize>
         ModelArchitecture::Qwen35Dense
         | ModelArchitecture::Qwen35Moe
         | ModelArchitecture::Qwen38FlashNext
+        | ModelArchitecture::Qwen4Moe
         | ModelArchitecture::Gemma4
         | ModelArchitecture::Inkling2
         | ModelArchitecture::MiniCpmV46 => config.get("text_config")?,

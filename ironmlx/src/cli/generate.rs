@@ -167,6 +167,7 @@ fn ensure_mtp_generation_supported(
     match architecture {
         ironmlx_lm::models::ModelArchitecture::Qwen35Dense
         | ironmlx_lm::models::ModelArchitecture::Qwen35Moe
+        | ironmlx_lm::models::ModelArchitecture::Qwen4Moe
         | ironmlx_lm::models::ModelArchitecture::Gemma4
         | ironmlx_lm::models::ModelArchitecture::Inkling2 => Ok(()),
         _ => Err(anyhow!(
@@ -232,6 +233,47 @@ fn build_sampler(args: &GenerateArgs) -> Sampler {
     sampler
 }
 
+fn encode_generate_prompt(
+    tokenizer: &Tokenizer,
+    args: &GenerateArgs,
+    placeholders: &[String],
+) -> Result<Vec<u32>> {
+    let kwargs = serde_json::json!({"enable_thinking": args.enable_thinking});
+    if args.chat && tokenizer.uses_qwen4_chat() && !placeholders.is_empty() {
+        // Match CLI marker placement, keeping user bytes out of image tokens.
+        let parts: Vec<_> = args.prompt.split("<image>").collect();
+        anyhow::ensure!(
+            parts.len() == 1 || parts.len() == placeholders.len() + 1,
+            "the number of <image> markers must match --image arguments"
+        );
+        let mut content = Vec::new();
+        for (index, placeholder) in placeholders.iter().enumerate() {
+            if parts.len() > 1 {
+                content.push(serde_json::json!({"type": "text", "text": parts[index]}));
+            }
+            let count = placeholder.matches("<|image_pad|>").count();
+            content.push(serde_json::json!({"type": "image", "image_token_count": count}));
+        }
+        content.push(serde_json::json!({"type": "text", "text": parts.last()}));
+        return tokenizer.render_and_encode_generation_prompt(
+            &[serde_json::json!({"role": "user", "content": content})],
+            Some(&kwargs),
+        );
+    }
+    let content = inject_image_placeholders(&args.prompt, placeholders)?;
+    if args.chat && tokenizer.has_chat_template() {
+        tokenizer.render_and_encode_generation_prompt(
+            &[Message {
+                role: "user".into(),
+                content,
+            }],
+            Some(&kwargs),
+        )
+    } else {
+        tokenizer.encode(&content, false)
+    }
+}
+
 fn build_generate_request<M: Model>(
     model: &M,
     tokenizer: &Tokenizer,
@@ -246,18 +288,7 @@ fn build_generate_request<M: Model>(
         model_type,
         model.model_meta().spatial_merge_size,
     )?;
-    let prompt_content = inject_image_placeholders(&args.prompt, &prepared_images.placeholders)?;
-    let prompt = if args.chat && tokenizer.has_chat_template() {
-        let messages = vec![Message {
-            role: "user".into(),
-            content: prompt_content,
-        }];
-        let extra_kwargs = serde_json::json!({"enable_thinking": args.enable_thinking});
-        tokenizer.apply_generation_chat_template(&messages, Some(&extra_kwargs))?
-    } else {
-        prompt_content
-    };
-    let prompt_ids = tokenizer.encode(&prompt, /* add_special_tokens = */ false)?;
+    let prompt_ids = encode_generate_prompt(tokenizer, args, &prepared_images.placeholders)?;
 
     Ok(GenerateRequest {
         priority: Default::default(),
@@ -621,21 +652,7 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
                 "<|image_pad|>".repeat(count)
             ));
         }
-        let prompt_content = inject_image_placeholders(&args.prompt, &placeholders)?;
-        let prompt = if args.chat && tokenizer.has_chat_template() {
-            tokenizer.apply_chat_template(
-                &[Message {
-                    role: "user".into(),
-                    content: prompt_content.clone(),
-                }],
-                true,
-                Some(&serde_json::json!({"enable_thinking":args.enable_thinking})),
-            )?
-        } else {
-            prompt_content
-        };
-        let cap = tokenizer
-            .encode(&prompt, false)?
+        let cap = encode_generate_prompt(&tokenizer, &args, &placeholders)?
             .len()
             .checked_add(args.max_tokens)
             .context("Flash context overflow")?;
@@ -646,6 +663,8 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
             args.prefill_chunk_size.unwrap_or(2048),
             if args.dflash2_model_dir.is_some() {
                 1536 << 20
+            } else if tokenizer.uses_qwen4_chat() && args.mtp_model_dir.is_some() {
+                ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(&model_dir)?
             } else {
                 0
             },
@@ -725,7 +744,8 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
                 run_generation_with_model(&model, &tokenizer, &loader, model_type, &args)
             }
         }
-        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
+        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext
+        | ironmlx_lm::models::ModelArchitecture::Qwen4Moe => {
             let model = flash_plan
                 .as_ref()
                 .context("Flash load plan missing")?
@@ -734,6 +754,14 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
                 run_generation_with_dflash2_model(
                     &model, family, &tokenizer, &loader, model_type, &args,
                 )
+            } else if let Some(draft_dir) = &args.mtp_model_dir {
+                let validation = ironmlx_runtime::core::model_validation::validate_mtp_pair(
+                    &model_dir,
+                    draft_dir,
+                    args.mtp_draft_tokens,
+                )?;
+                anyhow::ensure!(validation.compatible, "{}", validation.message);
+                run_generation_with_mtp_model(&model, &tokenizer, &loader, model_type, &args)
             } else {
                 run_generation_with_model(&model, &tokenizer, &loader, model_type, &args)
             }

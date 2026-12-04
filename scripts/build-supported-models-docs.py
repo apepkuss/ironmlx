@@ -67,7 +67,9 @@ def helper_main(entry):
 def acceleration(entries, companions):
     name = entries[0]["name"]
     methods = []
-    if name.startswith(("Qwen 3.5 ", "Qwen 3.6 ", "Qwen 3.8 ")) and (name, "catalog_note_mtp") in companions:
+    if any("mtp" in entry["capabilities"] for entry in entries):
+        methods.append("MTP")
+    elif name.startswith(("Qwen 3.5 ", "Qwen 3.6 ", "Qwen 3.8 ")) and (name, "catalog_note_mtp") in companions:
         methods.append("MTP")
     elif name.startswith("Gemma 4 ") and (name, "catalog_note_gemma_assistant") in companions:
         methods.append("Assistant")

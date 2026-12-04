@@ -20,10 +20,19 @@ MTP is exposed in two product entry points:
 | --- | --- |
 | Qwen3.5 / 3.6 / 3.8 Dense | Matching Qwen MTP head |
 | Qwen3.5 / 3.6 MoE | Matching Qwen MoE MTP head |
+| Qwen4 35B A3B oQ4e | MTP head embedded in the same checkpoint |
 
 Compatible combinations support text/VL CLI and OpenAI/Anthropic serving, subject to the request constraints below.
 This page describes the Qwen MTP path. The same `--mtp-model-dir` CLI option also accepts a compatible Gemma4 assistant drafter, which uses a separate execution path and sampling rules. Do not apply the Qwen-only constraints below to Gemma4; see [Supported models](supported-models.md).
 It also accepts the DSpark drafter shipped inside an Inkling 2 Mini checkpoint that includes `mtp.safetensors` (for example Inkling-2-Mini-oQ4e-mtp; pass the same checkpoint directory). DSpark serves greedy, sampled and constrained requests (JSON Schema and tool calls), skips proposals on its own when they would be slower than ordinary decoding, and is not bound by the Qwen-only constraints below.
+
+For Qwen4 35B A3B oQ4e, enable **MTP acceleration** in the App's model
+settings. For the CLI, pass the same checkpoint directory to `--model`
+and `--mtp-model-dir`. The default is three draft tokens, with a range of
+one to three. Set the App’s concurrent request limit to 1 or 4, or use
+`--max-sequences 1` or `--max-sequences 4` in the CLI. Qwen4 uses a
+request-local QSA history while MTP is enabled.
+Persistent prefix reuse is available when using ordinary decoding.
 
 ## Current constraints
 
@@ -33,11 +42,12 @@ It also accepts the DSpark drafter shipped inside an Inkling 2 Mini checkpoint t
   requests. VL requests use the scheduler-backed MTP path so the draft head sees
   the text-backbone hidden state produced after vision token replacement.
 - `ironmlx serve --mtp-model-dir` supports `--max-sequences N` for `N >= 1`.
-- Server MTP runs only for scheduler-eligible greedy requests. Qwen VL requests
-  are eligible after the vision prefill path has produced the text-backbone
-  state; non-greedy sampling and other non-eligible requests fall back to the
-  regular scheduler path while keeping the request successful.
-- `--paged-prefix-cache-dir` can be combined with `--mtp-model-dir`; repeated
+- Server MTP supports eligible greedy requests, including Qwen VL requests
+  after vision prefill produces the text-backbone state. An eligible sampled
+  request running alone can use exact MTP sampling when the scheduler enters
+  its performance trial or has qualified that request shape. Other sampled
+  requests use ordinary decoding.
+- Qwen3-family models can combine `--paged-prefix-cache-dir` with `--mtp-model-dir`; repeated
   eligible text or Qwen VL prompts restore both the main paged prefix cache and
   the MTP draft cache state. Passing `--paged-prefix-cache-dir` without a value
   uses `~/.ironmlx/cache/paged_prefix_cache`.

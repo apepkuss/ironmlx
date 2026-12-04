@@ -99,6 +99,33 @@ pub fn validate_mtp_pair(
             ));
         }
     };
+    if architecture == ModelArchitecture::Qwen4Moe {
+        if model_dir.canonicalize()? != mtp_model_dir.canonicalize()? {
+            return Ok(MtpCompatibility::not_compatible(
+                MTP_INCOMPATIBLE_CODE,
+                "Qwen4 MTP must come from the target snapshot.",
+                None,
+            ));
+        }
+        let width = mtp_draft_tokens.unwrap_or(3);
+        if !(1..=3).contains(&width) {
+            return Ok(MtpCompatibility::not_compatible(
+                MTP_INVALID_CONFIG_CODE,
+                "Qwen4 MTP supports 1 to 3 draft tokens.",
+                None,
+            ));
+        }
+        if base_raw["text_config"]["mtp_num_hidden_layers"] != 1
+            || ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(model_dir).is_err()
+        {
+            return Ok(MtpCompatibility::not_compatible(
+                MTP_MODEL_NOT_FOUND_CODE,
+                "Qwen4 snapshot is missing its embedded MTP head.",
+                None,
+            ));
+        }
+        return Ok(MtpCompatibility::compatible(width));
+    }
     if architecture == ModelArchitecture::Inkling2 {
         let draft = model_dir.join("mtp.safetensors");
         if model_dir.canonicalize()? != mtp_model_dir.canonicalize()? {

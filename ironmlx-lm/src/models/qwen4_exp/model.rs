@@ -94,7 +94,7 @@ impl FlashTextModel {
                 rows.push(self.project_on(
                     &hidden.slice(
                         &[row as i32, length - 1, 0][..],
-                        &[row as i32 + 1, length, self.config.hidden_size][..],
+                        &[row as i32 + 1, length, self.scheduler_hidden_width()][..],
                     )?,
                     target,
                 )?);
@@ -324,7 +324,7 @@ impl FlashTextModel {
             if self.expert_paging_enabled() && batch > 1 {
                 let count = if self.native_batch_unqualified {
                     &self.paging_telemetry.row_fallback_unqualified
-                } else if !self.native_paged_batching {
+                } else if !self.native_paged_batching_enabled() {
                     &self.paging_telemetry.row_fallback_disabled
                 } else {
                     &self.paging_telemetry.row_fallback_verify_order
@@ -337,7 +337,7 @@ impl FlashTextModel {
                 let len = lengths[row];
                 if len == 0 {
                     hidden.push(Array::zeros(
-                        [1, seq, self.config.hidden_size],
+                        [1, seq, self.scheduler_hidden_width()],
                         Dtype::Bfloat16,
                     )?);
                     context.push(Array::zeros(
@@ -645,16 +645,34 @@ impl Model for FlashTextModel {
                 mask,
                 cache,
                 &[],
-                DFlash2TargetForwardMode::Prefill,
+                if self.use_mtp_hidden() && crate::nn::verify_qmm::is_armed() {
+                    DFlash2TargetForwardMode::SampledVerify
+                } else {
+                    DFlash2TargetForwardMode::Prefill
+                },
                 target,
             )?
             .hidden)
     }
+    fn supports_exact_batched_speculative_verify(
+        &self,
+        batch_width: usize,
+        context_tokens: usize,
+        verify_width: usize,
+    ) -> bool {
+        // Qwen4 MTP uses the same row-private Q=1 arithmetic in the
+        // ordinary and verification paths, including expert paging.
+        self.use_mtp_hidden()
+            && batch_width > 0
+            && (1..=4).contains(&verify_width)
+            && context_tokens <= self.config.max_position_embeddings as usize
+    }
+
     fn project_hidden_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
         let shape = hidden.shape();
         let dims = shape.as_slice();
         ensure!(
-            dims.len() == 3 && dims[0] > 0 && dims[2] == self.config.hidden_size,
+            dims.len() == 3 && dims[0] > 0 && dims[2] == self.scheduler_hidden_width(),
             "invalid Flash hidden projection"
         );
         let mut rows = Vec::new();

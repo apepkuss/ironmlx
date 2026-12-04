@@ -5,22 +5,25 @@
 //! `offset ≤ cap` independently. `num_layers` is locked at construction and
 //! validated by the consumer ([`crate::nn::Mtp::forward_on`]) at forward time.
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use mlx::{Dtype, StreamOrDevice};
 
 use crate::core::cache::prefix_payload::PrefixMtpLayerPayload;
 use crate::core::cache::{KVCache, KVCacheSnapshot};
+use crate::models::qwen4_exp::attention::QsaState;
 use crate::Result;
 
 /// KV caches for the layers of an MTP head.
 pub struct MtpCache {
     layers: Vec<KVCache>,
+    qsa_rows: Option<Vec<QsaState>>,
 }
 
 /// Lightweight checkpoint for [`MtpCache`] rollback.
 #[derive(Debug, Clone)]
 pub struct MtpCacheSnapshot {
     layers: Vec<KVCacheSnapshot>,
+    qsa_rows: Option<Vec<QsaState>>,
 }
 
 impl MtpCacheSnapshot {
@@ -58,7 +61,29 @@ impl MtpCache {
                 batch, n_kv_heads, head_dim, v_head_dim, dtype, cap,
             ));
         }
-        Ok(Self { layers })
+        Ok(Self {
+            layers,
+            qsa_rows: None,
+        })
+    }
+
+    /// Qwen4 MTP uses independent QSA histories. The dense descriptor records
+    /// capacity and dtype for batching without allocating dense buffers.
+    pub(crate) fn new_qsa(batch: i32, cap: i32, dtype: Dtype) -> Result<Self> {
+        anyhow::ensure!(batch > 0, "Qwen4 MTP cache requires a positive batch size");
+        let mut result = Self::new_with_cap(1, batch, 2, 256, 256, dtype, cap)?;
+        result.qsa_rows = Some(
+            (0..batch)
+                .map(|_| QsaState::new(cap))
+                .collect::<Result<_>>()?,
+        );
+        Ok(result)
+    }
+
+    pub(crate) fn qsa_rows_mut(&mut self) -> Result<&mut [QsaState]> {
+        self.qsa_rows
+            .as_deref_mut()
+            .ok_or_else(|| anyhow!("Qwen4 MTP requires QSA cache"))
     }
 
     /// Rebuild a single-row MTP cache from an offloaded prefix payload.
@@ -161,6 +186,9 @@ impl MtpCache {
 
     /// Reset every contained [`KVCache`] back to `offset = 0`. Buffers are retained for reuse.
     pub fn reset(&mut self) {
+        for row in self.qsa_rows.iter_mut().flatten() {
+            row.reset();
+        }
         for c in &mut self.layers {
             c.reset();
         }
@@ -170,11 +198,20 @@ impl MtpCache {
     pub fn snapshot(&self) -> MtpCacheSnapshot {
         MtpCacheSnapshot {
             layers: self.layers.iter().map(KVCache::snapshot).collect(),
+            qsa_rows: self.qsa_rows.clone(),
         }
     }
 
     /// Restore every MTP layer's logical KV position from a prior checkpoint.
     pub fn restore(&mut self, snapshot: &MtpCacheSnapshot) -> Result<()> {
+        anyhow::ensure!(
+            self.qsa_rows.as_ref().map(Vec::len) == snapshot.qsa_rows.as_ref().map(Vec::len),
+            "MTP snapshot cache type or batch size mismatch"
+        );
+        if let Some(rows) = &snapshot.qsa_rows {
+            self.qsa_rows = Some(rows.clone());
+            return Ok(());
+        }
         if snapshot.layers.len() != self.layers.len() {
             return Err(anyhow!(
                 "MtpCache::restore: snapshot layers {} != cache layers {}",
@@ -199,6 +236,19 @@ impl MtpCache {
         row: usize,
         accepted_len: usize,
     ) -> Result<()> {
+        if let Some(rows) = &mut self.qsa_rows {
+            let base = snapshot
+                .qsa_rows
+                .as_ref()
+                .and_then(|rows| rows.get(row))
+                .context("Qwen4 MTP snapshot row missing")?;
+            let live = rows.get_mut(row).context("Qwen4 MTP cache row missing")?;
+            let offset = base
+                .offset
+                .checked_add(i32::try_from(accepted_len)?)
+                .context("Qwen4 MTP offset overflow")?;
+            return live.trim_on(offset, StreamOrDevice::default());
+        }
         if snapshot.layers.len() != self.layers.len() {
             return Err(anyhow!(
                 "MtpCache::trim_row_to_snapshot_prefix_len: snapshot layers {} != cache layers {}",
@@ -246,6 +296,20 @@ impl MtpCache {
     }
 
     pub fn adopt_row_from(&mut self, src: &MtpCache, dst_row: usize, src_row: usize) -> Result<()> {
+        if let Some(rows) = &mut self.qsa_rows {
+            let source = src
+                .qsa_rows
+                .as_ref()
+                .and_then(|rows| rows.get(src_row))
+                .context("Qwen4 MTP source row missing")?;
+            let mut adopted = source.clone();
+            adopted.set_cap(self.layers[0].cap())?;
+            *rows
+                .get_mut(dst_row)
+                .context("Qwen4 MTP destination row missing")? = adopted;
+            return Ok(());
+        }
+        anyhow::ensure!(src.qsa_rows.is_none(), "MTP cache types differ");
         if self.layers.len() != src.layers.len() {
             return Err(anyhow!(
                 "MtpCache::adopt_row_from: source layers {} != destination layers {}",
@@ -268,6 +332,10 @@ impl MtpCache {
         row: usize,
         target: impl Into<StreamOrDevice>,
     ) -> Result<(Vec<PrefixMtpLayerPayload>, i32)> {
+        anyhow::ensure!(
+            self.qsa_rows.is_none(),
+            "Qwen4 MTP QSA history has no dense prefix representation"
+        );
         let target = target.into();
         let mut payloads = Vec::with_capacity(self.layers.len());
         let mut cached_len: Option<i32> = None;
@@ -294,6 +362,10 @@ impl MtpCache {
         cached_len: i32,
         target: impl Into<StreamOrDevice>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            self.qsa_rows.is_none(),
+            "Qwen4 MTP QSA history has no dense prefix representation"
+        );
         let target = target.into();
         if layers.len() != self.layers.len() {
             return Err(anyhow!(
@@ -323,6 +395,9 @@ impl MtpCache {
     /// mid-loop, layer 0's offset may diverge from later layers'. In any
     /// error-recovery path, call [`reset`](Self::reset) before reuse.
     pub fn offset(&self) -> i32 {
+        if let Some(rows) = &self.qsa_rows {
+            return rows.iter().map(|row| row.offset).max().unwrap_or_default();
+        }
         self.layers
             .first()
             .and_then(|c| c.offsets().iter().copied().max())

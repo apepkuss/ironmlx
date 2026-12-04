@@ -13,6 +13,10 @@ use mlx::{Array, Dtype, StreamOrDevice};
 pub trait MtpSpeculativeModel: Model {
     type MtpHead;
 
+    /// Override the scheduler's adaptive MTP admission width when the model
+    /// supports a wider batch. The configured scheduler capacity still applies.
+    const MTP_ADMISSION_BATCH_LIMIT: Option<usize> = None;
+
     fn load_mtp_head(&self, loader: &Loader) -> Result<Self::MtpHead>;
 
     fn make_mtp_cache(

@@ -143,7 +143,7 @@ pub(crate) fn coalesce_system_messages(messages: &mut Vec<ChatMessage>) {
                 .into_iter()
                 .filter_map(|content| match content {
                     Content::Text(text) => Some(text),
-                    Content::Parts(_) => None,
+                    Content::Parts(_) | Content::Prepared(_) => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n"),
@@ -159,6 +159,9 @@ pub(crate) fn coalesce_system_messages(messages: &mut Vec<ChatMessage>) {
             match content {
                 Content::Text(text) => parts.push(ContentPart::Text { text }),
                 Content::Parts(content_parts) => parts.extend(content_parts),
+                Content::Prepared(_) => {
+                    unreachable!("native prompt parts are prepared after parsing")
+                }
             }
         }
         Content::Parts(parts)

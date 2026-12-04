@@ -803,7 +803,13 @@ async fn prepare_openai_request(
         )
         .and_then(|messages| {
             let kwargs = super::openai::tool_template_kwargs(chat_template_kwargs, prepared)?;
-            super::openai::render_tool_prompt(&state.tokenizer, &messages, &kwargs, prepared)
+            super::openai::render_tool_prompt(
+                &state.tokenizer,
+                &messages,
+                &flat_messages,
+                &kwargs,
+                prepared,
+            )
         })
     } else {
         render_and_encode(

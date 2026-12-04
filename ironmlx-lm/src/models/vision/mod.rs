@@ -139,7 +139,10 @@ impl VisionSlot {
         // Keep the pinned reference's D72 -> D80 fused attention geometry;
         // D96 NAX padding and fused rotary change BF16 accumulation and must
         // qualify independently before being enabled.
-        if loader.config_raw_value()["model_type"] == "qwen4_exp" {
+        if matches!(
+            loader.config_raw_value()["model_type"].as_str(),
+            Some("qwen4_exp" | "qwen4_moe")
+        ) {
             for block in &mut tower.blocks {
                 block.preserve_attention_geometry();
             }

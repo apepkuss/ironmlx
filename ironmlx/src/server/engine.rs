@@ -131,7 +131,7 @@ impl EngineVariantHttpAdapter for EngineVariant {
             Self::Qwen35(state) => openai::chat_completions_with_state(state.clone(), req).await,
             Self::Qwen35Moe(state) => openai::chat_completions_with_state(state.clone(), req).await,
             Self::Qwen36Moe(state) => openai::chat_completions_with_state(state.clone(), req).await,
-            Self::Qwen38FlashNext(state) => {
+            Self::Qwen38FlashNext(state, _) => {
                 openai::chat_completions_with_state(state.clone(), req).await
             }
             Self::Gemma4(state) => openai::chat_completions_with_state(state.clone(), req).await,
@@ -170,7 +170,7 @@ impl EngineVariantHttpAdapter for EngineVariant {
             Self::Qwen35(state) => responses::responses_with_state(state.clone(), req).await,
             Self::Qwen35Moe(state) => responses::responses_with_state(state.clone(), req).await,
             Self::Qwen36Moe(state) => responses::responses_with_state(state.clone(), req).await,
-            Self::Qwen38FlashNext(state) => {
+            Self::Qwen38FlashNext(state, _) => {
                 responses::responses_with_state(state.clone(), req).await
             }
             Self::Gemma4(state) => responses::responses_with_state(state.clone(), req).await,
@@ -218,7 +218,7 @@ impl EngineVariantHttpAdapter for EngineVariant {
             Self::Qwen35(state) => anthropic::messages_with_state(state.clone(), req).await,
             Self::Qwen35Moe(state) => anthropic::messages_with_state(state.clone(), req).await,
             Self::Qwen36Moe(state) => anthropic::messages_with_state(state.clone(), req).await,
-            Self::Qwen38FlashNext(state) => {
+            Self::Qwen38FlashNext(state, _) => {
                 anthropic::messages_with_state(state.clone(), req).await
             }
             Self::Gemma4(state) => anthropic::messages_with_state(state.clone(), req).await,

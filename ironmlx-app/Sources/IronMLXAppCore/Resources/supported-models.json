@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-22",
+  "updatedAt": "2026-12-04",
   "starter": {
     "tiers": [
       {
@@ -794,6 +794,33 @@
       "msMetadataRevision": null,
       "modelId": "qwen38-flash-next",
       "variantLabel": "Affine · 4 bit"
+    },
+    {
+      "id": "qwen4-35b-a3b-oq4e-mtp",
+      "name": "Qwen4 35B A3B",
+      "parameters": "35B",
+      "weightFormat": "oQ4e mixed affine 4/6/8-bit",
+      "weightBytes": 35215477491,
+      "downloadBytes": 35220943064,
+      "category": "vision",
+      "capabilities": [
+        "text",
+        "vision",
+        "reasoning",
+        "tools",
+        "mtp"
+      ],
+      "status": "verified",
+      "noteKey": "catalog_note_flash_next",
+      "hfRepo": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+      "msRepo": null,
+      "metadataRevision": "1818a053e7a73515b84be7661dd628c4db7e375f",
+      "evidence": [
+        "https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f"
+      ],
+      "msMetadataRevision": null,
+      "modelId": "qwen4-35b-a3b",
+      "variantLabel": "oQ4e · MTP"
     },
     {
       "id": "gemma4-e2b-4bit",

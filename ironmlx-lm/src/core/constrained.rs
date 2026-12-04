@@ -142,6 +142,13 @@ impl ConstraintTokenizer {
             );
             *bytes = token.as_bytes().to_vec();
         }
+        Self::from_token_bytes(token_bytes, eos_token_ids)
+    }
+
+    pub(crate) fn from_token_bytes(
+        token_bytes: Vec<Vec<u8>>,
+        eos_token_ids: &[u32],
+    ) -> Result<Self> {
         let eos = eos_token_ids
             .first()
             .copied()
@@ -1764,6 +1771,7 @@ fn wrap_with_native_reasoning(
         NativeOutputDialect::Qwen35
         | NativeOutputDialect::Qwen36
         | NativeOutputDialect::Qwen38
+        | NativeOutputDialect::Qwen4
         | NativeOutputDialect::Glm
         | NativeOutputDialect::MiniCpmV46
         | NativeOutputDialect::MiniCpm5 => concat!(

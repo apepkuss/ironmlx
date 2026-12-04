@@ -113,59 +113,71 @@ pub struct FlashLoadPlan {
     #[serde(skip)]
     pub execution: FlashExecutionOptions,
 }
+/// Validate the checkpoint geometry before admitting weight downloads or loads.
+pub(crate) fn validate_checkpoint(root: &serde_json::Value, cfg: &FlashTextConfig) -> Result<()> {
+    let qwen4 = root["model_type"] == "qwen4_moe";
+    let (width, layers, heads, value_heads, experts, selected, intermediate, group) = if qwen4 {
+        (2048, 40, 16, 32, 256, 8, 512, 64)
+    } else {
+        (2560, 48, 24, 48, 512, 10, 640, 32)
+    };
+    ensure!(
+        cfg.hidden_size == width
+            && cfg.num_hidden_layers == layers
+            && cfg.hc_count == 4
+            && cfg.num_attention_heads == heads
+            && cfg.num_key_value_heads == 2
+            && cfg.head_dim == 256
+            && cfg.linear_num_value_heads == value_heads
+            && cfg.linear_key_head_dim == 128
+            && cfg.linear_value_head_dim == 128
+            && cfg.linear_num_key_heads == 16
+            && cfg.linear_conv_kernel_dim == 4
+            && cfg.num_experts == experts
+            && cfg.num_experts_per_tok == selected
+            && cfg.moe_intermediate_size == intermediate,
+        "unsupported {} serving geometry",
+        root["model_type"]
+    );
+    if let Some(value) = root.get("vision_config").filter(|v| !v.is_null()) {
+        let vision: crate::models::qwen3_5::VisionConfig = serde_json::from_value(value.clone())?;
+        ensure!(
+            vision.depth == 27
+                && vision.hidden_size == 1152
+                && vision.num_heads == 16
+                && vision.intermediate_size == 4304
+                && vision.out_hidden_size == width
+                && vision.patch_size == 16
+                && vision.temporal_patch_size == 2
+                && vision.spatial_merge_size == 2
+                && vision.in_channels == 3
+                && vision.num_position_embeddings == 2304
+                && vision.deepstack_visual_indexes.is_empty(),
+            "unsupported {} vision geometry",
+            root["model_type"]
+        );
+    }
+    let quant = &root["quantization"];
+    ensure!(
+        quant["bits"] == 4
+            && quant["group_size"] == group
+            && quant
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("affine")
+                == "affine",
+        "{} requires affine 4-bit group-{group} base quantization",
+        root["model_type"]
+    );
+    Ok(())
+}
+
 impl FlashLoadPlan {
     pub fn inspect(path: &Path, request: &FlashLoadRequest) -> Result<Self> {
         let root: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
         let cfg = FlashTextConfig::from_root(&root)?;
-        // Initial serving scope is the qualified Flash-Next recipe. Broader
-        // qwen4_exp geometries need independent kernels and memory qualification.
-        ensure!(
-            cfg.hidden_size == 2560
-                && cfg.num_hidden_layers == 48
-                && cfg.hc_count == 4
-                && cfg.num_attention_heads == 24
-                && cfg.num_key_value_heads == 2
-                && cfg.head_dim == 256
-                && cfg.linear_num_value_heads == 48
-                && cfg.linear_key_head_dim == 128
-                && cfg.linear_value_head_dim == 128
-                && cfg.linear_num_key_heads == 16
-                && cfg.linear_conv_kernel_dim == 4
-                && cfg.num_experts == 512
-                && cfg.num_experts_per_tok == 10
-                && cfg.moe_intermediate_size == 640,
-            "Flash serving currently requires the qualified Qwen3.8-Flash-Next geometry"
-        );
-        if let Some(value) = root.get("vision_config").filter(|v| !v.is_null()) {
-            let vision: crate::models::qwen3_5::VisionConfig =
-                serde_json::from_value(value.clone())?;
-            ensure!(
-                vision.depth == 27
-                    && vision.hidden_size == 1152
-                    && vision.num_heads == 16
-                    && vision.intermediate_size == 4304
-                    && vision.out_hidden_size == 2560
-                    && vision.patch_size == 16
-                    && vision.temporal_patch_size == 2
-                    && vision.spatial_merge_size == 2
-                    && vision.in_channels == 3
-                    && vision.num_position_embeddings == 2304
-                    && vision.deepstack_visual_indexes.is_empty(),
-                "Flash serving requires the qualified Qwen3.8 vision geometry"
-            );
-        }
-        let quant = &root["quantization"];
-        ensure!(
-            quant["bits"] == 4
-                && quant["group_size"] == 32
-                && quant
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("affine")
-                    == "affine",
-            "Flash serving requires affine 4-bit group-32 weights"
-        );
+        validate_checkpoint(&root, &cfg)?;
         ensure!(
             request.max_sequences > 0
                 && request.max_cache_cap > 0
@@ -183,7 +195,10 @@ impl FlashLoadPlan {
                     .context("Flash vision bytes overflow")?;
                 continue;
             }
-            if name.contains(".ngram_embedding.") || name.contains(".mtp.") {
+            if name.contains(".ngram_embedding.")
+                || name.starts_with("mtp.")
+                || name.contains(".mtp.")
+            {
                 continue;
             }
             if name.contains(".mlp.switch_mlp.") {
@@ -261,7 +276,8 @@ impl FlashLoadPlan {
                 .checked_add(vision)
                 .context("Flash fixed bytes overflow")?,
             expert_weight_bytes: experts,
-            minimum_expert_bytes: experts / (48 * 512) * 10 + 10 * 2048,
+            minimum_expert_bytes: experts / (cfg.num_hidden_layers as u64 * cfg.num_experts as u64)
+                * cfg.num_experts_per_tok as u64 + cfg.num_experts_per_tok as u64 * 2048,
             expert_cache_limit_bytes: Some(request.expert_cache_limit_bytes),
             ple_cache_bytes: ple_cache * cfg.ple_layer_ids.len() as u64,
             draft_bytes: request.draft_bytes,

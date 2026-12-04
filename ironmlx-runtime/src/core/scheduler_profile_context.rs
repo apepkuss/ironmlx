@@ -38,7 +38,7 @@ pub fn build_scheduler_runtime_context(
     let config: serde_json::Value = serde_json::from_slice(&config_bytes)
         .with_context(|| format!("parsing {}", config_path.display()))?;
     let architecture = ModelArchitecture::from_config_value(&config)?;
-    if architecture == ModelArchitecture::Qwen38FlashNext {
+    if architecture.uses_flash_graph() {
         options.kv_quantization = SchedulerKvQuantization::None;
         options.active_kv_offload = false;
         options.paged_prefix_cache_enabled = false;
@@ -57,9 +57,12 @@ pub fn build_scheduler_runtime_context(
                 );
             }
             let mode = match (architecture, prompt_lookup.is_some()) {
-                (ModelArchitecture::Qwen35Dense | ModelArchitecture::Qwen35Moe, false) => {
-                    SchedulerSpeculativeMode::QwenMtp
-                }
+                (
+                    ModelArchitecture::Qwen35Dense
+                    | ModelArchitecture::Qwen35Moe
+                    | ModelArchitecture::Qwen4Moe,
+                    false,
+                ) => SchedulerSpeculativeMode::QwenMtp,
                 (ModelArchitecture::Qwen35Dense | ModelArchitecture::Qwen35Moe, true) => {
                     SchedulerSpeculativeMode::QwenMtpPromptLookup
                 }

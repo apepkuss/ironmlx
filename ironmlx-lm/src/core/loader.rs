@@ -186,8 +186,15 @@ pub fn preflight_model_metadata(model_dir: &Path) -> Result<ModelMetadataPreflig
             "gemma4_assistant" | "gemma4_unified_assistant" => "gemma4_drafter",
             _ => {
                 crate::models::ModelArchitecture::from_model_type(model_type)?;
-                if model_type == "qwen4_exp" {
-                    crate::models::qwen4_exp::config::FlashTextConfig::from_root(&config_raw)?;
+                if matches!(model_type, "qwen4_exp" | "qwen4_moe") {
+                    let cfg =
+                        crate::models::qwen4_exp::config::FlashTextConfig::from_root(&config_raw)?;
+                    if model_type == "qwen4_moe" {
+                        crate::models::qwen4_exp::load_plan::validate_checkpoint(
+                            &config_raw,
+                            &cfg,
+                        )?;
+                    }
                 }
                 "base"
             }
@@ -669,6 +676,13 @@ impl Loader {
                     )?;
                 }
                 Self::sanitize(&mut tensors, &config_raw, keep_vision_tower)?;
+            }
+            SanitizeMode::Mtp if config_raw["model_type"] == "qwen4_moe" => {
+                tensors.retain(|key, _| key.starts_with("mtp."));
+                anyhow::ensure!(
+                    !tensors.is_empty(),
+                    "Qwen4 snapshot has no embedded MTP tensors"
+                );
             }
             SanitizeMode::Mtp => Self::sanitize_mtp(&mut tensors, &config_raw)?,
             SanitizeMode::Gemma4Drafter => {

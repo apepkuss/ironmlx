@@ -23,7 +23,7 @@ public struct ModelMetadataPreflightResult: Decodable, Equatable, Sendable {
     /// Flash's bounded expert/PLE loader performs its complete memory plan
     /// at load time; downloading the checkpoint does not require all weights
     /// to fit RAM. Disk and snapshot-integrity checks remain mandatory.
-    var requiresFullWeightResidency: Bool { modelType != "qwen4_exp" }
+    var requiresFullWeightResidency: Bool { !["qwen4_exp", "qwen4_moe"].contains(modelType) }
 
     func requiredMetadataPaths(availablePaths: Set<String>) -> [String] {
         switch artifactRole {
@@ -31,6 +31,7 @@ public struct ModelMetadataPreflightResult: Decodable, Equatable, Sendable {
         case "decision": return ["tokenizer/tokenizer.json"]
         case ModelArtifactRole.imageGeneration: return ["processor/tokenizer.json"]
         default:
+            if modelType == "qwen4_moe" { return ["tiktoken.model", "tokenizer_config.json"] }
             if modelType == "nemotron_diarization" { return ["config.json"] }
             if ["qwen3_asr", "qwen3_tts"].contains(modelType) {
                 let tokenizerPaths = availablePaths.contains("tokenizer.json")

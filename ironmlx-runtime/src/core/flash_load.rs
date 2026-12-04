@@ -4,10 +4,17 @@ use ironmlx_lm::models::qwen4_exp::load_plan::{FlashLoadPlan, FlashLoadRequest};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub fn is_flash(path: &Path) -> Result<bool> {
+fn read_model_type(path: &Path) -> Result<String> {
     let config: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
-    Ok(config["model_type"] == "qwen4_exp")
+    Ok(config["model_type"].as_str().unwrap_or_default().to_owned())
+}
+
+pub fn is_flash(path: &Path) -> Result<bool> {
+    Ok(matches!(
+        read_model_type(path)?.as_str(),
+        "qwen4_exp" | "qwen4_moe"
+    ))
 }
 pub fn plan(
     path: &Path,
@@ -356,7 +363,7 @@ pub fn plan_with_active_occupied(
 ) -> Result<FlashLoadPlan> {
     let available = available_bytes(minimum_occupied, limit)?;
     let mut request = FlashLoadRequest::new(available as u64, batch, cap, chunk, draft_bytes);
-    if active.enabled {
+    if active.enabled && read_model_type(path)? == "qwen4_exp" {
         request.active_pages = Some(
             ironmlx_lm::core::active_pages::ActivePagesConfig::for_memory(
                 active.root.join("flash"),

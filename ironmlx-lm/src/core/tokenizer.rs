@@ -14,6 +14,7 @@ use crate::core::constrained::{ConstraintPlan, ConstraintTokenizer, ToolConstrai
 use crate::core::generated_output::ModelCapabilityProfile;
 use crate::core::loader::{EosTokenId, Loader, TokenizerConfig};
 use crate::core::native_output::{NativeOutputDecoderConfig, NativeOutputDialect};
+use crate::core::qwen4_tokenizer::Qwen4Tokenizer;
 use crate::core::tool_calling::{ToolDefinition, ToolDialect};
 use crate::core::tool_prompt_cache::{
     CacheInsertKey, CacheLookupKey, CacheMatch, SafeBoundary, ToolPromptCache,
@@ -24,7 +25,7 @@ pub use crate::core::tool_prompt_cache::ToolPromptCacheStats;
 
 /// Tokenizer + optional chat template + EOS token id list.
 pub struct Tokenizer {
-    inner: tokenizers::Tokenizer,
+    inner: TokenizerBackend,
     chat: Option<ChatTemplate>,
     tool_dialect: Option<ToolDialect>,
     native_output_dialect: Option<NativeOutputDialect>,
@@ -33,6 +34,11 @@ pub struct Tokenizer {
     tool_prompt_cache_identity: [u8; 32],
     tool_prompt_cache_boundaries: HashSet<u32>,
     tool_prompt_cache: ToolPromptCache,
+}
+
+enum TokenizerBackend {
+    HuggingFace(Box<tokenizers::Tokenizer>),
+    Qwen4(Box<Qwen4Tokenizer>),
 }
 
 /// Streaming detokenizer — owns its own state (does NOT delegate to
@@ -112,14 +118,13 @@ impl Tokenizer {
         let model_type = config_raw
             .get("model_type")
             .and_then(serde_json::Value::as_str);
-        Self::from_files_with_model_type(&model_dir.join("tokenizer.json"), &config, model_type)
+        Self::from_model_files(model_dir, &config, model_type)
     }
 
     /// Build a [`Tokenizer`] from a [`Loader`]. Loads
     /// `{model_dir}/tokenizer.json` and uses
     /// [`Loader::tokenizer_config`] for chat template + EOS resolution.
     pub fn from_loader(loader: &Loader) -> Result<Self> {
-        let path = loader.model_dir().join("tokenizer.json");
         let model_type = loader
             .config_raw_value()
             .get("model_type")
@@ -128,7 +133,31 @@ impl Tokenizer {
             loader.tokenizer_config().clone(),
             loader.config_raw_value(),
         )?;
-        Self::from_files_with_model_type(&path, &config, model_type)
+        Self::from_model_files(loader.model_dir(), &config, model_type)
+    }
+
+    fn from_model_files(
+        model_dir: &Path,
+        config: &TokenizerConfig,
+        model_type: Option<&str>,
+    ) -> Result<Self> {
+        if model_type == Some("qwen4_moe") {
+            let (inner, token_bytes, identity) = Qwen4Tokenizer::load(model_dir)?;
+            let eos_token_ids = resolve_eos_token_ids(config, |token| inner.token_to_id(token));
+            let constraint = ConstraintTokenizer::from_token_bytes(token_bytes, &eos_token_ids)?;
+            return Ok(Self {
+                inner: TokenizerBackend::Qwen4(Box::new(inner)),
+                chat: None,
+                tool_dialect: Some(ToolDialect::Qwen35),
+                native_output_dialect: Some(NativeOutputDialect::Qwen4),
+                constraint: Some(constraint),
+                eos_token_ids,
+                tool_prompt_cache_identity: identity,
+                tool_prompt_cache_boundaries: HashSet::new(),
+                tool_prompt_cache: ToolPromptCache::default(),
+            });
+        }
+        Self::from_files_with_model_type(&model_dir.join("tokenizer.json"), config, model_type)
     }
 
     /// Build directly from a `tokenizer.json` path and a parsed
@@ -167,7 +196,7 @@ impl Tokenizer {
             )?),
             None => None,
         };
-        let eos_token_ids = resolve_eos_token_ids(&inner, cfg);
+        let eos_token_ids = resolve_eos_token_ids(cfg, |token| inner.token_to_id(token));
         let tool_prompt_cache_boundaries = inner
             .get_added_tokens_decoder()
             .into_iter()
@@ -192,7 +221,7 @@ impl Tokenizer {
             })
             .transpose()?;
         Ok(Self {
-            inner,
+            inner: TokenizerBackend::HuggingFace(Box::new(inner)),
             chat,
             tool_dialect,
             native_output_dialect,
@@ -207,18 +236,23 @@ impl Tokenizer {
     /// Encode `text` to token ids. `add_special_tokens` controls BOS/EOS
     /// insertion as defined by the tokenizer config.
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
-        let enc = self
-            .inner
-            .encode(text, add_special_tokens)
-            .map_err(|e| anyhow!("encode: {e}"))?;
-        Ok(enc.get_ids().to_vec())
+        match &self.inner {
+            TokenizerBackend::HuggingFace(inner) => inner
+                .encode(text, add_special_tokens)
+                .map(|encoding| encoding.get_ids().to_vec())
+                .map_err(|e| anyhow!("encode: {e}")),
+            TokenizerBackend::Qwen4(inner) => Ok(inner.encode(text)),
+        }
     }
 
     /// Decode token ids to a string. `skip_special` drops BOS/EOS/etc.
     pub fn decode(&self, tokens: &[u32], skip_special: bool) -> Result<String> {
-        self.inner
-            .decode(tokens, skip_special)
-            .map_err(|e| anyhow!("decode: {e}"))
+        match &self.inner {
+            TokenizerBackend::HuggingFace(inner) => inner
+                .decode(tokens, skip_special)
+                .map_err(|e| anyhow!("decode: {e}")),
+            TokenizerBackend::Qwen4(inner) => inner.decode(tokens, skip_special),
+        }
     }
 
     /// Construct a streaming detokenizer for the decode hot path. Owns its
@@ -243,7 +277,10 @@ impl Tokenizer {
     /// Resolve a token's textual form to its numeric id. Used for special
     /// tokens like `<|image_pad|>` so VL-aware callers don't hardcode ids.
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
-        self.inner.token_to_id(token)
+        match &self.inner {
+            TokenizerBackend::HuggingFace(inner) => inner.token_to_id(token),
+            TokenizerBackend::Qwen4(inner) => inner.token_to_id(token),
+        }
     }
 
     /// Render a chat template. Errors if the tokenizer config did not
@@ -257,6 +294,18 @@ impl Tokenizer {
         add_generation_prompt: bool,
         extra_kwargs: Option<&serde_json::Value>,
     ) -> Result<String> {
+        if let TokenizerBackend::Qwen4(inner) = &self.inner {
+            return Ok(inner
+                .render(
+                    serde_json::to_value(messages)?
+                        .as_array()
+                        .context("expected chat messages")?
+                        .clone(),
+                    add_generation_prompt,
+                    extra_kwargs,
+                )?
+                .text());
+        }
         let chat = self
             .chat
             .as_ref()
@@ -293,6 +342,29 @@ impl Tokenizer {
         Ok(prompt)
     }
 
+    /// Render and tokenize together to preserve native control-token boundaries.
+    pub fn render_and_encode_generation_prompt<M: Serialize>(
+        &self,
+        messages: &[M],
+        extra_kwargs: Option<&serde_json::Value>,
+    ) -> Result<Vec<u32>> {
+        if let TokenizerBackend::Qwen4(inner) = &self.inner {
+            let messages = messages
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            return Ok(inner.encode_prompt(inner.render(messages, true, extra_kwargs)?));
+        }
+        self.encode(
+            &self.apply_generation_chat_template(messages, extra_kwargs)?,
+            false,
+        )
+    }
+
+    pub fn uses_qwen4_chat(&self) -> bool {
+        matches!(self.inner, TokenizerBackend::Qwen4(_))
+    }
+
     /// Render and tokenize a native tool prompt with exact-result and safe-prefix caching.
     /// Cache keys preserve the exact serialized messages and template kwargs. Prefix reuse is
     /// restricted to context-independent special-token boundaries (not normalized, single-word,
@@ -303,6 +375,9 @@ impl Tokenizer {
         messages: &[M],
         extra_kwargs: &serde_json::Value,
     ) -> Result<Vec<u32>> {
+        let TokenizerBackend::HuggingFace(inner) = &self.inner else {
+            return self.render_and_encode_generation_prompt(messages, Some(extra_kwargs));
+        };
         let message_key = serde_json::to_vec(messages)?;
         let kwargs_key = serde_json::to_vec(extra_kwargs)?;
         let cache_key =
@@ -319,8 +394,7 @@ impl Tokenizer {
             CacheMatch::Exact(token_ids) => return Ok(token_ids),
             CacheMatch::Prefix(mut prefix) => {
                 let suffix = &prompt[prefix.byte_offset..];
-                let encoding = self
-                    .inner
+                let encoding = inner
                     .encode(suffix, false)
                     .map_err(|error| anyhow!("encode tool prompt suffix: {error}"))?;
                 let prefix_token_count = prefix.token_ids.len();
@@ -333,8 +407,7 @@ impl Tokenizer {
                 (prefix.token_ids, prefix.boundaries)
             }
             CacheMatch::Miss => {
-                let encoding = self
-                    .inner
+                let encoding = inner
                     .encode(prompt.as_str(), false)
                     .map_err(|error| anyhow!("encode tool prompt: {error}"))?;
                 let boundaries = self.safe_boundaries(&encoding, 0, 0);
@@ -379,7 +452,7 @@ impl Tokenizer {
 
     /// True iff a chat template was provided.
     pub fn has_chat_template(&self) -> bool {
-        self.chat.is_some()
+        self.chat.is_some() || self.uses_qwen4_chat()
     }
 
     /// Native tool-call syntax recognized from the active chat template.
@@ -631,7 +704,10 @@ fn merge_model_eos_token_ids(
     Ok(config)
 }
 
-fn resolve_eos_token_ids(tok: &tokenizers::Tokenizer, cfg: &TokenizerConfig) -> Vec<u32> {
+fn resolve_eos_token_ids(
+    cfg: &TokenizerConfig,
+    token_to_id: impl FnOnce(&str) -> Option<u32>,
+) -> Vec<u32> {
     // Direct ids first.
     if let Some(ids) = &cfg.eos_token_id {
         return match ids {
@@ -641,7 +717,7 @@ fn resolve_eos_token_ids(tok: &tokenizers::Tokenizer, cfg: &TokenizerConfig) -> 
     }
     // Fall back to looking up the eos token string.
     if let Some(s) = &cfg.eos_token {
-        if let Some(id) = tok.token_to_id(s) {
+        if let Some(id) = token_to_id(s) {
             return vec![id];
         }
     }

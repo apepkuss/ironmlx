@@ -198,7 +198,7 @@ pub fn prepare_images(
         let pixel_bounds = image_processor::PixelBounds::for_model(loader.model_dir(), None)?;
         for image in images {
             let NamedImage { label, bytes } = image?;
-            let (pixel_values, gh, gw) = if model_type == "qwen4_exp" {
+            let (pixel_values, gh, gw) = if matches!(model_type, "qwen4_exp" | "qwen4_moe") {
                 image_processor::preprocess_numpy_rescale(&bytes, pixel_bounds)
             } else {
                 image_processor::preprocess(&bytes, pixel_bounds)

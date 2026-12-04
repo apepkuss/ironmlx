@@ -8,6 +8,7 @@ use super::ple_index::{PleIndex, PleIndexSpec};
 #[derive(Clone, Debug, Deserialize)]
 pub struct FlashRope {
     pub rope_theta: f32,
+    #[serde(alias = "type")]
     pub rope_type: String,
     pub partial_rotary_factor: f32,
     pub mrope_interleaved: bool,
@@ -71,20 +72,28 @@ fn default_seed() -> u64 {
 
 impl FlashTextConfig {
     pub fn from_root(root: &serde_json::Value) -> Result<Self> {
-        ensure!(
-            root["model_type"] == "qwen4_exp",
-            "expected qwen4_exp checkpoint"
-        );
+        let expected_text_type = match root["model_type"].as_str() {
+            Some("qwen4_exp") => "qwen4_exp_text",
+            Some("qwen4_moe") => "qwen4_moe_text",
+            _ => anyhow::bail!("expected qwen4_exp or qwen4_moe checkpoint"),
+        };
         let cfg: Self = serde_json::from_value(root["text_config"].clone())
             .context("deserializing Flash-Next text_config")?;
+        ensure!(
+            cfg.model_type == expected_text_type,
+            "expected {expected_text_type}"
+        );
         cfg.validate()?;
         Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.model_type == "qwen4_exp_text",
-            "expected qwen4_exp_text"
+            matches!(
+                self.model_type.as_str(),
+                "qwen4_exp_text" | "qwen4_moe_text"
+            ),
+            "unsupported Flash text model type"
         );
         for value in [
             self.hidden_size,

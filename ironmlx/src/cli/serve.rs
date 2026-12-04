@@ -652,11 +652,15 @@ fn resolve_serve_mtp_config(
     let Some(model_dir) = args.mtp_model_dir.as_ref() else {
         return Ok(None);
     };
-    if architecture == ironmlx_lm::models::ModelArchitecture::Inkling2 {
+    if matches!(
+        architecture,
+        ironmlx_lm::models::ModelArchitecture::Inkling2
+            | ironmlx_lm::models::ModelArchitecture::Qwen4Moe
+    ) {
         let target = Path::new(
             args.model
                 .as_deref()
-                .context("Inkling DSpark needs --model")?,
+                .context("embedded MTP needs --model")?,
         );
         let validation = ironmlx_runtime::core::model_validation::validate_mtp_pair(
             target,
@@ -670,7 +674,7 @@ fn resolve_serve_mtp_config(
             model_dir: model_dir.clone(),
             draft_tokens: validation
                 .draft_tokens
-                .context("missing Inkling DSpark draft width")?,
+                .context("missing embedded MTP draft width")?,
         }));
     }
     match architecture {
@@ -1285,7 +1289,7 @@ fn flash_load_plan(
     scheduler_config: SchedulerServeConfig,
     extra_bytes: u64,
 ) -> Result<Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>> {
-    if architecture != ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext {
+    if !architecture.uses_flash_graph() {
         return Ok(None);
     }
     anyhow::ensure!(
@@ -1959,7 +1963,13 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         &model_dir,
         architecture,
         resolved_scheduler.scheduler_config,
-        0,
+        if architecture == ironmlx_lm::models::ModelArchitecture::Qwen4Moe
+            && args.mtp_model_dir.is_some()
+        {
+            ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(&model_dir)?
+        } else {
+            0
+        },
     )?;
     // open_multimodal so Qwen VL checkpoints retain vision_tower.* keys.
     let loader = if let Some(plan) = &flash_plan {
@@ -2148,7 +2158,8 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 )
             }
         }
-        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
+        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext
+        | ironmlx_lm::models::ModelArchitecture::Qwen4Moe => {
             let plan = flash_plan.as_ref().context("Flash load plan missing")?;
             let model = plan.build_model(&loader)?;
             // Flash's retained weights were read and evaluated on the load
@@ -2162,6 +2173,21 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             // Flash pages its own history; the generic active-KV offload does not apply.
             let mut flash_args = args.clone();
             flash_args.active_kv_offload = false;
+            if let Some(mtp) = mtp_config {
+                flash_args.paged_prefix_cache_dir = None;
+                flash_args.prefix_lru_cache_max_bytes = None;
+                return serve_with_mtp_model(
+                    model,
+                    tokenizer,
+                    mtp,
+                    &flash_args,
+                    scheduler_config,
+                    scheduler_runtime_profile,
+                    vision_input,
+                    static_memory_estimate,
+                    load_timer,
+                );
+            }
             serve_with_model(
                 model,
                 tokenizer,

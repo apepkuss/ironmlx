@@ -239,6 +239,8 @@ pub struct FlashTextModel {
     // Kept until model teardown; does not own KV or paged expert buffers.
     _weight_residency: Option<mlx::memory::WeightResidency>,
     residency_binding_status: std::sync::atomic::AtomicU8,
+    pub(crate) qsa_scratch_bytes: usize,
+    pub(crate) mtp_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl FlashTextModel {
@@ -457,6 +459,8 @@ impl FlashTextModel {
             native_batch_unqualified,
             _weight_residency: super::weight_residency::prepare(loader, paging.is_none())?,
             residency_binding_status: std::sync::atomic::AtomicU8::new(0),
+            qsa_scratch_bytes,
+            mtp_enabled: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -514,7 +518,7 @@ impl FlashTextModel {
     /// False with fully resident experts, with batching off, and with `auto`
     /// on a GPU that does not qualify.
     pub fn native_paged_batching_enabled(&self) -> bool {
-        self.expert_paging_enabled() && self.native_paged_batching
+        self.expert_paging_enabled() && self.native_paged_batching && !self.use_mtp_hidden()
     }
 
     pub fn new_cache(&self, cap: i32) -> Result<FlashCache> {
@@ -743,7 +747,7 @@ impl FlashTextModel {
                     &[0, token, 0][..],
                     &[1, token + 1, self.config.hc_count * self.config.hidden_size][..],
                 )?;
-                mixed.push(self.mixer.final_mix_on(&input, target)?);
+                mixed.push(self.scheduler_hidden_on(&input, target)?);
             }
             let refs: Vec<&Array> = mixed.iter().collect();
             let hidden = mlx::ops::shape::concatenate_on(&refs, 1, target)?;
@@ -937,7 +941,7 @@ impl FlashTextModel {
                 let hidden = if verify {
                     let parts = (0..tokens[r].len() as i32)
                         .map(|t| {
-                            self.mixer.final_mix_on(
+                            self.scheduler_hidden_on(
                                 &h.slice(
                                     &[0, t, 0][..],
                                     &[1, t + 1, self.config.hc_count * self.config.hidden_size][..],
@@ -948,12 +952,12 @@ impl FlashTextModel {
                         .collect::<Result<Vec<_>>>()?;
                     mlx::ops::shape::concatenate_on(&parts.iter().collect::<Vec<_>>(), 1, target)?
                 } else {
-                    self.mixer.final_mix_on(&h, target)?
+                    self.scheduler_hidden_on(&h, target)?
                 };
                 hidden.eval()?;
                 hidden
             } else {
-                Array::zeros([1, 0, self.config.hidden_size], Dtype::Bfloat16)?
+                Array::zeros([1, 0, self.scheduler_hidden_width()], Dtype::Bfloat16)?
             };
             for c in &captured[r] {
                 c.eval()?;
@@ -1017,7 +1021,7 @@ impl FlashTextModel {
                 }
             }
         }
-        let hidden = self.mixer.final_mix_on(&hyper, target)?;
+        let hidden = self.scheduler_hidden_on(&hyper, target)?;
         hidden.eval()?;
         for capture in &captures {
             capture.eval()?;
@@ -1031,8 +1035,35 @@ impl FlashTextModel {
     pub(crate) fn embed_on(&self, ids: &Array, target: StreamOrDevice) -> Result<Array> {
         self.embedding.forward_on(ids, target)
     }
+    pub(crate) fn use_mtp_hidden(&self) -> bool {
+        self.mtp_enabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn scheduler_hidden_width(&self) -> i32 {
+        if self.use_mtp_hidden() {
+            self.config.hc_count * self.config.hidden_size
+        } else {
+            self.config.hidden_size
+        }
+    }
+
+    fn scheduler_hidden_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<Array> {
+        if self.use_mtp_hidden() {
+            Ok(hyper.clone())
+        } else {
+            self.mixer.final_mix_on(hyper, target)
+        }
+    }
+
     pub(crate) fn project_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
-        self.head.forward_on(hidden, target)
+        if hidden.shape().as_slice().last()
+            == Some(&(self.config.hc_count * self.config.hidden_size))
+        {
+            self.head
+                .forward_on(&self.mixer.final_mix_on(hidden, target)?, target)
+        } else {
+            self.head.forward_on(hidden, target)
+        }
     }
 }
 

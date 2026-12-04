@@ -760,6 +760,7 @@ fn convert_input(
                             let has_body = match &content {
                                 Content::Text(text) => !text.trim().is_empty(),
                                 Content::Parts(parts) => parts.iter().any(|part| matches!(part, ContentPart::Text { text } if !text.trim().is_empty())),
+                                Content::Prepared(_) => unreachable!("native prompt parts are prepared after parsing"),
                             };
                             pending_reasoning.take().filter(|_| has_body)
                         } else {
@@ -1281,7 +1282,13 @@ where
         )
         .and_then(|messages| {
             let kwargs = openai::tool_template_kwargs(chat_template_kwargs, prepared)?;
-            openai::render_tool_prompt(&state.tokenizer, &messages, &kwargs, prepared)
+            openai::render_tool_prompt(
+                &state.tokenizer,
+                &messages,
+                &flat_messages,
+                &kwargs,
+                prepared,
+            )
         })
     } else {
         super::chat_format::render_and_encode(

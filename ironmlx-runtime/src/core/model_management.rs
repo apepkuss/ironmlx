@@ -576,6 +576,13 @@ fn engine_model_capabilities_from_config(
         caps.supports_mtp = true;
         caps.supports_speculative_decoding = true;
     }
+    if architecture == ModelArchitecture::Qwen4Moe
+        && config["text_config"]["mtp_num_hidden_layers"] == 1
+        && ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(model_dir).is_ok()
+    {
+        caps.supports_mtp = true;
+        caps.supports_speculative_decoding = true;
+    }
     caps
 }
 

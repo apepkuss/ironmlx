@@ -747,7 +747,7 @@ pub enum EngineVariant {
     Qwen35(AppState<Qwen35Model>),
     Qwen35Moe(AppState<Qwen35MoeModel>),
     Qwen36Moe(AppState<Qwen36MoeModel>),
-    Qwen38FlashNext(AppState<FlashTextModel>),
+    Qwen38FlashNext(AppState<FlashTextModel>, ModelArchitecture),
     Gemma4(AppState<Gemma4Model>),
     Gemma4Drafter(Box<Gemma4DrafterAppState>),
     Glm4MoeLite(AppState<Glm4MoeLiteModel>),
@@ -1383,6 +1383,7 @@ impl EnginePoolState {
             .context("Flash scheduler profile missing")?
             .config;
         let path = model.path.clone();
+        let draft_bytes = flash_mtp_bytes(model)?;
         let limit = self.inner.runtime.memory_limits.model_memory_limit_bytes;
         let active = self.inner.runtime.active_kv_offload.clone();
         tokio::task::spawn_blocking(move || {
@@ -1391,7 +1392,7 @@ impl EnginePoolState {
                 cfg.b_max,
                 cfg.max_cache_cap,
                 cfg.prefill_chunk_size,
-                0,
+                draft_bytes,
                 limit,
                 occupied,
                 &active,
@@ -2249,7 +2250,7 @@ impl EnginePoolInner {
                 batch: cfg.b_max,
                 cap: cfg.max_cache_cap,
                 chunk: cfg.prefill_chunk_size,
-                draft_bytes: 0,
+                draft_bytes: flash_mtp_bytes(model)?,
                 limit: self.runtime.memory_limits.model_memory_limit_bytes,
                 minimum_occupied: planned_occupied,
                 active: &self.runtime.active_kv_offload,
@@ -3317,7 +3318,7 @@ fn flash_reserved_peak(
 
 impl EngineVariant {
     fn flash_peak_bytes(&self) -> Option<usize> {
-        let Self::Qwen38FlashNext(state) = self else {
+        let Self::Qwen38FlashNext(state, _) = self else {
             return None;
         };
         Some(flash_reserved_peak(
@@ -3333,7 +3334,7 @@ impl EngineVariant {
             Self::Qwen35(state) => state.effective_cap_max,
             Self::Qwen35Moe(state) => state.effective_cap_max,
             Self::Qwen36Moe(state) => state.effective_cap_max,
-            Self::Qwen38FlashNext(state) => state.effective_cap_max,
+            Self::Qwen38FlashNext(state, _) => state.effective_cap_max,
             Self::Gemma4(state) => state.effective_cap_max,
             Self::Gemma4Drafter(state) => state.base.effective_cap_max,
             Self::Glm4MoeLite(state) => state.effective_cap_max,
@@ -3359,7 +3360,7 @@ impl EngineVariant {
             Self::Qwen35(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Qwen35Moe(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Qwen36Moe(state) => state.request_execution.clear_shared_prompt_lookup().await,
-            Self::Qwen38FlashNext(state) => {
+            Self::Qwen38FlashNext(state, _) => {
                 state.request_execution.clear_shared_prompt_lookup().await
             }
             Self::Gemma4(state) => state.request_execution.clear_shared_prompt_lookup().await,
@@ -3454,7 +3455,7 @@ impl EngineVariant {
             Self::Qwen36Moe(state) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
-            Self::Qwen38FlashNext(state) => {
+            Self::Qwen38FlashNext(state, _) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
             Self::Gemma4(state) => {
@@ -3516,7 +3517,7 @@ impl EngineVariant {
             Self::Llama(state) => state.tokenizer.native_output_dialect(),
             Self::Inkling2(state) => state.tokenizer.native_output_dialect(),
             Self::MiniCpmV46(state) => state.tokenizer.native_output_dialect(),
-            Self::Qwen38FlashNext(state) => state.tokenizer.native_output_dialect(),
+            Self::Qwen38FlashNext(state, _) => state.tokenizer.native_output_dialect(),
             Self::DiffusionGemma(state) => state.tokenizer.native_output_dialect(),
             Self::QwenImage(_)
             | Self::Audio(_)
@@ -3535,7 +3536,7 @@ impl EngineVariant {
             Self::Qwen35(_) => "qwen3_5",
             Self::Qwen35Moe(_) => "qwen3_5_moe",
             Self::Qwen36Moe(_) => "qwen3_6_moe",
-            Self::Qwen38FlashNext(_) => "qwen4_exp",
+            Self::Qwen38FlashNext(_, architecture) => architecture.model_type(),
             Self::Gemma4(_) => "gemma4",
             Self::Gemma4Drafter(_) => "gemma4",
             Self::Glm4MoeLite(_) => "glm4_moe_lite",
@@ -3560,7 +3561,7 @@ impl EngineVariant {
             Self::Qwen35(state) => state.model_weight_bytes,
             Self::Qwen35Moe(state) => state.model_weight_bytes,
             Self::Qwen36Moe(state) => state.model_weight_bytes,
-            Self::Qwen38FlashNext(state) => state.model_weight_bytes,
+            Self::Qwen38FlashNext(state, _) => state.model_weight_bytes,
             Self::Gemma4(state) => state.model_weight_bytes,
             Self::Gemma4Drafter(state) => state.base.model_weight_bytes,
             Self::Glm4MoeLite(state) => state.model_weight_bytes,
@@ -3609,7 +3610,7 @@ impl EngineVariant {
             Self::Qwen35(state) => causal_pending_requests(state),
             Self::Qwen35Moe(state) => causal_pending_requests(state),
             Self::Qwen36Moe(state) => causal_pending_requests(state),
-            Self::Qwen38FlashNext(state) => causal_pending_requests(state),
+            Self::Qwen38FlashNext(state, _) => causal_pending_requests(state),
             Self::Gemma4(state) => causal_pending_requests(state),
             Self::Gemma4Drafter(state) => causal_pending_requests(&state.base),
             Self::Glm4MoeLite(state) => causal_pending_requests(state),
@@ -3634,7 +3635,7 @@ impl EngineVariant {
             Self::Qwen35(state) => state.runtime_usage.snapshot(true),
             Self::Qwen35Moe(state) => state.runtime_usage.snapshot(true),
             Self::Qwen36Moe(state) => state.runtime_usage.snapshot(true),
-            Self::Qwen38FlashNext(state) => state.runtime_usage.snapshot(true),
+            Self::Qwen38FlashNext(state, _) => state.runtime_usage.snapshot(true),
             Self::Gemma4(state) => state.runtime_usage.snapshot(true),
             Self::Gemma4Drafter(state) => state.base.runtime_usage.snapshot(true),
             Self::Glm4MoeLite(state) => state.runtime_usage.snapshot(true),
@@ -3692,7 +3693,9 @@ impl EngineVariant {
             Self::Llama(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Inkling2(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::MiniCpmV46(state) => causal(&state.health_collector, &state.runtime_usage),
-            Self::Qwen38FlashNext(state) => causal(&state.health_collector, &state.runtime_usage),
+            Self::Qwen38FlashNext(state, _) => {
+                causal(&state.health_collector, &state.runtime_usage)
+            }
             Self::Diarization(state) => queue(
                 Box::new(state.queue_counter()),
                 super::diarization_execution::DIARIZATION_QUEUE_CAPACITY,
@@ -3801,6 +3804,14 @@ struct ResolvedEngineMtpConfig {
     draft_tokens: usize,
 }
 
+fn flash_mtp_bytes(model: &EngineModelConfig) -> Result<u64> {
+    if model.mtp.is_some() {
+        ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(&model.path)
+    } else {
+        Ok(0)
+    }
+}
+
 fn resolve_engine_mtp_config(
     model: &EngineModelConfig,
     architecture: ModelArchitecture,
@@ -3812,6 +3823,7 @@ fn resolve_engine_mtp_config(
     match architecture {
         ModelArchitecture::Qwen35Dense
         | ModelArchitecture::Qwen35Moe
+        | ModelArchitecture::Qwen4Moe
         | ModelArchitecture::Gemma4
         | ModelArchitecture::Inkling2 => {}
         _ => bail!(
@@ -3901,8 +3913,15 @@ fn plan_weight_progress(model: &EngineModelConfig, tracker: &LoadTracker) {
         tracker.set_component_estimate(WeightComponent::Main, bytes as u64);
     }
     if let Some(mtp) = &model.mtp {
-        if let Ok(bytes) = estimated_weight_bytes_for_roots([mtp.model_dir.as_path()]) {
-            tracker.set_component_estimate(WeightComponent::Draft, bytes as u64);
+        let bytes = if model.path == mtp.model_dir
+            && super::flash_load::is_flash(&model.path).unwrap_or(false)
+        {
+            flash_mtp_bytes(model)
+        } else {
+            estimated_weight_bytes_for_roots([mtp.model_dir.as_path()]).map(|bytes| bytes as u64)
+        };
+        if let Ok(bytes) = bytes {
+            tracker.set_component_estimate(WeightComponent::Draft, bytes);
         }
     }
 }
@@ -3979,9 +3998,6 @@ async fn load_engine_variant(
                 model_weight_bytes,
             ),
         ));
-    }
-    if flash_plan.is_some() {
-        anyhow::ensure!(model.mtp.is_none(), "Flash uses its DFlash2 draft, not MTP");
     }
     plan_weight_progress(model, tracker);
     let observer = tracker.observer();
@@ -4165,7 +4181,7 @@ async fn load_engine_variant(
                 Ok(EngineVariant::Gemma4(state))
             }
         }
-        ModelArchitecture::Qwen38FlashNext => {
+        ModelArchitecture::Qwen38FlashNext | ModelArchitecture::Qwen4Moe => {
             let plan = flash_plan.as_ref().context("Flash load plan missing")?;
             let model_impl = plan.build_model(&loader)?;
             // The Flash loader already materialized the retained weights;
@@ -4181,6 +4197,23 @@ async fn load_engine_variant(
             let mut flash_runtime = runtime.clone();
             flash_runtime.kv_cache_turboquant_bits = None;
             flash_runtime.active_kv_offload = crate::core::cache::ActiveKvOffloadConfig::disabled();
+            if let Some(mtp) = mtp_config {
+                let state = build_mtp_causal_state(
+                    model_impl,
+                    tokenizer,
+                    model,
+                    &flash_runtime,
+                    estimate,
+                    None,
+                    None,
+                    mtp,
+                    None,
+                    vision_input,
+                    tracker,
+                )
+                .await?;
+                return Ok(EngineVariant::Qwen38FlashNext(state, architecture));
+            }
             let state = build_plain_or_prompt_lookup_causal_state(
                 model_impl,
                 tokenizer,
@@ -4194,7 +4227,7 @@ async fn load_engine_variant(
                 tracker,
             )
             .await?;
-            Ok(EngineVariant::Qwen38FlashNext(state))
+            Ok(EngineVariant::Qwen38FlashNext(state, architecture))
         }
         ModelArchitecture::Glm4MoeLite => {
             let model_impl = run_load_section(|| Glm4MoeLiteModel::from_loader(&loader))
