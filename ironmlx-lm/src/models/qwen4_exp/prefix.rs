@@ -146,29 +146,20 @@ impl FlashLayerCache {
                 let (keys, values) = if let Some(history) = &qsa.paged {
                     history.materialize(().into())?
                 } else {
+                    let (keys, values) = qsa.resident_kv_on(().into())?;
                     (
-                        qsa.keys
-                            .as_ref()
-                            .context("incomplete Flash sparse keys")?
-                            .exact_on(().into())?,
-                        qsa.values
-                            .as_ref()
-                            .context("incomplete Flash sparse values")?
-                            .exact_on(().into())?,
+                        keys.contiguous_on(false, ())?,
+                        values.contiguous_on(false, ())?,
                     )
                 };
                 let mut arrays = vec![
                     keys,
                     values,
-                    qsa.raw_index_keys
-                        .as_ref()
-                        .context("incomplete Flash sparse index")?
-                        .exact_on(().into())?,
-                    qsa.positions
-                        .clone()
+                    qsa.raw_keys_on(().into())?,
+                    qsa.position_history_on(().into())?
                         .context("incomplete Flash sparse positions")?,
                 ];
-                let block = if let Some(block) = &qsa.block_keys {
+                let block = if let Some(block) = &qsa.pooled_keys_on(().into())? {
                     meta[5] = block.shape().as_slice()[2];
                     let capacity = expected.tensors[5].shape[2];
                     ensure!(
@@ -287,7 +278,7 @@ impl FlashLayerCache {
                 let mut qsa = qsa.clone();
                 // Import a bounded durable prefix into a fresh logical history;
                 // the next append may convert it to SSD under this model's policy.
-                qsa.paged = None;
+                qsa.reset();
                 qsa.keys = Some(History::exact(tensors[1].clone(), 2)?);
                 qsa.values = Some(History::exact(tensors[2].clone(), 2)?);
                 qsa.raw_index_keys = Some(History::exact(tensors[3].clone(), 1)?);

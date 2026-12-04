@@ -22,6 +22,8 @@ const READAHEAD_REQUESTS: usize = 3 * 1024;
 const ENTRY_OVERHEAD: usize = 256;
 
 pub struct PleRows {
+    packed_io: bool,
+    resident: Option<super::qwen4_m5_ple::ResidentPle>,
     files: Arc<ModelTensorFiles>,
     shards: Vec<String>,
     index: PleIndex,
@@ -102,6 +104,8 @@ impl PleRows {
             shards.push(name);
         }
         Ok(Self {
+            packed_io: false,
+            resident: None,
             files,
             shards,
             index,
@@ -117,6 +121,26 @@ impl PleRows {
             hits: 0,
             misses: 0,
         })
+    }
+
+    pub(super) fn load_resident(&mut self) -> Result<()> {
+        self.resident = Some(super::qwen4_m5_ple::ResidentPle::load(
+            &self.files,
+            &self.shards,
+            self.index.row_count(),
+            self.width,
+            self.index.device_hash_parameters()?,
+        )?);
+        Ok(())
+    }
+
+    pub(super) fn resident(&self) -> Option<&super::qwen4_m5_ple::ResidentPle> {
+        self.resident.as_ref()
+    }
+
+    pub(super) fn with_packed_io(mut self, enabled: bool) -> Self {
+        self.packed_io = enabled;
+        self
     }
 
     pub fn with_telemetry(mut self, telemetry: Arc<PagingTelemetry>) -> Self {
@@ -174,10 +198,17 @@ impl PleRows {
             // Without the advice the two readers fetch one cold page at a
             // time, a device round trip per read.
             self.files.advise_rows_batch(window)?;
-            parts.extend(
-                self.files
-                    .read_rows_batch(window, rows.len() * self.row_bytes)?,
-            );
+            let budget = rows.len() * self.row_bytes;
+            if self.packed_io {
+                parts.extend(self.files.read_packed_columns(window, budget)?);
+            } else {
+                parts.extend(
+                    self.files
+                        .read_rows_batch(window, budget)?
+                        .into_iter()
+                        .map(|r| r.data),
+                );
+            }
         }
         let mut parts = parts.into_iter();
         let sizes = [self.width / 2, self.width / 32 * 2, self.width / 32 * 2];
@@ -188,7 +219,7 @@ impl PleRows {
             for offset in 0..count as usize {
                 let mut bytes = Vec::with_capacity(self.row_bytes);
                 for (column, size) in columns.iter().zip(sizes) {
-                    bytes.extend_from_slice(&column.data[offset * size..(offset + 1) * size]);
+                    bytes.extend_from_slice(&column[offset * size..(offset + 1) * size]);
                 }
                 output.push((row + offset as u64, bytes));
             }
@@ -213,6 +244,19 @@ impl PleRows {
             !indices.is_empty() && indices.len() <= i32::MAX as usize,
             "PLE gather needs a nonempty supported row count"
         );
+        if let Some(resident) = &self.resident {
+            let rows = indices
+                .iter()
+                .map(|&row| -> Result<u32> {
+                    ensure!(row < self.index.row_count(), "invalid resident PLE row");
+                    Ok(u32::try_from(row)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return resident.gather(
+                &Array::try_from((rows.as_slice(), [i32::try_from(rows.len())?]))?,
+                target,
+            );
+        }
         let peak = indices
             .len()
             .checked_mul(self.width * 16 + 1024)

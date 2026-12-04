@@ -1,6 +1,6 @@
 //! CPU-side PLE row addresses. This computes a few integer hashes per token;
 //! the 320M-row embedding table remains in its checkpoint shards on SSD.
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 
 const GAMMA: u64 = 0x9e3779b97f4a7c15;
 
@@ -70,6 +70,15 @@ impl PleHistory {
         );
         self.context = tokens;
         self.position = position;
+        Ok(())
+    }
+    pub(super) fn advance_token(&mut self, token: u32) -> Result<()> {
+        self.position = self
+            .position
+            .checked_add(1)
+            .context("PLE position overflow")?;
+        self.context.rotate_left(1);
+        *self.context.last_mut().expect("validated n-gram width") = token;
         Ok(())
     }
     pub fn tokens(&self) -> &[u32] {
@@ -216,6 +225,17 @@ impl PleIndex {
         Ok(rows)
     }
 
+    pub(super) fn device_hash_parameters(&self) -> Result<mlx::Array> {
+        ensure!(
+            self.spec.ngram_size == 3 && self.heads() == 16,
+            "unsupported resident PLE hash"
+        );
+        let mut params = self.multipliers.clone();
+        params.extend_from_slice(&self.head_sizes);
+        params.extend_from_slice(&self.offsets);
+        params.push(u64::from(self.spec.eos_token_id));
+        Ok(mlx::Array::try_from((params.as_slice(), [36]))?)
+    }
     /// Match checkpoint ShardedEmbedding's quotient/remainder distribution.
     pub fn shard_row(&self, row: u64) -> Result<(u64, u64)> {
         ensure!(row < self.rows, "PLE row is outside the padded vocabulary");

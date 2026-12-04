@@ -591,6 +591,33 @@ impl Mlp {
         Ok(Some(mlx::ops::shape::reshape_on(&out, dims, target)?))
     }
 
+    pub(crate) fn qwen4_shared_stage_on(
+        &self,
+        x: &Array,
+        route: &Linear,
+        t: StreamOrDevice,
+    ) -> Result<Option<crate::models::qwen4_exp::qwen4_m5::SharedStage>> {
+        let GateUp::Separate { gate, up } = &self.gate_up else {
+            return Ok(None);
+        };
+        crate::models::qwen4_exp::qwen4_m5::shared_stage_on(x, gate, up, &self.down, route, t)
+    }
+
+    pub(crate) fn qwen4_shared_expert_on(
+        &self,
+        x: &Array,
+        routed: &Array,
+        route: &Linear,
+        target: StreamOrDevice,
+    ) -> Result<Option<Array>> {
+        let GateUp::Separate { gate, up } = &self.gate_up else {
+            return Ok(None);
+        };
+        crate::models::qwen4_exp::qwen4_m5::shared_expert_on(
+            x, routed, gate, up, &self.down, route, target,
+        )
+    }
+
     /// Stream-targeted forward pass.
     pub fn forward_on(&self, x: &Array, target: impl Into<StreamOrDevice>) -> Result<Array> {
         let target = target.into();

@@ -260,6 +260,14 @@ fn router_topk_scores_and_indices(
         ));
     }
     let bs = shape[0];
+    if crate::nn::product_stable_qmm::q1_batch_armed()
+        && k == 8
+        && num_experts == 256
+        && logits.dtype() == mlx::Dtype::Bfloat16
+        && matches!(shape, [1..=4, 256])
+    {
+        return crate::models::qwen4_exp::qwen4_m5::router_rank_on(logits, norm_topk_prob, target);
+    }
     if crate::nn::moe_fast_path::is_armed()
         && logits.dtype() == mlx::Dtype::Bfloat16
         && num_experts % 128 == 0
@@ -441,6 +449,42 @@ pub(crate) struct CompactExpertWeights {
 }
 
 impl RoutedExperts {
+    fn qwen4_window_on(
+        &self,
+        x: &Array,
+        inds: &Array,
+        weights: &Array,
+        shared: Option<&crate::models::qwen4_exp::qwen4_m5::SharedStage>,
+        target: StreamOrDevice,
+    ) -> Result<Option<Array>> {
+        if let GateUpPath::Split { gate, up } = &self.gate_up {
+            if gate.meta == up.meta
+                && gate.meta == self.down_meta
+                && gate.meta.bits == 4
+                && gate.meta.group_size == 64
+                && gate.meta.mode == crate::core::weights::QuantMode::Affine
+            {
+                if let (Some(gb), Some(ub), Some(db)) =
+                    (&gate.biases, &up.biases, &self.down_biases)
+                {
+                    if let Some(y) = crate::models::qwen4_exp::qwen4_m5::routed_on(
+                        x,
+                        inds,
+                        [&gate.weight, &gate.scales, gb],
+                        [&up.weight, &up.scales, ub],
+                        [&self.down_weight, &self.down_scales, db],
+                        weights,
+                        shared,
+                        target,
+                    )? {
+                        return Ok(Some(y));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn set_dispatch_expert_count(&mut self, original: i32) -> Result<()> {
         anyhow::ensure!(
             original >= self.num_experts,
@@ -1028,6 +1072,15 @@ impl RoutedExperts {
                 return Ok(concatenate_on(&refs, 0, target)?);
             }
         }
+        if crate::nn::product_stable_qmm::q1_batch_armed()
+            && matches!(options.activation, RoutedActivation::SwiGlu)
+            && (1..=4).contains(&bs)
+            && k == 8
+        {
+            if let Some(y) = self.qwen4_window_on(x, inds, weights, None, target)? {
+                return Ok(y);
+            }
+        }
         let bs_k = bs * k;
         let reference_rows = self.paged_reference_rows.unwrap_or(bs);
         let use_sorted = reference_rows * k >= SORTED_ROUTING_MIN_BS_K;
@@ -1609,7 +1662,7 @@ impl SparseMoeBlock {
         if crate::nn::position_stable_qmm::is_armed() && s > 1 {
             return Ok(residual + &self.forward_on(x, target, layer_idx)?);
         }
-        self.forward_unisolated_residual_on(x, Some(residual), target, layer_idx)
+        self.forward_unisolated_residual_on(x, Some(residual), None, target, layer_idx)
     }
 
     fn forward_unisolated_on(
@@ -1618,17 +1671,30 @@ impl SparseMoeBlock {
         target: StreamOrDevice,
         layer_idx: i32,
     ) -> Result<Array> {
-        self.forward_unisolated_residual_on(x, None, target, layer_idx)
+        self.forward_unisolated_residual_on(x, None, None, target, layer_idx)
+    }
+
+    pub(crate) fn forward_qwen4_branch_on(
+        &self,
+        branch: &crate::models::qwen4_exp::hyper::HyperBranch,
+        target: StreamOrDevice,
+        layer: i32,
+    ) -> Result<Array> {
+        self.forward_unisolated_residual_on(&branch.input, None, Some(branch), target, layer)
     }
 
     fn forward_unisolated_residual_on(
         &self,
         x: &Array,
         residual: Option<&Array>,
+        branch: Option<&crate::models::qwen4_exp::hyper::HyperBranch>,
         target: StreamOrDevice,
         layer_idx: i32,
     ) -> Result<Array> {
         let with_residual = |out: Array| -> Result<Array> {
+            if let Some(branch) = branch {
+                return branch.combine_on(&out, target);
+            }
             Ok(match residual {
                 Some(r) => r + &out,
                 None => out,
@@ -1738,6 +1804,31 @@ impl SparseMoeBlock {
                 );
             }
 
+            if crate::nn::product_stable_qmm::q1_batch_armed()
+                && (1..=4).contains(&bs)
+                && !super::timing_ablation::skips(super::timing_ablation::SHARED_EXPERT)
+                && !super::timing_ablation::skips(super::timing_ablation::ROUTED_EXPERTS)
+            {
+                if let (Some(routed), Some(shared), Some(route)) =
+                    (&self.routed, &self.shared_expert, &self.shared_expert_gate)
+                {
+                    if let Some(mut stage) = shared.qwen4_shared_stage_on(x, route, target)? {
+                        stage.hyper = branch.map(|v| [v.residual.clone(), v.injection.clone()]);
+                        if let Some(out) = routed.qwen4_window_on(
+                            &flat_x,
+                            &inds_u32,
+                            &scores,
+                            Some(&stage),
+                            target,
+                        )? {
+                            if branch.is_some() {
+                                return Ok(out.reshape_on([b, s, 4 * h], target)?);
+                            }
+                            return with_residual(out.reshape_on([b, s, h], target)?);
+                        }
+                    }
+                }
+            }
             // (3) Routed SwiGLU via the shared SwitchGLU-style combine.
             //
             // `RoutedExperts::apply_experts` performs the sorted/broadcast
@@ -1767,6 +1858,16 @@ impl SparseMoeBlock {
                     )?
             };
 
+            if crate::nn::product_stable_qmm::q1_batch_armed()
+                && !super::timing_ablation::skips(super::timing_ablation::SHARED_EXPERT)
+            {
+                if let (Some(shared), Some(gate)) = (&self.shared_expert, &self.shared_expert_gate)
+                {
+                    if let Some(out) = shared.qwen4_shared_expert_on(x, &routed_y, gate, target)? {
+                        return with_residual(out);
+                    }
+                }
+            }
             // (7) Shared expert with independent sigmoid gate.
             let shared_gated = self.forward_shared_on(x, target)?.reshape([bs, h])?;
 

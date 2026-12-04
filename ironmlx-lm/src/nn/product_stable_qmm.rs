@@ -139,6 +139,70 @@ fn wide_rows(
         .then_some(5)
 }
 
+thread_local! {
+    static Q1_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct Q1BatchScope(bool);
+impl Drop for Q1BatchScope {
+    fn drop(&mut self) {
+        Q1_BATCH.set(self.0);
+    }
+}
+
+pub(crate) fn q1_batch_scope() -> Q1BatchScope {
+    Q1BatchScope(Q1_BATCH.replace(true))
+}
+pub(crate) fn q1_batch_armed() -> bool {
+    Q1_BATCH.get()
+}
+
+/// Use the upstream batched QMV with M=1 for every logical position.
+/// Its weight batch strides are zero. This keeps the single-token reduction
+/// and encodes the whole verification window in one GPU dispatch.
+pub(crate) fn q1_batch_on(
+    x: &Array,
+    p: super::linear::QuantizedLinearParts<'_>,
+    target: StreamOrDevice,
+) -> Result<Option<Array>> {
+    if p.mode != crate::core::weights::QuantMode::Affine || p.weight.ndim() != 2 {
+        return Ok(None);
+    }
+    if let Some(y) = crate::models::qwen4_exp::qwen4_m5::wide_qmv_on(x, &p, target)? {
+        return Ok(Some(y));
+    }
+    let shape = x.shape();
+    let dims = shape.as_slice();
+    let Some((&k, batch)) = dims.split_last() else {
+        return Ok(None);
+    };
+    let rows: i32 = batch.iter().product();
+    if !(2..=4).contains(&rows) {
+        return Ok(None);
+    }
+    let x = x.reshape_on([rows, 1, k], target)?;
+    let expand = |a: &Array| mlx::ops::shape::expand_dims_on(a, 0, target);
+    let y = mlx::quantization::quantized_matmul_on(
+        &x,
+        &expand(p.weight)?,
+        &expand(p.scales)?,
+        p.biases.map(expand).transpose()?.as_ref(),
+        true,
+        Some(p.group_size),
+        Some(p.bits),
+        "affine",
+        target,
+    )?;
+    let mut out_shape = dims.to_vec();
+    *out_shape.last_mut().unwrap() = p.weight.shape().as_slice()[0];
+    let y = y.reshape_on(out_shape.as_slice(), target)?;
+    Ok(Some(if let Some(bias) = p.bias {
+        mlx::ops::binary::add_on(&y, bias, target)?
+    } else {
+        y
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

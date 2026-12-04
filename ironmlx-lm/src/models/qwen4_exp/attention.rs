@@ -15,7 +15,7 @@ use crate::{
     core::weights::WeightSource,
     nn::{Linear, Mrope},
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use mlx::ops::{
     binary::{divide_on, maximum_on, multiply_on},
     shape::{concatenate_on, transpose_axes_on},
@@ -24,13 +24,19 @@ use mlx::{Array, Dtype, StreamOrDevice};
 
 #[derive(Clone)]
 pub struct QsaState {
+    draft: Option<Box<DraftContext>>,
     /// `[1, kv_heads, positions, head_dim]`.
     pub keys: Option<History>,
     /// `[1, kv_heads, positions, head_dim]`.
     pub values: Option<History>,
     /// `[1, positions, indexer_head_dim]`.
     pub raw_index_keys: Option<History>,
+    pub(super) raw_prefix: Option<Array>,
     pub block_keys: Option<Array>,
+    pub(super) block_tail: Option<Array>,
+    retained_block_ratio: Option<i32>,
+    pub(super) resident_prefix: Option<(Array, Array)>,
+    pub(super) position_prefix: Option<Array>,
     pub positions: Option<Array>,
     pub offset: i32,
     #[cfg(unix)]
@@ -38,6 +44,13 @@ pub struct QsaState {
     #[cfg(unix)]
     pub(crate) paged: Option<super::paged_qsa::PagedQsa>,
     cap: i32,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct DraftContext {
+    pub(super) origin_consumed: bool,
+    pub(super) vocabulary: super::qwen4_m5_draft::ContextVocabulary,
+    pub(super) alignment: super::draft_alignment::DraftAlignment,
 }
 
 impl std::fmt::Debug for QsaState {
@@ -51,12 +64,74 @@ impl std::fmt::Debug for QsaState {
 }
 
 impl QsaState {
+    pub(super) fn draft_context(&mut self) -> &mut DraftContext {
+        self.draft.get_or_insert_with(Default::default)
+    }
+
+    pub(super) fn position_history_on(&self, target: StreamOrDevice) -> Result<Option<Array>> {
+        match (&self.position_prefix, &self.positions) {
+            (Some(prefix), Some(tail)) => Ok(Some(concatenate_on(&[prefix, tail], 2, target)?)),
+            (Some(prefix), None) => Ok(Some(prefix.clone())),
+            (_, tail) => Ok(tail.clone()),
+        }
+    }
+
+    fn append_positions_on(
+        &mut self,
+        chunk: &Array,
+        freeze: bool,
+        ratio: i32,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        if freeze && self.position_prefix.is_none() && self.offset >= 2048 {
+            if let Some(full) = &self.positions {
+                let n = self.offset / ratio * ratio;
+                self.position_prefix = Some(full.slice_on([0, 0, 0], [3, 1, n], target)?);
+                self.positions = Some(full.slice_on([0, 0, n], [3, 1, self.offset], target)?);
+            }
+        }
+        self.positions = Some(append(&self.positions, chunk, 2, target)?);
+        Ok(())
+    }
+    pub(super) fn pooled_keys_on(&self, target: StreamOrDevice) -> Result<Option<Array>> {
+        Ok(match (&self.block_keys, &self.block_tail) {
+            (Some(prefix), Some(tail)) => Some(concatenate_on(&[prefix, tail], 2, target)?),
+            (prefix, _) => prefix.clone(),
+        })
+    }
+    pub(super) fn eval_resident(&self, asynchronous: bool) -> Result<()> {
+        let mut arrays = Vec::new();
+        for history in self.histories().into_iter().flatten() {
+            arrays.push(history.buffer());
+        }
+        arrays.extend(self.position_prefix.iter());
+        arrays.extend(self.positions.iter());
+        arrays.extend(self.block_keys.iter());
+        arrays.extend(self.block_tail.iter());
+        arrays.extend(self.raw_prefix.iter());
+        if let Some((keys, values)) = &self.resident_prefix {
+            arrays.extend([keys, values]);
+        }
+        if asynchronous {
+            mlx::transforms::async_eval(&arrays)?;
+        } else {
+            mlx::transforms::eval(&arrays)?;
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
+        self.draft = None;
         self.keys = None;
         self.values = None;
         self.raw_index_keys = None;
+        self.raw_prefix = None;
         self.block_keys = None;
+        self.block_tail = None;
+        self.position_prefix = None;
         self.positions = None;
+        self.retained_block_ratio = None;
+        self.resident_prefix = None;
         self.offset = 0;
         #[cfg(unix)]
         {
@@ -74,10 +149,16 @@ impl QsaState {
     pub fn new(cap: i32) -> Result<Self> {
         ensure!(cap > 0, "QSA cache capacity must be positive");
         Ok(Self {
+            draft: None,
             keys: None,
             values: None,
             raw_index_keys: None,
+            raw_prefix: None,
             block_keys: None,
+            block_tail: None,
+            retained_block_ratio: None,
+            resident_prefix: None,
+            position_prefix: None,
             positions: None,
             offset: 0,
             #[cfg(unix)]
@@ -94,6 +175,16 @@ impl QsaState {
     ) -> Self {
         self.active = Some(pool);
         self
+    }
+    fn allows_resident_prefix(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.active.is_none() && self.paged.is_none()
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
     }
     fn uses_paged_at(&self, end: i32, heads: i32, dim: i32) -> bool {
         #[cfg(unix)]
@@ -122,26 +213,79 @@ impl QsaState {
             (0..=self.offset).contains(&offset),
             "invalid QSA rollback offset"
         );
-        let positions = self
-            .positions
+        let frozen = self
+            .position_prefix
             .as_ref()
-            .map(|x| {
-                mlx::ops::indexing::slice_strided_on(
-                    x,
-                    &[0, 0, 0][..],
-                    &[3, 1, offset][..],
-                    &[1, 1, 1][..],
-                    target,
-                )
-            })
-            .transpose()?;
+            .map_or(0, |p| p.shape().as_slice()[2]);
+        let (prefix, positions) = if offset < frozen {
+            let prefix = self.position_prefix.as_ref().unwrap();
+            (
+                None,
+                Some(prefix.slice_on([0, 0, 0], [3, 1, offset], target)?),
+            )
+        } else {
+            let tail = self
+                .positions
+                .as_ref()
+                .map(|tail| tail.slice_on([0, 0, 0], [3, 1, offset - frozen], target))
+                .transpose()?;
+            (self.position_prefix.clone(), tail)
+        };
+        // Completed blocks contain no contribution from later tokens. An M5
+        // verification rejection only discards the suffix of the index.
+        let block_keys = match (&self.block_keys, self.retained_block_ratio) {
+            (Some(keys), Some(ratio)) if offset >= ratio => {
+                let dims = keys.shape();
+                let keep = dims.as_slice()[2].min(offset / ratio);
+                Some(keys.slice_on([0, 0, 0, 0], [1, 1, keep, dims.as_slice()[3]], target)?)
+            }
+            _ => None,
+        };
+        let block_tail = match (
+            &self.block_tail,
+            &self.block_keys,
+            self.retained_block_ratio,
+        ) {
+            (Some(tail), Some(prefix), Some(ratio))
+                if offset / ratio > prefix.shape().as_slice()[2] =>
+            {
+                let dims = tail.shape();
+                let keep = (offset / ratio - prefix.shape().as_slice()[2]).min(dims.as_slice()[2]);
+                Some(tail.slice_on([0, 0, 0, 0], [1, 1, keep, dims.as_slice()[3]], target)?)
+            }
+            _ => None,
+        };
         let mut histories = [
             self.keys.clone(),
             self.values.clone(),
             self.raw_index_keys.clone(),
         ];
-        for history in histories.iter_mut().flatten() {
-            history.truncate(offset)?;
+        let prefix_len = self
+            .resident_prefix
+            .as_ref()
+            .map_or(0, |(k, _)| k.shape().as_slice()[2]);
+        if offset < prefix_len {
+            let (pk, pv) = self.resident_prefix.as_ref().unwrap();
+            for (history, prefix) in histories[..2].iter_mut().zip([pk, pv]) {
+                let mut restored = History::exact(prefix.clone(), 2)?;
+                restored.truncate(offset)?;
+                *history = Some(restored);
+            }
+        } else {
+            for history in histories[..2].iter_mut().flatten() {
+                history.truncate(offset - prefix_len)?;
+            }
+        }
+        let frozen = self
+            .raw_prefix
+            .as_ref()
+            .map_or(0, |a| a.shape().as_slice()[1]);
+        if offset < frozen {
+            let mut restored = History::exact(self.raw_prefix.as_ref().unwrap().clone(), 1)?;
+            restored.truncate(offset)?;
+            histories[2] = Some(restored);
+        } else if let Some(index) = &mut histories[2] {
+            index.truncate(offset - frozen)?;
         }
         #[cfg(unix)]
         if let Some(history) = self.paged.as_mut() {
@@ -151,10 +295,71 @@ impl QsaState {
         self.keys = keys;
         self.values = values;
         self.raw_index_keys = index;
+        if offset < frozen {
+            self.raw_prefix = None;
+        }
+        if offset < prefix_len {
+            self.resident_prefix = None;
+        }
+        self.position_prefix = prefix;
         self.positions = positions;
-        self.block_keys = None;
+        self.block_keys = block_keys;
+        self.block_tail = block_tail;
         self.offset = offset;
         Ok(())
+    }
+
+    pub(super) fn raw_keys_on(&self, target: StreamOrDevice) -> Result<Array> {
+        let tail = self
+            .raw_index_keys
+            .as_ref()
+            .context("missing QSA raw index")?
+            .exact_on(target)?;
+        Ok(match &self.raw_prefix {
+            Some(prefix) => concatenate_on(&[prefix, &tail], 1, target)?,
+            None => tail,
+        })
+    }
+
+    fn freeze_raw_on(&mut self, ratio: i32, target: StreamOrDevice) -> Result<()> {
+        let Some(pooled) = &self.block_keys else {
+            return Ok(());
+        };
+        let frozen = pooled.shape().as_slice()[2] * ratio;
+        if self.raw_prefix.is_some() || frozen < 2048 || frozen > self.offset {
+            return Ok(());
+        }
+        let raw = self
+            .raw_index_keys
+            .as_ref()
+            .context("missing QSA index for pooled blocks")?
+            .view_on(target)?;
+        let dim = raw.shape().as_slice()[2];
+        let prefix = raw.slice_on([0, 0, 0], [1, frozen, dim], target)?;
+        let tail = raw.slice_on([0, frozen, 0], [1, self.offset, dim], target)?;
+        self.raw_index_keys = Some(History::exact(tail, 1)?);
+        self.raw_prefix = Some(prefix);
+        Ok(())
+    }
+
+    pub(super) fn resident_kv_on(&self, target: StreamOrDevice) -> Result<(Array, Array)> {
+        let key = self
+            .keys
+            .as_ref()
+            .context("missing QSA keys")?
+            .view_on(target)?;
+        let value = self
+            .values
+            .as_ref()
+            .context("missing QSA values")?
+            .view_on(target)?;
+        Ok(match &self.resident_prefix {
+            Some((pk, pv)) => (
+                concatenate_on(&[pk, &key], 2, target)?,
+                concatenate_on(&[pv, &value], 2, target)?,
+            ),
+            None => (key, value),
+        })
     }
 
     fn histories(&self) -> [&Option<History>; 3] {
@@ -168,7 +373,12 @@ impl QsaState {
     /// that can move its history to pages keeps a full copy of the handles.
     pub(crate) fn rollback_point(&self) -> QsaRollback {
         #[cfg(unix)]
-        if self.active.is_some() || self.paged.is_some() {
+        if self.active.is_some()
+            || self.paged.is_some()
+            || self.raw_prefix.is_some()
+            || self.resident_prefix.is_some()
+            || self.retained_block_ratio.is_some()
+        {
             return QsaRollback {
                 rest: self.clone(),
                 lengths: None,
@@ -238,6 +448,7 @@ pub struct QsaAttention {
     v: Linear,
     out: Linear,
     index: Linear,
+    joint_projection: Option<Linear>,
     q_norm: GroupedRms,
     k_norm: GroupedRms,
     index_q_norm: GroupedRms,
@@ -247,6 +458,7 @@ pub struct QsaAttention {
     cfg: FlashTextConfig,
     /// Dense fallback mask/scores are allowed only inside this reservation.
     scratch_bytes: usize,
+    m5: super::qwen4_m5::Qwen4M5Profile,
 }
 
 fn positions(start: i32, length: i32, stride: i32) -> Result<Array> {
@@ -307,11 +519,12 @@ fn append(old: &Option<Array>, new: &Array, axis: i32, target: StreamOrDevice) -
 }
 
 impl QsaAttention {
-    pub fn from_weights(
+    pub(super) fn from_weights(
         source: &(impl WeightSource + ?Sized),
         prefix: &str,
         cfg: &FlashTextConfig,
         scratch_bytes: usize,
+        m5: super::qwen4_m5::Qwen4M5Profile,
     ) -> Result<Self> {
         let linear = |name| Linear::from_loader(source, &format!("{prefix}.{name}"));
         let norm = |name, group| {
@@ -323,12 +536,45 @@ impl QsaAttention {
         };
         let rope = &cfg.rope_parameters;
         let rotary = cfg.head_dim as f32 * rope.partial_rotary_factor;
+        let mut projections = [
+            linear("q_proj")?,
+            linear("k_proj")?,
+            linear("v_proj")?,
+            linear("indexer.index_qk_proj")?,
+        ];
+        let joint_projection = if m5.is_enabled()
+            && projections.iter().all(|linear| {
+                linear.quantized_parts().is_some_and(|parts| {
+                    parts.bits == 8
+                        && parts.group_size == 64
+                        && parts.mode == crate::core::weights::QuantMode::Affine
+                        && parts.weight.dtype() == Dtype::Uint32
+                        && parts.scales.dtype() == Dtype::Bfloat16
+                        && parts.bias.is_none()
+                        && parts.biases.is_some()
+                })
+            }) {
+            let sizes = projections.each_ref().map(|p| p.out_features());
+            let combined =
+                Linear::fuse_quantized_outputs(&projections.each_ref(), "Qwen4 attention inputs")?;
+            for (projection, view) in projections
+                .iter_mut()
+                .zip(combined.split_quantized_outputs(&sizes, "Qwen4 attention views")?)
+            {
+                *projection = view;
+            }
+            Some(combined)
+        } else {
+            None
+        };
+        let [q, k, v, index] = projections;
         Ok(Self {
-            q: linear("q_proj")?,
-            k: linear("k_proj")?,
-            v: linear("v_proj")?,
+            q,
+            k,
+            v,
+            joint_projection,
             out: linear("o_proj")?,
-            index: linear("indexer.index_qk_proj")?,
+            index,
             q_norm: norm("q_norm", cfg.head_dim)?,
             k_norm: norm("k_norm", cfg.head_dim)?,
             index_q_norm: norm("indexer.q_layernorm", cfg.indexer_head_dim)?,
@@ -349,17 +595,19 @@ impl QsaAttention {
             )?,
             cfg: cfg.clone(),
             scratch_bytes,
+            m5,
         })
     }
 
     fn sparse_mask_on(
         &self,
         projected: &Array,
+        index_query: Option<Array>,
         state: &mut QsaState,
         seq: i32,
         chunk_positions: &Array,
         target: StreamOrDevice,
-    ) -> Result<(Option<Array>, Option<Array>)> {
+    ) -> Result<(Option<Array>, Option<Array>, Option<Array>)> {
         let cfg = &self.cfg;
         let hd = cfg.indexer_head_dim;
         let heads = cfg.indexer_n_heads;
@@ -367,7 +615,20 @@ impl QsaAttention {
         let raw = projected
             .slice(&[0, 0, heads, 0][..], &[1, seq, heads + 1, hd][..])?
             .reshape_on([1, seq, hd], target)?;
-        history::append_on(&mut state.raw_index_keys, &raw, 1, state.cap, target)?;
+        if self.m5.is_enabled() && seq <= 4 && state.allows_resident_prefix() {
+            state.freeze_raw_on(cfg.indexer_compress_ratio, target)?;
+        }
+        let frozen = state
+            .raw_prefix
+            .as_ref()
+            .map_or(0, |a| a.shape().as_slice()[1]);
+        history::append_on(
+            &mut state.raw_index_keys,
+            &raw,
+            1,
+            state.cap - frozen,
+            target,
+        )?;
         // Read by position below the history length, so spare rows are fine.
         let raw = state.raw_index_keys.as_ref().unwrap().buffer().clone();
         let total = state.offset + seq;
@@ -376,7 +637,7 @@ impl QsaAttention {
         let picks = cfg.indexer_budget / ratio;
         if blocks <= picks {
             if seq == 1 {
-                return Ok((None, None));
+                return Ok((None, None, None));
             }
             let mut selected = Vec::with_capacity(seq as usize * picks as usize);
             for t in 0..seq {
@@ -387,6 +648,7 @@ impl QsaAttention {
             return Ok((
                 None,
                 Some(Array::try_from((selected.as_slice(), [1, seq, picks]))?),
+                None,
             ));
         }
         let required = (seq as usize)
@@ -398,77 +660,168 @@ impl QsaAttention {
             "QSA mask exceeds scratch reservation; chunk prefill"
         );
         let query = projected.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
-        let query = grouped_residual_rms_on(&query, &self.index_q_norm, target)?;
-        let query = transpose_axes_on(&query, [0, 2, 1, 3], target)?;
-        let (cos, sin) = self.index_rope.cos_sin(chunk_positions)?;
-        let (query, _) = self.index_rope.apply(&query, &query, &cos, &sin)?;
-        let previous = state
-            .block_keys
-            .as_ref()
-            .map_or(0, |x| x.shape().as_slice()[2]);
+        let fused = if index_query.is_some() {
+            index_query
+        } else if self.m5.is_enabled() {
+            super::math::norm_rope_on(
+                &query,
+                &self.index_q_norm,
+                &self.index_rope,
+                chunk_positions,
+                target,
+            )?
+        } else {
+            None
+        };
+        let query = if let Some(q) = fused {
+            q
+        } else {
+            let query = grouped_residual_rms_on(&query, &self.index_q_norm, target)?;
+            let query = transpose_axes_on(&query, [0, 2, 1, 3], target)?;
+            let (cos, sin) = self
+                .m5
+                .cos_sin_on(&self.index_rope, chunk_positions, target)?;
+            self.index_rope.apply(&query, &query, &cos, &sin)?.0
+        };
+        let count = |a: &Option<Array>| a.as_ref().map_or(0, |v| v.shape().as_slice()[2]);
+        let previous = count(&state.block_keys) + count(&state.block_tail);
         ensure!(previous <= blocks, "QSA block cache exceeds raw history");
-        let pooled = if previous < blocks {
-            let pooled = raw
-                .slice(&[0, previous * ratio, 0][..], &[1, blocks * ratio, hd][..])?
-                .reshape_on([1, blocks - previous, ratio, hd], target)?
-                .astype_on(Dtype::Float32, target)?
-                .mean_on(2, false, target)?
-                .astype_on(raw.dtype(), target)?;
-            let pooled = grouped_residual_rms_on(&pooled, &self.index_k_norm, target)?
-                .reshape_on([1, 1, blocks - previous, hd], target)?;
+        if previous < blocks {
+            let raw = raw.slice_on(
+                [0, previous * ratio - frozen, 0],
+                [1, blocks * ratio - frozen, hd],
+                target,
+            )?;
+            let start = previous * ratio;
+            let frozen_positions = state
+                .position_prefix
+                .as_ref()
+                .map_or(0, |p| p.shape().as_slice()[2]);
+            // A restored prefix can lack a pooled index. Reconstruct only when
+            // the requested interval crosses the frozen position boundary.
+            let complete;
+            let (history, origin) = if start < frozen_positions {
+                complete = state.position_history_on(target)?;
+                (complete.as_ref().context("QSA position history")?, 0)
+            } else {
+                (
+                    state.positions.as_ref().context("QSA position tail")?,
+                    frozen_positions,
+                )
+            };
             let block_positions = mlx::ops::indexing::slice_strided_on(
-                state.positions.as_ref().expect("QSA position history"),
-                &[0, 0, previous * ratio][..],
-                &[3, 1, blocks * ratio][..],
+                history,
+                &[0, 0, start - origin][..],
+                &[3, 1, blocks * ratio - origin][..],
                 &[1, 1, ratio][..],
                 target,
             )?;
-            let (cos, sin) = self.index_rope.cos_sin(&block_positions)?;
-            let (pooled, _) = self.index_rope.apply(&pooled, &pooled, &cos, &sin)?;
-            append(&state.block_keys, &pooled, 2, target)?
-        } else {
-            state.block_keys.as_ref().unwrap().clone()
-        };
-        state.block_keys = Some(pooled.clone());
-        let keys_t = transpose_axes_on(
-            &pooled.astype_on(Dtype::Float32, target)?,
-            [0, 1, 3, 2],
-            target,
-        )?;
-        let scores = mlx::ops::matmul::matmul_on(
-            &query.astype_on(Dtype::Float32, target)?,
-            &keys_t,
-            target,
-        )?;
-        let zero = Array::try_from((&[0f32][..], ()))?;
-        let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
-        let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
-        let scores = divide_on(&scores, &scale, target)?;
-        let mut valid = Vec::with_capacity((seq * blocks) as usize);
-        for t in 0..seq {
-            for block in 0..blocks {
-                valid.push(block < (state.offset + t + 1) / ratio);
+            let fast = if self.m5.is_enabled() && seq <= 4 && blocks - previous <= 4 && ratio == 4 {
+                super::math::pool_norm_rope_on(
+                    &raw.reshape_on([1, (blocks - previous) * ratio, 1, hd], target)?,
+                    &self.index_k_norm,
+                    &self.index_rope,
+                    &block_positions,
+                    ratio,
+                    target,
+                )?
+            } else {
+                None
+            };
+            let pooled = if let Some(pooled) = fast {
+                pooled
+            } else {
+                let pooled = raw
+                    .reshape_on([1, blocks - previous, ratio, hd], target)?
+                    .astype_on(Dtype::Float32, target)?
+                    .mean_on(2, false, target)?
+                    .astype_on(raw.dtype(), target)?;
+                let pooled = grouped_residual_rms_on(&pooled, &self.index_k_norm, target)?
+                    .reshape_on([1, 1, blocks - previous, hd], target)?;
+                let (cos, sin) = self
+                    .m5
+                    .cos_sin_on(&self.index_rope, &block_positions, target)?;
+                let (pooled, _) = self.index_rope.apply(&pooled, &pooled, &cos, &sin)?;
+                pooled
+            };
+            if state.raw_prefix.is_some() && state.block_keys.is_some() {
+                state.block_tail = Some(append(&state.block_tail, &pooled, 2, target)?);
+            } else {
+                state.block_keys = Some(append(&state.block_keys, &pooled, 2, target)?);
             }
         }
-        let valid = Array::try_from((valid.as_slice(), [1, seq, blocks]))?;
-        let neginf = Array::try_from((&[f32::NEG_INFINITY][..], ()))?;
-        let scores = mlx::ops::indexing::where_on(&valid, &scores, &neginf, target)?;
-        let selected = mlx::ops::sort::argpartition_on(&scores, -picks, -1, target)?
-            .slice(&[0, 0, blocks - picks][..], &[1, seq, blocks][..])?
-            .astype_on(Dtype::Int32, target)?;
-        // Sentinels must precede real blocks after sorting, including future
-        // blocks invalidated independently for every causal query position.
-        let counts: Vec<i32> = (0..seq).map(|t| (state.offset + t + 1) / ratio).collect();
-        let counts = Array::try_from((counts.as_slice(), [1, seq, 1]))?;
-        let valid = selected.less_on(&counts, target)?;
-        let sentinel = Array::try_from((&[-1_i32][..], ()))?;
-        let selected = mlx::ops::indexing::where_on(&valid, &selected, &sentinel, target)?;
+        state.retained_block_ratio = self.m5.is_enabled().then_some(ratio);
+        let prefix = state
+            .block_keys
+            .as_ref()
+            .context("missing pooled QSA keys")?;
+        let accelerated = if self.m5.is_enabled() {
+            super::qwen4_m5::index_scores_on(&query, prefix, state.block_tail.as_ref(), target)?
+        } else {
+            None
+        };
+        let scores = if let Some(scores) = accelerated {
+            scores
+        } else {
+            let pooled = state
+                .pooled_keys_on(target)?
+                .context("missing pooled QSA keys")?;
+            let keys_t = transpose_axes_on(
+                &pooled.astype_on(Dtype::Float32, target)?,
+                [0, 1, 3, 2],
+                target,
+            )?;
+            let scores = mlx::ops::matmul::matmul_on(
+                &query.astype_on(Dtype::Float32, target)?,
+                &keys_t,
+                target,
+            )?;
+            let zero = Array::try_from((&[0f32][..], ()))?;
+            let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
+            let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
+            divide_on(&scores, &scale, target)?
+        };
+        let (selected, flags) = if self.m5.is_enabled() {
+            super::qwen4_m5::select_blocks_on(
+                &scores,
+                state.offset,
+                seq,
+                ratio,
+                blocks,
+                picks,
+                target,
+            )?
+        } else {
+            let mut valid = Vec::with_capacity((seq * blocks) as usize);
+            for t in 0..seq {
+                for block in 0..blocks {
+                    valid.push(block < (state.offset + t + 1) / ratio);
+                }
+            }
+            let valid = Array::try_from((valid.as_slice(), [1, seq, blocks]))?;
+            let neginf = Array::try_from((&[f32::NEG_INFINITY][..], ()))?;
+            let scores = mlx::ops::indexing::where_on(&valid, &scores, &neginf, target)?;
+            let selected = mlx::ops::sort::argpartition_on(&scores, -picks, -1, target)?
+                .slice(&[0, 0, blocks - picks][..], &[1, seq, blocks][..])?
+                .astype_on(Dtype::Int32, target)?;
+            // Sentinels must precede real blocks after sorting, including future
+            // blocks invalidated independently for every causal query position.
+            let counts: Vec<i32> = (0..seq).map(|t| (state.offset + t + 1) / ratio).collect();
+            let counts = Array::try_from((counts.as_slice(), [1, seq, 1]))?;
+            let valid = selected.less_on(&counts, target)?;
+            let sentinel = Array::try_from((&[-1_i32][..], ()))?;
+            (
+                mlx::ops::indexing::where_on(&valid, &selected, &sentinel, target)?,
+                None,
+            )
+        };
         if seq > 1 || state.uses_paged_at(total, cfg.num_key_value_heads, cfg.head_dim) {
-            return Ok((None, Some(selected)));
+            return Ok((None, Some(selected), flags));
         }
         Ok((
             Some(decode_mask_on(&selected, total, ratio, target)?),
             Some(selected),
+            flags,
         ))
     }
 
@@ -486,6 +839,17 @@ impl QsaAttention {
         input: &Array,
         cache: &mut QsaState,
         position_ids: Option<&Array>,
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        self.forward_window_on(input, cache, position_ids, false, target)
+    }
+
+    pub(super) fn forward_window_on(
+        &self,
+        input: &Array,
+        cache: &mut QsaState,
+        position_ids: Option<&Array>,
+        verify: bool,
         target: StreamOrDevice,
     ) -> Result<Array> {
         let shape = input.shape();
@@ -513,41 +877,113 @@ impl QsaAttention {
             None => positions(cache.offset, seq, 1)?,
         };
         let mut state = cache.clone();
-        state.positions = Some(append(&state.positions, &chunk_positions, 2, target)?);
-        let (mask, selected) = self.sparse_mask_on(
-            &self.index.forward_on(input, target)?,
-            &mut state,
-            seq,
+        state.append_positions_on(
             &chunk_positions,
+            self.m5.is_enabled()
+                && seq <= 4
+                && state.allows_resident_prefix()
+                && state.block_keys.is_some(),
+            self.cfg.indexer_compress_ratio,
             target,
         )?;
         let cfg = &self.cfg;
         let heads = cfg.num_attention_heads;
         let kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        let q_gate = self
-            .q
-            .forward_on(input, target)?
-            .reshape_on([1, seq, heads, 2 * hd], target)?;
+        let [query, key, value, index] =
+            if let Some(combined) = self.joint_projection.as_ref().filter(|_| seq <= 4) {
+                let q_end = heads * hd * 2;
+                let k_end = q_end + kv * hd;
+                let v_end = k_end + kv * hd;
+                let projected = combined.forward_on(input, target)?;
+                mlx::ops::shape::split_at_on(&projected, &[q_end, k_end, v_end], -1, target)?
+                    .try_into()
+                    .map_err(|_| {
+                        anyhow::anyhow!("Qwen4 joint attention projection requires four outputs")
+                    })?
+            } else {
+                [
+                    self.q.forward_on(input, target)?,
+                    self.k.forward_on(input, target)?,
+                    self.v.forward_on(input, target)?,
+                    self.index.forward_on(input, target)?,
+                ]
+            };
+
+        let q_gate = query.reshape_on([1, seq, heads, 2 * hd], target)?;
         let q = q_gate.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
-        let gate = q_gate
-            .slice(&[0, 0, 0, hd][..], &[1, seq, heads, 2 * hd][..])?
-            .reshape_on([1, seq, heads * hd], target)?;
-        let q = grouped_residual_rms_on(&q, &self.q_norm, target)?;
-        let k = self
-            .k
-            .forward_on(input, target)?
-            .reshape_on([1, seq, kv, hd], target)?;
-        let k = grouped_residual_rms_on(&k, &self.k_norm, target)?;
-        let q = transpose_axes_on(&q, [0, 2, 1, 3], target)?;
-        let k = transpose_axes_on(&k, [0, 2, 1, 3], target)?;
-        let v = self
-            .v
-            .forward_on(input, target)?
-            .reshape_on([1, seq, kv, hd], target)?;
+        let gate = q_gate.slice(&[0, 0, 0, hd][..], &[1, seq, heads, 2 * hd][..])?;
+        let k = key.reshape_on([1, seq, kv, hd], target)?;
+        let joint = if self.m5.is_enabled() {
+            super::math::qsa_rotary_on(
+                [&q, &k, &index],
+                [&self.q_norm, &self.k_norm, &self.index_q_norm],
+                [&self.rope, &self.index_rope],
+                &chunk_positions,
+                target,
+            )?
+        } else {
+            None
+        };
+        let (fused, index_query) = if let Some([q, k, i]) = joint {
+            (Some((q, k)), Some(i))
+        } else {
+            (None, None)
+        };
+        let (mask, selected, flags) = self.sparse_mask_on(
+            &index,
+            index_query,
+            &mut state,
+            seq,
+            &chunk_positions,
+            target,
+        )?;
+        let fused = if fused.is_some() {
+            fused
+        } else if self.m5.is_enabled() {
+            super::math::norm_rope_on(&q, &self.q_norm, &self.rope, &chunk_positions, target)?.zip(
+                super::math::norm_rope_on(&k, &self.k_norm, &self.rope, &chunk_positions, target)?,
+            )
+        } else {
+            None
+        };
+        let (q, k) = if let Some(pair) = fused {
+            pair
+        } else {
+            let q = transpose_axes_on(
+                &grouped_residual_rms_on(&q, &self.q_norm, target)?,
+                [0, 2, 1, 3],
+                target,
+            )?;
+            let k = transpose_axes_on(
+                &grouped_residual_rms_on(&k, &self.k_norm, target)?,
+                [0, 2, 1, 3],
+                target,
+            )?;
+            let (cos, sin) = self.m5.cos_sin_on(&self.rope, &chunk_positions, target)?;
+            self.rope.apply(&q, &k, &cos, &sin)?
+        };
+        let v = value.reshape_on([1, seq, kv, hd], target)?;
         let v = transpose_axes_on(&v, [0, 2, 1, 3], target)?;
-        let (cos, sin) = self.rope.cos_sin(&chunk_positions)?;
-        let (q, k) = self.rope.apply(&q, &k, &cos, &sin)?;
+        let segmented = self.m5.is_enabled()
+            && (verify || seq == 1)
+            && state.offset >= 2048
+            && heads == 16
+            && kv == 2
+            && hd == 256
+            && state.allows_resident_prefix()
+            && q.dtype() == Dtype::Bfloat16;
+        if segmented && state.resident_prefix.is_none() {
+            let (pk, pv) = state.resident_kv_on(target)?;
+            state.resident_prefix = Some((pk, pv));
+            state.keys = None;
+            state.values = None;
+        } else if !segmented && state.resident_prefix.is_some() {
+            let (pk, pv) = state.resident_kv_on(target)?;
+            state.keys = Some(History::exact(pk, 2)?);
+            state.values = Some(History::exact(pv, 2)?);
+            state.resident_prefix = None;
+        }
         let attended = if state.uses_paged_at(state.offset + seq, kv, hd) {
             #[cfg(unix)]
             {
@@ -583,8 +1019,13 @@ impl QsaAttention {
                 unreachable!()
             }
         } else {
-            history::append_on(&mut state.keys, &k, 2, state.cap, target)?;
-            history::append_on(&mut state.values, &v, 2, state.cap, target)?;
+            let tail_cap = state.cap
+                - state
+                    .resident_prefix
+                    .as_ref()
+                    .map_or(0, |(pk, _)| pk.shape().as_slice()[2]);
+            history::append_on(&mut state.keys, &k, 2, tail_cap, target)?;
+            history::append_on(&mut state.values, &v, 2, tail_cap, target)?;
             // A multi-token append leaves exact arrays for the prefill
             // kernel. After a single token these may be strided views, which
             // the single-query attention kernels read in place.
@@ -595,19 +1036,101 @@ impl QsaAttention {
             } else {
                 "causal"
             };
-            let attended = if seq > 1 {
-                let ends: Vec<i32> = (0..seq).map(|t| state.offset + t + 1).collect();
-                let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
-                super::qsa_kernel::prefill_on(
+            #[cfg(unix)]
+            let resident = if let (Some(prefix), Some(blocks)) = (&state.resident_prefix, &selected)
+            {
+                super::qwen4_m5_sdpa::resident_on(
                     &q,
+                    &gate,
+                    prefix,
                     &k,
                     &v,
-                    selected.as_ref().expect("prefill selection"),
-                    &ends,
-                    (hd as f32).powf(-0.5),
+                    blocks,
+                    flags.as_ref(),
+                    state.offset,
                     cfg.indexer_compress_ratio,
                     target,
                 )?
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let resident: Option<Array> = None;
+            if let Some(gated) = resident {
+                let output = self.out.forward_on(&gated, target)?;
+                state.offset += seq;
+                *cache = state;
+                return Ok(output);
+            }
+            let (k, v) = if state.resident_prefix.is_some() {
+                state.resident_kv_on(target)?
+            } else {
+                (k, v)
+            };
+            let attended = if verify && seq > 1 {
+                let selected = selected.as_ref().expect("Qwen4 verify block selection");
+                let picks = selected.shape().as_slice()[2];
+                let total = state.offset + seq;
+                let mut masks = Vec::with_capacity(seq as usize);
+                for pos in 0..seq {
+                    let end = state.offset + pos + 1;
+                    let row = selected.slice(&[0, pos, 0][..], &[1, pos + 1, picks][..])?;
+                    let mask = if end / cfg.indexer_compress_ratio <= picks {
+                        mlx::ops::constructors::ones_on([1, 1, 1, end], Dtype::Bool, target)?
+                    } else {
+                        decode_mask_on(&row, end, cfg.indexer_compress_ratio, target)?
+                    };
+                    masks.push(if end == total {
+                        mask
+                    } else {
+                        let padding = Array::zeros_on([1, 1, 1, total - end], Dtype::Bool, target)?;
+                        concatenate_on(&[&mask, &padding], 3, target)?
+                    });
+                }
+                let mask = concatenate_on(&masks.iter().collect::<Vec<_>>(), 2, target)?;
+                mlx::fast::scaled_dot_product_attention_on(
+                    &q,
+                    &k,
+                    &v,
+                    (hd as f32).powf(-0.5),
+                    "",
+                    Some(&mask),
+                    None,
+                    target,
+                )?
+            } else if seq > 1 {
+                let ends: Vec<i32> = (0..seq).map(|t| state.offset + t + 1).collect();
+                let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
+                let pages = selected.as_ref().expect("prefill selection");
+                #[cfg(unix)]
+                let grouped = if self.m5.is_enabled() {
+                    super::qwen4_m5_sdpa::prefill_on(
+                        &q,
+                        &k,
+                        &v,
+                        pages,
+                        &ends,
+                        cfg.indexer_compress_ratio,
+                        target,
+                    )?
+                } else {
+                    None
+                };
+                #[cfg(not(unix))]
+                let grouped: Option<Array> = None;
+                match grouped {
+                    Some(output) => output,
+                    None => super::qsa_kernel::prefill_on(
+                        &q,
+                        &k,
+                        &v,
+                        pages,
+                        &ends,
+                        (hd as f32).powf(-0.5),
+                        cfg.indexer_compress_ratio,
+                        target,
+                    )?,
+                }
             } else {
                 mlx::fast::scaled_dot_product_attention_on(
                     &q,
@@ -624,6 +1147,7 @@ impl QsaAttention {
         };
         let attended = transpose_axes_on(&attended, [0, 2, 1, 3], target)?
             .reshape_on([1, seq, heads * hd], target)?;
+        let gate = gate.reshape_on([1, seq, heads * hd], target)?;
         let output = self.out.forward_on(
             &multiply_on(&attended, &gate.sigmoid_on(target)?, target)?,
             target,
@@ -664,6 +1188,45 @@ mod tests {
         state.positions = Some(filled(5.0, &[3, 1, 2]));
         state.offset = 2;
         state
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn segmented_qsa_trims_on_both_sides_of_the_prefill_boundary() {
+        let target = StreamOrDevice::default();
+        let mut state = QsaState::new(4096).unwrap();
+        let keys = filled(1.0, &[1, 2, 2048, 1]);
+        let values = filled(2.0, &[1, 2, 2048, 1]);
+        state.resident_prefix = Some((keys, values));
+        state.keys = Some(History::exact(filled(5.0, &[1, 2, 3, 1]), 2).unwrap());
+        state.values = Some(History::exact(filled(6.0, &[1, 2, 3, 1]), 2).unwrap());
+        state.raw_index_keys = Some(History::exact(filled(3.0, &[1, 2051, 1]), 1).unwrap());
+        state.block_keys = Some(filled(4.0, &[1, 1, 512, 1]));
+        state.retained_block_ratio = Some(4);
+        state.offset = 2051;
+        state.freeze_raw_on(4, target).unwrap();
+        for offset in [2050, 2048, 2047, 0] {
+            state.trim_on(offset, target).unwrap();
+            let (k, v) = state.resident_kv_on(target).unwrap();
+            assert_eq!(k.shape().as_slice(), [1, 2, offset, 1]);
+            assert_eq!(v.shape(), k.shape());
+            let got = k.to_vec::<f32>().unwrap();
+            for (i, &x) in got.iter().enumerate() {
+                assert_eq!(
+                    x,
+                    if i % (offset as usize) >= 2048 {
+                        5.0
+                    } else {
+                        1.0
+                    }
+                );
+            }
+            let raw = state.raw_keys_on(target).unwrap();
+            assert_eq!(raw.shape().as_slice(), [1, offset, 1]);
+            assert!(raw.to_vec::<f32>().unwrap().iter().all(|&x| x == 3.0));
+            assert_eq!(state.resident_prefix.is_some(), offset >= 2048);
+            assert_eq!(state.raw_prefix.is_some(), offset >= 2048);
+        }
     }
 
     fn append_one_position(state: &mut QsaState) {
@@ -710,6 +1273,32 @@ mod tests {
             state.positions.as_ref().unwrap().shape().as_slice(),
             [3, 1, 2]
         );
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn pooled_keys_and_rope_positions_survive_a_segmented_rollback() -> Result<()> {
+        let t = StreamOrDevice::default();
+        let mut state = QsaState::new(4096)?;
+        state.offset = 2048;
+        state.block_keys = Some(filled(1., &[1, 1, 512, 1]));
+        state.block_tail = Some(filled(2., &[1, 1, 2, 1]));
+        state.retained_block_ratio = Some(4);
+        state.positions = Some(positions(0, 2048, 1)?);
+        state.append_positions_on(&positions(2048, 8, 1)?, true, 4, t)?;
+        state.offset += 8;
+        for end in [2056, 2052, 2048, 2044] {
+            state.trim_on(end, t)?;
+            let rope = state.position_history_on(t)?.unwrap().to_vec::<i32>()?;
+            assert_eq!(rope, (0..3).flat_map(|_| 0..end).collect::<Vec<_>>());
+            let blocks = state.pooled_keys_on(t)?.unwrap().to_vec::<f32>()?;
+            assert_eq!(blocks.len(), (end / 4) as usize);
+            assert!(blocks
+                .iter()
+                .enumerate()
+                .all(|(i, x)| *x == if i < 512 { 1. } else { 2. }));
+        }
+        Ok(())
     }
 
     #[test]

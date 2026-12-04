@@ -4,7 +4,11 @@ use super::{
     cache::FlashLayerCache,
     text_model::{FlashCache, FlashTextModel, LayerSnapshot, LayerState},
 };
-use crate::core::{cache::layer::LayerCache, model::ModelMeta, Model};
+use crate::core::{
+    cache::layer::{LayerCache, LayerCacheSnapshot},
+    model::ModelMeta,
+    Model,
+};
 use crate::models::dflash2::{DFlash2TargetForwardMode, DFlash2TargetOutput};
 use anyhow::{ensure, Result};
 use mlx::{Array, Dtype, StreamOrDevice};
@@ -77,6 +81,33 @@ pub(crate) fn row_lengths(
 }
 
 impl FlashTextModel {
+    pub(super) fn restore_prefix_rows_on(
+        &self,
+        cache: &mut [LayerCache],
+        base: &[LayerCacheSnapshot],
+        accepted: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        ensure!(
+            cache.len() == base.len() && cache.len() == self.config.num_hidden_layers,
+            "Flash commit layer count mismatch"
+        );
+        for (cache, base) in cache.iter().zip(base) {
+            match (cache, base) {
+                (LayerCache::Flash(cache), LayerCacheSnapshot::Flash(base)) => {
+                    cache.validate_prefix_rows(base, accepted)?
+                }
+                _ => anyhow::bail!("Flash commit received foreign cache/snapshot"),
+            }
+        }
+        for (cache, base) in cache.iter_mut().zip(base) {
+            if let (LayerCache::Flash(cache), LayerCacheSnapshot::Flash(base)) = (cache, base) {
+                cache.commit_prefix_rows(base, accepted, target)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn last_logits_on(
         &self,
         hidden: &Array,
@@ -133,6 +164,17 @@ impl FlashTextModel {
         } else {
             crate::core::paging_stats::PagingPhase::Prefill
         });
+        let deferred = self.qwen4_m5.is_enabled()
+            && batch == 1
+            && (2..=4).contains(&seq)
+            && mode.is_verify()
+            && self.layer_major_verify
+            && lengths.is_none()
+            && mask.is_none();
+        let ids = ids.astype_on(Dtype::Uint32, target)?;
+        if deferred {
+            mlx::transforms::async_eval(&[&ids])?;
+        }
         if let Some(p) = position_ids {
             ensure!(
                 p.shape().as_slice() == [3, dims[0], seq],
@@ -142,13 +184,18 @@ impl FlashTextModel {
                 matches!(p.dtype(), Dtype::Int32 | Dtype::Int64 | Dtype::Uint32),
                 "Flash positions must be integers"
             );
-            let coordinates = p.astype_on(Dtype::Int64, target)?.to_vec::<i64>()?;
-            ensure!(
-                coordinates
-                    .iter()
-                    .all(|&n| n >= 0 && n < self.config.max_position_embeddings as i64),
-                "Flash position exceeds model context"
-            );
+            let cap = i64::from(self.config.max_position_embeddings);
+            let valid = if deferred && p.dtype() == Dtype::Int32 {
+                p.to_vec::<i32>()?
+                    .into_iter()
+                    .all(|v| v >= 0 && i64::from(v) < cap)
+            } else {
+                p.astype_on(Dtype::Int64, target)?
+                    .to_vec::<i64>()?
+                    .into_iter()
+                    .all(|v| v >= 0 && v < cap)
+            };
+            ensure!(valid, "Flash position exceeds model context");
         }
         if let Some(e) = embeddings {
             ensure!(
@@ -156,7 +203,11 @@ impl FlashTextModel {
                 "Flash embeddings must be [B,S,H]"
             );
         }
-        let tokens = ids.astype_on(Dtype::Uint32, target)?.to_vec::<u32>()?;
+        let tokens = if deferred {
+            Vec::new()
+        } else {
+            ids.to_vec::<u32>()?
+        };
         ensure!(
             tokens.iter().all(|&id| id < self.config.vocab_size),
             "invalid Flash token ID"
@@ -239,6 +290,41 @@ impl FlashTextModel {
             for (row, state) in std::mem::take(&mut layer.rows).into_iter().enumerate() {
                 rows[row].layers.push(state);
             }
+        }
+        // A single unpadded row with no captures already has an atomic
+        // forward. Holding a second cache snapshot here forces MLX to copy
+        // all of its QSA histories on every append.
+        if self.qwen4_m5.is_enabled()
+            && batch == 1
+            && lengths[0] == seq
+            && !mode.is_verify()
+            && capture_layers.is_empty()
+        {
+            let row = &mut rows[0];
+            let result = (|| {
+                let context_hidden = Array::zeros([1, seq, 0], Dtype::Bfloat16)?;
+                let output = self.forward_inputs_on(
+                    &tokens,
+                    row,
+                    capture_layers,
+                    position_ids,
+                    embeddings,
+                    target,
+                )?;
+                Ok(DFlash2TargetOutput {
+                    hidden: output.hidden,
+                    context_hidden,
+                })
+            })();
+            for (layer, state) in cache.iter_mut().zip(row.layers.drain(..)) {
+                let LayerCache::Flash(layer) = layer else {
+                    unreachable!()
+                };
+                layer.rows.push(state);
+                layer.refresh_offsets();
+                layer.prefixes.clear();
+            }
+            return result;
         }
         let bases: Vec<_> = rows.iter().map(FlashCache::snapshot).collect();
         let mut prefixes: Vec<Vec<Vec<LayerSnapshot>>> = (0..cache.len())
@@ -350,7 +436,11 @@ impl FlashTextModel {
                     )?);
                     continue;
                 }
-                let input = &tokens[row * seq as usize..row * seq as usize + len as usize];
+                let input = if deferred {
+                    &[][..]
+                } else {
+                    &tokens[row * seq as usize..row * seq as usize + len as usize]
+                };
                 let row_positions = position_ids
                     .map(|p| p.slice(&[0, row as i32, 0][..], &[3, row as i32 + 1, len][..]))
                     .transpose()?;
@@ -367,6 +457,7 @@ impl FlashTextModel {
                 if mode.is_verify() && self.layer_major_verify {
                     let (output, captured) = self.forward_verify_hidden_tokens_on(
                         input,
+                        deferred.then_some(&ids),
                         state,
                         capture_layers,
                         row_positions.as_ref(),

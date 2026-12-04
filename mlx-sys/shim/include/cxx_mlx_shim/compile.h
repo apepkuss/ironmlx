@@ -51,7 +51,9 @@ std::unique_ptr<MlxArray> array_vec_take_at(ArrayVec& v, size_t i);
 void array_vec_push(ArrayVec& v, const MlxArray& a);
 
 // ===== CompiledFn (RAII handle for std::function) =====
+struct MetalBlockCache;
 struct CompiledFn {
+  mutable std::shared_ptr<MetalBlockCache> metal_blocks;
   std::function<std::vector<mlx::core::array>(
       const std::vector<mlx::core::array>&)>
       fn;
@@ -66,6 +68,9 @@ std::unique_ptr<CompiledFn> compile_with_callback(
 
 // Replay the compiled graph on the given inputs.
 std::unique_ptr<ArrayVec> compiled_fn_invoke(
+    const CompiledFn& cf, const ArrayVec& inputs);
+
+std::unique_ptr<ArrayVec> compiled_fn_invoke_metal_block(
     const CompiledFn& cf, const ArrayVec& inputs);
 
 // === P5.7 compile cache control ===

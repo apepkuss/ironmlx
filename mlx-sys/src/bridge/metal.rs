@@ -42,6 +42,7 @@ mod ffi_bridge {
         /// condition MLX checks before choosing one. Throws if the Metal
         /// backend isn't available.
         fn nax_available() -> Result<bool>;
+        fn tf32_enabled() -> bool;
 
         /// Configure the QMM M-tile prefill library path (empty = off).
         /// Returns false if the setting was already read.
@@ -81,6 +82,6 @@ pub mod ffi {
         decode_d256_nax_active_min_keys, device_architecture, nax_available,
         set_decode_d256_nax_min_keys, set_metallib_path, set_prefill_d256_nax_library,
         set_prefill_d256_nax_min_keys, set_prefill_masked_softmax, set_prefill_qmm_mtile_any_shape,
-        set_prefill_qmm_mtile_library, start_capture, stop_capture,
+        set_prefill_qmm_mtile_library, start_capture, stop_capture, tf32_enabled,
     };
 }

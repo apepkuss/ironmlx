@@ -39,6 +39,64 @@ pub trait MtpSpeculativeModel: Model {
         Model::project_hidden_on(self, hidden, target.into())
     }
 
+    /// A verifier that processes the draft positions together can amortize a
+    /// partially accepted window. Calibrate its cost across multiple windows.
+    fn has_parallel_mtp_verifier(&self) -> bool {
+        false
+    }
+
+    /// Some heads can materialize their cache without computing discarded logits
+    /// or feed-forward outputs. Return true after committing the complete state.
+    #[allow(clippy::too_many_arguments)]
+    fn try_prime_mtp_cache_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _tokens: &Array,
+        _positions: &Array,
+        _cache: &mut MtpCache,
+        _target: StreamOrDevice,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Exact target argmax when the request permits unconstrained greedy decoding.
+    fn mtp_verified_argmax_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _t: StreamOrDevice,
+    ) -> Result<Option<Array>> {
+        Ok(None)
+    }
+
+    /// Optional model-specific proposal head for unconstrained greedy MTP.
+    /// The caller verifies each proposal against the full target distribution.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_greedy_proposal_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _token: &Array,
+        _positions: &Array,
+        _cache: &mut MtpCache,
+        _target: StreamOrDevice,
+    ) -> Result<Option<(Array, Array)>> {
+        Ok(None)
+    }
+
+    /// Restore a prefix already retained by a single-row verification forward.
+    /// Models that need a separate capture pass use the normal replay path.
+    fn try_restore_mtp_single_prefix_on(
+        &self,
+        _cache: &mut [LayerCache],
+        _base: &[LayerCacheSnapshot],
+        _accepted_len: usize,
+        _target: StreamOrDevice,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn supports_mtp_accepted_prefix_restore(&self) -> bool {
         false
     }

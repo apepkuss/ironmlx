@@ -105,6 +105,10 @@ pub struct FlashLoadPlan {
     pub active_pages: Option<crate::core::active_pages::ActivePagesConfig>,
     pub residency: ResidencyPlan,
     pub fixed_weight_bytes: u64,
+    pub resident_ple_bytes: u64,
+    m5_projection_bytes: u64,
+    #[serde(skip)]
+    m5: super::qwen4_m5::Qwen4M5Profile,
     pub vision_weight_bytes: u64,
     pub ple_cache_bytes: usize,
     pub ple_staging_bytes: usize,
@@ -188,6 +192,7 @@ impl FlashLoadPlan {
         let mut fixed = 0u64;
         let mut experts = 0u64;
         let mut vision = 0u64;
+        let mut ple_tables = 0u64;
         for (name, info) in files.tensors() {
             if name.starts_with("vision_tower.") || name.starts_with("visual.") {
                 vision = vision
@@ -195,10 +200,13 @@ impl FlashLoadPlan {
                     .context("Flash vision bytes overflow")?;
                 continue;
             }
-            if name.contains(".ngram_embedding.")
-                || name.starts_with("mtp.")
-                || name.contains(".mtp.")
-            {
+            if name.contains(".ngram_embedding.") {
+                ple_tables = ple_tables
+                    .checked_add(info.bytes())
+                    .context("PLE table size overflow")?;
+                continue;
+            }
+            if name.starts_with("mtp.") || name.contains(".mtp.") {
                 continue;
             }
             if name.contains(".mlp.switch_mlp.") {
@@ -269,7 +277,7 @@ impl FlashLoadPlan {
         let temporary = scratch
             .checked_add(4 * GIB + 32 * MIB)
             .context("Flash temporary bytes overflow")?;
-        let residency = ResidencyRequest {
+        let budget = ResidencyRequest {
             mode: request.expert_residency,
             usable_bytes: request.usable_bytes,
             fixed_weight_bytes: fixed
@@ -277,14 +285,84 @@ impl FlashLoadPlan {
                 .context("Flash fixed bytes overflow")?,
             expert_weight_bytes: experts,
             minimum_expert_bytes: experts / (cfg.num_hidden_layers as u64 * cfg.num_experts as u64)
-                * cfg.num_experts_per_tok as u64 + cfg.num_experts_per_tok as u64 * 2048,
+                * cfg.num_experts_per_tok as u64
+                + cfg.num_experts_per_tok as u64 * 2048,
             expert_cache_limit_bytes: Some(request.expert_cache_limit_bytes),
             ple_cache_bytes: ple_cache * cfg.ple_layer_ids.len() as u64,
             draft_bytes: request.draft_bytes,
             kv_and_recurrent_bytes: cache_bytes,
             temporary_bytes: temporary,
+        };
+        let mut residency=budget.plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
+        let mut m5 = super::qwen4_m5::Qwen4M5Profile::for_model(
+            &cfg.model_type,
+            residency.mode == ExpertResidency::Full,
+        )?;
+        let mut m5_projection_bytes = 0u64;
+        let mut resident_ple_bytes = 0u64;
+        if m5.is_enabled() {
+            // Short verifier projections use concatenated HC/QSA weights and
+            // striped affine8 matrices alongside the prefill layout.
+            for (name, info) in files.tensors() {
+                let copies = if name.contains(".self_attn.")
+                    && (name.contains("_proj.") || name.contains(".o_proj."))
+                {
+                    2
+                } else if name.contains(".linear_attn.in_proj")
+                    || name.contains(".linear_attn.out_proj.")
+                    || name.contains(".input_mix_weight_down.")
+                    || name.contains(".block_inject_weight.")
+                {
+                    1
+                } else {
+                    0
+                };
+                m5_projection_bytes = m5_projection_bytes
+                    .checked_add(
+                        info.bytes()
+                            .checked_mul(copies)
+                            .context("Qwen4 projection size overflow")?,
+                    )
+                    .context("Qwen4 projection budget overflow")?;
+            }
+            if request.draft_bytes != 0 {
+                // Vocabulary tables, exact verifier bounds and request-local
+                // prompt examples and gathered output rows.
+                let vocab = u64::from(cfg.vocab_size);
+                let h = u64::try_from(cfg.hidden_size)?;
+                let table = vocab
+                    .checked_mul(h * 2 + h / 2 + h / 64 * 4 + 4)
+                    .context("Qwen4 MTP tables overflow")?;
+                m5_projection_bytes = m5_projection_bytes
+                    .checked_add(table)
+                    .and_then(|n| {
+                        n.checked_add((request.max_sequences as u64).checked_mul(128 * MIB)?)
+                    })
+                    .context("Qwen4 MTP-budget overflow")?;
+            }
+            let headroom = residency.usable_bytes - residency.peak_bytes;
+            if headroom >= m5_projection_bytes {
+                if cfg.ple_embed_dim == 2048
+                    && cfg.ple_index(0)?.heads() == 16
+                    && ple_tables <= headroom - m5_projection_bytes
+                {
+                    resident_ple_bytes = ple_tables;
+                }
+                let mut full = budget;
+                full.fixed_weight_bytes = full
+                    .fixed_weight_bytes
+                    .checked_add(m5_projection_bytes)
+                    .context("Qwen4 dedicated weight budget overflow")?;
+                full.ple_cache_bytes = full
+                    .ple_cache_bytes
+                    .checked_add(resident_ple_bytes)
+                    .context("resident PLE budget overflow")?;
+                residency = full.plan()?;
+            } else {
+                m5 = Default::default();
+                m5_projection_bytes = 0;
+            }
         }
-        .plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
         let paging = (residency.mode == ExpertResidency::Ssd).then_some(ExpertPagingOptions {
             cache_bytes: usize::try_from(residency.resident_expert_bytes)?,
             staging_bytes: 16 * MIB as usize,
@@ -297,6 +375,9 @@ impl FlashLoadPlan {
             active_pages: request.active_pages.clone(),
             residency,
             fixed_weight_bytes: fixed,
+            resident_ple_bytes,
+            m5_projection_bytes,
+            m5,
             vision_weight_bytes: vision,
             ple_cache_bytes: ple_cache as usize,
             ple_staging_bytes: 16 * MIB as usize,
@@ -327,7 +408,7 @@ impl FlashLoadPlan {
         }
     }
     pub fn build_model(&self, loader: &Loader) -> Result<FlashTextModel> {
-        let mut model = FlashTextModel::from_loader_with_paging(
+        let mut model = FlashTextModel::from_planned_loader(
             loader,
             Arc::new(ModelTensorFiles::open(loader.model_dir())?),
             self.ple_cache_bytes,
@@ -335,13 +416,18 @@ impl FlashLoadPlan {
             self.qsa_scratch_bytes,
             self.paging,
             self.execution,
+            self.m5,
         )?;
+        if self.resident_ple_bytes > 0 {
+            model.load_resident_ple(self.resident_ple_bytes)?;
+        }
         if let Some(config) = &self.active_pages {
             model = model.with_active_state(config.clone())?;
         }
         model.resident_bytes = model
             .resident_bytes
             .checked_add(usize::try_from(self.vision_weight_bytes)?)
+            .and_then(|n| n.checked_add(usize::try_from(self.m5_projection_bytes).ok()?))
             .and_then(|n| n.checked_add(self.qsa_scratch_bytes))
             .and_then(|n| n.checked_add((4 * GIB + 32 * MIB) as usize))
             .context("Flash runtime reservation overflow")?;

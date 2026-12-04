@@ -113,6 +113,29 @@ impl GatedDeltaNet {
         prefix: &str,
         cfg: &crate::models::qwen4_exp::config::FlashTextConfig,
     ) -> Result<Self> {
+        Self::from_flash_weights_with_layout(source, prefix, cfg, false)
+    }
+
+    pub(crate) fn from_flash_weights_with_layout(
+        source: &(impl WeightSource + ?Sized),
+        prefix: &str,
+        cfg: &crate::models::qwen4_exp::config::FlashTextConfig,
+        fuse: bool,
+    ) -> Result<Self> {
+        let layout = |suffix| source.quant_meta_for(&format!("{prefix}.{suffix}"));
+        let input = layout("in_proj_qkv");
+        let fuse =
+            fuse && input.is_some_and(|m| {
+                matches!(m.bits, 4 | 8) && m.mode == crate::core::weights::QuantMode::Affine
+            }) && ["in_proj_z", "in_proj_a", "in_proj_b"]
+                .into_iter()
+                .all(|suffix| {
+                    layout(suffix) == input
+                        && source.tensor(&format!("{prefix}.{suffix}.scales")).is_ok()
+                })
+                && source
+                    .tensor(&format!("{prefix}.in_proj_qkv.scales"))
+                    .is_ok();
         let mut layer = Self::from_loader_impl(
             source,
             prefix,
@@ -125,7 +148,7 @@ impl GatedDeltaNet {
                 conv_kernel_size: cfg.linear_conv_kernel_dim,
                 rms_norm_eps: cfg.rms_norm_eps,
             },
-            false,
+            fuse,
         )?;
         layer.flash_math = true;
         layer.flash_qk = Some(crate::models::qwen4_exp::math::DeltaQk::new(
@@ -336,11 +359,24 @@ impl GatedDeltaNet {
         x: &Array,
         mask: Option<&Array>,
         per_row_lens: Option<&[i32]>,
-        mut cache: Option<&mut GatedDeltaCache>,
+        cache: Option<&mut GatedDeltaCache>,
         target: impl Into<StreamOrDevice>,
         layer_idx: i32,
     ) -> Result<Array> {
-        let target = target.into();
+        self.forward_with_prefixes_on(x, mask, per_row_lens, cache, target.into(), layer_idx, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_prefixes_on(
+        &self,
+        x: &Array,
+        mask: Option<&Array>,
+        per_row_lens: Option<&[i32]>,
+        mut cache: Option<&mut GatedDeltaCache>,
+        target: StreamOrDevice,
+        layer_idx: i32,
+        mut prefixes: Option<&mut Vec<Array>>,
+    ) -> Result<Array> {
         // Signature parity with other layer-aware forward paths.
         let _ = layer_idx;
 
@@ -380,6 +416,17 @@ impl GatedDeltaNet {
 
         let batch = dims[0];
         let seq = dims[1];
+        if prefixes.is_some() {
+            anyhow::ensure!(
+                self.flash_math
+                    && batch == 1
+                    && (2..=4).contains(&seq)
+                    && mask.is_none()
+                    && per_row_lens.is_none()
+                    && cache.as_deref().is_some_and(|c| c.offsets()[0] > 0),
+                "unsupported Qwen4 GDN prefix window"
+            );
+        }
         if super::batch_stable_qmm::context_is_armed() && batch > 1 {
             let cache = cache
                 .as_deref_mut()
@@ -498,6 +545,7 @@ impl GatedDeltaNet {
                 } => {
                     if super::product_stable_qmm::is_armed()
                         || super::m5_affine4::armed()
+                        || (self.flash_math && seq <= 4)
                         || long_prefill
                     {
                         let output = projection.forward_on(x, target)?;
@@ -528,8 +576,16 @@ impl GatedDeltaNet {
                         (
                             qkv.forward_on(x, target)?,
                             z.forward_on(x, target)?,
-                            b.forward_on(x, target)?,
-                            a.forward_on(x, target)?,
+                            if self.flash_math {
+                                b.forward_singleton_gather_on(x, target)?
+                            } else {
+                                b.forward_on(x, target)?
+                            },
+                            if self.flash_math {
+                                a.forward_singleton_gather_on(x, target)?
+                            } else {
+                                a.forward_on(x, target)?
+                            },
                         )
                     }
                 }
@@ -562,6 +618,26 @@ impl GatedDeltaNet {
         // Fused decode/verify preparation: conv-state prepend, conv1d + SiLU,
         // q/k norms and gates in one dispatch.
         let fused_prep = match (fused_output.as_ref(), cache.as_deref()) {
+            (Some(output), Some(c))
+                if self.flash_math
+                    && super::product_stable_qmm::q1_batch_armed()
+                    && batch == 1
+                    && seq <= 4
+                    && mask.is_none()
+                    && tree.is_none()
+                    && self.conv1d.bias().is_none()
+                    && !defer_captured_state_commit
+                    && per_row_lens.is_none() =>
+            {
+                crate::models::qwen4_exp::qwen4_m5::gdn_prep_on(
+                    output,
+                    c.conv_state(),
+                    self.conv1d.weight(),
+                    &self.a_log,
+                    &self.dt_bias,
+                    target,
+                )?
+            }
             // Bit-identical to the fast-path chain (IronQkNorm, IronGdnGates).
             (Some(output), Some(c))
                 if !self.flash_math
@@ -937,9 +1013,9 @@ impl GatedDeltaNet {
             let in_dtype = x.dtype();
             let st_dtype = Dtype::Float32;
             // Step 7c/7d: the prefill recurrence over `len` tokens from `start`.
-            let regular = |start: i32,
-                           len: i32,
-                           state_in: Option<&Array>|
+            let mut regular = |start: i32,
+                               len: i32,
+                               state_in: Option<&Array>|
              -> Result<(Array, Option<Array>)> {
                 let part = |a: &Array| -> Result<Array> {
                     if start == 0 && len == seq {
@@ -961,6 +1037,7 @@ impl GatedDeltaNet {
                     part(&beta)?,
                 );
                 if self.flash_math
+                    && prefixes.is_none()
                     && len > 1
                     && mask.is_none()
                     && self.cfg.head_k_dim == 128
@@ -1007,9 +1084,27 @@ impl GatedDeltaNet {
                 let mut output_shapes = vec![y_shape];
                 let mut output_dtypes = vec![in_dtype];
                 if !omit_state_output {
-                    output_shapes.push(state_shape);
+                    output_shapes.push(if prefixes.is_some() {
+                        Shape::from([
+                            len,
+                            self.cfg.num_v_heads,
+                            self.cfg.head_v_dim,
+                            self.cfg.head_k_dim,
+                        ])
+                    } else {
+                        state_shape
+                    });
                     output_dtypes.push(st_dtype);
                 }
+                static PREFIX_KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+                let kernel = if prefixes.is_some() {
+                    PREFIX_KERNEL.get_or_init(|| {
+                        build_gated_delta_kernel_impl(false, false, true, true)
+                            .expect("Qwen4 GDN prefix kernel")
+                    })
+                } else {
+                    kernel
+                };
                 let mut outputs = kernel
                     .dispatch_builder()
                     .inputs(&kernel_inputs)
@@ -1029,7 +1124,30 @@ impl GatedDeltaNet {
                 let new_state = (!omit_state_output)
                     .then(|| outputs.take_at(0))
                     .transpose()?; // [B, Hv, Dv, Dk]
-                Ok((y, new_state))
+                if let Some(prefixes) = prefixes.as_mut() {
+                    let states = new_state.as_ref().expect("prefix kernel emits state");
+                    let keep = self.cfg.conv_kernel_size - 1;
+                    for t in 0..len {
+                        prefixes.push(conv_input.slice_on(
+                            [0, t + 1, 0],
+                            [1, t + 1 + keep, self.cfg.conv_dim()],
+                            target,
+                        )?);
+                        prefixes.push(states.slice_on(
+                            [t, 0, 0, 0],
+                            [
+                                t + 1,
+                                self.cfg.num_v_heads,
+                                self.cfg.head_v_dim,
+                                self.cfg.head_k_dim,
+                            ],
+                            target,
+                        )?);
+                    }
+                    Ok((y, prefixes.last().cloned()))
+                } else {
+                    Ok((y, new_state))
+                }
             };
 
             // Long-context prefill: tokens from the profile's minimum position
@@ -2016,11 +2134,11 @@ fn commit_rows_kernel() -> &'static MetalKernel {
 }
 
 pub(crate) fn build_gated_delta_kernel(masked: bool) -> Result<MetalKernel> {
-    build_gated_delta_kernel_impl(masked, false, true)
+    build_gated_delta_kernel_impl(masked, false, true, false)
 }
 
 fn build_gated_delta_no_state_kernel(masked: bool) -> Result<MetalKernel> {
-    build_gated_delta_kernel_impl(masked, false, false)
+    build_gated_delta_kernel_impl(masked, false, false, false)
 }
 
 /// Build a `gated_delta_step` kernel for the first chunk of a stream, where
@@ -2028,13 +2146,14 @@ fn build_gated_delta_no_state_kernel(masked: bool) -> Result<MetalKernel> {
 /// `state_in` input: it initializes the per-thread register tile to 0 and still
 /// emits the same `state_out` shape as the regular kernel.
 pub(crate) fn build_gated_delta_zero_state_kernel(masked: bool) -> Result<MetalKernel> {
-    build_gated_delta_kernel_impl(masked, true, true)
+    build_gated_delta_kernel_impl(masked, true, true, false)
 }
 
 fn build_gated_delta_kernel_impl(
     masked: bool,
     zero_state: bool,
     emit_state: bool,
+    all_prefixes: bool,
 ) -> Result<MetalKernel> {
     let mask_clause = if masked {
         "mask[b_idx * T + t]"
@@ -2127,6 +2246,7 @@ fn build_gated_delta_kernel_impl(
             // masked tokens are rare and all writes are identical.
             y[dv_idx] = static_cast<InT>(0);
           }}
+          {prefix_store}
           // Advance pointers to the next time step.
           q_ += Hk * Dk;
           k_ += Hk * Dk;
@@ -2141,7 +2261,12 @@ fn build_gated_delta_kernel_impl(
         state_in_ptr = state_in_ptr,
         state_init = state_init,
         state_out_ptr = state_out_ptr,
-        state_store = state_store
+        state_store = if all_prefixes { "" } else { state_store },
+        prefix_store = if all_prefixes {
+            format!("{state_store} o_state += Hv * Dv * Dk;")
+        } else {
+            String::new()
+        }
     );
 
     let name = match (masked, zero_state, emit_state) {
@@ -2165,6 +2290,11 @@ fn build_gated_delta_kernel_impl(
         &["y", "state_out"]
     } else {
         &["y"]
+    };
+    let name = if all_prefixes {
+        "ironmlx_qwen4_m5_gdn_prefixes"
+    } else {
+        name
     };
     Ok(MetalKernel::builder(name)
         .inputs(inputs)

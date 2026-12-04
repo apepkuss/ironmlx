@@ -9,7 +9,7 @@ use crate::{
     },
     models::dflash2::*,
 };
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use mlx::{Array, StreamOrDevice};
 
 impl DFlash2Target for FlashTextModel {
@@ -164,24 +164,7 @@ impl DFlash2Target for FlashTextModel {
         accepted: &[usize],
         target: StreamOrDevice,
     ) -> Result<()> {
-        ensure!(
-            cache.len() == base.len() && cache.len() == self.config.num_hidden_layers,
-            "Flash commit layer count mismatch"
-        );
-        for (cache, base) in cache.iter().zip(base) {
-            match (cache, base) {
-                (LayerCache::Flash(cache), LayerCacheSnapshot::Flash(base)) => {
-                    cache.validate_prefix_rows(base, accepted)?
-                }
-                _ => anyhow::bail!("Flash commit received foreign cache/snapshot"),
-            }
-        }
-        for (cache, base) in cache.iter_mut().zip(base) {
-            if let (LayerCache::Flash(cache), LayerCacheSnapshot::Flash(base)) = (cache, base) {
-                cache.commit_prefix_rows(base, accepted, target)?;
-            }
-        }
-        Ok(())
+        self.restore_prefix_rows_on(cache, base, accepted, target)
     }
     fn dflash2_project_hidden_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
         let _stable = crate::nn::position_stable_qmm::scope();

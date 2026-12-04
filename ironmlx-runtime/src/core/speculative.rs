@@ -1417,6 +1417,7 @@ impl Gemma4DrafterPolicyState {
 
 #[derive(Debug, Clone)]
 pub(crate) struct QwenMtpDraftPolicyState {
+    parallel_verifier: bool,
     max_draft_tokens: usize,
     current_budget: usize,
     acceptance_ewma: Option<f64>,
@@ -1432,6 +1433,7 @@ pub(crate) struct QwenMtpDraftPolicyState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QwenMtpDraftPolicySnapshot {
+    parallel_verifier: bool,
     max_draft_tokens: usize,
     current_budget: usize,
     acceptance_ewma_bits: Option<u64>,
@@ -1476,6 +1478,7 @@ impl QwenMtpDraftPolicyState {
     pub(crate) fn new(max_draft_tokens: usize) -> Self {
         let max_draft_tokens = max_draft_tokens.max(1);
         Self {
+            parallel_verifier: false,
             max_draft_tokens,
             current_budget: max_draft_tokens,
             acceptance_ewma: None,
@@ -1489,6 +1492,14 @@ impl QwenMtpDraftPolicyState {
             next_probe_cooldown_windows: (Self::INITIAL_PROBE_COOLDOWN_WINDOWS * 2)
                 .min(Self::MAX_PROBE_COOLDOWN_WINDOWS),
         }
+    }
+
+    pub(crate) fn with_parallel_verifier(mut self, enabled: bool) -> Self {
+        self.parallel_verifier = enabled;
+        if enabled {
+            self.current_budget = self.current_budget.min(2);
+        }
+        self
     }
 
     pub(crate) fn current_budget(&self) -> usize {
@@ -1520,6 +1531,7 @@ impl QwenMtpDraftPolicyState {
 
     pub(crate) fn snapshot(&self) -> QwenMtpDraftPolicySnapshot {
         QwenMtpDraftPolicySnapshot {
+            parallel_verifier: self.parallel_verifier,
             max_draft_tokens: self.max_draft_tokens,
             current_budget: self.current_budget,
             acceptance_ewma_bits: self.acceptance_ewma.map(f64::to_bits),
@@ -1558,6 +1570,7 @@ impl QwenMtpDraftPolicyState {
             snapshot.current_budget,
             snapshot.max_draft_tokens
         );
+        self.parallel_verifier = snapshot.parallel_verifier;
         self.current_budget = snapshot.current_budget;
         self.acceptance_ewma = snapshot.acceptance_ewma_bits.map(f64::from_bits);
         self.active_regime = snapshot.active_regime;
@@ -1586,12 +1599,12 @@ impl QwenMtpDraftPolicyState {
         if qwen_fixed_mtp_draft_depth_is_armed() {
             return MtpDraftBudgetChange::default();
         }
+        if self.parallel_verifier {
+            return MtpDraftBudgetChange::default();
+        }
         self.observe_external_window(window)
     }
 
-    /// Reuse the cost-aware Qwen policy for another exact speculative engine.
-    /// The MTP-only benchmark override intentionally does not affect callers of
-    /// this entry point.
     pub(crate) fn observe_external_window(
         &mut self,
         window: MtpDraftPolicyWindow,
@@ -2926,6 +2939,17 @@ mod tests {
             batch_width: 1,
             kv_state: MtpDraftPolicyKvState::Contiguous,
             ..MtpDraftPolicyWindow::default()
+        }
+    }
+
+    #[test]
+    fn parallel_verifier_bounds_the_window_by_the_configured_draft_depth() {
+        for maximum in [1, 2, 3, 4] {
+            let mut policy = QwenMtpDraftPolicyState::new(maximum).with_parallel_verifier(true);
+            for _ in 0..16 {
+                policy.observe_window(policy_window(2, 1, 14_000));
+            }
+            assert_eq!(policy.current_budget(), maximum.min(2));
         }
     }
 

@@ -1,4 +1,5 @@
-//! Kernel routes of the qualified Qwen3.6 MoE affine4 target.
+//! Kernel routes of the qualified Qwen3.6 MoE affine4 target and the
+//! Qwen4 MoE M5 experiment.
 //!
 //! The target's forwards and logit projections arm this scope. Every route
 //! keeps the bits of the op-by-op path it replaces, so outputs are those of the
@@ -14,7 +15,6 @@
 //!   one threadgroup per row group instead of padding to pairs
 //!   (`product_stable_qmm`).
 //!
-//! Other models and targets never arm it.
 
 use std::cell::Cell;
 

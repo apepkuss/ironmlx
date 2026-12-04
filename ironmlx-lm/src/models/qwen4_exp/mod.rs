@@ -30,6 +30,12 @@ pub mod ple_rows;
 #[cfg(unix)]
 mod prefix;
 mod qsa_kernel;
+pub(crate) mod qwen4_m5;
+#[cfg(unix)]
+mod qwen4_m5_draft;
+mod qwen4_m5_head;
+mod qwen4_m5_ple;
+mod qwen4_m5_sdpa;
 #[cfg(unix)]
 pub mod text_model;
 #[cfg(unix)]
@@ -43,3 +49,5 @@ pub mod load_plan;
 pub(crate) mod gdn_kernel;
 
 pub mod mtp;
+
+mod draft_alignment;

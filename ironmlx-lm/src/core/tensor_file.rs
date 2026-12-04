@@ -450,6 +450,55 @@ impl ModelTensorFiles {
         Ok(())
     }
 
+    /// Read many short PLE columns as two I/O jobs. Validate the open
+    /// descriptors around the complete read so a failed or changed shard
+    /// cannot publish any of its rows.
+    pub(crate) fn read_packed_columns(
+        &self,
+        requests: &[(String, u64, u64)],
+        budget: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut ranges = Vec::with_capacity(requests.len());
+        let mut total = 0usize;
+        for (name, start, count) in requests {
+            let file = self.tensors.get(name).context("missing PLE tensor")?;
+            let (relative, bytes) = file.row_range(name, *start, *count)?;
+            let offset = file
+                .payload
+                .checked_add(relative)
+                .context("PLE file offset overflow")?;
+            let bytes = usize::try_from(bytes)?;
+            total = total
+                .checked_add(bytes)
+                .context("PLE batch size overflow")?;
+            ensure!(total <= budget, "PLE read exceeds staging budget");
+            ranges.push((Arc::clone(file), offset, bytes));
+        }
+        let read = |work: Vec<(Arc<TensorFile>, u64, usize)>| -> Result<Vec<Vec<u8>>> {
+            work.into_iter()
+                .map(|(source, offset, bytes)| {
+                    let mut data = vec![0; bytes];
+                    source.file.read_exact_at(&mut data, offset)?;
+                    Ok(data)
+                })
+                .collect()
+        };
+        self.validate_sources()?;
+        let result = if ranges.len() < 12 {
+            read(ranges)?
+        } else {
+            let second = ranges.split_off(ranges.len().div_ceil(2));
+            let pending = io_task(move || read(second));
+            let first = read(ranges);
+            let second = pending.recv().context("PLE reader stopped")?;
+            let mut first = first?;
+            first.extend(second?);
+            first
+        };
+        self.validate_sources()?;
+        Ok(result)
+    }
+
     /// Bounded CPU-only parallel reads. No MLX value crosses a worker boundary.
     pub fn read_rows_batch(
         &self,

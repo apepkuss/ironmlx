@@ -77,6 +77,11 @@ pub struct Mrope {
 }
 
 impl Mrope {
+    pub(crate) fn interleaved_frequencies(&self) -> Option<(&Array, &[i32])> {
+        self.interleaved
+            .then_some((&self.inv_freq, self.sections.as_slice()))
+    }
+
     /// Build an `Mrope` from the model config knobs.
     ///
     /// - `head_dim`: per-head channel count.

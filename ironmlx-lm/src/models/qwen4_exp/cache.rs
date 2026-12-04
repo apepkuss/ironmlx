@@ -45,10 +45,17 @@ impl LayerState {
             Self::Sparse(state) => [&state.keys, &state.values, &state.raw_index_keys]
                 .into_iter()
                 .filter_map(|history| history.as_ref().map(|history| history.buffer()))
+                .chain(state.raw_prefix.iter())
+                .chain(state.resident_prefix.iter().flat_map(|(k, v)| [k, v]))
                 .chain(
-                    [&state.block_keys, &state.positions]
-                        .into_iter()
-                        .filter_map(Option::as_ref),
+                    [
+                        &state.block_keys,
+                        &state.block_tail,
+                        &state.positions,
+                        &state.position_prefix,
+                    ]
+                    .into_iter()
+                    .filter_map(Option::as_ref),
                 )
                 .collect(),
         }

@@ -232,7 +232,16 @@ struct MtpDeferredTailCommit {
     position_ids: Array,
 }
 
+struct PreparedMtpProposal {
+    history_len: usize,
+    input: u32,
+    hidden: Array,
+    token: Array,
+    cache: MtpCacheSnapshot,
+}
+
 struct SchedulerMtpRowState {
+    prepared_first: Option<PreparedMtpProposal>,
     mtp_cache: MtpCache,
     pending_tokens: VecDeque<u32>,
     last_hidden: Array,
@@ -7786,6 +7795,7 @@ impl<M: Model> Scheduler<M> {
                         parked_mtp.cached_len
                     );
                     Some(SchedulerMtpRowState {
+                        prepared_first: None,
                         mtp_cache,
                         pending_tokens: parked_mtp.pending_tokens.clone(),
                         last_hidden,
@@ -13910,17 +13920,20 @@ impl<M: Model> Scheduler<M> {
         } else {
             Phase::Decoding
         };
+        let draft_policy = QwenMtpDraftPolicyState::new(cfg.max_draft_tokens)
+            .with_parallel_verifier(self.b_max == 1 && model.has_parallel_mtp_verifier());
         self.mtp_state = Some(SchedulerMtpState {
             cfg,
             rows: HashMap::from([(
                 row_idx,
                 SchedulerMtpRowState {
+                    prepared_first: None,
                     mtp_cache,
                     pending_tokens: VecDeque::new(),
                     last_hidden: last_prompt_hidden,
                     deferred_tail_commit: None,
-                    adaptive_draft_tokens: cfg.max_draft_tokens,
-                    draft_policy: QwenMtpDraftPolicyState::new(cfg.max_draft_tokens),
+                    adaptive_draft_tokens: draft_policy.current_budget(),
+                    draft_policy,
                 },
             )]),
             stats,
@@ -16056,8 +16069,10 @@ impl<M: Model> Scheduler<M> {
             draft_budget,
             history.len(),
             self.row_rope_delta(model, row_idx),
+            sampler.is_pipelinable(),
             draft_constraint.as_mut(),
         )?;
+        let draft_budget = draft_result.tokens.len();
         let current: Array = (&[current_token][..], &[1_i32, 1_i32][..]).try_into()?;
         let verify_arr = if draft_result.tokens.is_empty() {
             current.clone()
@@ -16080,8 +16095,15 @@ impl<M: Model> Scheduler<M> {
         let verify_len = draft_budget + 1;
         let verify_start_pos = (prompt_ids.len() + generated_tokens.len() - 1) as i32;
         let rope_delta = self.row_rope_delta(model, row_idx);
-        let verify_pos_ids =
-            self.mtp_position_ids(model, verify_start_pos + rope_delta, verify_len as i32)?;
+        let verify_pos_ids = if model.has_parallel_mtp_verifier() && model.requires_position_ids() {
+            let start = verify_start_pos + rope_delta;
+            let coords: Vec<_> = (0..3)
+                .flat_map(|_| start..start + verify_len as i32)
+                .collect();
+            Array::try_from((coords.as_slice(), [3, 1, verify_len as i32]))?
+        } else {
+            self.mtp_position_ids(model, verify_start_pos + rope_delta, verify_len as i32)?
+        };
         let pre_window_hidden = row_state.last_hidden.clone();
 
         let base_snapshot = (draft_budget > 0).then(|| {
@@ -16123,43 +16145,79 @@ impl<M: Model> Scheduler<M> {
                 (Vec::new(), resolution)
             } else if sampler.is_pipelinable() {
                 let projection_start = Instant::now();
-                let verified_logits = project_mtp_target_hidden(
-                    model,
-                    &verified_hidden,
-                    window.projection,
-                    mlx::StreamOrDevice::default(),
-                )?;
-                let verified_logits = if let Some(constraint) = constraint.as_ref() {
-                    let draft_arr = draft_arr
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("constrained MTP draft array is absent"))?;
-                    let sync_start = Instant::now();
-                    let draft_tokens: Vec<u32> = draft_arr.to_vec()?;
-                    stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
-                    add_elapsed_us(&mut stats.draft_host_sync_us, sync_start);
-                    ironmlx_lm::core::constrained::apply_speculative_token_masks(
-                        &verified_logits,
-                        &[Some(constraint.speculative_masks(&draft_tokens)?)],
+                let optimized = if constraint.is_none() {
+                    model.mtp_verified_argmax_on(
+                        mtp,
+                        &verified_hidden,
+                        mlx::StreamOrDevice::default(),
                     )?
                 } else {
-                    verified_logits
+                    None
+                };
+                let verified_ids = if let Some(ids) = optimized {
+                    ids
+                } else {
+                    let verified_logits = project_mtp_target_hidden(
+                        model,
+                        &verified_hidden,
+                        window.projection,
+                        mlx::StreamOrDevice::default(),
+                    )?;
+                    let verified_logits = if let Some(constraint) = constraint.as_ref() {
+                        let draft_arr = draft_arr
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("constrained MTP draft array is absent"))?;
+                        let sync_start = Instant::now();
+                        let draft_tokens: Vec<u32> = draft_arr.to_vec()?;
+                        stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
+                        add_elapsed_us(&mut stats.draft_host_sync_us, sync_start);
+                        ironmlx_lm::core::constrained::apply_speculative_token_masks(
+                            &verified_logits,
+                            &[Some(constraint.speculative_masks(&draft_tokens)?)],
+                        )?
+                    } else {
+                        verified_logits
+                    };
+                    mlx::ops::reduction::argmax(&verified_logits, -1, false)?
                 };
                 add_elapsed_us(&mut stats.projection_us, projection_start);
                 let sampling_start = Instant::now();
-                let verified_ids = mlx::ops::reduction::argmax(&verified_logits, -1, false)?;
-                let packed = pack_greedy_acceptance_on(
-                    &verify_arr,
-                    &[verify_len as i32],
-                    &verified_ids,
-                    mlx::StreamOrDevice::default(),
-                )?;
-                add_elapsed_us(&mut stats.sampling_us, sampling_start);
-                let accept_sync_start = Instant::now();
-                let packed: Vec<u32> = packed.to_vec()?;
-                stats.verify_accept_host_sync_count =
-                    stats.verify_accept_host_sync_count.saturating_add(1);
-                add_elapsed_us(&mut stats.verify_accept_host_sync_us, accept_sync_start);
-                resolve_packed_greedy_acceptance(&packed, verify_len + 1, 0, draft_budget)?
+                if model.has_parallel_mtp_verifier() && constraint.is_none() {
+                    add_elapsed_us(&mut stats.sampling_us, sampling_start);
+                    let wait = Instant::now();
+                    let ids: Vec<u32> = verified_ids.to_vec()?;
+                    let input: Vec<u32> = verify_arr.to_vec()?;
+                    stats.verify_accept_host_sync_count =
+                        stats.verify_accept_host_sync_count.saturating_add(1);
+                    add_elapsed_us(&mut stats.verify_accept_host_sync_us, wait);
+                    let draft = input[1..].to_vec();
+                    let accepted = draft.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+                    let mut committed = draft[..accepted].to_vec();
+                    committed.push(ids[accepted]);
+                    (
+                        draft,
+                        SpeculativeResolution::deterministic(
+                            accepted,
+                            committed,
+                            accepted + 1,
+                            accepted < draft_budget,
+                        ),
+                    )
+                } else {
+                    let packed = pack_greedy_acceptance_on(
+                        &verify_arr,
+                        &[verify_len as i32],
+                        &verified_ids,
+                        mlx::StreamOrDevice::default(),
+                    )?;
+                    add_elapsed_us(&mut stats.sampling_us, sampling_start);
+                    let accept_sync_start = Instant::now();
+                    let packed: Vec<u32> = packed.to_vec()?;
+                    stats.verify_accept_host_sync_count =
+                        stats.verify_accept_host_sync_count.saturating_add(1);
+                    add_elapsed_us(&mut stats.verify_accept_host_sync_us, accept_sync_start);
+                    resolve_packed_greedy_acceptance(&packed, verify_len + 1, 0, draft_budget)?
+                }
             } else {
                 let projection_start = Instant::now();
                 let verified_logits = project_mtp_target_hidden(
@@ -16296,6 +16354,46 @@ impl<M: Model> Scheduler<M> {
             constraint.truncate_invalid_speculative_bonus(&mut tokens_to_append)?;
         }
         let committed_tokens = tokens_to_append.len();
+        if self.b_max == 1
+            && model.has_parallel_mtp_verifier()
+            && sampler.is_pipelinable()
+            && constraint.is_none()
+            && committed_tokens < remaining
+            && draft_budget > 0
+        {
+            if let Some(&input) = tokens_to_append
+                .last()
+                .filter(|t| !stop_token_ids.contains(t))
+            {
+                let next_len = history.len() + committed_tokens;
+                let position =
+                    self.mtp_position_ids(model, i32::try_from(next_len - 1)? + rope_delta, 1)?;
+                let token = Array::try_from((&[input][..], [1, 1]))?;
+                let before = row_state.mtp_cache.snapshot();
+                let started = Instant::now();
+                let prepare = model.mtp_greedy_proposal_on(
+                    mtp,
+                    &row_state.last_hidden,
+                    &token,
+                    &position,
+                    &mut row_state.mtp_cache,
+                    mlx::StreamOrDevice::default(),
+                );
+                let after = row_state.mtp_cache.snapshot();
+                row_state.mtp_cache.restore(&before)?;
+                if let Some((hidden, token)) = prepare? {
+                    mlx::transforms::async_eval(&[&hidden, &token])?;
+                    row_state.prepared_first = Some(PreparedMtpProposal {
+                        history_len: next_len,
+                        input,
+                        hidden,
+                        token,
+                        cache: after,
+                    });
+                    add_elapsed_us(&mut stats.draft_forward_us, started);
+                }
+            }
+        }
         row_state.pending_tokens.extend(tokens_to_append);
         let total_us = elapsed_us_since(window_started);
         let stats_delta = stats.saturating_delta_since(&stats_before_window);
@@ -16356,6 +16454,7 @@ impl<M: Model> Scheduler<M> {
         draft_budget: usize,
         history_len: usize,
         rope_delta: i32,
+        greedy: bool,
         mut constraint: Option<&mut ironmlx_lm::core::constrained::ConstraintSession>,
     ) -> Result<MtpDeviceDraftResult>
     where
@@ -16370,10 +16469,38 @@ impl<M: Model> Scheduler<M> {
             .and_then(|value| i32::try_from(value).ok())
             .ok_or_else(|| anyhow!("draft_mtp_tokens_single_greedy_device: invalid history len"))?;
 
-        for offset in 0..draft_budget {
+        if let Some(seed) = row_state.prepared_first.take().filter(|p| {
+            draft_budget > 0
+                && greedy
+                && constraint.is_none()
+                && p.input == current_token
+                && p.history_len == history_len
+        }) {
+            row_state.mtp_cache.restore(&seed.cache)?;
+            tokens.push(seed.token.clone());
+            input_token = seed.token;
+            input_hidden = seed.hidden;
+        }
+        for offset in tokens.len()..draft_budget {
             let position_ids =
                 self.mtp_position_ids(model, start_pos + rope_delta + offset as i32, 1)?;
             let draft_forward_start = Instant::now();
+            if greedy && constraint.is_none() {
+                if let Some((hidden, next)) = model.mtp_greedy_proposal_on(
+                    mtp,
+                    &input_hidden,
+                    &input_token,
+                    &position_ids,
+                    &mut row_state.mtp_cache,
+                    mlx::StreamOrDevice::default(),
+                )? {
+                    add_elapsed_us(&mut stats.draft_forward_us, draft_forward_start);
+                    tokens.push(next.clone());
+                    input_hidden = hidden;
+                    input_token = next;
+                    continue;
+                }
+            }
             let output = model.mtp_forward_on(
                 mtp,
                 &input_hidden,
@@ -19671,13 +19798,16 @@ impl<M: Model> Scheduler<M> {
             .ok_or_else(|| anyhow!("admit_mid_finalize_mtp: MTP state absent"))?;
         add_mtp_stats(&mut mtp_state.stats, stats);
         if finish_reason.is_none() {
+            let draft_policy = QwenMtpDraftPolicyState::new(mtp_state.cfg.max_draft_tokens)
+                .with_parallel_verifier(self.b_max == 1 && model.has_parallel_mtp_verifier());
             let row_state = SchedulerMtpRowState {
+                prepared_first: None,
                 mtp_cache,
                 pending_tokens: VecDeque::new(),
                 last_hidden: last_prompt_hidden,
                 deferred_tail_commit: None,
-                adaptive_draft_tokens: mtp_state.cfg.max_draft_tokens,
-                draft_policy: QwenMtpDraftPolicyState::new(mtp_state.cfg.max_draft_tokens),
+                adaptive_draft_tokens: draft_policy.current_budget(),
+                draft_policy,
             };
             let fill_result = (|| {
                 let mut temp = self.build_temp_mtp_step_scheduler(
@@ -27248,6 +27378,7 @@ mod tests {
                 (
                     0,
                     SchedulerMtpRowState {
+                        prepared_first: None,
                         mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                             .expect("row 0 cache"),
                         pending_tokens: VecDeque::new(),
@@ -27264,6 +27395,7 @@ mod tests {
                 (
                     1,
                     SchedulerMtpRowState {
+                        prepared_first: None,
                         mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                             .expect("row 1 cache"),
                         pending_tokens: VecDeque::new(),
@@ -27379,6 +27511,7 @@ mod tests {
                 (
                     0,
                     SchedulerMtpRowState {
+                        prepared_first: None,
                         mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                             .expect("row 0 cache"),
                         pending_tokens: VecDeque::new(),
@@ -27391,6 +27524,7 @@ mod tests {
                 (
                     1,
                     SchedulerMtpRowState {
+                        prepared_first: None,
                         mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                             .expect("row 1 cache"),
                         pending_tokens: VecDeque::new(),
@@ -27495,6 +27629,7 @@ mod tests {
             rows: HashMap::from([(
                 0,
                 SchedulerMtpRowState {
+                    prepared_first: None,
                     mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                         .expect("row cache"),
                     pending_tokens: VecDeque::new(),
@@ -27556,6 +27691,7 @@ mod tests {
             rows: HashMap::from([(
                 0,
                 SchedulerMtpRowState {
+                    prepared_first: None,
                     mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                         .expect("row cache"),
                     pending_tokens: VecDeque::new(),
@@ -27619,6 +27755,7 @@ mod tests {
             rows: HashMap::from([(
                 0,
                 SchedulerMtpRowState {
+                    prepared_first: None,
                     mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                         .expect("row cache"),
                     pending_tokens: VecDeque::new(),
@@ -27687,6 +27824,7 @@ mod tests {
             rows: HashMap::from([(
                 0,
                 SchedulerMtpRowState {
+                    prepared_first: None,
                     mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                         .expect("row cache"),
                     pending_tokens: VecDeque::new(),
@@ -27781,6 +27919,7 @@ mod tests {
             rows: HashMap::from([(
                 0,
                 SchedulerMtpRowState {
+                    prepared_first: None,
                     mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                         .expect("row cache"),
                     pending_tokens: VecDeque::new(),
@@ -27846,6 +27985,7 @@ mod tests {
             rows: HashMap::from([(
                 0,
                 SchedulerMtpRowState {
+                    prepared_first: None,
                     mtp_cache: MtpCache::new_with_cap(1, 1, 1, 1, 1, mlx::Dtype::Bfloat16, 32)
                         .expect("row cache"),
                     pending_tokens: VecDeque::new(),

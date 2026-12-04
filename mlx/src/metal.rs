@@ -144,3 +144,8 @@ pub fn set_prefill_qmm_mtile_any_shape(enabled: bool) -> bool {
 pub fn set_prefill_masked_softmax(enabled: bool) -> bool {
     mlx_sys::metal::ffi::set_prefill_masked_softmax(enabled)
 }
+
+/// Whether MLX routes FP32 matrix products through TF32.
+pub fn tf32_enabled() -> bool {
+    mlx_sys::metal::ffi::tf32_enabled()
+}

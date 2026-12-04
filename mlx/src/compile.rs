@@ -84,13 +84,27 @@ impl CompiledFn {
     /// shape mismatches at replay time. On error, no partial outputs are
     /// returned.
     pub fn invoke(&self, inputs: &[&Array]) -> Result<Vec<Array>> {
+        self.invoke_with(inputs, false)
+    }
+
+    /// Encode a fixed, single-stream GPU inference block as one MLX operation.
+    /// Inputs carry all external dependencies. Unsupported graphs use normal replay.
+    pub fn invoke_metal_block(&self, inputs: &[&Array]) -> Result<Vec<Array>> {
+        self.invoke_with(inputs, true)
+    }
+
+    fn invoke_with(&self, inputs: &[&Array], metal_block: bool) -> Result<Vec<Array>> {
         let mut in_vec = mlx_sys::compile::ffi::array_vec_new();
         for a in inputs {
             mlx_sys::compile::ffi::array_vec_push(in_vec.pin_mut(), a.as_inner());
         }
 
-        let mut out_vec =
-            mlx_sys::compile::ffi::compiled_fn_invoke(&self.inner, &in_vec).map_err(Error::from)?;
+        let mut out_vec = if metal_block {
+            mlx_sys::compile::ffi::compiled_fn_invoke_metal_block(&self.inner, &in_vec)
+        } else {
+            mlx_sys::compile::ffi::compiled_fn_invoke(&self.inner, &in_vec)
+        }
+        .map_err(Error::from)?;
 
         let n = mlx_sys::compile::ffi::array_vec_count(&out_vec);
         let mut outs: Vec<Array> = Vec::with_capacity(n);
@@ -161,6 +175,56 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_block_rebinds_strided_inputs_and_keeps_multiple_outputs() -> Result<()> {
+        if let Ok(dir) = std::env::var("MLX_DIR") {
+            crate::metal::set_metallib_path(&format!("{dir}/lib/mlx.metallib"))?;
+        }
+        let weight = Array::try_from((&[1.25_f32, -0.5, 3.0, 2.0][..], [2, 2]))?;
+        let f = compile(
+            move |args| {
+                let product = crate::ops::matmul::matmul(args[0], &weight)?;
+                let updated = &product + args[1];
+                Ok(vec![updated.square()?, product, args[1].clone()])
+            },
+            ShapeMode::Fixed,
+        )?;
+        for offset in [1.0_f32, -2.0, 5.0] {
+            let storage = Array::try_from((&[0.0, offset, 2.0, 0.0, 3.0, -offset][..], [2, 3]))?;
+            let input = storage.slice_on([0, 1], [2, 3], ())?;
+            let state = Array::try_from((&[offset, 1.0, -1.0, 2.0][..], [2, 2]))?;
+            let expected = f.invoke(&[&input, &state])?;
+            let got = f.invoke_metal_block(&[&input, &state])?;
+            for (a, b) in got.iter().zip(expected.iter()) {
+                assert_eq!(a.to_vec::<f32>()?, b.to_vec::<f32>()?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metal_block_preserves_dependencies_across_async_encoders() -> Result<()> {
+        if let Ok(dir) = std::env::var("MLX_DIR") {
+            crate::metal::set_metallib_path(&format!("{dir}/lib/mlx.metallib"))?;
+        }
+        let f = compile(
+            |args| {
+                let added = args[0] + args[1];
+                Ok(vec![added.clone(), added.reshape([64, 64])?])
+            },
+            ShapeMode::Fixed,
+        )?;
+        let one = crate::ops::constructors::ones([64, 64], crate::Dtype::Float32)?;
+        let mut result = one.clone();
+        for _ in 0..64 {
+            let outputs = f.invoke_metal_block(&[&result, &one])?;
+            result = outputs[1].clone();
+            crate::transforms::async_eval(&[&result])?;
+        }
+        assert!(result.to_vec::<f32>()?.iter().all(|v| *v == 65.0));
+        Ok(())
+    }
 
     #[test]
     fn default_compile_mode_is_enabled() {

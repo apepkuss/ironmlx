@@ -34,7 +34,7 @@ pub(crate) struct Prepared {
 
 // MLX's prebuilt-kernel math for bf16 (precise transcendental functions,
 // each bf16 op rounding its float result), as in the shim's exact gate chain.
-const HEADER: &str = r#"
+pub(crate) const HEADER: &str = r#"
 inline bfloat exp_bf16(bfloat x) { return bfloat(metal::precise::exp(float(x))); }
 inline bfloat add_bf16(bfloat x, bfloat y) { return bfloat(float(x) + float(y)); }
 inline bfloat sub_bf16(bfloat x, bfloat y) { return bfloat(float(x) - float(y)); }

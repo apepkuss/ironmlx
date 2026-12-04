@@ -472,6 +472,16 @@ where
     }
     let shifted_hidden = shift_hidden_for_mtp(prev_hidden, input_hidden, target)?;
     let token_arr: Array = (input_tokens, &[1_i32, input_tokens.len() as i32][..]).try_into()?;
+    if model.try_prime_mtp_cache_on(
+        mtp,
+        &shifted_hidden,
+        &token_arr,
+        position_ids,
+        mtp_cache,
+        target,
+    )? {
+        return Ok(());
+    }
     let mtp_hidden = model.mtp_forward_hidden_on(
         mtp,
         &shifted_hidden,
@@ -831,6 +841,11 @@ pub fn rollback_main_cache_to_accepted_prefix<M: MtpSpeculativeModel>(
         return slice_hidden_prefix(input.verified_hidden, accepted_len);
     }
 
+    let target = target.into();
+    if model.try_restore_mtp_single_prefix_on(cache, snapshots, accepted_len, target)? {
+        return slice_hidden_prefix(input.verified_hidden, accepted_len);
+    }
+
     restore_layer_cache(cache, snapshots)?;
     let accepted_arr: Array = (
         &input.verify_input[..accepted_len],
@@ -844,7 +859,7 @@ pub fn rollback_main_cache_to_accepted_prefix<M: MtpSpeculativeModel>(
         None,
         None,
         Some(cache),
-        target.into(),
+        target,
     )
 }
 

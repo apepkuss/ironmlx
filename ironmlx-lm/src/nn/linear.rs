@@ -7,22 +7,28 @@ use mlx::{Array, StreamOrDevice};
 
 pub struct Linear {
     inner: ironmlx_core::nn::Linear,
-    m5_prepared: std::sync::OnceLock<super::m5_affine4::Prepared>,
+    layouts: std::sync::OnceLock<Box<PreparedLayouts>>,
     /// Experimental single-resident weight store; when set, `inner` is an
     /// empty placeholder and every forward routes through the store.
     shared: Option<Box<super::shared_weight_layout::Shared>>,
 }
+#[derive(Default)]
+struct PreparedLayouts {
+    m5_prepared: std::sync::OnceLock<super::m5_affine4::Prepared>,
+    qwen4_tiles: std::sync::OnceLock<[Array; 2]>,
+}
+
 impl Linear {
     pub fn from_loader(loader: &(impl WeightSource + ?Sized), prefix: &str) -> Result<Self> {
         Ok(Self {
-            m5_prepared: std::sync::OnceLock::new(),
+            layouts: Default::default(),
             shared: None,
             inner: ironmlx_core::nn::Linear::from_loader(loader, prefix)?,
         })
     }
     pub fn new_fp(weight: Array, bias: Option<Array>) -> Self {
         Self {
-            m5_prepared: std::sync::OnceLock::new(),
+            layouts: Default::default(),
             shared: None,
             inner: ironmlx_core::nn::Linear::new_fp(weight, bias),
         }
@@ -39,7 +45,7 @@ impl Linear {
             inner: ironmlx_core::nn::Linear::new_quant(
                 weight, scales, biases, bias, group_size, bits,
             ),
-            m5_prepared: std::sync::OnceLock::new(),
+            layouts: Default::default(),
             shared: None,
         }
     }
@@ -56,7 +62,7 @@ impl Linear {
             inner: ironmlx_core::nn::Linear::new_quant_with_mode(
                 weight, scales, biases, bias, group_size, bits, mode,
             ),
-            m5_prepared: std::sync::OnceLock::new(),
+            layouts: Default::default(),
             shared: None,
         }
     }
@@ -70,7 +76,7 @@ impl Linear {
     ) -> Result<Array> {
         let shape = x.shape();
         let d = shape.as_slice();
-        if d.len() != 3 || d[1] <= 1 {
+        if d.len() != 3 || d[1] <= 1 || super::product_stable_qmm::q1_batch_armed() {
             return self.forward_on(x, target);
         }
         let Some(p) = self.quantized_parts() else {
@@ -193,7 +199,7 @@ impl Linear {
         let empty: Array = (&[0.0_f32][..], &[1, 1][..]).try_into()?;
         Ok(Self {
             inner: ironmlx_core::nn::Linear::new_fp(empty, None),
-            m5_prepared: std::sync::OnceLock::new(),
+            layouts: Default::default(),
             shared: Some(Box::new(shared)),
         })
     }
@@ -459,6 +465,21 @@ impl Linear {
     /// Stream-targeted forward pass.
     pub fn forward_on(&self, x: &Array, target: impl Into<StreamOrDevice>) -> Result<Array> {
         let target = target.into();
+        if super::product_stable_qmm::q1_batch_armed() {
+            if let Some(parts) = self.quantized_parts() {
+                if let Some(output) = crate::models::qwen4_exp::qwen4_m5::tiled_q8_on(
+                    x,
+                    &parts,
+                    &self.layouts.get_or_init(Default::default).qwen4_tiles,
+                    target,
+                )? {
+                    return Ok(output);
+                }
+                if let Some(output) = super::product_stable_qmm::q1_batch_on(x, parts, target)? {
+                    return Ok(output);
+                }
+            }
+        }
         if let Some(shared) = &self.shared {
             return shared.forward_on(x, target);
         }
@@ -483,7 +504,12 @@ impl Linear {
         }
         if super::m5_affine4::armed() {
             if let Some(parts) = self.quantized_parts() {
-                if let Some(y) = super::m5_affine4::forward(x, parts, &self.m5_prepared, target)? {
+                if let Some(y) = super::m5_affine4::forward(
+                    x,
+                    parts,
+                    &self.layouts.get_or_init(Default::default).m5_prepared,
+                    target,
+                )? {
                     return Ok(y);
                 }
             }
@@ -580,6 +606,19 @@ impl Linear {
         };
         if sequence <= 1 {
             return self.forward_on(x, target);
+        }
+        if super::product_stable_qmm::q1_batch_armed()
+            && batch == 1
+            && (2..=4).contains(&sequence)
+            && self.out_features() == 256
+            && self.in_features() == 2048
+            && x.dtype() == mlx::Dtype::Bfloat16
+        {
+            if let [weight] = self.inner.arrays().as_slice() {
+                if weight.dtype() == mlx::Dtype::Bfloat16 {
+                    return crate::models::qwen4_exp::qwen4_m5::router_on(x, weight, target);
+                }
+            }
         }
         let mut outputs = Vec::with_capacity(sequence as usize);
         for position in 0..sequence {
