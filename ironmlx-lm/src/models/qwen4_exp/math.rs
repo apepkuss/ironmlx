@@ -75,7 +75,7 @@ impl GroupedRms {
 
 /// Qwen4's small resident windows use the same fp32 reduction tree in
 /// one dispatch, including the fp32 gamma multiplication before rounding.
-pub(super) fn m5_grouped_rms_on(
+pub(super) fn vector_grouped_rms_on(
     x: &Array,
     norm: &GroupedRms,
     target: StreamOrDevice,
@@ -94,11 +94,11 @@ pub(super) fn m5_grouped_rms_on(
     }
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     if SLOT.get().is_none() {
-        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_grouped_rms")
+        let kernel = MetalKernel::builder("ironmlx_qwen4_grouped_rms")
             .inputs(&["x", "gamma", "eps"])
             .outputs(&["y"])
             .ensure_row_contiguous(false)
-            .source(include_str!("qwen4_m5_rms.metal"))
+            .source(include_str!("grouped_rms.metal"))
             .build()?;
         let _ = SLOT.set(kernel);
     }
@@ -122,7 +122,7 @@ pub(super) fn m5_grouped_rms_on(
     Ok(out.take_at(0)?)
 }
 
-pub(super) fn m5_inject_norm_on(
+pub(super) fn vector_inject_norm_on(
     x: &Array,
     branch: &Array,
     gate: &Array,
@@ -133,10 +133,10 @@ pub(super) fn m5_inject_norm_on(
     use std::sync::OnceLock;
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     if SLOT.get().is_none() {
-        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_residual_norm")
+        let kernel = MetalKernel::builder("ironmlx_qwen4_residual_norm")
             .inputs(&["residual", "branch", "gate", "gamma", "eps"])
             .outputs(&["written", "normalized"])
-            .source(include_str!("qwen4_m5_residual_norm.metal"))
+            .source(include_str!("residual_norm.metal"))
             .build()?;
         let _ = SLOT.set(kernel);
     }
@@ -271,11 +271,11 @@ pub(super) fn qsa_rotary_on(
     }
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     if SLOT.get().is_none() {
-        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_rotary_qki")
+        let kernel = MetalKernel::builder("ironmlx_qwen4_rotary_qki")
             .inputs(&["q", "k", "ix", "gq", "gk", "gi", "eps", "pos", "fq", "fi"])
             .outputs(&["oq", "okey", "oi"])
             .ensure_row_contiguous(false)
-            .source(include_str!("qwen4_m5_rotary_qki.metal"))
+            .source(include_str!("rotary_qki.metal"))
             .build()?;
         let _ = SLOT.set(kernel);
     }
@@ -520,11 +520,29 @@ pub fn sigmoid_gated_rms_on(
     eps: f32,
     target: StreamOrDevice,
 ) -> Result<Array> {
+    sigmoid_gated_rms_impl(
+        x,
+        gate,
+        weight,
+        eps,
+        target,
+        crate::nn::product_stable_qmm::q1_batch_armed(),
+    )
+}
+
+pub(crate) fn sigmoid_gated_rms_impl(
+    x: &Array,
+    gate: &Array,
+    weight: &Array,
+    eps: f32,
+    target: StreamOrDevice,
+    vector: bool,
+) -> Result<Array> {
     ensure!(
         x.shape() == gate.shape(),
         "Flash GDN output gate shape mismatch"
     );
-    if crate::nn::product_stable_qmm::q1_batch_armed()
+    if vector
         && matches!(x.shape().as_slice(), [1, 1..=4, 32, 128])
         && weight.shape().as_slice() == [128]
         && [x, gate, weight]
@@ -534,7 +552,7 @@ pub fn sigmoid_gated_rms_on(
         use std::sync::OnceLock;
         static KERNEL: OnceLock<mlx::MetalKernel> = OnceLock::new();
         if KERNEL.get().is_none() {
-            let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_m5_gated_rms")
+            let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_gated_rms")
                 .inputs(&["x", "gate", "weight", "epsilon","sig"]).outputs(&["out"])
                 .ensure_row_contiguous(false)
                 .source(r#"
@@ -570,7 +588,7 @@ pub fn sigmoid_gated_rms_on(
                 gate,
                 weight,
                 &epsilon,
-                &super::qwen4_m5::sigmoid_table(true, target)?,
+                &activation_table(ActivationTable::F32Sigmoid, target)?,
             ])
             .output_shapes(std::slice::from_ref(&shape))
             .output_dtypes(&[x.dtype()])
@@ -584,6 +602,30 @@ pub fn sigmoid_gated_rms_on(
         mlx::fast::rms_norm_on(x, Some(weight), eps, target)?.astype_on(Dtype::Float32, target)?;
     let gate = gate.astype_on(Dtype::Float32, target)?.sigmoid_on(target)?;
     Ok(multiply_on(&normed, &gate, target)?.astype_on(x.dtype(), target)?)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ActivationTable {
+    Bf16Sigmoid,
+    F32Sigmoid,
+    Bf16Silu,
+}
+
+pub(crate) fn activation_table(kind: ActivationTable, t: StreamOrDevice) -> Result<Array> {
+    thread_local! {static TABLES:std::cell::RefCell<Option<[Array;3]>>=const {std::cell::RefCell::new(None)};}
+    TABLES.with(|slot| {
+        let mut entry = slot.borrow_mut();
+        if entry.is_none() {
+            let values: Vec<f32> = (0u32..65536).map(|v| f32::from_bits(v << 16)).collect();
+            let values = Array::try_from((values.as_slice(), [65536]))?;
+            let bf = values.astype_on(mlx::Dtype::Bfloat16, t)?.sigmoid_on(t)?;
+            let fp = values.sigmoid_on(t)?;
+            let silu = &values.astype_on(mlx::Dtype::Bfloat16, t)? * &bf;
+            mlx::transforms::eval(&[&bf, &fp, &silu])?;
+            *entry = Some([bf, fp, silu]);
+        }
+        Ok(entry.as_ref().unwrap()[kind as usize].clone())
+    })
 }
 
 #[cfg(test)]
@@ -710,7 +752,7 @@ mod tests {
                         .sample()?
                         .astype(Dtype::Bfloat16)?
                         .slice_on([0, 0, 0, 0], [1, seq, heads, end], target)?;
-                    let y = m5_grouped_rms_on(&x, &norm, target)?;
+                    let y = vector_grouped_rms_on(&x, &norm, target)?;
                     let expected = grouped_residual_rms_on(&x, &norm, target)?;
                     let diffs = y
                         .not_equal(&expected)?

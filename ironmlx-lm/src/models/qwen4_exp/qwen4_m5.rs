@@ -1,4 +1,5 @@
 //! Model-local dispatch for the Qwen4 MoE M5+ path.
+use crate::models::qwen4_exp::math::ActivationTable;
 use crate::nn::moe_fast_path;
 use anyhow::{bail, Context, Result};
 
@@ -97,165 +98,8 @@ impl Qwen4M5Profile {
     }
 }
 
-/// Block validity is a broadcast comparison during prefill. At Q=1 every
-/// scored block is already complete, including the newly closed final block.
-pub(super) fn index_scores_on(
-    query: &mlx::Array,
-    keys: &mlx::Array,
-    tail: Option<&mlx::Array>,
-    target: mlx::StreamOrDevice,
-) -> Result<Option<mlx::Array>> {
-    use std::sync::OnceLock;
-    let shape = query.shape();
-    let &[1, 4, seq @ 1..=4, 128] = shape.as_slice() else {
-        return Ok(None);
-    };
-    let shape = keys.shape();
-    let &[1, 1, blocks, 128] = shape.as_slice() else {
-        return Ok(None);
-    };
-    let prefix_blocks = blocks;
-    let (tail, extra) = match tail {
-        Some(a) if matches!(a.shape().as_slice(), [1, 1, _, 128]) && a.dtype() == keys.dtype() => {
-            (a, a.shape().as_slice()[2])
-        }
-        Some(_) => return Ok(None),
-        None => (keys, 0),
-    };
-    let blocks = prefix_blocks + extra;
-    if mlx::metal::tf32_enabled()
-        || query.dtype() != mlx::Dtype::Bfloat16
-        || keys.dtype() != mlx::Dtype::Bfloat16
-    {
-        return Ok(None);
-    }
-    static KERNEL: OnceLock<mlx::MetalKernel> = OnceLock::new();
-    if KERNEL.get().is_none() {
-        let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_m5_index_scores")
-            .inputs(&["query", "keys", "tail", "scale"])
-            .outputs(&["scores"])
-            .ensure_row_contiguous(false)
-            .header("#include <metal_simdgroup_matrix>\n")
-            .source(include_str!("qwen4_m5_index.metal"))
-            .build()?;
-        let _ = KERNEL.set(kernel);
-    }
-    let scale = mlx::Array::try_from((&[128f32.sqrt()][..], [1]))?;
-    let mut out = KERNEL
-        .get()
-        .unwrap()
-        .dispatch_builder()
-        .inputs(&[query, keys, tail, &scale])
-        .output_shapes(&[mlx::Shape::from([1, seq, blocks])])
-        .output_dtypes(&[mlx::Dtype::Float32])
-        .template_int("HAS_TAIL", i32::from(extra > 0))
-        .grid(32 * ((blocks + 7) / 8), (seq + 1) / 2, 1)
-        .threadgroup(128, 1, 1)
-        .stream(target)
-        .dispatch()?;
-    Ok(Some(out.take_at(0)?))
-}
-
-pub(super) fn select_blocks_on(
-    scores: &mlx::Array,
-    offset: i32,
-    seq: i32,
-    ratio: i32,
-    blocks: i32,
-    picks: i32,
-    target: mlx::StreamOrDevice,
-) -> Result<(mlx::Array, Option<mlx::Array>)> {
-    use mlx::{Array, Dtype};
-    if picks == 512 && (513..=16384).contains(&blocks) && scores.dtype() == Dtype::Float32 {
-        static RADIX: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
-        if RADIX.get().is_none() {
-            let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_m5_select_pages")
-                .inputs(&["scores", "start"])
-                .outputs(&["selected", "flags"])
-                .ensure_row_contiguous(false)
-                .source(include_str!("qwen4_m5_select.metal"))
-                .build()?;
-            let _ = RADIX.set(kernel);
-        }
-        let start = Array::try_from((&[offset][..], [1]))?;
-        let items = (((blocks + 255) / 256) as u32).next_power_of_two() as i32;
-        let n = if seq <= 4 && offset >= 2048 {
-            super::indexed_sdpa::blocks((offset + seq) as usize)? as i32
-        } else {
-            0
-        };
-        let classes = if n > 0 && ratio > 0 && n % ratio == 0 {
-            n / ratio
-        } else {
-            0
-        };
-        let words = if classes > 0 {
-            (offset + seq - 1) / (n * 32) + 1
-        } else {
-            1
-        };
-        let mut output = RADIX
-            .get()
-            .unwrap()
-            .dispatch_builder()
-            .inputs(&[scores, &start])
-            .output_shapes(&[
-                mlx::Shape::from([1, seq, picks]),
-                mlx::Shape::from([seq, words, classes.max(1)]),
-            ])
-            .output_dtypes(&[Dtype::Int32, Dtype::Uint32])
-            .template_int("CLASSES", classes)
-            .template_int("ITEMS", items)
-            .template_int("RATIO", ratio)
-            .grid(256, seq, 1)
-            .threadgroup(256, 1, 1)
-            .stream(target)
-            .dispatch()?;
-        return Ok((
-            output.take_at(0)?,
-            if classes > 0 {
-                Some(output.take_at(0)?)
-            } else {
-                None
-            },
-        ));
-    }
-    let counts = if seq == 1 {
-        None
-    } else {
-        let counts: Vec<i32> = (1..=seq).map(|i| (offset + i) / ratio).collect();
-        Some(Array::try_from((counts.as_slice(), [1, seq, 1]))?)
-    };
-    let masked = match &counts {
-        Some(counts) => {
-            let ids =
-                mlx::ops::constructors::arange_on(0., f64::from(blocks), 1., Dtype::Int32, target)?;
-            let valid = ids.less_on(counts, target)?;
-            mlx::ops::indexing::where_on(
-                &valid,
-                scores,
-                &Array::try_from((&[f32::NEG_INFINITY][..], ()))?,
-                target,
-            )?
-        }
-        None => scores.clone(),
-    };
-    let selected = mlx::ops::sort::argpartition_on(&masked, -picks, -1, target)?
-        .slice(&[0, 0, blocks - picks][..], &[1, seq, blocks][..])?
-        .astype_on(Dtype::Int32, target)?;
-    Ok((
-        match counts {
-            Some(counts) => mlx::ops::indexing::where_on(
-                &selected.less_on(&counts, target)?,
-                &selected,
-                &Array::try_from((&[-1_i32][..], ()))?,
-                target,
-            )?,
-            None => selected,
-        },
-        None,
-    ))
-}
+#[cfg(test)]
+use super::index_scores::select_blocks_on;
 
 use crate::{
     core::cache::GatedDeltaCache,
@@ -372,7 +216,7 @@ pub(super) struct Delta {
     weights: DeltaWeights,
 }
 enum DeltaWeights {
-    Plain(Box<GatedDeltaNet>),
+    Plain(Arc<Mutex<GatedDeltaNet>>),
     M5(Compiled<GatedDeltaNet>),
 }
 impl Delta {
@@ -381,11 +225,11 @@ impl Delta {
         let weights = if profile.is_enabled() {
             DeltaWeights::M5(Compiled::new(gdn, Self::trace)?)
         } else {
-            DeltaWeights::Plain(Box::new(gdn))
+            DeltaWeights::Plain(Arc::new(Mutex::new(gdn)))
         };
         Ok(Self { config, weights })
     }
-    fn trace(gdn: &GatedDeltaNet, inputs: &[&Array]) -> Result<Vec<Array>> {
+    pub(super) fn trace(gdn: &GatedDeltaNet, inputs: &[&Array]) -> Result<Vec<Array>> {
         let config = gdn.config();
         // An occupied one-row cache selects the ordinary Q1 recurrence.
         // Only tensor states enter the trace; offsets remain host-owned.
@@ -421,6 +265,12 @@ impl Delta {
         }
         Ok(outputs)
     }
+    pub(super) fn plain_weights(&self) -> Option<Arc<Mutex<GatedDeltaNet>>> {
+        match &self.weights {
+            DeltaWeights::Plain(w) => Some(w.clone()),
+            _ => None,
+        }
+    }
     pub(super) fn config(&self) -> &GatedDeltaNetConfig {
         &self.config
     }
@@ -452,7 +302,10 @@ impl Delta {
                     .weights()?
                     .forward_on(x, None, None, Some(cache), target, index)
             }
-            DeltaWeights::Plain(gdn) => gdn.forward_on(x, None, None, Some(cache), target, index),
+            DeltaWeights::Plain(gdn) => gdn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("GDN poisoned"))?
+                .forward_on(x, None, None, Some(cache), target, index),
         }
     }
 }
@@ -653,7 +506,7 @@ pub(crate) fn shared_stage_on(
             route.weight,
             route.scales,
             rb,
-            &activation_table(2, target)?,
+            &activation_table(ActivationTable::Bf16Silu, target)?,
         ])
         .output_shapes(&[mlx::Shape::from(dims.as_slice()), mlx::Shape::from([rows])])
         .output_dtypes(&[x.dtype(), x.dtype()])
@@ -939,7 +792,7 @@ pub(crate) fn routed_on(
     } else {
         &KERNEL
     };
-    let lut = activation_table(2, target)?;
+    let lut = activation_table(ActivationTable::Bf16Silu, target)?;
     let mut args = vec![x, indices, gw, gs, gb, uw, us, ub, &lut];
     let mut shapes = vec![Shape::from([batch, topk, 1, n])];
     let mut dtypes = vec![x.dtype()];
@@ -1200,24 +1053,16 @@ pub(super) fn hc_projection_on(
 /// All gate inputs are BF16, including the GDN gate whose sigmoid is FP32.
 /// Evaluate both checkpoint operations once on the same MLX device.
 pub(super) fn sigmoid_table(float_output: bool, t: StreamOrDevice) -> Result<Array> {
-    activation_table(if float_output { 1 } else { 0 }, t)
+    activation_table(
+        if float_output {
+            ActivationTable::F32Sigmoid
+        } else {
+            ActivationTable::Bf16Sigmoid
+        },
+        t,
+    )
 }
-fn activation_table(index: usize, t: StreamOrDevice) -> Result<Array> {
-    thread_local! {static TABLES:std::cell::RefCell<Option<[Array;3]>>=const {std::cell::RefCell::new(None)};}
-    TABLES.with(|slot| {
-        let mut entry = slot.borrow_mut();
-        if entry.is_none() {
-            let values: Vec<f32> = (0u32..65536).map(|v| f32::from_bits(v << 16)).collect();
-            let values = Array::try_from((values.as_slice(), [65536]))?;
-            let bf = values.astype_on(mlx::Dtype::Bfloat16, t)?.sigmoid_on(t)?;
-            let fp = values.sigmoid_on(t)?;
-            let silu = &values.astype_on(mlx::Dtype::Bfloat16, t)? * &bf;
-            mlx::transforms::eval(&[&bf, &fp, &silu])?;
-            *entry = Some([bf, fp, silu]);
-        }
-        Ok(entry.as_ref().unwrap()[index].clone())
-    })
-}
+use super::math::activation_table;
 
 pub(super) fn hc_mix_on(
     x: &Array,
@@ -1309,7 +1154,7 @@ pub(crate) fn gdn_prep_on(
             weight,
             a_log,
             dt_bias,
-            &activation_table(2, target)?,
+            &activation_table(ActivationTable::Bf16Silu, target)?,
         ])
         .output_shapes(&[
             Shape::from([1, 3 + seq, 8192]),
@@ -1383,7 +1228,7 @@ mod tests {
                 .maximum_on(&Array::try_from((&[0f32][..], ()))?, target)?
                 .sum_on(1, false, target)?
                 / &Array::try_from((&[128f32.sqrt()][..], ()))?;
-            let actual = index_scores_on(&query, &keys, None, target)?.unwrap();
+            let actual = super::super::index_scores::compute(&query, &keys, None, target)?.unwrap();
             assert_eq!(
                 actual
                     .not_equal(&ref_scores)?

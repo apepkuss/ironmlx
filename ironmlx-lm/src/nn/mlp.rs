@@ -91,6 +91,13 @@ impl Mlp {
         })
     }
 
+    pub(crate) fn separate_projections(&self) -> [&Linear; 3] {
+        match &self.gate_up {
+            GateUp::Separate { gate, up } => [gate, up, &self.down],
+            GateUp::Fused(fused) => [&fused.gate, &fused.up, &self.down],
+        }
+    }
+
     /// Projections applied to activations (fused storage when fused).
     pub(crate) fn activation_projections(&self) -> Vec<&Linear> {
         let mut out = match &self.gate_up {

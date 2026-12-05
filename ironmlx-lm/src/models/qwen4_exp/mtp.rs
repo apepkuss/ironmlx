@@ -64,7 +64,7 @@ impl FlashTextModel {
         let cfg = &self.config;
         let width = cfg.hc_count * cfg.hidden_size;
         let norm = if self.qwen4_m5.is_enabled() && batch == 1 && seq <= 4 {
-            super::math::m5_grouped_rms_on
+            super::math::vector_grouped_rms_on
         } else {
             grouped_residual_rms_on
         };

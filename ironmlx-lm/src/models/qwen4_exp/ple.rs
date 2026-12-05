@@ -193,7 +193,7 @@ impl PleLayer {
         };
         let norm = |x: &Array, norm: &GroupedRms| {
             if snapshots.is_some() {
-                super::math::m5_grouped_rms_on(x, norm, target)
+                super::math::vector_grouped_rms_on(x, norm, target)
             } else {
                 grouped_residual_rms_on(x, norm, target)
             }

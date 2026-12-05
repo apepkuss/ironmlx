@@ -12,6 +12,7 @@ pub(super) struct HyperWeights {
     down: Linear,
     down_inject: Option<Linear>,
     final_projection: bool,
+    ordinary: bool,
     up: Linear,
     inject: Option<Linear>,
     streams: i32,
@@ -76,6 +77,7 @@ impl HyperWeights {
             down,
             down_inject: None,
             final_projection: false,
+            ordinary: false,
             up,
             inject,
             streams: cfg.hc_count,
@@ -86,7 +88,11 @@ impl HyperWeights {
     }
 
     fn project_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<(Array, Array)> {
-        let normed = math::grouped_residual_rms_on(hyper, &self.norm, target)?;
+        let normed = if self.ordinary && matches!(target, StreamOrDevice::Default) {
+            math::vector_grouped_rms_on(hyper, &self.norm, target)?
+        } else {
+            math::grouped_residual_rms_on(hyper, &self.norm, target)?
+        };
         let down = self.down.forward_on(&normed, target)?;
         let input = self.mix_on(&normed, &down, target)?;
         Ok((input, normed))
@@ -95,6 +101,16 @@ impl HyperWeights {
     fn mix_on(&self, normed: &Array, down: &Array, target: StreamOrDevice) -> Result<Array> {
         let activated = math::hc_activate_on(down, &self.stream_count, target)?;
         let projected = self.up.forward_on(&activated, target)?;
+        if self.ordinary
+            && self.streams == 4
+            && self.hidden == 2048
+            && projected.dtype() == mlx::Dtype::Bfloat16
+            && normed.shape() == projected.shape()
+            && matches!(projected.shape().as_slice(), [1, _, 8192])
+            && matches!(target, StreamOrDevice::Default)
+        {
+            return super::ordinary_hc::mix_projected(&projected, normed, target);
+        }
         if self.down_inject.is_some()
             && matches!(normed.shape().as_slice(), [1, 5..=i32::MAX, 8192])
             && normed.dtype() == mlx::Dtype::Bfloat16
@@ -157,13 +173,41 @@ impl HyperWeights {
         output: &Array,
         t: StreamOrDevice,
     ) -> Result<HyperBranch> {
+        if self.ordinary
+            && self.hidden == 2048
+            && self.streams == 4
+            && previous.residual.shape().as_slice() == [1, 1, 8192]
+            && output.shape().as_slice() == [1, 1, 2048]
+            && [output, &previous.residual, &previous.injection]
+                .iter()
+                .all(|a| a.dtype() == mlx::Dtype::Bfloat16)
+        {
+            let (residual, norm) = math::vector_inject_norm_on(
+                &previous.residual,
+                output,
+                &previous.injection,
+                &self.norm,
+                t,
+            )?;
+            if let Some(inject) = &self.inject {
+                if let Some((input, injection)) =
+                    super::ordinary_hc::mix(&norm, &self.down, &self.up, inject, t)?
+                {
+                    return Ok(HyperBranch {
+                        input,
+                        injection,
+                        residual,
+                    });
+                }
+            }
+        }
         if let Some(down) = self.down_inject.as_ref().filter(|_| {
             previous.residual.dtype() == mlx::Dtype::Bfloat16
                 && matches!(previous.residual.shape().as_slice(), [1, 1..=4, 8192])
                 && matches!(output.shape().as_slice(), [1, 1..=4, 2048])
                 && output.dtype() == mlx::Dtype::Bfloat16
         }) {
-            let (residual, normed) = math::m5_inject_norm_on(
+            let (residual, normed) = math::vector_inject_norm_on(
                 &previous.residual,
                 output,
                 &previous.injection,
@@ -186,6 +230,21 @@ impl HyperWeights {
             .inject
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("final HC mixer has no branch"))?;
+        if self.ordinary
+            && matches!(target, StreamOrDevice::Default)
+            && hyper.shape().as_slice() == [1, 1, 8192]
+        {
+            let norm = math::vector_grouped_rms_on(hyper, &self.norm, target)?;
+            if let Some((input, injection)) =
+                super::ordinary_hc::mix(&norm, &self.down, &self.up, inject, target)?
+            {
+                return Ok(HyperBranch {
+                    input,
+                    injection,
+                    residual: hyper.clone(),
+                });
+            }
+        }
         let dedicated = hyper.dtype() == mlx::Dtype::Bfloat16
             && matches!(hyper.shape().as_slice(), [1, 1, 8192])
             || hyper.dtype() == mlx::Dtype::Bfloat16
@@ -193,7 +252,7 @@ impl HyperWeights {
                 && matches!(hyper.shape().as_slice(), [1, 2..=4, 8192]);
         let (input, injection) =
             if let Some(combined) = self.down_inject.as_ref().filter(|_| dedicated) {
-                let normed = math::m5_grouped_rms_on(hyper, &self.norm, target)?;
+                let normed = math::vector_grouped_rms_on(hyper, &self.norm, target)?;
                 let (activated, injection) =
                     super::qwen4_m5::hc_projection_on(&normed, combined, target)?;
                 let input = super::qwen4_m5::hc_mix_on(&activated, &self.up, &normed, target)?;
@@ -202,7 +261,7 @@ impl HyperWeights {
                 && hyper.dtype() == mlx::Dtype::Bfloat16
                 && matches!(hyper.shape().as_slice(), [1, 5..=i32::MAX, 8192])
             {
-                let normed = math::m5_grouped_rms_on(hyper, &self.norm, target)?;
+                let normed = math::vector_grouped_rms_on(hyper, &self.norm, target)?;
                 let down = self.down.forward_on(&normed, target)?;
                 (
                     self.mix_on(&normed, &down, target)?,
@@ -232,7 +291,7 @@ impl HyperWeights {
             && hyper.dtype() == mlx::Dtype::Bfloat16
             && HyperConnection::small_default(hyper, target)
         {
-            let normed = math::m5_grouped_rms_on(hyper, &self.norm, target)?;
+            let normed = math::vector_grouped_rms_on(hyper, &self.norm, target)?;
             let (act, _) = super::qwen4_m5::hc_projection_on(&normed, &self.down, target)?;
             return super::qwen4_m5::hc_mix_on(&act, &self.up, &normed, target);
         }
@@ -245,7 +304,7 @@ pub struct HyperConnection {
 }
 
 enum HyperExecution {
-    Plain(Box<HyperWeights>),
+    Plain(std::sync::Arc<std::sync::Mutex<HyperWeights>>),
     Compiled {
         weights: std::sync::Arc<std::sync::Mutex<HyperWeights>>,
         graph: mlx::compile::CompiledFn,
@@ -253,6 +312,13 @@ enum HyperExecution {
 }
 
 impl HyperConnection {
+    pub(super) fn plain_weights(&self) -> Option<std::sync::Arc<std::sync::Mutex<HyperWeights>>> {
+        match &self.inner {
+            HyperExecution::Plain(w) => Some(w.clone()),
+            _ => None,
+        }
+    }
+
     pub(super) fn compiled_weights(
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<HyperWeights>>> {
@@ -270,8 +336,9 @@ impl HyperConnection {
     ) -> Result<Self> {
         let mut weights = HyperWeights::from_weights(source, prefix, cfg, branch)?;
         if !profile.is_enabled() {
+            weights.ordinary = cfg.model_type == "qwen4_moe_text";
             return Ok(Self {
-                inner: HyperExecution::Plain(Box::new(weights)),
+                inner: HyperExecution::Plain(std::sync::Arc::new(std::sync::Mutex::new(weights))),
             });
         }
         weights.prepare_joint_down()?;
@@ -317,7 +384,10 @@ impl HyperConnection {
 
     pub fn branch_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<HyperBranch> {
         match &self.inner {
-            HyperExecution::Plain(w) => w.branch_on(hyper, target),
+            HyperExecution::Plain(w) => w
+                .lock()
+                .map_err(|_| anyhow::anyhow!("HC weights poisoned"))?
+                .branch_on(hyper, target),
             HyperExecution::Compiled { graph, .. } if Self::small_default(hyper, target) => {
                 let [input, injection] = graph
                     .invoke_metal_block(&[hyper])?
@@ -338,7 +408,10 @@ impl HyperConnection {
 
     pub fn final_mix_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<Array> {
         match &self.inner {
-            HyperExecution::Plain(w) => w.final_mix_on(hyper, target),
+            HyperExecution::Plain(w) => w
+                .lock()
+                .map_err(|_| anyhow::anyhow!("HC weights poisoned"))?
+                .final_mix_on(hyper, target),
             HyperExecution::Compiled { graph, .. } if Self::small_default(hyper, target) => {
                 let [out] = graph
                     .invoke_metal_block(&[hyper])?

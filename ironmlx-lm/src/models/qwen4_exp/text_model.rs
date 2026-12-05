@@ -29,7 +29,7 @@ enum Attention {
     Sparse(Box<QsaAttention>),
 }
 enum Moe {
-    Resident(Box<SparseMoeBlock>),
+    Resident(Arc<Mutex<SparseMoeBlock>>),
     Qwen4M5(Box<super::qwen4_m5::Experts>),
     Paged(Box<PagedMoe>),
 }
@@ -87,6 +87,8 @@ impl FlashExecutionOptions {
     }
 }
 struct Layer {
+    decode: Option<mlx::compile::CompiledFn>,
+    sparse_decode: Option<super::ordinary_decode::SparseBlock>,
     linear_block: Option<super::qwen4_m5::LinearBlock>,
     attention: Attention,
     ple: Option<PleLayer>,
@@ -402,7 +404,7 @@ impl FlashTextModel {
                         loader,
                         &format!("{prefix}.linear_attn"),
                         &cfg,
-                        qwen4_m5.is_enabled(),
+                        cfg.model_type == "qwen4_moe_text",
                     )?,
                     qwen4_m5,
                 )?))
@@ -430,12 +432,14 @@ impl FlashTextModel {
                         ple_cache_bytes,
                         ple_staging_bytes,
                     )?
-                    .with_packed_io(qwen4_m5.is_enabled())
+                    .with_packed_io(cfg.model_type == "qwen4_moe_text")
                     .with_telemetry(Arc::clone(&telemetry));
                     PleLayer::from_weights(loader, &format!("{prefix}.ple"), &cfg, rows)
                 })
                 .transpose()?;
             let mut layer = Layer {
+                decode: None,
+                sparse_decode: None,
                 linear_block: None,
                 attention,
                 ple,
@@ -471,7 +475,7 @@ impl FlashTextModel {
                     if qwen4_m5.is_enabled() {
                         Moe::Qwen4M5(Box::new(super::qwen4_m5::Experts::new(*moe)?))
                     } else {
-                        Moe::Resident(moe)
+                        Moe::Resident(Arc::new(Mutex::new(*moe)))
                     }
                 },
             };
@@ -485,7 +489,69 @@ impl FlashTextModel {
                     experts,
                 )?);
             }
+            if cfg.model_type == "qwen4_moe_text" {
+                if let (Attention::Linear(delta), Moe::Resident(experts)) =
+                    (&layer.attention, &layer.mlp)
+                {
+                    layer.decode = Some(super::ordinary_decode::compile_layer(
+                        layer
+                            .attn_hc
+                            .plain_weights()
+                            .context("missing attention mixer")?,
+                        delta.plain_weights().context("missing GDN")?,
+                        layer.mlp_hc.plain_weights().context("missing MLP mixer")?,
+                        experts.clone(),
+                        index as i32,
+                    )?);
+                }
+            }
+            if cfg.model_type == "qwen4_moe_text" {
+                if let (Attention::Sparse(_), Moe::Resident(experts)) =
+                    (&layer.attention, &layer.mlp)
+                {
+                    layer.sparse_decode = Some(super::ordinary_decode::compile_sparse(
+                        layer
+                            .attn_hc
+                            .plain_weights()
+                            .context("missing attention mixer")?,
+                        layer.mlp_hc.plain_weights().context("missing mixer")?,
+                        experts.clone(),
+                        index as i32,
+                    )?);
+                }
+            }
             layers.push(layer);
+        }
+        // Build the fixed B1 plans before the first request. Tracing records
+        // operations and layouts without inferring a token or modifying a request cache.
+        if layers.iter().any(|layer| layer.decode.is_some())
+            && cfg.hidden_size == 2048
+            && cfg.hc_count == 4
+            && cfg.linear_num_key_heads == 16
+            && cfg.linear_num_value_heads == 32
+            && cfg.linear_key_head_dim == 128
+            && cfg.linear_value_head_dim == 128
+            && cfg.linear_conv_kernel_dim == 4
+        {
+            let zeros = |shape: &[i32], dtype| {
+                Array::zeros(shape, dtype)?.contiguous_on(false, StreamOrDevice::Default)
+            };
+            let hidden = zeros(&[1, 1, 8192], Dtype::Bfloat16)?;
+            let conv = zeros(&[1, 3, 8192], Dtype::Bfloat16)?;
+            let state = zeros(&[1, 32, 128, 128], Dtype::Float32)?;
+            let gate = zeros(&[1, 1, 4], Dtype::Bfloat16)?;
+            let branch = zeros(&[1, 1, 2048], Dtype::Bfloat16)?;
+            for layer in &layers {
+                if let Some(graph) = &layer.decode {
+                    graph.invoke_metal_block(&[&hidden, &conv, &state])?;
+                }
+                if let Some(block) = &layer.sparse_decode {
+                    block.before_attention.invoke_metal_block(&[&hidden])?;
+                    block
+                        .after_attention
+                        .invoke_metal_block(&[&hidden, &gate, &branch])?;
+                }
+            }
         }
         let vision_config: Option<crate::models::qwen3_5::VisionConfig> = loader
             .config_raw_value()
@@ -997,11 +1063,51 @@ impl FlashTextModel {
                 return block.forward(input, gdn, None);
             }
         }
+        if let (Some(graph), LayerState::Linear { gdn, ple }) = (&layer.decode, &mut *state) {
+            if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) && position > 0 {
+                ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
+                let x = if let (Some(ple), Some(state)) = (&layer.ple, ple) {
+                    input + &ple.forward_on(input, tokens, state, target)?
+                } else {
+                    input.clone()
+                };
+                let [y, conv, recurrent]: [Array; 3] = graph
+                    .invoke_metal_block(&[&x, gdn.conv_state(), gdn.recurrent_state()])?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("Qwen4 decode graph output count"))?;
+                gdn.advance(&[1])?;
+                gdn.update_conv(conv);
+                gdn.update_recurrent(recurrent);
+                return Ok(y);
+            }
+        }
+        if let (Some(block), Attention::Sparse(attention), LayerState::Sparse(state)) =
+            (&layer.sparse_decode, &layer.attention, &mut *state)
+        {
+            if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) {
+                ensure!(state.offset == position, "Qwen4 QSA offset mismatch");
+                let [x, gate] = block
+                    .before_attention
+                    .invoke_metal_block(&[input])?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("Qwen4 attention mixer arity"))?;
+                let y = attention.forward_positions_on(&x, state, positions, target)?;
+                let [out] = block
+                    .after_attention
+                    .invoke_metal_block(&[input, &gate, &y])?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("Qwen4 sparse MLP outputs"))?;
+                return Ok(out);
+            }
+        }
         let branch = self.forward_attention_branch_on(
             index, tokens, state, position, input, positions, target,
         )?;
         let output = match &layer.mlp {
-            Moe::Resident(moe) => moe.forward_on(&branch.input, target, index as i32)?,
+            Moe::Resident(moe) => moe
+                .lock()
+                .map_err(|_| anyhow::anyhow!("experts poisoned"))?
+                .forward_on(&branch.input, target, index as i32)?,
             Moe::Qwen4M5(moe) => {
                 let _m5 = crate::nn::moe_fast_path::scope();
                 return moe.forward_branch_on(&branch, target, index as i32);
@@ -1132,7 +1238,11 @@ impl FlashTextModel {
                 Moe::Paged(moe) => moe.forward_rows_on(&inputs, &owners, target, index as i32)?,
                 Moe::Resident(moe) => inputs
                     .iter()
-                    .map(|x| moe.forward_on(x, target, index as i32))
+                    .map(|x| {
+                        moe.lock()
+                            .map_err(|_| anyhow::anyhow!("experts poisoned"))?
+                            .forward_on(x, target, index as i32)
+                    })
                     .collect::<Result<Vec<_>>>()?,
                 Moe::Qwen4M5(moe) => {
                     let _m5 = crate::nn::moe_fast_path::scope();
@@ -1222,9 +1332,10 @@ impl FlashTextModel {
         let mut captures = Vec::new();
         // Resident single-token decode reads nothing back between groups, so
         // its groups are submitted without waiting. Paged paths keep the wait.
-        let nonblocking = (seq == 1 || self.qwen4_m5.is_enabled())
-            && self.experts.is_none()
-            && self.active_pages.is_none();
+        let nonblocking =
+            (seq == 1 || self.config.model_type == "qwen4_moe_text" || self.qwen4_m5.is_enabled())
+                && self.experts.is_none()
+                && self.active_pages.is_none();
         let mut submitted = SubmittedGroup(None);
         for (index, state) in cache.layers.iter_mut().enumerate() {
             hyper = self.forward_layer_on(

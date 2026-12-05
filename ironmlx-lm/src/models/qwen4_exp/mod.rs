@@ -11,11 +11,16 @@ pub mod config;
 mod dflash2;
 pub mod history;
 pub mod hyper;
+mod index_scores;
 #[cfg(unix)]
 mod indexed_sdpa;
 pub mod math;
 #[cfg(unix)]
 mod model;
+#[cfg(unix)]
+mod ordinary_decode;
+mod ordinary_hc;
+mod ordinary_sdpa;
 #[cfg(unix)]
 mod paged_moe;
 #[cfg(unix)]

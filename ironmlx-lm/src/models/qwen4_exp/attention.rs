@@ -542,7 +542,7 @@ impl QsaAttention {
             linear("v_proj")?,
             linear("indexer.index_qk_proj")?,
         ];
-        let joint_projection = if m5.is_enabled()
+        let joint_projection = if cfg.model_type == "qwen4_moe_text"
             && projections.iter().all(|linear| {
                 linear.quantized_parts().is_some_and(|parts| {
                     parts.bits == 8
@@ -599,6 +599,20 @@ impl QsaAttention {
         })
     }
 
+    fn ordinary_sparse_decode(&self, state: &QsaState, seq: i32, dtype: Dtype) -> bool {
+        let cfg = &self.cfg;
+        seq == 1
+            && !self.m5.is_enabled()
+            && cfg.model_type == "qwen4_moe_text"
+            && (4095..262144).contains(&state.offset)
+            && cfg.indexer_compress_ratio == 4
+            && cfg.num_attention_heads == 16
+            && cfg.head_dim == 256
+            && cfg.num_key_value_heads == 2
+            && dtype == Dtype::Bfloat16
+            && state.allows_resident_prefix()
+    }
+
     fn sparse_mask_on(
         &self,
         projected: &Array,
@@ -615,7 +629,9 @@ impl QsaAttention {
         let raw = projected
             .slice(&[0, 0, heads, 0][..], &[1, seq, heads + 1, hd][..])?
             .reshape_on([1, seq, hd], target)?;
-        if self.m5.is_enabled() && seq <= 4 && state.allows_resident_prefix() {
+        if ((self.m5.is_enabled() && seq <= 4) || (cfg.model_type == "qwen4_moe_text" && seq == 1))
+            && state.allows_resident_prefix()
+        {
             state.freeze_raw_on(cfg.indexer_compress_ratio, target)?;
         }
         let frozen = state
@@ -750,16 +766,18 @@ impl QsaAttention {
                 state.block_keys = Some(append(&state.block_keys, &pooled, 2, target)?);
             }
         }
-        state.retained_block_ratio = self.m5.is_enabled().then_some(ratio);
+        state.retained_block_ratio =
+            (self.m5.is_enabled() || cfg.model_type == "qwen4_moe_text").then_some(ratio);
         let prefix = state
             .block_keys
             .as_ref()
             .context("missing pooled QSA keys")?;
-        let accelerated = if self.m5.is_enabled() {
-            super::qwen4_m5::index_scores_on(&query, prefix, state.block_tail.as_ref(), target)?
-        } else {
-            None
-        };
+        let accelerated =
+            if self.m5.is_enabled() || (cfg.model_type == "qwen4_moe_text" && seq == 1) {
+                super::index_scores::compute(&query, prefix, state.block_tail.as_ref(), target)?
+            } else {
+                None
+            };
         let scores = if let Some(scores) = accelerated {
             scores
         } else {
@@ -781,8 +799,8 @@ impl QsaAttention {
             let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
             divide_on(&scores, &scale, target)?
         };
-        let (selected, flags) = if self.m5.is_enabled() {
-            super::qwen4_m5::select_blocks_on(
+        let (selected, flags) = if self.m5.is_enabled() || cfg.model_type == "qwen4_moe_text" {
+            super::index_scores::select_blocks_on(
                 &scores,
                 state.offset,
                 seq,
@@ -815,7 +833,10 @@ impl QsaAttention {
                 None,
             )
         };
-        if seq > 1 || state.uses_paged_at(total, cfg.num_key_value_heads, cfg.head_dim) {
+        if seq > 1
+            || self.ordinary_sparse_decode(state, seq, projected.dtype())
+            || state.uses_paged_at(total, cfg.num_key_value_heads, cfg.head_dim)
+        {
             return Ok((None, Some(selected), flags));
         }
         Ok((
@@ -879,8 +900,8 @@ impl QsaAttention {
         let mut state = cache.clone();
         state.append_positions_on(
             &chunk_positions,
-            self.m5.is_enabled()
-                && seq <= 4
+            ((self.m5.is_enabled() && seq <= 4)
+                || (self.cfg.model_type == "qwen4_moe_text" && seq == 1))
                 && state.allows_resident_prefix()
                 && state.block_keys.is_some(),
             self.cfg.indexer_compress_ratio,
@@ -914,7 +935,7 @@ impl QsaAttention {
         let q = q_gate.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
         let gate = q_gate.slice(&[0, 0, 0, hd][..], &[1, seq, heads, 2 * hd][..])?;
         let k = key.reshape_on([1, seq, kv, hd], target)?;
-        let joint = if self.m5.is_enabled() {
+        let joint = if self.m5.is_enabled() || (cfg.model_type == "qwen4_moe_text" && seq == 1) {
             super::math::qsa_rotary_on(
                 [&q, &k, &index],
                 [&self.q_norm, &self.k_norm, &self.index_q_norm],
@@ -965,17 +986,27 @@ impl QsaAttention {
         };
         let v = value.reshape_on([1, seq, kv, hd], target)?;
         let v = transpose_axes_on(&v, [0, 2, 1, 3], target)?;
-        let segmented = self.m5.is_enabled()
-            && (verify || seq == 1)
-            && state.offset >= 2048
-            && heads == 16
-            && kv == 2
-            && hd == 256
-            && state.allows_resident_prefix()
-            && q.dtype() == Dtype::Bfloat16;
+        let ordinary_indexed =
+            selected.is_some() && self.ordinary_sparse_decode(&state, seq, q.dtype());
+        let segmented = ordinary_indexed
+            || (self.m5.is_enabled()
+                && (verify || seq == 1)
+                && state.offset >= 2048
+                && heads == 16
+                && kv == 2
+                && hd == 256
+                && state.allows_resident_prefix()
+                && q.dtype() == Dtype::Bfloat16);
         if segmented && state.resident_prefix.is_none() {
             let (pk, pv) = state.resident_kv_on(target)?;
-            state.resident_prefix = Some((pk, pv));
+            state.resident_prefix = Some(if ordinary_indexed {
+                (
+                    pk.contiguous_on(false, target)?,
+                    pv.contiguous_on(false, target)?,
+                )
+            } else {
+                (pk, pv)
+            });
             state.keys = None;
             state.values = None;
         } else if !segmented && state.resident_prefix.is_some() {
@@ -1037,8 +1068,13 @@ impl QsaAttention {
                 "causal"
             };
             #[cfg(unix)]
-            let resident = if let (Some(prefix), Some(blocks)) = (&state.resident_prefix, &selected)
-            {
+            let resident = if let (Some(prefix), Some(blocks)) = (
+                state
+                    .resident_prefix
+                    .as_ref()
+                    .filter(|_| self.m5.is_enabled()),
+                &selected,
+            ) {
                 super::qwen4_m5_sdpa::resident_on(
                     &q,
                     &gate,
@@ -1062,12 +1098,30 @@ impl QsaAttention {
                 *cache = state;
                 return Ok(output);
             }
-            let (k, v) = if state.resident_prefix.is_some() {
+            let (k, v) = if state.resident_prefix.is_some() && !ordinary_indexed {
                 state.resident_kv_on(target)?
             } else {
                 (k, v)
             };
-            let attended = if verify && seq > 1 {
+            let attended = if ordinary_indexed {
+                super::ordinary_sdpa::decode(
+                    &q,
+                    &gate,
+                    state
+                        .resident_prefix
+                        .as_ref()
+                        .context("missing resident QSA prefix")?,
+                    (
+                        state.keys.as_ref().unwrap().buffer(),
+                        state.values.as_ref().unwrap().buffer(),
+                    ),
+                    selected.as_ref().unwrap(),
+                    flags.as_ref(),
+                    state.offset + 1,
+                    cfg.indexer_compress_ratio,
+                    target,
+                )?
+            } else if verify && seq > 1 {
                 let selected = selected.as_ref().expect("Qwen4 verify block selection");
                 let picks = selected.shape().as_slice()[2];
                 let total = state.offset + seq;
@@ -1148,10 +1202,12 @@ impl QsaAttention {
         let attended = transpose_axes_on(&attended, [0, 2, 1, 3], target)?
             .reshape_on([1, seq, heads * hd], target)?;
         let gate = gate.reshape_on([1, seq, heads * hd], target)?;
-        let output = self.out.forward_on(
-            &multiply_on(&attended, &gate.sigmoid_on(target)?, target)?,
-            target,
-        )?;
+        let gated = if ordinary_indexed {
+            attended
+        } else {
+            multiply_on(&attended, &gate.sigmoid_on(target)?, target)?
+        };
+        let output = self.out.forward_on(&gated, target)?;
         state.offset += seq;
         *cache = state;
         Ok(output)

@@ -185,7 +185,7 @@ impl FlashTextModel {
                 "Flash positions must be integers"
             );
             let cap = i64::from(self.config.max_position_embeddings);
-            let valid = if deferred && p.dtype() == Dtype::Int32 {
+            let valid = if p.dtype() == Dtype::Int32 {
                 p.to_vec::<i32>()?
                     .into_iter()
                     .all(|v| v >= 0 && i64::from(v) < cap)
@@ -294,7 +294,7 @@ impl FlashTextModel {
         // A single unpadded row with no captures already has an atomic
         // forward. Holding a second cache snapshot here forces MLX to copy
         // all of its QSA histories on every append.
-        if self.qwen4_m5.is_enabled()
+        if self.config.model_type == "qwen4_moe_text"
             && batch == 1
             && lengths[0] == seq
             && !mode.is_verify()

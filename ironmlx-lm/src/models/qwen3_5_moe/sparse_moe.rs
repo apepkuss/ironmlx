@@ -27,6 +27,8 @@
 //!      shared = sigmoid(shared_expert_gate(x_flat)) * shared
 //!   7. out = routed_y + shared_gated  → reshape [B, S, H]
 
+mod qwen4_token;
+
 use anyhow::{anyhow, Context};
 use mlx::compile::CompiledFn;
 use mlx::ops::indexing::{slice_on, take_along_axis_on, take_on};
@@ -1674,6 +1676,7 @@ impl SparseMoeBlock {
         self.forward_unisolated_residual_on(x, None, None, target, layer_idx)
     }
 
+    #[cfg(unix)]
     pub(crate) fn forward_qwen4_branch_on(
         &self,
         branch: &crate::models::qwen4_exp::hyper::HyperBranch,

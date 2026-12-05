@@ -1,0 +1,160 @@
+//! FP32 block scores with the standard Metal 8x8 SIMD-group matrix operations.
+use anyhow::Result;
+
+pub(super) fn compute(
+    query: &mlx::Array,
+    keys: &mlx::Array,
+    tail: Option<&mlx::Array>,
+    target: mlx::StreamOrDevice,
+) -> Result<Option<mlx::Array>> {
+    use std::sync::OnceLock;
+    let shape = query.shape();
+    let &[1, 4, seq @ 1..=4, 128] = shape.as_slice() else {
+        return Ok(None);
+    };
+    let shape = keys.shape();
+    let &[1, 1, blocks, 128] = shape.as_slice() else {
+        return Ok(None);
+    };
+    let prefix_blocks = blocks;
+    let (tail, extra) = match tail {
+        Some(a) if matches!(a.shape().as_slice(), [1, 1, _, 128]) && a.dtype() == keys.dtype() => {
+            (a, a.shape().as_slice()[2])
+        }
+        Some(_) => return Ok(None),
+        None => (keys, 0),
+    };
+    let blocks = prefix_blocks + extra;
+    if mlx::metal::tf32_enabled()
+        || query.dtype() != mlx::Dtype::Bfloat16
+        || keys.dtype() != mlx::Dtype::Bfloat16
+    {
+        return Ok(None);
+    }
+    static KERNEL: OnceLock<mlx::MetalKernel> = OnceLock::new();
+    if KERNEL.get().is_none() {
+        let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_index_scores")
+            .inputs(&["query", "keys", "tail", "scale"])
+            .outputs(&["scores"])
+            .ensure_row_contiguous(false)
+            .header("#include <metal_simdgroup_matrix>\n")
+            .source(include_str!("index_scores.metal"))
+            .build()?;
+        let _ = KERNEL.set(kernel);
+    }
+    let scale = mlx::Array::try_from((&[128f32.sqrt()][..], [1]))?;
+    let mut out = KERNEL
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[query, keys, tail, &scale])
+        .output_shapes(&[mlx::Shape::from([1, seq, blocks])])
+        .output_dtypes(&[mlx::Dtype::Float32])
+        .template_int("HAS_TAIL", i32::from(extra > 0))
+        .grid(32 * ((blocks + 7) / 8), (seq + 1) / 2, 1)
+        .threadgroup(128, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(Some(out.take_at(0)?))
+}
+
+pub(super) fn select_blocks_on(
+    scores: &mlx::Array,
+    offset: i32,
+    seq: i32,
+    ratio: i32,
+    blocks: i32,
+    picks: i32,
+    target: mlx::StreamOrDevice,
+) -> Result<(mlx::Array, Option<mlx::Array>)> {
+    use mlx::{Array, Dtype};
+    if picks == 512 && (513..=16384).contains(&blocks) && scores.dtype() == Dtype::Float32 {
+        static RADIX: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
+        if RADIX.get().is_none() {
+            let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_select_pages")
+                .inputs(&["scores", "start"])
+                .outputs(&["selected", "flags"])
+                .ensure_row_contiguous(false)
+                .source(include_str!("select_pages.metal"))
+                .build()?;
+            let _ = RADIX.set(kernel);
+        }
+        let start = Array::try_from((&[offset][..], [1]))?;
+        let items = (((blocks + 255) / 256) as u32).next_power_of_two() as i32;
+        let n = if seq <= 4 && offset >= 2048 {
+            super::indexed_sdpa::blocks((offset + seq) as usize)? as i32
+        } else {
+            0
+        };
+        let classes = if n > 0 && ratio > 0 && n % ratio == 0 {
+            n / ratio
+        } else {
+            0
+        };
+        let words = if classes > 0 {
+            (offset + seq - 1) / (n * 32) + 1
+        } else {
+            1
+        };
+        let mut output = RADIX
+            .get()
+            .unwrap()
+            .dispatch_builder()
+            .inputs(&[scores, &start])
+            .output_shapes(&[
+                mlx::Shape::from([1, seq, picks]),
+                mlx::Shape::from([seq, words, classes.max(1)]),
+            ])
+            .output_dtypes(&[Dtype::Int32, Dtype::Uint32])
+            .template_int("CLASSES", classes)
+            .template_int("ITEMS", items)
+            .template_int("RATIO", ratio)
+            .grid(256, seq, 1)
+            .threadgroup(256, 1, 1)
+            .stream(target)
+            .dispatch()?;
+        return Ok((
+            output.take_at(0)?,
+            if classes > 0 {
+                Some(output.take_at(0)?)
+            } else {
+                None
+            },
+        ));
+    }
+    let counts = if seq == 1 {
+        None
+    } else {
+        let counts: Vec<i32> = (1..=seq).map(|i| (offset + i) / ratio).collect();
+        Some(Array::try_from((counts.as_slice(), [1, seq, 1]))?)
+    };
+    let masked = match &counts {
+        Some(counts) => {
+            let ids =
+                mlx::ops::constructors::arange_on(0., f64::from(blocks), 1., Dtype::Int32, target)?;
+            let valid = ids.less_on(counts, target)?;
+            mlx::ops::indexing::where_on(
+                &valid,
+                scores,
+                &Array::try_from((&[f32::NEG_INFINITY][..], ()))?,
+                target,
+            )?
+        }
+        None => scores.clone(),
+    };
+    let selected = mlx::ops::sort::argpartition_on(&masked, -picks, -1, target)?
+        .slice(&[0, 0, blocks - picks][..], &[1, seq, blocks][..])?
+        .astype_on(Dtype::Int32, target)?;
+    Ok((
+        match counts {
+            Some(counts) => mlx::ops::indexing::where_on(
+                &selected.less_on(&counts, target)?,
+                &selected,
+                &Array::try_from((&[-1_i32][..], ()))?,
+                target,
+            )?,
+            None => selected,
+        },
+        None,
+    ))
+}

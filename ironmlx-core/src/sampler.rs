@@ -346,7 +346,13 @@ impl Sampler {
                 return Ok(tokens[0]);
             }
         }
-        self.distribution(logits, history)?.sample(prng_state_row)
+        let mut next_key = prng_state_row.clone();
+        let uniform = prepare_uniforms(&mut next_key, 1)?;
+        mlx::transforms::async_eval(&[&uniform, &next_key])?;
+        let distribution = self.distribution(logits, history)?;
+        let token = distribution.sample_with_uniform(uniform.item::<f32>()?)?;
+        *prng_state_row = next_key;
+        Ok(token)
     }
 
     fn distribution(&self, logits: &Array, history: &[u32]) -> Result<SamplingDistribution> {
@@ -947,6 +953,12 @@ fn configured_pipeline(
     prng_state: &mut Array,
 ) -> Result<Vec<u32>> {
     let b = samplers.len();
+    if let [sampler] = samplers {
+        if sampler.temperature > 0.0 && sampler.top_p.is_some_and(|p| p < 1.0) {
+            let token = sampler.sample(&logits.reshape([-1])?, histories[0], prng_state)?;
+            return Ok(vec![token]);
+        }
+    }
     if let Some(tokens) = sample_rows_on_device(samplers, logits, histories, |row| {
         indexing::slice(
             prng_state,
@@ -1050,6 +1062,11 @@ fn configured_distributions(
     };
     let logits = apply_penalties(logits, history_count.as_ref(), &configs)?;
     let logits = apply_temperature(&logits, &configs.temp)?;
+    if let [sampler] = samplers {
+        if let Some(distribution) = compact_topk_distribution(&logits, sampler)? {
+            return Ok(vec![distribution]);
+        }
+    }
     let logits = apply_top_k_batched(&logits, &configs.top_k)?;
     let probs_gpu = apply_softmax(&logits)?;
     let top_p_host = samplers
@@ -1084,6 +1101,72 @@ fn configured_distributions(
             )
         })
         .collect()
+}
+
+// Select tiles by their maximum. K such tiles already contribute K values
+// at least as large as any outside value. Keep extra tiles for cutoff ties;
+// softmax retains the full vocabulary shape and reference reduction order.
+fn compact_topk_distribution(
+    logits: &Array,
+    sampler: &Sampler,
+) -> Result<Option<SamplingDistribution>> {
+    let Some(k @ 1..=64) = sampler.top_k else {
+        return Ok(None);
+    };
+    let [1, vocab] = *logits.shape().as_slice() else {
+        return Ok(None);
+    };
+    const TILE: i32 = 128;
+    let kept = 2 * k;
+    let tiles = vocab / TILE;
+    if vocab < 65536 || vocab % TILE != 0 || tiles <= kept || sampler.temperature <= 0. {
+        return Ok(None);
+    }
+    let tiled = logits.reshape([tiles, TILE])?;
+    let maxima = reduction::max(&tiled, -1, false)?;
+    let order = sort::argsort(&maxima, -1)?;
+    let chosen = sort::sort(&order.slice([tiles - kept], [tiles])?, -1)?;
+    let rows = indexing::take(&tiled, &chosen, 0)?;
+    let width = kept * TILE;
+    let sorted = sort::partition(&rows.reshape([width])?, width - k, -1)?;
+    let cutoff = sorted.slice([width - k], [width - k + 1])?;
+    let outside = indexing::take(
+        &maxima,
+        &order.slice([tiles - kept - 1], [tiles - kept])?,
+        0,
+    )?;
+    let has_nan = reduction::max(&logits.isnan()?.reshape([vocab])?, 0, false)?;
+    let safe = mlx::ops::binary::minimum(&outside.less(&cutoff)?, &has_nan.logical_not()?)?;
+    let neg = Array::try_from((&[f32::NEG_INFINITY][..], ()))?;
+    let masked = indexing::where_(&logits.greater_equal(&cutoff)?, logits, &neg)?;
+    let probabilities = apply_softmax(&masked)?;
+    let compact =
+        indexing::take(&probabilities.reshape([tiles, TILE])?, &chosen, 0)?.reshape([width])?;
+    let payload = mlx::ops::shape::concatenate(
+        &[
+            &compact,
+            &chosen.astype(Dtype::Float32)?,
+            &safe.astype(Dtype::Float32)?,
+        ],
+        0,
+    )?
+    .to_vec::<f32>()?;
+    if payload.last() != Some(&1.) || payload[..width as usize].iter().any(|p| !p.is_finite()) {
+        return Ok(None);
+    }
+    let (probs, ids) = payload.split_at(width as usize);
+    let mut support = filter_sampling_support(
+        probs,
+        sampler.top_p.unwrap_or(1.),
+        sampler.min_p.unwrap_or(0.),
+    );
+    for (token, _) in &mut support {
+        *token = ids[(*token / TILE as u32) as usize] as u32 * TILE as u32 + *token % TILE as u32;
+    }
+    Ok(Some(SamplingDistribution::from_unnormalized_support(
+        vocab as usize,
+        support,
+    )?))
 }
 
 const INITIAL_SAMPLING_CANDIDATES: usize = 32;
@@ -2157,6 +2240,41 @@ mod tests {
         assert!((v[1] - 2.0).abs() < 1e-5);
         assert!((v[2] - 1.0).abs() < 1e-5);
         assert!((v[3] - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tile_sampling_preserves_the_dense_distribution_and_cutoff_ties() -> Result<()> {
+        const V: i32 = 65536;
+        let mut raw = vec![-5.0; V as usize];
+        for (rank, tile) in [17, 43, 61, 144, 220, 301, 390, 495]
+            .into_iter()
+            .enumerate()
+        {
+            raw[tile * 128 + 17] = 5.0 - (rank / 2) as f32;
+        }
+        let sampler = Sampler::greedy()
+            .with_temperature(1.0)
+            .with_top_k(5)
+            .with_top_p(0.95);
+        let logits = Array::try_from((raw.as_slice(), [1, V]))?;
+        let actual =
+            compact_topk_distribution(&logits, &sampler)?.expect("distinct selected tiles");
+        let k = Array::try_from((&[5i32][..], [1]))?;
+        let dense = apply_softmax(&apply_top_k_batched(&logits, &k)?)?.to_vec::<f32>()?;
+        let expected = SamplingDistribution::from_unnormalized_support(
+            V as usize,
+            filter_sampling_support(&dense, 0.95, 0.0),
+        )?;
+        assert_eq!(actual.support, expected.support);
+        for tile in 0..24 {
+            raw[tile * 128 + 3] = 6.0;
+        }
+        let tied = Array::try_from((raw.as_slice(), [1, V]))?;
+        assert!(compact_topk_distribution(&tied, &sampler)?.is_none());
+        raw[51] = f32::NAN;
+        let invalid = Array::try_from((raw.as_slice(), [1, V]))?;
+        assert!(compact_topk_distribution(&invalid, &sampler)?.is_none());
+        Ok(())
     }
 
     #[test]

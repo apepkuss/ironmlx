@@ -104,6 +104,9 @@ enum GatedDeltaInputProjections {
     },
 }
 
+#[cfg(unix)]
+mod qwen4_token;
+
 impl GatedDeltaNet {
     /// Flash reuses the recurrence and replay machinery, with distinct q/k
     /// normalization and a sigmoid output gate. Legacy fused preparation
