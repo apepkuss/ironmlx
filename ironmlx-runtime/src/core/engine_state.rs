@@ -703,6 +703,14 @@ where
     M: Model + DenseVlMethods + MtpSpeculativeModel + Send + 'static,
     M::MtpHead: Send + 'static,
 {
+    if let Some(limit) = M::MTP_ADMISSION_BATCH_LIMIT.filter(|&limit| b_max > limit) {
+        tracing::warn!(
+            b_max,
+            mtp_batch_limit = limit,
+            "MTP decodes at most {limit} requests together; with --max-sequences {b_max} \
+             the others wait in the admission queue"
+        );
+    }
     let prompt_lookup = prompt_lookup
         .map(|cfg| -> Result<_> {
             let qualification = crate::core::prompt_lookup::PromptLookupQualificationRuntimeConfig::for_scheduler_profile_with_baseline(

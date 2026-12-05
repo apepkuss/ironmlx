@@ -22,15 +22,17 @@
 它也接受 Inkling 2 Mini 检查点自带的 DSpark drafter，前提是检查点包含 `mtp.safetensors`（例如 Inkling-2-Mini-oQ4e-mtp，传入同一个检查点目录）。DSpark 支持贪心、采样和带约束的请求（JSON Schema 与工具调用），提议不划算时会自动改用普通解码，不受下文 Qwen 限制约束。
 
 在 App 模型设置中打开 **MTP 加速**即可使用 Qwen4 35B A3B oQ4e 内嵌的 MTP 权重。
-使用 CLI 时，`--model` 和 `--mtp-model-dir` 指向同一个检查点目录。每轮默认提出 3 个
-候选 token，可配置为 1–3。App 的「并发请求数」可设为 1 或 4，对应 CLI 的
-`--max-sequences 1` 或 `--max-sequences 4`。启用 MTP 时，Qwen4 使用请求内的 QSA 历史。普通解码支持
+使用 CLI 时，`--model` 和 `--mtp-model-dir` 指向同一个检查点目录。`--mtp-draft-tokens`
+默认 3，可设为 1–3。`--max-sequences 1`（App 的「并发请求数」
+设为 1）时，M5 profile 把草稿一起验证，每步固定起草 2 个。并发上限更大时，每个请求从配置值起步，
+按接受率和验证开销在 1 到配置值之间调整。最多 4 个 MTP 请求一起解码；上限超过 4 时，启动日志会给出
+警告，多出的请求在准入队列里等待。启用 MTP 时，Qwen4 使用请求内的 QSA 历史。普通解码支持
 持久化前缀复用。
 
 ## 请求与缓存限制
 
 - CLI 文本和视觉贪心请求均可使用 MTP；视觉请求在视觉 token 替换后，使用文本主干隐藏状态驱动 draft。
-- 服务支持 `--max-sequences N`，N 至少为 1。符合条件的贪心请求可以使用 MTP，视觉请求需先完成视觉预填充。符合条件的采样请求在独占执行时，可在调度器试测或已确认该请求形状有收益的情况下使用精确 MTP 采样。其他采样请求走普通解码。
+- 服务支持 `--max-sequences N`，N 至少为 1；模型可以限制一起解码的 MTP 请求数（Qwen4 为 4）。符合条件的贪心请求可以使用 MTP，视觉请求需先完成视觉预填充。符合条件的采样请求在独占执行时，可在调度器试测或已确认该请求形状有收益的情况下使用精确 MTP 采样。其他采样请求走普通解码。
 - Qwen3 系列模型可将 `--paged-prefix-cache-dir` 与 MTP 组合，重复的兼容文本/视觉请求同时恢复主模型和 draft 缓存。不带值时目录为 `~/.ironmlx/cache/paged_prefix_cache`。
 - `--mtp-draft-tokens` 是启动配置，省略时按模型选择默认 draft 深度。
 

@@ -28,9 +28,13 @@ It also accepts the DSpark drafter shipped inside an Inkling 2 Mini checkpoint t
 
 For Qwen4 35B A3B oQ4e, enable **MTP acceleration** in the App's model
 settings. For the CLI, pass the same checkpoint directory to `--model`
-and `--mtp-model-dir`. The default is three draft tokens, with a range of
-one to three. Set the App’s concurrent request limit to 1 or 4, or use
-`--max-sequences 1` or `--max-sequences 4` in the CLI. Qwen4 uses a
+and `--mtp-model-dir`. `--mtp-draft-tokens` defaults to 3 and accepts 1 to
+3. With `--max-sequences 1` (the App's concurrent request limit set to 1), the
+M5 profile verifies the drafts together and uses a fixed two drafts per step.
+With a larger limit, each request starts at the configured count and adjusts
+between one and that count from its acceptance rate and verification cost. At
+most four MTP requests decode together; with a limit above 4, the server logs a
+warning at startup and further requests wait in the admission queue. Qwen4 uses a
 request-local QSA history while MTP is enabled.
 Persistent prefix reuse is available when using ordinary decoding.
 
@@ -42,6 +46,7 @@ Persistent prefix reuse is available when using ordinary decoding.
   requests. VL requests use the scheduler-backed MTP path so the draft head sees
   the text-backbone hidden state produced after vision token replacement.
 - `ironmlx serve --mtp-model-dir` supports `--max-sequences N` for `N >= 1`.
+  A model can bound how many MTP requests decode together (Qwen4: 4).
 - Server MTP supports eligible greedy requests, including Qwen VL requests
   after vision prefill produces the text-backbone state. An eligible sampled
   request running alone can use exact MTP sampling when the scheduler enters
