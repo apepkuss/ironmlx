@@ -174,6 +174,14 @@ pub(crate) fn image_error_response(
     error: anyhow::Error,
     protocol: super::api_error::ApiProtocol,
 ) -> Response {
+    if let Some(error) = error.downcast_ref::<super::image_input::ImageCountExceeded>() {
+        return super::api_error::ApiError::from_status(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ironmlx_lm::core::image_input::ImageInputError::ImageCountExceeded.code(),
+            error.message(),
+        )
+        .into_response(protocol);
+    }
     if let Some(error) = error.downcast_ref::<ironmlx_lm::core::image_input::ImageInputError>() {
         return super::api_error::ApiError::from_status(
             super::image_input::image_error_status(*error),

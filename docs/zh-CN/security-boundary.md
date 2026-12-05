@@ -34,8 +34,8 @@ OpenAI 兼容 API 仅接受严格的 `data:image/jpeg;base64,...`、PNG 或 WebP
 Anthropic 兼容 API 接受同样的受控 base64 source。IronMLX 永远不会抓取 HTTP/HTTPS
 图片 URL。跨机器客户端必须自行读取图片并上传内容。
 
-资源会在昂贵的预处理前限制：请求体 32 MiB、文本 16 MiB、每次最多 8 张图片、每张
-解码 10 MiB、总解码 24 MiB、宽高 8192 像素、单张像素 16,777,216、总像素 33,554,432、
+资源会在昂贵的预处理前限制：请求体 32 MiB、文本 16 MiB、每次最多 32 张图片（含之前消息里的图片）、每张
+解码 10 MiB、总解码 24 MiB、宽高 8192 像素、单张像素 16,777,216、总像素 134,217,728、
 单张 decoder 分配 96 MiB，以及最多 2 个并发预处理任务。
 
 通过检查的图片再按模型要求缩放。Qwen 模型保持宽高比，两边对齐到 32 像素，并把像素数调整到模型
@@ -55,7 +55,7 @@ Anthropic 兼容 API 接受同样的受控 base64 source。IronMLX 永远不会�
 | 413 | `image_encoded_too_large` | base64 值超过解码前上限 |
 | 413 | `image_decoded_too_large` | 单张解码图片超过 10 MiB |
 | 413 | `image_total_decoded_too_large` | 图片总解码大小超过 24 MiB |
-| 413 | `image_count_exceeded` | 图片数量超过 8 张 |
+| 413 | `image_count_exceeded` | 图片数量超过 32 张（含之前消息里的图片） |
 | 413 | `image_dimensions_exceeded` | 宽或高超过 8192 像素 |
 | 413 | `image_pixel_budget_exceeded` | 单张图片超过像素预算 |
 | 413 | `image_total_pixel_budget_exceeded` | 图片总像素超过预算 |

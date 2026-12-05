@@ -625,9 +625,19 @@ pub async fn expand_image_parts_in_messages(
     messages: Vec<ChatMessage>,
     vision_input: &VisionInputConfig,
 ) -> anyhow::Result<(Vec<ChatMessage>, Option<Vec<Array>>, Vec<(i32, i32, i32)>)> {
-    if messages.iter().any(|message| matches!(&message.content,
-        Content::Parts(parts) if parts.iter().any(|part| matches!(part, ContentPart::ImageUrl { .. })))) {
+    let images = messages
+        .iter()
+        .map(|message| match &message.content {
+            Content::Parts(parts) => parts
+                .iter()
+                .filter(|part| matches!(part, ContentPart::ImageUrl { .. }))
+                .count(),
+            Content::Text(_) | Content::Prepared(_) => 0,
+        })
+        .sum::<usize>();
+    if images > 0 {
         vision_input.validate_image_input()?;
+        super::image_input::ImageCountExceeded::check(images)?;
     }
     let decoded = decode_openai_messages(messages)?;
     expand_decoded_messages_bounded(decoded, vision_input.clone()).await

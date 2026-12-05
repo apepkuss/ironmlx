@@ -3,7 +3,10 @@ use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, ImageReader};
 
-pub const MAX_IMAGE_COUNT: usize = 8;
+/// Counts every image in the request, earlier messages included, so a long
+/// conversation with screenshots fits; the context limit still bounds the
+/// image tokens they become.
+pub const MAX_IMAGE_COUNT: usize = 32;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_TOTAL_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 /// Room for a 1M-token prompt (Qwen4 MoE) at up to 16 bytes per token while
@@ -12,7 +15,8 @@ pub const MAX_TOTAL_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_SIDE: u32 = 8192;
 pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
-pub const MAX_TOTAL_IMAGE_PIXELS: u64 = 33_554_432;
+/// Eight images at the per-image maximum, or 32 at 4,194,304 pixels.
+pub const MAX_TOTAL_IMAGE_PIXELS: u64 = 134_217_728;
 pub const MAX_IMAGE_DECODER_ALLOC_BYTES: u64 = 96 * 1024 * 1024;
 pub const MAX_IMAGE_BASE64_BYTES: usize = 4 * MAX_IMAGE_BYTES.div_ceil(3);
 
@@ -60,13 +64,15 @@ impl ImageInputError {
             }
             Self::DataUrlInvalid => "The image data URL is malformed.",
             Self::MediaTypeUnsupported => "Only JPEG, PNG, and WebP images are supported.",
-            Self::ImageCountExceeded => "A request may contain at most 8 images.",
+            Self::ImageCountExceeded => {
+                "A request may contain at most 32 images, including images in earlier messages."
+            }
             Self::EncodedTooLarge => "An encoded image exceeds the base64 size limit.",
             Self::DecodedTooLarge => "A decoded image exceeds the 10 MiB limit.",
             Self::TotalDecodedTooLarge => "Decoded images exceed the 24 MiB request limit.",
             Self::DimensionsExceeded => "An image dimension exceeds 8192 pixels.",
             Self::PixelBudgetExceeded => "An image exceeds the 16 megapixel limit.",
-            Self::TotalPixelBudgetExceeded => "Images exceed the 32 megapixel request limit.",
+            Self::TotalPixelBudgetExceeded => "Images exceed the 128 megapixel request limit.",
             Self::TextTooLarge => "Text content exceeds the 16 MiB request limit.",
             Self::DecodeFailed => "The image could not be decoded safely.",
         }
