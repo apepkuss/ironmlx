@@ -664,7 +664,7 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
             if args.dflash2_model_dir.is_some() {
                 1536 << 20
             } else if tokenizer.uses_qwen4_chat() && args.mtp_model_dir.is_some() {
-                ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(&model_dir)?
+                ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(&model_dir)?
             } else {
                 0
             },
@@ -744,17 +744,30 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
                 run_generation_with_model(&model, &tokenizer, &loader, model_type, &args)
             }
         }
-        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext
-        | ironmlx_lm::models::ModelArchitecture::Qwen4Moe => {
-            let model = flash_plan
-                .as_ref()
-                .context("Flash load plan missing")?
-                .build_model(&loader)?;
+        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
+            let Some(ironmlx_runtime::core::flash_load::FlashPlan::FlashNext(plan)) =
+                flash_plan.as_ref()
+            else {
+                anyhow::bail!("Flash-Next load plan missing");
+            };
+            anyhow::ensure!(args.mtp_model_dir.is_none(), "Flash-Next has no MTP head");
+            let model = plan.build_model(&loader)?;
             if let Some(family) = dflash2_family {
                 run_generation_with_dflash2_model(
                     &model, family, &tokenizer, &loader, model_type, &args,
                 )
-            } else if let Some(draft_dir) = &args.mtp_model_dir {
+            } else {
+                run_generation_with_model(&model, &tokenizer, &loader, model_type, &args)
+            }
+        }
+        ironmlx_lm::models::ModelArchitecture::Qwen4Moe => {
+            let Some(ironmlx_runtime::core::flash_load::FlashPlan::Qwen4(plan)) =
+                flash_plan.as_ref()
+            else {
+                anyhow::bail!("Qwen4 MoE load plan missing");
+            };
+            let model = plan.build_model(&loader)?;
+            if let Some(draft_dir) = &args.mtp_model_dir {
                 let validation = ironmlx_runtime::core::model_validation::validate_mtp_pair(
                     &model_dir,
                     draft_dir,

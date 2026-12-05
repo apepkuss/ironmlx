@@ -1,7 +1,8 @@
-//! Opt-in bitwise reference of greedy decode for the checkpoints served by
-//! `qwen4_exp` (Qwen3.8 Flash-Next and Qwen4 MoE), so two builds can be shown
-//! to produce identical logits on the same prompts. The model is loaded through
-//! the production load plan, so a checkpoint gets its own execution profile.
+//! Opt-in bitwise reference of greedy decode for Qwen3.8 Flash-Next
+//! (`qwen4_exp`) and Qwen4 MoE (`qwen4_moe`), so two builds can be shown to
+//! produce identical logits on the same prompts. The model is loaded through
+//! its own production load plan, so a checkpoint gets its own execution
+//! profile.
 //!
 //! Each case prefills a prompt, then hashes every single-token decode step's
 //! float32 logits and greedy token. On Flash-Next every other step also hashes
@@ -16,12 +17,19 @@
 //! mask; each case reports them as `qsa_mask_steps`.
 use ironmlx_lm::{
     core::Tokenizer,
-    models::qwen4_exp::{
-        load_plan::{FlashLoadPlan, FlashLoadRequest},
-        text_model::FlashTextModel,
+    models::{
+        qwen4_exp::{
+            config::FlashTextConfig,
+            load_plan::{FlashLoadPlan, FlashLoadRequest},
+            text_model::{FlashCache, FlashTextModel},
+        },
+        qwen4_moe::{
+            load_plan::{Qwen4LoadPlan, Qwen4LoadRequest},
+            text_model::Qwen4TextModel,
+        },
     },
 };
-use mlx::Dtype;
+use mlx::{Array, Dtype};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -79,6 +87,47 @@ fn cases(tokenizer: &Tokenizer) -> Vec<(&'static str, Vec<u32>, usize)> {
     cases
 }
 
+/// The forward entry points this reference drives, shared by both models.
+trait DecodeModel {
+    fn config(&self) -> &FlashTextConfig;
+    fn new_cache(&self, cap: i32) -> anyhow::Result<FlashCache>;
+    fn prefill(&self, tokens: &[u32], cache: &mut FlashCache) -> anyhow::Result<()>;
+    fn decode(
+        &self,
+        token: u32,
+        cache: &mut FlashCache,
+        captures: &[usize],
+    ) -> anyhow::Result<(Array, Vec<Array>)>;
+}
+
+macro_rules! decode_model {
+    ($model:ty) => {
+        impl DecodeModel for $model {
+            fn config(&self) -> &FlashTextConfig {
+                &self.config
+            }
+            fn new_cache(&self, cap: i32) -> anyhow::Result<FlashCache> {
+                <$model>::new_cache(self, cap)
+            }
+            fn prefill(&self, tokens: &[u32], cache: &mut FlashCache) -> anyhow::Result<()> {
+                self.forward_hidden_tokens_on(tokens, cache, &[], ().into())?;
+                Ok(())
+            }
+            fn decode(
+                &self,
+                token: u32,
+                cache: &mut FlashCache,
+                captures: &[usize],
+            ) -> anyhow::Result<(Array, Vec<Array>)> {
+                let output = self.forward_tokens_on(&[token], cache, captures, ().into())?;
+                Ok((output.logits, output.captures))
+            }
+        }
+    };
+}
+decode_model!(FlashTextModel);
+decode_model!(Qwen4TextModel);
+
 struct CaseResult {
     digest: String,
     tokens: Vec<u32>,
@@ -87,13 +136,14 @@ struct CaseResult {
     median_ms: f64,
 }
 
-fn decode_case(model: &FlashTextModel, tokens: &[u32], steps: usize) -> CaseResult {
+fn decode_case(model: &dyn DecodeModel, tokens: &[u32], steps: usize) -> CaseResult {
     assert!(steps > 4, "at least five decode steps are required");
     assert!(
         tokens.len() + steps < MAX_CACHE_CAP,
         "prompt exceeds the cache cap"
     );
-    let capture_layers: &[usize] = if model.config.model_type == "qwen4_exp_text" {
+    let config = model.config();
+    let capture_layers: &[usize] = if config.model_type == "qwen4_exp_text" {
         &FLASH_CAPTURE_LAYERS
     } else {
         &[]
@@ -103,12 +153,10 @@ fn decode_case(model: &FlashTextModel, tokens: &[u32], steps: usize) -> CaseResu
     // the first decode input.
     let (head, last) = tokens.split_at(tokens.len() - 1);
     for chunk in head.chunks(PREFILL_CHUNK) {
-        model
-            .forward_hidden_tokens_on(chunk, &mut cache, &[], ().into())
-            .unwrap();
+        model.prefill(chunk, &mut cache).unwrap();
     }
-    let vocab = model.config.vocab_size as usize;
-    let picks = model.config.indexer_budget / model.config.indexer_compress_ratio;
+    let vocab = config.vocab_size as usize;
+    let picks = config.indexer_budget / config.indexer_compress_ratio;
     let mut hash = Sha256::new();
     let mut feed = last[0];
     let mut generated = Vec::with_capacity(steps);
@@ -116,18 +164,16 @@ fn decode_case(model: &FlashTextModel, tokens: &[u32], steps: usize) -> CaseResu
     let mut mask_steps = 0;
     for step in 0..steps {
         let total = (tokens.len() + step) as i32;
-        mask_steps += usize::from(total / model.config.indexer_compress_ratio > picks);
+        mask_steps += usize::from(total / config.indexer_compress_ratio > picks);
         let captures: &[usize] = if step % 2 == 1 { capture_layers } else { &[] };
         let started = Instant::now();
-        let output = model
-            .forward_tokens_on(&[feed], &mut cache, captures, ().into())
-            .unwrap();
+        let (logits, output_captures) = model.decode(feed, &mut cache, captures).unwrap();
         // Timing covers plain decode steps only, after warm-up.
         if captures.is_empty() && step >= 4 {
             millis.push(started.elapsed().as_secs_f64() * 1e3);
         }
-        assert_eq!(output.captures.len(), captures.len());
-        for capture in &output.captures {
+        assert_eq!(output_captures.len(), captures.len());
+        for capture in &output_captures {
             for value in capture
                 .astype(Dtype::Float32)
                 .unwrap()
@@ -137,8 +183,7 @@ fn decode_case(model: &FlashTextModel, tokens: &[u32], steps: usize) -> CaseResu
                 hash.update(value.to_bits().to_le_bytes());
             }
         }
-        let logits = output
-            .logits
+        let logits = logits
             .astype(Dtype::Float32)
             .unwrap()
             .to_vec::<f32>()
@@ -206,18 +251,26 @@ fn real_flash_resident_decode_digest() {
 
     mlx::memory::set_cache_limit(512 * 1024 * 1024);
     mlx::memory::set_wired_limit(96usize << 30).unwrap();
-    let request = FlashLoadRequest::new(USABLE_BYTES, 1, MAX_CACHE_CAP, PREFILL_CHUNK, 0)
-        .with_environment()
-        .unwrap();
-    let plan = FlashLoadPlan::inspect(&snapshot, &request).unwrap();
-    let loader = plan.open_loader(&snapshot).unwrap();
-    let model = plan.build_model(&loader).unwrap();
-    drop(loader);
+    let model: Box<dyn DecodeModel> = if model_type == "qwen4_moe" {
+        let request = Qwen4LoadRequest::new(USABLE_BYTES, 1, MAX_CACHE_CAP, PREFILL_CHUNK, 0)
+            .with_environment()
+            .unwrap();
+        let plan = Qwen4LoadPlan::inspect(&snapshot, &request).unwrap();
+        let loader = plan.open_loader(&snapshot).unwrap();
+        Box::new(plan.build_model(&loader).unwrap())
+    } else {
+        let request = FlashLoadRequest::new(USABLE_BYTES, 1, MAX_CACHE_CAP, PREFILL_CHUNK, 0)
+            .with_environment()
+            .unwrap();
+        let plan = FlashLoadPlan::inspect(&snapshot, &request).unwrap();
+        let loader = plan.open_loader(&snapshot).unwrap();
+        Box::new(plan.build_model(&loader).unwrap())
+    };
 
     let mut results = serde_json::Map::new();
     for (name, tokens, steps) in cases(&tokenizer) {
         assert!(!tokens.is_empty(), "{name} prompt must not be empty");
-        let result = decode_case(&model, &tokens, steps);
+        let result = decode_case(model.as_ref(), &tokens, steps);
         println!(
             "case={name} decode_digest={} prompt_tokens={} steps={steps} qsa_mask_steps={} decode_ms_median={:.3}",
             result.digest, result.prompt_tokens, result.mask_steps, result.median_ms

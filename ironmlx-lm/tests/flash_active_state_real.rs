@@ -5,10 +5,7 @@ use ironmlx_lm::{
         tensor_file::ModelTensorFiles,
         weights::{QuantMeta, QuantMode, WeightMap},
     },
-    models::qwen4_exp::{
-        attention::{QsaAttention, QsaState},
-        config::FlashTextConfig,
-    },
+    models::qwen4_exp::attention::{QsaAttention, QsaState},
 };
 use mlx::{Array, Dtype};
 use std::{collections::HashMap, path::Path};
@@ -44,7 +41,7 @@ fn real_qsa_ssd_prefill_decode_rollback_and_forks() {
     let path = Path::new(&snapshot);
     let root: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(path.join("config.json")).unwrap()).unwrap();
-    let cfg = FlashTextConfig::from_root(&root).unwrap();
+    let cfg = ironmlx_lm::models::qwen4_exp::config::from_root(&root).unwrap();
     let files = ModelTensorFiles::open(path).unwrap();
     let mut tensors = HashMap::new();
     for (name, info) in files
@@ -68,8 +65,7 @@ fn real_qsa_ssd_prefill_decode_rollback_and_forks() {
         HashMap::new(),
     );
     let attention =
-        QsaAttention::from_weights_ordinary(&weights, "model.layers.3.self_attn", &cfg, 128 << 20)
-            .unwrap();
+        QsaAttention::from_weights(&weights, "model.layers.3.self_attn", &cfg, 128 << 20).unwrap();
     let dir = std::env::temp_dir().join(format!("flash-qsa-state-{}", uuid::Uuid::new_v4()));
     let wide = std::env::var("IRONMLX_FLASH_ACTIVE_WIDE").as_deref() == Ok("1");
     let read_cache = if wide { 16 << 20 } else { 64 << 10 };

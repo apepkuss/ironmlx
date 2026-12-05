@@ -30,6 +30,7 @@ use ironmlx_image::models::QwenImage21Pipeline;
 use ironmlx_lm::core::model::Model;
 use ironmlx_lm::core::speculative_model::MtpSpeculativeModel;
 use ironmlx_lm::models::qwen4_exp::text_model::FlashTextModel;
+use ironmlx_lm::models::qwen4_moe::text_model::Qwen4TextModel;
 use {ironmlx_lm::core::loader::Loader, ironmlx_lm::core::tokenizer::Tokenizer};
 use {
     ironmlx_lm::models::DiffusionGemmaConfig, ironmlx_lm::models::DiffusionGemmaGenerationConfig,
@@ -747,7 +748,8 @@ pub enum EngineVariant {
     Qwen35(AppState<Qwen35Model>),
     Qwen35Moe(AppState<Qwen35MoeModel>),
     Qwen36Moe(AppState<Qwen36MoeModel>),
-    Qwen38FlashNext(AppState<FlashTextModel>, ModelArchitecture),
+    Qwen38FlashNext(AppState<FlashTextModel>),
+    Qwen4Moe(AppState<Qwen4TextModel>),
     Gemma4(AppState<Gemma4Model>),
     Gemma4Drafter(Box<Gemma4DrafterAppState>),
     Glm4MoeLite(AppState<Glm4MoeLiteModel>),
@@ -1369,7 +1371,7 @@ impl EnginePoolState {
     pub async fn preview_flash_load(
         &self,
         model: &EngineModelConfig,
-    ) -> Result<Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>> {
+    ) -> Result<Option<super::flash_load::FlashPlan>> {
         if !model.path.join("config.json").is_file() || !super::flash_load::is_flash(&model.path)? {
             return Ok(None);
         }
@@ -2234,7 +2236,7 @@ impl EnginePoolInner {
         tracker: &LoadTracker,
     ) -> Result<(
         Option<MemoryReservation>,
-        Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>,
+        Option<super::flash_load::FlashPlan>,
     )> {
         let target_id = model.id.as_str();
         let (pool_has_flash, planned_occupied) =
@@ -2271,7 +2273,7 @@ impl EnginePoolInner {
             None
         };
         let estimated_weight_bytes = if let Some(plan) = &flash_plan {
-            plan.residency.peak_bytes as usize
+            plan.peak_bytes() as usize
         } else {
             estimated_engine_weight_bytes(model)?
         };
@@ -3300,20 +3302,18 @@ impl EngineSlot {
     }
 }
 
+/// Reserved peak of a loaded Flash-graph model: its weights plus the request
+/// state `cache_cost` charges per token and per sequence, given whether its
+/// request KV is paged.
 fn flash_reserved_peak(
     weights: usize,
     batch: usize,
     cap: usize,
     paging: Option<&ironmlx_lm::core::paging_stats::PagingTelemetry>,
-    architecture: ModelArchitecture,
+    cache_cost: fn(bool) -> (u64, u64),
 ) -> usize {
     let active = paging.is_some_and(|p| p.active_state_enabled());
-    let text_model_type = match architecture {
-        ModelArchitecture::Qwen4Moe => "qwen4_moe_text",
-        _ => "qwen4_exp_text",
-    };
-    let (token, fixed) =
-        ironmlx_lm::models::qwen4_exp::load_plan::model_cache_cost(text_model_type, active);
+    let (token, fixed) = cache_cost(active);
     weights.saturating_add(
         batch.saturating_mul(
             cap.saturating_mul(token as usize)
@@ -3324,16 +3324,29 @@ fn flash_reserved_peak(
 
 impl EngineVariant {
     fn flash_peak_bytes(&self) -> Option<usize> {
-        let Self::Qwen38FlashNext(state, architecture) = self else {
-            return None;
-        };
-        Some(flash_reserved_peak(
-            state.model_weight_bytes,
-            state.b_max,
-            state.effective_cap_max,
-            state.health_collector.paging.as_deref(),
-            *architecture,
-        ))
+        fn peak<M>(state: &AppState<M>, cache_cost: fn(bool) -> (u64, u64)) -> usize
+        where
+            M: Model + ironmlx_lm::core::vision::DenseVlMethods + Send + 'static,
+        {
+            flash_reserved_peak(
+                state.model_weight_bytes,
+                state.b_max,
+                state.effective_cap_max,
+                state.health_collector.paging.as_deref(),
+                cache_cost,
+            )
+        }
+        match self {
+            Self::Qwen38FlashNext(state) => Some(peak(
+                state,
+                ironmlx_lm::models::qwen4_exp::load_plan::flash_cache_cost,
+            )),
+            Self::Qwen4Moe(state) => Some(peak(
+                state,
+                ironmlx_lm::models::qwen4_moe::load_plan::model_cache_cost,
+            )),
+            _ => None,
+        }
     }
 
     fn context_window(&self) -> Option<usize> {
@@ -3341,7 +3354,8 @@ impl EngineVariant {
             Self::Qwen35(state) => state.effective_cap_max,
             Self::Qwen35Moe(state) => state.effective_cap_max,
             Self::Qwen36Moe(state) => state.effective_cap_max,
-            Self::Qwen38FlashNext(state, _) => state.effective_cap_max,
+            Self::Qwen38FlashNext(state) => state.effective_cap_max,
+            Self::Qwen4Moe(state) => state.effective_cap_max,
             Self::Gemma4(state) => state.effective_cap_max,
             Self::Gemma4Drafter(state) => state.base.effective_cap_max,
             Self::Glm4MoeLite(state) => state.effective_cap_max,
@@ -3367,9 +3381,10 @@ impl EngineVariant {
             Self::Qwen35(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Qwen35Moe(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Qwen36Moe(state) => state.request_execution.clear_shared_prompt_lookup().await,
-            Self::Qwen38FlashNext(state, _) => {
+            Self::Qwen38FlashNext(state) => {
                 state.request_execution.clear_shared_prompt_lookup().await
             }
+            Self::Qwen4Moe(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Gemma4(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Gemma4Drafter(state) => {
                 state
@@ -3462,7 +3477,10 @@ impl EngineVariant {
             Self::Qwen36Moe(state) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
-            Self::Qwen38FlashNext(state, _) => {
+            Self::Qwen38FlashNext(state) => {
+                LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
+            }
+            Self::Qwen4Moe(state) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
             Self::Gemma4(state) => {
@@ -3524,7 +3542,8 @@ impl EngineVariant {
             Self::Llama(state) => state.tokenizer.native_output_dialect(),
             Self::Inkling2(state) => state.tokenizer.native_output_dialect(),
             Self::MiniCpmV46(state) => state.tokenizer.native_output_dialect(),
-            Self::Qwen38FlashNext(state, _) => state.tokenizer.native_output_dialect(),
+            Self::Qwen38FlashNext(state) => state.tokenizer.native_output_dialect(),
+            Self::Qwen4Moe(state) => state.tokenizer.native_output_dialect(),
             Self::DiffusionGemma(state) => state.tokenizer.native_output_dialect(),
             Self::QwenImage(_)
             | Self::Audio(_)
@@ -3543,7 +3562,8 @@ impl EngineVariant {
             Self::Qwen35(_) => "qwen3_5",
             Self::Qwen35Moe(_) => "qwen3_5_moe",
             Self::Qwen36Moe(_) => "qwen3_6_moe",
-            Self::Qwen38FlashNext(_, architecture) => architecture.model_type(),
+            Self::Qwen38FlashNext(_) => "qwen4_exp",
+            Self::Qwen4Moe(_) => "qwen4_moe",
             Self::Gemma4(_) => "gemma4",
             Self::Gemma4Drafter(_) => "gemma4",
             Self::Glm4MoeLite(_) => "glm4_moe_lite",
@@ -3568,7 +3588,8 @@ impl EngineVariant {
             Self::Qwen35(state) => state.model_weight_bytes,
             Self::Qwen35Moe(state) => state.model_weight_bytes,
             Self::Qwen36Moe(state) => state.model_weight_bytes,
-            Self::Qwen38FlashNext(state, _) => state.model_weight_bytes,
+            Self::Qwen38FlashNext(state) => state.model_weight_bytes,
+            Self::Qwen4Moe(state) => state.model_weight_bytes,
             Self::Gemma4(state) => state.model_weight_bytes,
             Self::Gemma4Drafter(state) => state.base.model_weight_bytes,
             Self::Glm4MoeLite(state) => state.model_weight_bytes,
@@ -3617,7 +3638,8 @@ impl EngineVariant {
             Self::Qwen35(state) => causal_pending_requests(state),
             Self::Qwen35Moe(state) => causal_pending_requests(state),
             Self::Qwen36Moe(state) => causal_pending_requests(state),
-            Self::Qwen38FlashNext(state, _) => causal_pending_requests(state),
+            Self::Qwen38FlashNext(state) => causal_pending_requests(state),
+            Self::Qwen4Moe(state) => causal_pending_requests(state),
             Self::Gemma4(state) => causal_pending_requests(state),
             Self::Gemma4Drafter(state) => causal_pending_requests(&state.base),
             Self::Glm4MoeLite(state) => causal_pending_requests(state),
@@ -3642,7 +3664,8 @@ impl EngineVariant {
             Self::Qwen35(state) => state.runtime_usage.snapshot(true),
             Self::Qwen35Moe(state) => state.runtime_usage.snapshot(true),
             Self::Qwen36Moe(state) => state.runtime_usage.snapshot(true),
-            Self::Qwen38FlashNext(state, _) => state.runtime_usage.snapshot(true),
+            Self::Qwen38FlashNext(state) => state.runtime_usage.snapshot(true),
+            Self::Qwen4Moe(state) => state.runtime_usage.snapshot(true),
             Self::Gemma4(state) => state.runtime_usage.snapshot(true),
             Self::Gemma4Drafter(state) => state.base.runtime_usage.snapshot(true),
             Self::Glm4MoeLite(state) => state.runtime_usage.snapshot(true),
@@ -3700,9 +3723,8 @@ impl EngineVariant {
             Self::Llama(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Inkling2(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::MiniCpmV46(state) => causal(&state.health_collector, &state.runtime_usage),
-            Self::Qwen38FlashNext(state, _) => {
-                causal(&state.health_collector, &state.runtime_usage)
-            }
+            Self::Qwen38FlashNext(state) => causal(&state.health_collector, &state.runtime_usage),
+            Self::Qwen4Moe(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Diarization(state) => queue(
                 Box::new(state.queue_counter()),
                 super::diarization_execution::DIARIZATION_QUEUE_CAPACITY,
@@ -3813,7 +3835,7 @@ struct ResolvedEngineMtpConfig {
 
 fn flash_mtp_bytes(model: &EngineModelConfig) -> Result<u64> {
     if model.mtp.is_some() {
-        ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(&model.path)
+        ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(&model.path)
     } else {
         Ok(0)
     }
@@ -3955,7 +3977,7 @@ async fn load_engine_variant(
     model: &EngineModelConfig,
     runtime: &EngineRuntimeOptions,
     tracker: &LoadTracker,
-    flash_plan: Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>,
+    flash_plan: Option<super::flash_load::FlashPlan>,
 ) -> Result<EngineVariant> {
     tracker.enter_stage(LoadStage::ReadingWeights);
     #[cfg(test)]
@@ -4188,8 +4210,10 @@ async fn load_engine_variant(
                 Ok(EngineVariant::Gemma4(state))
             }
         }
-        ModelArchitecture::Qwen38FlashNext | ModelArchitecture::Qwen4Moe => {
-            let plan = flash_plan.as_ref().context("Flash load plan missing")?;
+        ModelArchitecture::Qwen38FlashNext => {
+            let Some(super::flash_load::FlashPlan::FlashNext(plan)) = flash_plan.as_ref() else {
+                bail!("Flash-Next load plan missing");
+            };
             let model_impl = plan.build_model(&loader)?;
             // The Flash loader already materialized the retained weights;
             // only the deferred vision tower remains cold.
@@ -4204,23 +4228,6 @@ async fn load_engine_variant(
             let mut flash_runtime = runtime.clone();
             flash_runtime.kv_cache_turboquant_bits = None;
             flash_runtime.active_kv_offload = crate::core::cache::ActiveKvOffloadConfig::disabled();
-            if let Some(mtp) = mtp_config {
-                let state = build_mtp_causal_state(
-                    model_impl,
-                    tokenizer,
-                    model,
-                    &flash_runtime,
-                    estimate,
-                    None,
-                    None,
-                    mtp,
-                    None,
-                    vision_input,
-                    tracker,
-                )
-                .await?;
-                return Ok(EngineVariant::Qwen38FlashNext(state, architecture));
-            }
             let state = build_plain_or_prompt_lookup_causal_state(
                 model_impl,
                 tokenizer,
@@ -4234,7 +4241,57 @@ async fn load_engine_variant(
                 tracker,
             )
             .await?;
-            Ok(EngineVariant::Qwen38FlashNext(state, architecture))
+            Ok(EngineVariant::Qwen38FlashNext(state))
+        }
+        ModelArchitecture::Qwen4Moe => {
+            let Some(super::flash_load::FlashPlan::Qwen4(plan)) = flash_plan.as_ref() else {
+                bail!("Qwen4 MoE load plan missing");
+            };
+            let model_impl = plan.build_model(&loader)?;
+            // The Qwen4 loader already materialized the retained weights;
+            // only the deferred vision tower remains cold.
+            let mut estimate = StaticMemoryEstimate::from_allocated_weights(
+                component_bytes.text,
+                plan.vision_weight_bytes as usize,
+            );
+            estimate.allocated.vision = false;
+            drop(loader);
+            // Global App KV settings apply only to architectures whose
+            // complete auxiliary state has qualified those storage formats.
+            let mut qwen4_runtime = runtime.clone();
+            qwen4_runtime.kv_cache_turboquant_bits = None;
+            qwen4_runtime.active_kv_offload = crate::core::cache::ActiveKvOffloadConfig::disabled();
+            if let Some(mtp) = mtp_config {
+                let state = build_mtp_causal_state(
+                    model_impl,
+                    tokenizer,
+                    model,
+                    &qwen4_runtime,
+                    estimate,
+                    None,
+                    None,
+                    mtp,
+                    None,
+                    vision_input,
+                    tracker,
+                )
+                .await?;
+                return Ok(EngineVariant::Qwen4Moe(state));
+            }
+            let state = build_plain_or_prompt_lookup_causal_state(
+                model_impl,
+                tokenizer,
+                model,
+                &qwen4_runtime,
+                estimate,
+                paged_prefix_cache,
+                prefix_lru_cache,
+                prompt_lookup,
+                vision_input,
+                tracker,
+            )
+            .await?;
+            Ok(EngineVariant::Qwen4Moe(state))
         }
         ModelArchitecture::Glm4MoeLite => {
             let model_impl = run_load_section(|| Glm4MoeLiteModel::from_loader(&loader))
@@ -5038,42 +5095,25 @@ mod tests {
     #[test]
     fn loaded_flash_reservation_uses_active_storage_contract() {
         use ironmlx_lm::core::{active_pages::ActivePagesStats, paging_stats::PagingTelemetry};
-        use ironmlx_lm::models::ModelArchitecture;
+        let flash = ironmlx_lm::models::qwen4_exp::load_plan::flash_cache_cost;
+        let qwen4 = ironmlx_lm::models::qwen4_moe::load_plan::model_cache_cost;
         let paging = PagingTelemetry::new(false);
         assert_eq!(
-            super::flash_reserved_peak(
-                4usize << 30,
-                2,
-                32768,
-                Some(&paging),
-                ModelArchitecture::Qwen38FlashNext
-            ),
+            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging), flash),
             20usize << 30
         );
         paging.attach_active_state(std::sync::Arc::new(ActivePagesStats::default()));
         assert_eq!(
-            super::flash_reserved_peak(
-                4usize << 30,
-                2,
-                32768,
-                Some(&paging),
-                ModelArchitecture::Qwen38FlashNext
-            ),
+            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging), flash),
             11usize << 30
         );
         assert_eq!(
-            super::flash_reserved_peak(
-                4usize << 30,
-                2,
-                32768,
-                None,
-                ModelArchitecture::Qwen38FlashNext
-            ),
+            super::flash_reserved_peak(4usize << 30, 2, 32768, None, flash),
             20usize << 30
         );
         // Qwen4 charges its own attention-history cost.
         assert_eq!(
-            super::flash_reserved_peak(4usize << 30, 1, 32768, None, ModelArchitecture::Qwen4Moe),
+            super::flash_reserved_peak(4usize << 30, 1, 32768, None, qwen4),
             (4usize << 30) + 32768 * 58_608 + (2usize << 30)
         );
     }

@@ -467,7 +467,7 @@ impl Linear {
         if super::product_stable_qmm::q1_batch_armed() {
             if let Some(parts) = self.quantized_parts() {
                 if let Some(output) =
-                    crate::models::qwen4_exp::qwen4_m5::tiled_q8_on(x, &parts, target)?
+                    crate::models::qwen4_moe::qwen4_m5::tiled_q8_on(x, &parts, target)?
                 {
                     return Ok(output);
                 }
@@ -612,7 +612,7 @@ impl Linear {
         {
             if let [weight] = self.inner.arrays().as_slice() {
                 if weight.dtype() == mlx::Dtype::Bfloat16 {
-                    return crate::models::qwen4_exp::qwen4_m5::router_on(x, weight, target);
+                    return crate::models::qwen4_moe::qwen4_m5::router_on(x, weight, target);
                 }
             }
         }

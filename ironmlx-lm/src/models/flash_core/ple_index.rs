@@ -72,7 +72,7 @@ impl PleHistory {
         self.position = position;
         Ok(())
     }
-    pub(super) fn advance_token(&mut self, token: u32) -> Result<()> {
+    pub(crate) fn advance_token(&mut self, token: u32) -> Result<()> {
         self.position = self
             .position
             .checked_add(1)
@@ -225,7 +225,7 @@ impl PleIndex {
         Ok(rows)
     }
 
-    pub(super) fn device_hash_parameters(&self) -> Result<mlx::Array> {
+    pub(crate) fn device_hash_parameters(&self) -> Result<mlx::Array> {
         ensure!(
             self.spec.ngram_size == 3 && self.heads() == 16,
             "unsupported resident PLE hash"

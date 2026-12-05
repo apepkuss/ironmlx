@@ -76,7 +76,7 @@ pub struct GatedDeltaNet {
     cfg: GatedDeltaNetConfig,
     flash_math: bool,
     /// Flash q/k normalization scalars; set exactly when `flash_math` is.
-    flash_qk: Option<crate::models::qwen4_exp::math::DeltaQk>,
+    flash_qk: Option<crate::models::flash_core::math::DeltaQk>,
     kernel_no_mask: OnceLock<MetalKernel>,
     kernel_masked: OnceLock<MetalKernel>,
     kernel_no_state_no_mask: OnceLock<MetalKernel>,
@@ -114,7 +114,7 @@ impl GatedDeltaNet {
     pub fn from_flash_weights(
         source: &(impl WeightSource + ?Sized),
         prefix: &str,
-        cfg: &crate::models::qwen4_exp::config::FlashTextConfig,
+        cfg: &crate::models::flash_core::config::FlashTextConfig,
     ) -> Result<Self> {
         Self::from_flash_weights_with_layout(source, prefix, cfg, false)
     }
@@ -122,7 +122,7 @@ impl GatedDeltaNet {
     pub(crate) fn from_flash_weights_with_layout(
         source: &(impl WeightSource + ?Sized),
         prefix: &str,
-        cfg: &crate::models::qwen4_exp::config::FlashTextConfig,
+        cfg: &crate::models::flash_core::config::FlashTextConfig,
         fuse: bool,
     ) -> Result<Self> {
         let layout = |suffix| source.quant_meta_for(&format!("{prefix}.{suffix}"));
@@ -154,7 +154,7 @@ impl GatedDeltaNet {
             fuse,
         )?;
         layer.flash_math = true;
-        layer.flash_qk = Some(crate::models::qwen4_exp::math::DeltaQk::new(
+        layer.flash_qk = Some(crate::models::flash_core::math::DeltaQk::new(
             cfg.linear_key_head_dim,
             layer.norm.weight().dtype(),
         )?);
@@ -632,7 +632,7 @@ impl GatedDeltaNet {
                     && !defer_captured_state_commit
                     && per_row_lens.is_none() =>
             {
-                crate::models::qwen4_exp::qwen4_m5::gdn_prep_on(
+                crate::models::qwen4_moe::qwen4_m5::gdn_prep_on(
                     output,
                     c.conv_state(),
                     self.conv1d.weight(),
@@ -858,7 +858,7 @@ impl GatedDeltaNet {
 
             // Step 4: q/k rms_norm (no weight)
             let (q_scaled, k_scaled) = if self.flash_math {
-                crate::models::qwen4_exp::math::normalize_delta_qk_on(
+                crate::models::flash_core::math::normalize_delta_qk_on(
                     &q_per_head,
                     &k_per_head,
                     self.flash_qk
@@ -1062,7 +1062,7 @@ impl GatedDeltaNet {
                         )?;
                         &zeros
                     };
-                    let (y, state) = crate::models::qwen4_exp::gdn_kernel::prefill_on(
+                    let (y, state) = crate::models::flash_core::gdn_kernel::prefill_on(
                         &q, &k, &v, &g, &beta, state, target,
                     )?;
                     return Ok((y, Some(state)));
@@ -1282,7 +1282,7 @@ impl GatedDeltaNet {
                 target,
             )?;
             let normed = if self.flash_math {
-                crate::models::qwen4_exp::math::sigmoid_gated_rms_on(
+                crate::models::flash_core::math::sigmoid_gated_rms_on(
                     &y,
                     &z_per_head,
                     self.norm.weight(),

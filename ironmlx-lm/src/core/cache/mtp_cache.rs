@@ -10,7 +10,7 @@ use mlx::{Dtype, StreamOrDevice};
 
 use crate::core::cache::prefix_payload::PrefixMtpLayerPayload;
 use crate::core::cache::{KVCache, KVCacheSnapshot};
-use crate::models::qwen4_exp::attention::QsaState;
+use crate::models::flash_core::qsa_state::QsaState;
 use crate::Result;
 
 /// KV caches for the layers of an MTP head.

@@ -168,7 +168,7 @@ pub(crate) fn q1_batch_on(
     if p.mode != crate::core::weights::QuantMode::Affine || p.weight.ndim() != 2 {
         return Ok(None);
     }
-    if let Some(y) = crate::models::qwen4_exp::qwen4_m5::wide_qmv_on(x, &p, target)? {
+    if let Some(y) = crate::models::qwen4_moe::qwen4_m5::wide_qmv_on(x, &p, target)? {
         return Ok(Some(y));
     }
     let shape = x.shape();

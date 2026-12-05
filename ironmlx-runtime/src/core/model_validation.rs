@@ -116,7 +116,7 @@ pub fn validate_mtp_pair(
             ));
         }
         if base_raw["text_config"]["mtp_num_hidden_layers"] != 1
-            || ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(model_dir).is_err()
+            || ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(model_dir).is_err()
         {
             return Ok(MtpCompatibility::not_compatible(
                 MTP_MODEL_NOT_FOUND_CODE,

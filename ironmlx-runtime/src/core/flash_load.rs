@@ -1,6 +1,8 @@
 //! Flash load admission shared by the native App engine and CLI entrypoints.
 use anyhow::Result;
-use ironmlx_lm::models::qwen4_exp::load_plan::{FlashLoadPlan, FlashLoadRequest};
+use ironmlx_lm::core::active_pages::ActivePagesConfig;
+use ironmlx_lm::core::loader::Loader;
+use ironmlx_lm::models::{qwen4_exp, qwen4_moe};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,99 @@ pub fn is_flash(path: &Path) -> Result<bool> {
         "qwen4_exp" | "qwen4_moe"
     ))
 }
+
+/// The admitted load plan of a model built on the shared Flash graph
+/// components. Each model keeps its own planner; the runtime only needs the
+/// weight-loading and admission figures they have in common.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(untagged)]
+pub enum FlashPlan {
+    FlashNext(qwen4_exp::load_plan::FlashLoadPlan),
+    Qwen4(qwen4_moe::load_plan::Qwen4LoadPlan),
+}
+
+impl FlashPlan {
+    fn inspect(
+        path: &Path,
+        available: usize,
+        batch: usize,
+        cap: usize,
+        chunk: usize,
+        draft_bytes: u64,
+        active_pages: Option<ActivePagesConfig>,
+    ) -> Result<Self> {
+        let available = available as u64;
+        Ok(match read_model_type(path)?.as_str() {
+            "qwen4_moe" => {
+                let mut request = qwen4_moe::load_plan::Qwen4LoadRequest::new(
+                    available,
+                    batch,
+                    cap,
+                    chunk,
+                    draft_bytes,
+                );
+                request.active_pages = active_pages;
+                Self::Qwen4(qwen4_moe::load_plan::Qwen4LoadPlan::inspect(
+                    path,
+                    &request.with_environment()?,
+                )?)
+            }
+            _ => {
+                let mut request = qwen4_exp::load_plan::FlashLoadRequest::new(
+                    available,
+                    batch,
+                    cap,
+                    chunk,
+                    draft_bytes,
+                );
+                request.active_pages = active_pages;
+                Self::FlashNext(qwen4_exp::load_plan::FlashLoadPlan::inspect(
+                    path,
+                    &request.with_environment()?,
+                )?)
+            }
+        })
+    }
+
+    pub fn open_loader(&self, path: &Path) -> Result<Loader> {
+        match self {
+            Self::FlashNext(plan) => plan.open_loader(path),
+            Self::Qwen4(plan) => plan.open_loader(path),
+        }
+    }
+
+    pub fn open_loader_with(
+        &self,
+        path: &Path,
+        observer: &ironmlx_lm::core::LoadObserver,
+    ) -> Result<Loader> {
+        match self {
+            Self::FlashNext(plan) => plan.open_loader_with(path, observer),
+            Self::Qwen4(plan) => plan.open_loader_with(path, observer),
+        }
+    }
+
+    pub fn peak_bytes(&self) -> u64 {
+        match self {
+            Self::FlashNext(plan) => plan.residency.peak_bytes,
+            Self::Qwen4(plan) => plan.residency.peak_bytes,
+        }
+    }
+
+    pub fn vision_weight_bytes(&self) -> u64 {
+        match self {
+            Self::FlashNext(plan) => plan.vision_weight_bytes,
+            Self::Qwen4(plan) => plan.vision_weight_bytes,
+        }
+    }
+
+    fn capability_rank(&self) -> u8 {
+        match self {
+            Self::FlashNext(plan) => plan.capability_rank(),
+            Self::Qwen4(plan) => plan.capability_rank(),
+        }
+    }
+}
 pub fn plan(
     path: &Path,
     batch: usize,
@@ -23,7 +118,7 @@ pub fn plan(
     chunk: usize,
     draft_bytes: u64,
     limit: Option<usize>,
-) -> Result<FlashLoadPlan> {
+) -> Result<FlashPlan> {
     plan_with_occupied(path, batch, cap, chunk, draft_bytes, limit, 0)
 }
 
@@ -127,23 +222,19 @@ pub(crate) struct FlashPlanRequest<'a> {
 }
 
 impl FlashPlanRequest<'_> {
-    fn inspect(&self, available: usize) -> Result<FlashLoadPlan> {
-        let mut request = FlashLoadRequest::new(
-            available as u64,
+    fn inspect(&self, available: usize) -> Result<FlashPlan> {
+        let active_pages = self.active.enabled.then(|| {
+            ActivePagesConfig::for_memory(self.active.root.join("flash"), available as u64)
+        });
+        FlashPlan::inspect(
+            self.path,
+            available,
             self.batch,
             self.cap,
             self.chunk,
             self.draft_bytes,
-        );
-        if self.active.enabled {
-            request.active_pages = Some(
-                ironmlx_lm::core::active_pages::ActivePagesConfig::for_memory(
-                    self.active.root.join("flash"),
-                    available as u64,
-                ),
-            );
-        }
-        FlashLoadPlan::inspect(self.path, &request.with_environment()?)
+            active_pages,
+        )
     }
 
     pub(crate) fn admission(&self) -> FlashAdmission<'_> {
@@ -251,7 +342,7 @@ fn classify_attempt<P>(
 }
 
 pub(crate) enum AdmissionStep {
-    Done(Result<FlashLoadPlan>),
+    Done(Result<FlashPlan>),
     /// Temporarily short of host memory; poll again after this delay.
     Wait(Duration),
 }
@@ -276,7 +367,7 @@ impl FlashAdmission<'_> {
         let attempt = classify_attempt(
             budgets,
             |available| self.request.inspect(available),
-            |plan: &FlashLoadPlan| plan.capability_rank(),
+            |plan: &FlashPlan| plan.capability_rank(),
         );
         match attempt {
             AdmissionAttempt::Ready(plan) => {
@@ -339,7 +430,7 @@ pub fn plan_waiting_for_host_recovery(
     chunk: usize,
     draft_bytes: u64,
     active: &super::cache::ActiveKvOffloadConfig,
-) -> Result<FlashLoadPlan> {
+) -> Result<FlashPlan> {
     let request = FlashPlanRequest {
         path,
         batch,
@@ -368,7 +459,7 @@ pub(crate) fn plan_with_occupied(
     draft_bytes: u64,
     limit: Option<usize>,
     minimum_occupied: usize,
-) -> Result<FlashLoadPlan> {
+) -> Result<FlashPlan> {
     plan_with_active_occupied(
         path,
         batch,
@@ -391,19 +482,21 @@ pub fn plan_with_active_occupied(
     limit: Option<usize>,
     minimum_occupied: usize,
     active: &super::cache::ActiveKvOffloadConfig,
-) -> Result<FlashLoadPlan> {
+) -> Result<FlashPlan> {
     let available =
         admission_budgets(minimum_occupied, limit, BudgetCeiling::for_model(path)?)?.now;
-    let mut request = FlashLoadRequest::new(available as u64, batch, cap, chunk, draft_bytes);
-    if active.enabled && matches!(read_model_type(path)?.as_str(), "qwen4_exp" | "qwen4_moe") {
-        request.active_pages = Some(
-            ironmlx_lm::core::active_pages::ActivePagesConfig::for_memory(
-                active.root.join("flash"),
-                available as u64,
-            ),
-        );
-    }
-    FlashLoadPlan::inspect(path, &request.with_environment()?)
+    let active_pages = active
+        .enabled
+        .then(|| ActivePagesConfig::for_memory(active.root.join("flash"), available as u64));
+    FlashPlan::inspect(
+        path,
+        available,
+        batch,
+        cap,
+        chunk,
+        draft_bytes,
+        active_pages,
+    )
 }
 
 #[cfg(test)]

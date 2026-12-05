@@ -1,0 +1,473 @@
+//! Request state of one QSA layer, shared by the hybrid QSA models. Keys,
+//! values and raw indexer keys are append-only [`History`] buffers, so a
+//! decode token is written in place. A forward's own rollback point keeps no
+//! handle of them (see [`QsaState::rollback_point`]); a snapshot does, and
+//! the next write then copies.
+use super::history::History;
+use anyhow::{ensure, Context, Result};
+use mlx::ops::shape::concatenate_on;
+use mlx::{Array, StreamOrDevice};
+
+/// A drafting model's context, cloned with the state that owns it.
+pub(crate) struct DraftSlot(Box<dyn DraftValue>);
+
+pub(crate) trait DraftValue: Send {
+    fn clone_value(&self) -> Box<dyn DraftValue>;
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+impl<T: Clone + Send + 'static> DraftValue for T {
+    fn clone_value(&self) -> Box<dyn DraftValue> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl Clone for DraftSlot {
+    fn clone(&self) -> Self {
+        Self(self.0.clone_value())
+    }
+}
+
+#[derive(Clone)]
+pub struct QsaState {
+    draft: Option<DraftSlot>,
+    /// `[1, kv_heads, positions, head_dim]`.
+    pub keys: Option<History>,
+    /// `[1, kv_heads, positions, head_dim]`.
+    pub values: Option<History>,
+    /// `[1, positions, indexer_head_dim]`.
+    pub raw_index_keys: Option<History>,
+    pub(crate) raw_prefix: Option<Array>,
+    pub block_keys: Option<Array>,
+    pub(crate) block_tail: Option<Array>,
+    pub(crate) retained_block_ratio: Option<i32>,
+    pub(crate) resident_prefix: Option<(Array, Array)>,
+    pub(crate) position_prefix: Option<Array>,
+    pub positions: Option<Array>,
+    pub offset: i32,
+    #[cfg(unix)]
+    pub(crate) active: Option<std::sync::Arc<crate::core::active_pages::ActivePagesPool>>,
+    #[cfg(unix)]
+    pub(crate) paged: Option<super::paged_qsa::PagedQsa>,
+    pub(crate) cap: i32,
+}
+
+impl std::fmt::Debug for QsaState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QsaState")
+            .field("offset", &self.offset)
+            .field("cap", &self.cap)
+            .finish_non_exhaustive()
+    }
+}
+
+impl QsaState {
+    /// The drafting model's per-request context, created on first use. The
+    /// storage does not know its type; each model keeps one type here.
+    pub(crate) fn draft_slot<T: Clone + Default + Send + 'static>(&mut self) -> &mut T {
+        if !self
+            .draft
+            .as_ref()
+            .is_some_and(|slot| slot.0.as_any().is::<T>())
+        {
+            self.draft = Some(DraftSlot(Box::new(T::default())));
+        }
+        self.draft
+            .as_mut()
+            .and_then(|slot| slot.0.as_any_mut().downcast_mut::<T>())
+            .expect("draft slot holds the requested type")
+    }
+
+    pub(crate) fn position_history_on(&self, target: StreamOrDevice) -> Result<Option<Array>> {
+        match (&self.position_prefix, &self.positions) {
+            (Some(prefix), Some(tail)) => Ok(Some(concatenate_on(&[prefix, tail], 2, target)?)),
+            (Some(prefix), None) => Ok(Some(prefix.clone())),
+            (_, tail) => Ok(tail.clone()),
+        }
+    }
+
+    pub(crate) fn append_positions_on(
+        &mut self,
+        chunk: &Array,
+        freeze: bool,
+        ratio: i32,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        if freeze && self.position_prefix.is_none() && self.offset >= 2048 {
+            if let Some(full) = &self.positions {
+                let n = self.offset / ratio * ratio;
+                self.position_prefix = Some(full.slice_on([0, 0, 0], [3, 1, n], target)?);
+                self.positions = Some(full.slice_on([0, 0, n], [3, 1, self.offset], target)?);
+            }
+        }
+        self.positions = Some(append(&self.positions, chunk, 2, target)?);
+        Ok(())
+    }
+    pub(crate) fn pooled_keys_on(&self, target: StreamOrDevice) -> Result<Option<Array>> {
+        Ok(match (&self.block_keys, &self.block_tail) {
+            (Some(prefix), Some(tail)) => Some(concatenate_on(&[prefix, tail], 2, target)?),
+            (prefix, _) => prefix.clone(),
+        })
+    }
+    pub(crate) fn eval_resident(&self, asynchronous: bool) -> Result<()> {
+        let mut arrays = Vec::new();
+        for history in self.histories().into_iter().flatten() {
+            arrays.push(history.buffer());
+        }
+        arrays.extend(self.position_prefix.iter());
+        arrays.extend(self.positions.iter());
+        arrays.extend(self.block_keys.iter());
+        arrays.extend(self.block_tail.iter());
+        arrays.extend(self.raw_prefix.iter());
+        if let Some((keys, values)) = &self.resident_prefix {
+            arrays.extend([keys, values]);
+        }
+        if asynchronous {
+            mlx::transforms::async_eval(&arrays)?;
+        } else {
+            mlx::transforms::eval(&arrays)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.draft = None;
+        self.keys = None;
+        self.values = None;
+        self.raw_index_keys = None;
+        self.raw_prefix = None;
+        self.block_keys = None;
+        self.block_tail = None;
+        self.position_prefix = None;
+        self.positions = None;
+        self.retained_block_ratio = None;
+        self.resident_prefix = None;
+        self.offset = 0;
+        #[cfg(unix)]
+        {
+            self.paged = None;
+        }
+    }
+    pub(crate) fn set_cap(&mut self, cap: i32) -> Result<()> {
+        ensure!(
+            cap > 0 && (0..=cap).contains(&self.offset),
+            "QSA snapshot exceeds destination capacity"
+        );
+        self.cap = cap;
+        Ok(())
+    }
+    pub fn new(cap: i32) -> Result<Self> {
+        ensure!(cap > 0, "QSA cache capacity must be positive");
+        Ok(Self {
+            draft: None,
+            keys: None,
+            values: None,
+            raw_index_keys: None,
+            raw_prefix: None,
+            block_keys: None,
+            block_tail: None,
+            retained_block_ratio: None,
+            resident_prefix: None,
+            position_prefix: None,
+            positions: None,
+            offset: 0,
+            #[cfg(unix)]
+            active: None,
+            #[cfg(unix)]
+            paged: None,
+            cap,
+        })
+    }
+    #[cfg(unix)]
+    pub fn with_active_pages(
+        mut self,
+        pool: std::sync::Arc<crate::core::active_pages::ActivePagesPool>,
+    ) -> Self {
+        self.active = Some(pool);
+        self
+    }
+    pub(crate) fn allows_resident_prefix(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.active.is_none() && self.paged.is_none()
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+    pub(crate) fn uses_paged_at(&self, end: i32, heads: i32, dim: i32) -> bool {
+        #[cfg(unix)]
+        {
+            self.paged.is_some()
+                || self.active.as_ref().is_some_and(|pool| {
+                    (end as usize)
+                        .saturating_mul(heads as usize)
+                        .saturating_mul(dim as usize)
+                        .saturating_mul(4)
+                        > pool
+                            .config
+                            .cache_bytes
+                            .max(4096 * heads as usize * dim as usize * 4)
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (end, heads, dim);
+            false
+        }
+    }
+    /// Rollback trims all token histories and invalidates pooled blocks.
+    pub fn trim_on(&mut self, offset: i32, target: StreamOrDevice) -> Result<()> {
+        ensure!(
+            (0..=self.offset).contains(&offset),
+            "invalid QSA rollback offset"
+        );
+        let frozen = self
+            .position_prefix
+            .as_ref()
+            .map_or(0, |p| p.shape().as_slice()[2]);
+        let (prefix, positions) = if offset < frozen {
+            let prefix = self.position_prefix.as_ref().unwrap();
+            (
+                None,
+                Some(prefix.slice_on([0, 0, 0], [3, 1, offset], target)?),
+            )
+        } else {
+            let tail = self
+                .positions
+                .as_ref()
+                .map(|tail| tail.slice_on([0, 0, 0], [3, 1, offset - frozen], target))
+                .transpose()?;
+            (self.position_prefix.clone(), tail)
+        };
+        // Completed blocks contain no contribution from later tokens. An M5
+        // verification rejection only discards the suffix of the index.
+        let block_keys = match (&self.block_keys, self.retained_block_ratio) {
+            (Some(keys), Some(ratio)) if offset >= ratio => {
+                let dims = keys.shape();
+                let keep = dims.as_slice()[2].min(offset / ratio);
+                Some(keys.slice_on([0, 0, 0, 0], [1, 1, keep, dims.as_slice()[3]], target)?)
+            }
+            _ => None,
+        };
+        let block_tail = match (
+            &self.block_tail,
+            &self.block_keys,
+            self.retained_block_ratio,
+        ) {
+            (Some(tail), Some(prefix), Some(ratio))
+                if offset / ratio > prefix.shape().as_slice()[2] =>
+            {
+                let dims = tail.shape();
+                let keep = (offset / ratio - prefix.shape().as_slice()[2]).min(dims.as_slice()[2]);
+                Some(tail.slice_on([0, 0, 0, 0], [1, 1, keep, dims.as_slice()[3]], target)?)
+            }
+            _ => None,
+        };
+        let mut histories = [
+            self.keys.clone(),
+            self.values.clone(),
+            self.raw_index_keys.clone(),
+        ];
+        let prefix_len = self
+            .resident_prefix
+            .as_ref()
+            .map_or(0, |(k, _)| k.shape().as_slice()[2]);
+        if offset < prefix_len {
+            let (pk, pv) = self.resident_prefix.as_ref().unwrap();
+            for (history, prefix) in histories[..2].iter_mut().zip([pk, pv]) {
+                let mut restored = History::exact(prefix.clone(), 2)?;
+                restored.truncate(offset)?;
+                *history = Some(restored);
+            }
+        } else {
+            for history in histories[..2].iter_mut().flatten() {
+                history.truncate(offset - prefix_len)?;
+            }
+        }
+        let frozen = self
+            .raw_prefix
+            .as_ref()
+            .map_or(0, |a| a.shape().as_slice()[1]);
+        if offset < frozen {
+            let mut restored = History::exact(self.raw_prefix.as_ref().unwrap().clone(), 1)?;
+            restored.truncate(offset)?;
+            histories[2] = Some(restored);
+        } else if let Some(index) = &mut histories[2] {
+            index.truncate(offset - frozen)?;
+        }
+        #[cfg(unix)]
+        if let Some(history) = self.paged.as_mut() {
+            history.trim(offset as usize)?;
+        }
+        let [keys, values, index] = histories;
+        self.keys = keys;
+        self.values = values;
+        self.raw_index_keys = index;
+        if offset < frozen {
+            self.raw_prefix = None;
+        }
+        if offset < prefix_len {
+            self.resident_prefix = None;
+        }
+        self.position_prefix = prefix;
+        self.positions = positions;
+        self.block_keys = block_keys;
+        self.block_tail = block_tail;
+        self.offset = offset;
+        Ok(())
+    }
+
+    pub(crate) fn raw_keys_on(&self, target: StreamOrDevice) -> Result<Array> {
+        let tail = self
+            .raw_index_keys
+            .as_ref()
+            .context("missing QSA raw index")?
+            .exact_on(target)?;
+        Ok(match &self.raw_prefix {
+            Some(prefix) => concatenate_on(&[prefix, &tail], 1, target)?,
+            None => tail,
+        })
+    }
+
+    pub(crate) fn freeze_raw_on(&mut self, ratio: i32, target: StreamOrDevice) -> Result<()> {
+        let Some(pooled) = &self.block_keys else {
+            return Ok(());
+        };
+        let frozen = pooled.shape().as_slice()[2] * ratio;
+        if self.raw_prefix.is_some() || frozen < 2048 || frozen > self.offset {
+            return Ok(());
+        }
+        let raw = self
+            .raw_index_keys
+            .as_ref()
+            .context("missing QSA index for pooled blocks")?
+            .view_on(target)?;
+        let dim = raw.shape().as_slice()[2];
+        let prefix = raw.slice_on([0, 0, 0], [1, frozen, dim], target)?;
+        let tail = raw.slice_on([0, frozen, 0], [1, self.offset, dim], target)?;
+        self.raw_index_keys = Some(History::exact(tail, 1)?);
+        self.raw_prefix = Some(prefix);
+        Ok(())
+    }
+
+    pub(crate) fn resident_kv_on(&self, target: StreamOrDevice) -> Result<(Array, Array)> {
+        let key = self
+            .keys
+            .as_ref()
+            .context("missing QSA keys")?
+            .view_on(target)?;
+        let value = self
+            .values
+            .as_ref()
+            .context("missing QSA values")?
+            .view_on(target)?;
+        Ok(match &self.resident_prefix {
+            Some((pk, pv)) => (
+                concatenate_on(&[pk, &key], 2, target)?,
+                concatenate_on(&[pv, &value], 2, target)?,
+            ),
+            None => (key, value),
+        })
+    }
+
+    pub(crate) fn histories(&self) -> [&Option<History>; 3] {
+        [&self.keys, &self.values, &self.raw_index_keys]
+    }
+
+    /// What one forward needs to put this state back if it fails. A resident
+    /// state gives up its history handles here: a forward only appends to
+    /// them, so their lengths are enough, and a handle kept across the
+    /// forward would force every append to copy the whole history. A state
+    /// that can move its history to pages keeps a full copy of the handles.
+    pub(crate) fn rollback_point(&self) -> QsaRollback {
+        #[cfg(unix)]
+        if self.active.is_some()
+            || self.paged.is_some()
+            || self.raw_prefix.is_some()
+            || self.resident_prefix.is_some()
+            || self.retained_block_ratio.is_some()
+        {
+            return QsaRollback {
+                rest: self.clone(),
+                lengths: None,
+            };
+        }
+        let lengths = self.histories().map(|h| h.as_ref().map(History::len));
+        let mut rest = self.clone();
+        rest.keys = None;
+        rest.values = None;
+        rest.raw_index_keys = None;
+        QsaRollback {
+            rest,
+            lengths: Some(lengths),
+        }
+    }
+
+    /// Restores the state `point` was taken from. Only valid for a point of
+    /// this state, with at most one forward in between.
+    pub(crate) fn roll_back(&mut self, point: &QsaRollback) -> Result<()> {
+        let Some(lengths) = point.lengths else {
+            *self = point.rest.clone();
+            return Ok(());
+        };
+        ensure!(
+            self.histories()
+                .into_iter()
+                .zip(lengths)
+                .all(|(history, len)| history.is_some() || len.is_none()),
+            "QSA history vanished during a forward"
+        );
+        let current = [
+            self.keys.take(),
+            self.values.take(),
+            self.raw_index_keys.take(),
+        ];
+        let mut restored = Vec::with_capacity(3);
+        for (history, len) in current.into_iter().zip(lengths) {
+            restored.push(match (history, len) {
+                (_, None) => None,
+                (Some(mut history), Some(len)) => {
+                    history.undo_append(len)?;
+                    Some(history)
+                }
+                (None, Some(_)) => unreachable!("checked above"),
+            });
+        }
+        *self = point.rest.clone();
+        self.raw_index_keys = restored.pop().unwrap();
+        self.values = restored.pop().unwrap();
+        self.keys = restored.pop().unwrap();
+        Ok(())
+    }
+}
+
+/// See [`QsaState::rollback_point`].
+#[derive(Clone)]
+pub struct QsaRollback {
+    /// The state, without its histories when `lengths` is set.
+    pub(crate) rest: QsaState,
+    /// Lengths of keys, values and raw indexer keys; `None` for an absent one.
+    pub(crate) lengths: Option<[Option<i32>; 3]>,
+}
+
+pub(crate) fn append(
+    old: &Option<Array>,
+    new: &Array,
+    axis: i32,
+    target: StreamOrDevice,
+) -> Result<Array> {
+    Ok(match old {
+        Some(old) => concatenate_on(&[old, new], axis, target)?,
+        None => new.clone(),
+    })
+}

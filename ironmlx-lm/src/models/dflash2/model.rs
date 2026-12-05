@@ -168,7 +168,7 @@ impl DFlash2DraftModel {
 
     pub fn from_loader_for_flash(
         loader: &Loader,
-        target: &crate::models::qwen4_exp::config::FlashTextConfig,
+        target: &crate::models::flash_core::config::FlashTextConfig,
         draft_bits: Option<i32>,
     ) -> Result<Self> {
         Ok(Self(DraftKind::Native(Box::new(
@@ -443,7 +443,7 @@ impl NativeDraft {
 
     pub fn from_loader_for_flash(
         loader: &Loader,
-        target: &crate::models::qwen4_exp::config::FlashTextConfig,
+        target: &crate::models::flash_core::config::FlashTextConfig,
         draft_bits: Option<i32>,
     ) -> Result<Self> {
         if loader.quant_meta().is_some() {

@@ -1,0 +1,55 @@
+//! Qwen4 MoE (`qwen4_moe`): its graph, M5 execution profile, embedded MTP
+//! head, load plan and memory rules. Request state, storage and generic kernels
+//! come from [`super::flash_core`], shared with Qwen3.8 Flash-Next.
+pub mod attention;
+pub mod config;
+pub use super::flash_core::history;
+#[cfg(unix)]
+pub use super::flash_core::{cache, layer_state};
+pub mod hyper;
+mod index_scores;
+pub mod math;
+#[cfg(unix)]
+mod model;
+#[cfg(unix)]
+mod ordinary_decode;
+mod ordinary_hc;
+mod ordinary_sdpa;
+#[cfg(feature = "test-support")]
+pub use super::flash_core::paged_moe::PagedMoe;
+#[cfg(unix)]
+use super::flash_core::{paged_moe, paged_qsa};
+#[cfg(unix)]
+pub mod ple;
+pub use super::flash_core::ple_index;
+#[cfg(unix)]
+pub mod ple_rows;
+pub(crate) mod qwen4_m5;
+#[cfg(unix)]
+mod qwen4_m5_draft;
+mod qwen4_m5_head;
+mod qwen4_m5_ple;
+mod qwen4_m5_sdpa;
+#[cfg(unix)]
+pub mod text_model;
+#[cfg(unix)]
+mod vision;
+#[cfg(unix)]
+mod weight_residency;
+
+#[cfg(unix)]
+pub mod load_plan;
+
+#[cfg(unix)]
+use super::flash_core::indexed_sdpa;
+use super::flash_core::qsa_kernel;
+
+pub mod mtp;
+
+mod draft_alignment;
+
+/// Most pixels a Qwen4 MoE input image keeps by default (8192 image tokens),
+/// unless `--max-image-pixels` sets another limit within the checkpoint's own
+/// 16,777,216. On M5 Max one image costs about 3 s at 4 MP, 10 s at 8 MP and
+/// 33 s at 16 MP; 8 MP keeps a Retina laptop screenshot at full resolution.
+pub const QWEN4_DEFAULT_MAX_IMAGE_PIXELS: i32 = 8_388_608;

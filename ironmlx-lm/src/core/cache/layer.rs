@@ -20,7 +20,7 @@ pub enum LayerCache {
     Linear(GatedDeltaCache),
     Mla(crate::models::glm4_moe_lite::mla_cache::MlaLatentCache),
     #[cfg(unix)]
-    Flash(crate::models::qwen4_exp::cache::FlashLayerCache),
+    Flash(crate::models::flash_core::cache::FlashLayerCache),
 }
 
 /// Per-layer cache checkpoint used by speculative decoding rollback.
@@ -30,7 +30,7 @@ pub enum LayerCacheSnapshot {
     Linear(GatedDeltaCacheSnapshot),
     Mla(MlaLatentCacheSnapshot),
     #[cfg(unix)]
-    Flash(crate::models::qwen4_exp::cache::FlashLayerSnapshot),
+    Flash(crate::models::flash_core::cache::FlashLayerSnapshot),
 }
 
 impl LayerCache {

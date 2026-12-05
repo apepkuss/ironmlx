@@ -1,11 +1,11 @@
 //! Single-token Qwen4 routed and shared experts, including the residual update.
 use super::*;
-use crate::models::qwen4_exp::math::ActivationTable;
+use crate::models::flash_core::math::ActivationTable;
 
 impl SparseMoeBlock {
     pub(crate) fn forward_qwen4_token(
         &self,
-        branch: &crate::models::qwen4_exp::hyper::HyperBranch,
+        branch: &crate::models::flash_core::math::HyperBranch,
         t: StreamOrDevice,
         layer: i32,
     ) -> Result<Array> {
@@ -114,13 +114,13 @@ impl SparseMoeBlock {
                     "injection",
                 ])
                 .outputs(&["out"])
-                .source(include_str!("../../qwen4_exp/ordinary_experts.metal"))
+                .source(include_str!("../../qwen4_moe/ordinary_experts.metal"))
                 .build()?;
             let _ = KERNEL.set(f);
         }
-        let silu = crate::models::qwen4_exp::math::activation_table(ActivationTable::Bf16Silu, t)?;
+        let silu = crate::models::flash_core::math::activation_table(ActivationTable::Bf16Silu, t)?;
         let sig =
-            crate::models::qwen4_exp::math::activation_table(ActivationTable::Bf16Sigmoid, t)?;
+            crate::models::flash_core::math::activation_table(ActivationTable::Bf16Sigmoid, t)?;
         let run = |x: &Array,
                    g: [&Array; 3],
                    u: [&Array; 3],

@@ -28,6 +28,7 @@ pub mod architecture;
 pub mod dflash2;
 pub mod diffusion_gemma;
 pub mod embedding_gemma2;
+pub mod flash_core;
 pub mod gemma4;
 pub mod glm4_moe_lite;
 pub mod inkling2;
@@ -37,6 +38,7 @@ pub mod qwen3_5;
 pub mod qwen3_5_moe;
 pub mod qwen3_6_moe;
 pub mod qwen4_exp;
+pub mod qwen4_moe;
 pub mod vision;
 
 pub use architecture::ModelArchitecture;

@@ -85,8 +85,8 @@ impl From<&Qwen35MoeConfig> for DFlash2TargetSpec {
     }
 }
 
-impl From<&crate::models::qwen4_exp::config::FlashTextConfig> for DFlash2TargetSpec {
-    fn from(cfg: &crate::models::qwen4_exp::config::FlashTextConfig) -> Self {
+impl From<&crate::models::flash_core::config::FlashTextConfig> for DFlash2TargetSpec {
+    fn from(cfg: &crate::models::flash_core::config::FlashTextConfig) -> Self {
         Self {
             hidden_size: cfg.hidden_size,
             vocab_size: cfg.vocab_size as i32,
@@ -277,7 +277,7 @@ impl DFlash2Config {
     /// pairs keep their strict shared-RoPE compatibility rule above.
     pub fn ensure_flash_next_compatible(
         &self,
-        target: &crate::models::qwen4_exp::config::FlashTextConfig,
+        target: &crate::models::flash_core::config::FlashTextConfig,
     ) -> Result<()> {
         self.validate()?;
         target.validate()?;
@@ -350,7 +350,7 @@ mod tests {
             "../../../tests/fixtures/qwen38_flash_next/config.json"
         ))
         .unwrap();
-        let target = crate::models::qwen4_exp::config::FlashTextConfig::from_root(&target).unwrap();
+        let target = crate::models::qwen4_exp::config::from_root(&target).unwrap();
         let draft: DFlash2Config = serde_json::from_str(include_str!(
             "../../../tests/fixtures/qwen38_flash_next/draft_config.json"
         ))

@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
 use std::sync::OnceLock;
 
-pub(super) fn blocks(n: usize) -> Result<usize> {
+pub(crate) fn blocks(n: usize) -> Result<usize> {
     static ARCH: OnceLock<std::result::Result<String, String>> = OnceLock::new();
     let arch = ARCH
         .get_or_init(|| mlx::metal::architecture().map_err(|e| e.to_string()))
@@ -47,7 +47,7 @@ pub(super) fn blocks(n: usize) -> Result<usize> {
         Err(_) => Ok(value),
     }
 }
-pub(super) fn kernel(first: bool) -> Result<&'static MetalKernel> {
+pub(crate) fn kernel(first: bool) -> Result<&'static MetalKernel> {
     static FIRST: OnceLock<MetalKernel> = OnceLock::new();
     static SECOND: OnceLock<MetalKernel> = OnceLock::new();
     let slot = if first { &FIRST } else { &SECOND };
@@ -90,7 +90,7 @@ pub(super) fn kernel(first: bool) -> Result<&'static MetalKernel> {
     Ok(slot.get().unwrap())
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) fn decode(
+pub(crate) fn decode(
     q: &Array,
     k: &Array,
     v: &Array,

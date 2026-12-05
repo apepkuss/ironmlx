@@ -105,16 +105,6 @@ pub struct FlashLoadPlan {
     pub active_pages: Option<crate::core::active_pages::ActivePagesConfig>,
     pub residency: ResidencyPlan,
     pub fixed_weight_bytes: u64,
-    pub resident_ple_bytes: u64,
-    m5_projection_bytes: u64,
-    #[serde(skip)]
-    m5: super::qwen4_m5::Qwen4M5Profile,
-    /// Memory left beside the configured context when the M5 weights were
-    /// planned, and what they needed: reported once for the adopted plan.
-    #[serde(skip)]
-    m5_headroom_bytes: u64,
-    #[serde(skip)]
-    m5_required_bytes: u64,
     pub vision_weight_bytes: u64,
     pub ple_cache_bytes: usize,
     pub ple_staging_bytes: usize,
@@ -125,41 +115,25 @@ pub struct FlashLoadPlan {
 }
 /// Validate the checkpoint geometry before admitting weight downloads or loads.
 pub(crate) fn validate_checkpoint(root: &serde_json::Value, cfg: &FlashTextConfig) -> Result<()> {
-    let qwen4 = root["model_type"] == "qwen4_moe";
-    let (width, layers, heads, value_heads, experts, selected, intermediate, group) = if qwen4 {
-        (2048, 40, 16, 32, 256, 8, 512, 64)
-    } else {
-        (2560, 48, 24, 48, 512, 10, 640, 32)
-    };
+    let (width, group) = (2560, 32);
     ensure!(
         cfg.hidden_size == width
-            && cfg.num_hidden_layers == layers
+            && cfg.num_hidden_layers == 48
             && cfg.hc_count == 4
-            && cfg.num_attention_heads == heads
+            && cfg.num_attention_heads == 24
             && cfg.num_key_value_heads == 2
             && cfg.head_dim == 256
-            && cfg.linear_num_value_heads == value_heads
+            && cfg.linear_num_value_heads == 48
             && cfg.linear_key_head_dim == 128
             && cfg.linear_value_head_dim == 128
             && cfg.linear_num_key_heads == 16
             && cfg.linear_conv_kernel_dim == 4
-            && cfg.num_experts == experts
-            && cfg.num_experts_per_tok == selected
-            && cfg.moe_intermediate_size == intermediate,
+            && cfg.num_experts == 512
+            && cfg.num_experts_per_tok == 10
+            && cfg.moe_intermediate_size == 640,
         "unsupported {} serving geometry",
         root["model_type"]
     );
-    if qwen4 {
-        // The request-state cost below is derived from this geometry.
-        ensure!(
-            qwen4_persistent_bytes_per_token(cfg) == QWEN4_PERSISTENT_BYTES_PER_TOKEN
-                && root["text_config"]["mtp_num_hidden_layers"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    <= 1,
-            "unsupported qwen4_moe attention history geometry"
-        );
-    }
     if let Some(value) = root.get("vision_config").filter(|v| !v.is_null()) {
         let vision: crate::models::qwen3_5::VisionConfig = serde_json::from_value(value.clone())?;
         ensure!(
@@ -197,7 +171,7 @@ impl FlashLoadPlan {
     pub fn inspect(path: &Path, request: &FlashLoadRequest) -> Result<Self> {
         let root: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
-        let cfg = FlashTextConfig::from_root(&root)?;
+        let cfg = super::config::from_root(&root)?;
         validate_checkpoint(&root, &cfg)?;
         ensure!(
             request.max_sequences > 0
@@ -282,8 +256,7 @@ impl FlashLoadPlan {
                 .context("Flash active-state disk estimate overflow")?;
             ensure!(disk <= config.disk_bytes, "Flash active-state disk quota cannot fit configured context/concurrency: required={disk}, quota={}", config.disk_bytes);
         }
-        let (per_token, fixed_per_sequence) =
-            model_cache_cost(&cfg.model_type, request.active_pages.is_some());
+        let (per_token, fixed_per_sequence) = flash_cache_cost(request.active_pages.is_some());
         let cache_bytes = (request.max_sequences as u64)
             .checked_mul(
                 (request.max_cache_cap as u64)
@@ -311,90 +284,7 @@ impl FlashLoadPlan {
             kv_and_recurrent_bytes: cache_bytes,
             temporary_bytes: temporary,
         };
-        let mut residency=budget.plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
-        let mut m5 = super::qwen4_m5::Qwen4M5Profile::for_model(
-            &cfg.model_type,
-            residency.mode == ExpertResidency::Full,
-        )?;
-        let mut m5_projection_bytes = 0u64;
-        let mut resident_ple_bytes = 0u64;
-        let mut m5_headroom_bytes = 0u64;
-        let mut m5_required_bytes = 0u64;
-        if m5.is_enabled() {
-            // Short verifier projections use concatenated HC/QSA weights and
-            // striped affine8 matrices alongside the prefill layout.
-            let mut projections = 0u64;
-            for (name, info) in files.tensors() {
-                let copies = if name.contains(".self_attn.")
-                    && (name.contains("_proj.") || name.contains(".o_proj."))
-                {
-                    2
-                } else if name.contains(".linear_attn.in_proj")
-                    || name.contains(".linear_attn.out_proj.")
-                    || name.contains(".input_mix_weight_down.")
-                    || name.contains(".block_inject_weight.")
-                {
-                    1
-                } else {
-                    0
-                };
-                projections = projections
-                    .checked_add(
-                        info.bytes()
-                            .checked_mul(copies)
-                            .context("Qwen4 projection size overflow")?,
-                    )
-                    .context("Qwen4 projection budget overflow")?;
-            }
-            let mtp_tables = if request.draft_bytes != 0 {
-                // Vocabulary tables, exact verifier bounds and request-local
-                // prompt examples and gathered output rows.
-                let vocab = u64::from(cfg.vocab_size);
-                let h = u64::try_from(cfg.hidden_size)?;
-                vocab
-                    .checked_mul(h * 2 + h / 2 + h / 64 * 4 + 4)
-                    .and_then(|table| {
-                        table.checked_add((request.max_sequences as u64).checked_mul(128 * MIB)?)
-                    })
-                    .context("Qwen4 MTP-budget overflow")?
-            } else {
-                0
-            };
-            let headroom = residency.usable_bytes.saturating_sub(residency.peak_bytes);
-            // Keep the M5 projections ahead of the MTP tables: without the
-            // tables MTP drafts through the ordinary projection, while
-            // without the projections the whole model leaves the M5 path.
-            m5_projection_bytes = projections
-                .checked_add(mtp_tables)
-                .context("Qwen4 dedicated weight budget overflow")?;
-            m5_headroom_bytes = headroom;
-            m5_required_bytes = m5_projection_bytes;
-            if headroom < m5_projection_bytes && headroom >= projections {
-                m5 = m5.without_mtp_tables();
-                m5_projection_bytes = projections;
-            }
-            if headroom >= m5_projection_bytes {
-                if cfg.ple_embed_dim == 2048
-                    && cfg.ple_index(0)?.heads() == 16
-                    && ple_tables <= headroom - m5_projection_bytes
-                {
-                    resident_ple_bytes = ple_tables;
-                }
-                let mut full = budget;
-                full.fixed_weight_bytes = full
-                    .fixed_weight_bytes
-                    .checked_add(m5_projection_bytes)
-                    .context("Qwen4 dedicated weight budget overflow")?;
-                full.ple_cache_bytes = full
-                    .ple_cache_bytes
-                    .checked_add(resident_ple_bytes)
-                    .context("resident PLE budget overflow")?;
-                residency = full.plan()?;
-            } else {
-                m5 = super::qwen4_m5::Qwen4M5Profile::disabled_for_memory();
-                m5_projection_bytes = 0;
-            }
-        }
+        let residency=budget.plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
         let paging = (residency.mode == ExpertResidency::Ssd).then_some(ExpertPagingOptions {
             cache_bytes: usize::try_from(residency.resident_expert_bytes)?,
             staging_bytes: 16 * MIB as usize,
@@ -407,11 +297,6 @@ impl FlashLoadPlan {
             active_pages: request.active_pages.clone(),
             residency,
             fixed_weight_bytes: fixed,
-            resident_ple_bytes,
-            m5_projection_bytes,
-            m5,
-            m5_headroom_bytes,
-            m5_required_bytes,
             vision_weight_bytes: vision,
             ple_cache_bytes: ple_cache as usize,
             ple_staging_bytes: 16 * MIB as usize,
@@ -421,42 +306,10 @@ impl FlashLoadPlan {
         })
     }
     /// Orders plans for the same request by what they keep: resident experts
-    /// first, then the M5 path, its MTP tables and the resident n-gram table.
-    /// Admission waits for a recovering host rather than adopt a lower rank.
+    /// rank above SSD paging. Admission waits for a recovering host rather
+    /// than adopt a lower rank.
     pub fn capability_rank(&self) -> u8 {
-        let experts = u8::from(self.residency.mode != ExpertResidency::Ssd);
-        let m5 = match self.m5.status() {
-            super::qwen4_m5::Qwen4M5Status::Enabled => 2,
-            super::qwen4_m5::Qwen4M5Status::EnabledWithoutMtpTables => 1,
-            _ => 0,
-        };
-        experts * 8 + m5 * 2 + u8::from(self.resident_ple_bytes > 0)
-    }
-
-    fn report_execution_profile(&self) {
-        use super::qwen4_m5::Qwen4M5Status;
-        match self.m5.status() {
-            Qwen4M5Status::NotApplicable => return,
-            Qwen4M5Status::EnabledWithoutMtpTables => tracing::warn!(
-                headroom_bytes = self.m5_headroom_bytes,
-                required_bytes = self.m5_required_bytes,
-                "Qwen4 M5 MTP tables do not fit beside the configured context; \
-                 MTP drafts use the ordinary projection"
-            ),
-            Qwen4M5Status::DisabledInsufficientMemory => tracing::warn!(
-                headroom_bytes = self.m5_headroom_bytes,
-                required_bytes = self.m5_required_bytes,
-                "Qwen4 M5 path disabled: its dedicated weights do not fit beside the \
-                 configured context; reduce the context or concurrent requests to enable it"
-            ),
-            _ => {}
-        }
-        tracing::info!(
-            status = self.m5.status().as_str(),
-            resident_ple_bytes = self.resident_ple_bytes,
-            m5_projection_bytes = self.m5_projection_bytes,
-            "Qwen4 MoE execution profile adopted"
-        );
+        u8::from(self.residency.mode != ExpertResidency::Ssd) * 8
     }
 
     pub fn open_loader(&self, path: &Path) -> Result<Loader> {
@@ -481,7 +334,7 @@ impl FlashLoadPlan {
         }
     }
     pub fn build_model(&self, loader: &Loader) -> Result<FlashTextModel> {
-        let mut model = FlashTextModel::from_planned_loader(
+        let mut model = FlashTextModel::from_loader_with_paging(
             loader,
             Arc::new(ModelTensorFiles::open(loader.model_dir())?),
             self.ple_cache_bytes,
@@ -489,23 +342,17 @@ impl FlashLoadPlan {
             self.qsa_scratch_bytes,
             self.paging,
             self.execution,
-            self.m5,
         )?;
-        if self.resident_ple_bytes > 0 {
-            model.load_resident_ple(self.resident_ple_bytes)?;
-        }
         if let Some(config) = &self.active_pages {
             model = model.with_active_state(config.clone())?;
         }
         model.resident_bytes = model
             .resident_bytes
             .checked_add(usize::try_from(self.vision_weight_bytes)?)
-            .and_then(|n| n.checked_add(usize::try_from(self.m5_projection_bytes).ok()?))
             .and_then(|n| n.checked_add(self.qsa_scratch_bytes))
             .and_then(|n| n.checked_add((4 * GIB + 32 * MIB) as usize))
             .context("Flash runtime reservation overflow")?;
         tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,usable_bytes=self.residency.usable_bytes,"Flash memory plan admitted");
-        self.report_execution_profile();
         Ok(model)
     }
 }
@@ -525,14 +372,12 @@ pub(crate) fn validate_active_config(
     cfg: &FlashTextConfig,
 ) -> Result<()> {
     config.validate()?;
-    // Qwen3.8 Flash-Next (24 query heads) and Qwen4 MoE (16) share the
-    // paged KV layout: 2 KV heads, D256, ratio-4 pages.
     ensure!(
-        matches!(cfg.num_attention_heads, 16 | 24)
+        cfg.num_attention_heads == 24
             && cfg.num_key_value_heads == 2
             && cfg.head_dim == 256
             && cfg.indexer_compress_ratio == 4,
-        "Flash active-state paging requires qualified 24/2- or 16/2-head D256 ratio-4 geometry"
+        "Flash active-state paging requires qualified 24/2-head D256 ratio-4 geometry"
     );
     let token_bytes = cfg.num_key_value_heads as u64 * cfg.head_dim as u64 * 4;
     let query_bytes = (cfg.indexer_budget as u64)
@@ -543,44 +388,6 @@ pub(crate) fn validate_active_config(
     ensure!(config.pack_bytes as u64 >= query_bytes.max(warm_bytes), "Flash active-state gather budget must fit one sparse query and bounded warm-history rollback: minimum={} bytes",query_bytes.max(warm_bytes));
     Ok(())
 }
-/// Persistent attention history Qwen4 keeps per token: BF16 K and V, raw
-/// and block-pooled index keys on each QSA layer plus the embedded MTP layer
-/// (11 x 2,368 B). Measured growth on M5 Max is about 24.4 KB per token.
-pub const QWEN4_PERSISTENT_BYTES_PER_TOKEN: u64 = 26_048;
-/// Request reservation per token: the persistent history plus one and a
-/// quarter copies of it for the copy-on-write appends and verification
-/// snapshots that coexist with it. Measured peak footprint grows about
-/// 55 KB per context token from 262K to 512K (68.1 GB peak at 512K, 13 GB
-/// under this reservation); the fixed per-sequence and temporary envelopes
-/// cover the rest, and 2.5 copies would keep a 1M context off 128 GB.
-pub const QWEN4_CACHE_BYTES_PER_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN * 9 / 4;
-/// Prefill-chunk transient per token of context beyond what the process
-/// footprint already shows. During prefill the footprint itself holds about
-/// two copies of the history (66.4 GB at 787K context); one 128-512 token
-/// chunk adds 4.8-6.4 GB over it at 880K, mostly the fixed envelope.
-pub const QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN / 8;
-
-pub(crate) fn qwen4_persistent_bytes_per_token(cfg: &FlashTextConfig) -> u64 {
-    let sparse = cfg
-        .layer_types
-        .iter()
-        .filter(|kind| kind.as_str() != "linear_attention")
-        .count() as u64
-        + 1;
-    let kv = 4 * cfg.num_key_value_heads as u64 * cfg.head_dim as u64;
-    let index = 2 * cfg.indexer_kv_heads as u64 * cfg.indexer_head_dim as u64;
-    sparse * (kv + index + index / cfg.indexer_compress_ratio.max(1) as u64)
-}
-
-/// Request-state reservation of a Flash-graph model type.
-pub fn model_cache_cost(text_model_type: &str, tiered: bool) -> (u64, u64) {
-    if text_model_type == "qwen4_moe_text" && !tiered {
-        (QWEN4_CACHE_BYTES_PER_TOKEN, FLASH_FIXED_BYTES_PER_SEQUENCE)
-    } else {
-        flash_cache_cost(tiered)
-    }
-}
-
 /// Conservative per-token and per-sequence reservation for the storage contract.
 pub fn flash_cache_cost(tiered: bool) -> (u64, u64) {
     if tiered {
@@ -597,13 +404,6 @@ pub fn flash_cache_cost(tiered: bool) -> (u64, u64) {
 mod tests {
     use super::*;
 
-    fn qwen4_root() -> serde_json::Value {
-        serde_json::from_str(include_str!(
-            "../../../tests/fixtures/qwen4_moe/config.json"
-        ))
-        .unwrap()
-    }
-
     fn flash_root() -> serde_json::Value {
         let mut root: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/qwen38_flash_next/config.json"
@@ -615,7 +415,7 @@ mod tests {
     }
 
     fn checkpoint_accepts(root: &serde_json::Value) -> bool {
-        let cfg = FlashTextConfig::from_root(root).unwrap();
+        let cfg = super::super::config::from_root(root).unwrap();
         validate_checkpoint(root, &cfg).is_ok()
     }
 
@@ -632,66 +432,18 @@ mod tests {
             16 * GIB
         );
         assert_eq!(FLASH_CACHE_BYTES_PER_TOKEN, 196_608);
+        assert_eq!(flash_cache_cost(false).0, 196_608);
+        assert_eq!(flash_cache_cost(true).0, 16_384);
     }
 
     #[test]
-    fn qwen4_state_cost_follows_its_attention_geometry() {
-        let root = qwen4_root();
-        let cfg = FlashTextConfig::from_root(&root).unwrap();
-        assert_eq!(qwen4_persistent_bytes_per_token(&cfg), 26_048);
-        assert_eq!(
-            model_cache_cost("qwen4_moe_text", false),
-            (58_608, FLASH_FIXED_BYTES_PER_SEQUENCE)
-        );
-        // Qwen3.8 Flash-Next keeps its qualified reservation.
-        assert_eq!(model_cache_cost("qwen4_exp_text", false).0, 196_608);
-        assert_eq!(model_cache_cost("qwen4_moe_text", true).0, 16_384);
-
-        // SSD KV paging accepts Qwen4's 16 query heads, not arbitrary ones.
-        let active = crate::core::active_pages::ActivePagesConfig::for_memory(
-            std::env::temp_dir().join("qwen4-active-geometry"),
-            128 * GIB,
-        );
-        validate_active_config(&active, &cfg).unwrap();
-        let mut wide = cfg.clone();
-        wide.num_attention_heads = 32;
-        assert!(validate_active_config(&active, &wide).is_err());
-    }
-
-    #[test]
-    fn checkpoint_geometry_accepts_each_model_and_rejects_the_other() {
-        assert!(checkpoint_accepts(&qwen4_root()));
+    fn checkpoint_geometry_is_flash_next_only() {
         assert!(checkpoint_accepts(&flash_root()));
-
-        // Each model is checked against its own geometry, not the other's.
-        let mut qwen4_with_flash_width = qwen4_root();
-        qwen4_with_flash_width["text_config"]["hidden_size"] = 2560.into();
-        assert!(!checkpoint_accepts(&qwen4_with_flash_width));
-        let mut flash_with_qwen4_heads = flash_root();
-        flash_with_qwen4_heads["text_config"]["num_attention_heads"] = 16.into();
-        assert!(!checkpoint_accepts(&flash_with_qwen4_heads));
-    }
-
-    #[test]
-    fn qwen4_checkpoint_rejects_unsupported_mtp_quantization_and_vision() {
-        let mut two_mtp_layers = qwen4_root();
-        two_mtp_layers["text_config"]["mtp_num_hidden_layers"] = 2.into();
-        assert!(!checkpoint_accepts(&two_mtp_layers));
-
-        let mut flash_quant_group = qwen4_root();
-        flash_quant_group["quantization"]["group_size"] = 32.into();
-        assert!(!checkpoint_accepts(&flash_quant_group));
-
-        let mut eight_bit = qwen4_root();
-        eight_bit["quantization"]["bits"] = 8.into();
-        assert!(!checkpoint_accepts(&eight_bit));
-
-        let mut deep_vision = qwen4_root();
-        deep_vision["vision_config"]["depth"] = 32.into();
-        assert!(!checkpoint_accepts(&deep_vision));
-
-        let mut text_only = qwen4_root();
-        text_only.as_object_mut().unwrap().remove("vision_config");
-        assert!(checkpoint_accepts(&text_only));
+        let mut qwen4_heads = flash_root();
+        qwen4_heads["text_config"]["num_attention_heads"] = 16.into();
+        assert!(!checkpoint_accepts(&qwen4_heads));
+        let mut qwen4_quant_group = flash_root();
+        qwen4_quant_group["quantization"]["group_size"] = 64.into();
+        assert!(!checkpoint_accepts(&qwen4_quant_group));
     }
 }

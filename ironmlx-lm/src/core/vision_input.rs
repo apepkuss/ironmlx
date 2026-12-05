@@ -64,7 +64,7 @@ impl VisionInputConfig {
                         let config: qwen3_5::VisionConfig = serde_json::from_value(value.clone())?;
                         let max_image_pixels = max_image_pixels.or((architecture
                             == ModelArchitecture::Qwen4Moe)
-                            .then_some(crate::models::qwen4_exp::QWEN4_DEFAULT_MAX_IMAGE_PIXELS));
+                            .then_some(crate::models::qwen4_moe::QWEN4_DEFAULT_MAX_IMAGE_PIXELS));
                         let pixel_bounds = qwen3_5::image_processor::PixelBounds::for_model(
                             loader.model_dir(),
                             max_image_pixels,

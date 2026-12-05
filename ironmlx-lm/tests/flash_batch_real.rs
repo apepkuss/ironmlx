@@ -274,12 +274,12 @@ fn flash_ragged_b4_matches_b1_and_preserves_inactive_and_adopted_rows() {
 fn flash_paged_moe_direct_b2_b4_merges_expert_work() {
     use ironmlx_lm::{
         core::paged_experts::{ExpertTableSpec, PagedExperts},
-        models::qwen4_exp::{config::FlashTextConfig, PagedMoe},
+        models::qwen4_exp::PagedMoe,
     };
     use std::sync::Mutex;
     let path = std::env::var("IRONMLX_FLASH_SNAPSHOT").unwrap();
     let loader = Loader::open_flash_text_paged(Path::new(&path), 8u64 << 30).unwrap();
-    let cfg = FlashTextConfig::from_root(loader.config_raw_value()).unwrap();
+    let cfg = ironmlx_lm::models::qwen4_exp::config::from_root(loader.config_raw_value()).unwrap();
     let prefix = "model.layers.0.mlp";
     let quant = loader
         .quant_meta_for(&format!("{prefix}.switch_mlp.gate_proj"))

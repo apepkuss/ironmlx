@@ -1,6 +1,6 @@
 //! B1 decode of the Qwen4 sigmoid-gated linear attention recurrence.
 use super::*;
-use crate::models::qwen4_exp::math::ActivationTable;
+use crate::models::flash_core::math::ActivationTable;
 
 impl GatedDeltaNet {
     pub(crate) fn qwen4_single_token(
@@ -36,7 +36,7 @@ impl GatedDeltaNet {
                 .inputs(&["proj", "history", "w", "dt", "alog", "silu"])
                 .outputs(&["q", "k", "value", "decay", "beta", "next_history"])
                 .header(crate::nn::gdn_prep::HEADER)
-                .source(include_str!("../../models/qwen4_exp/ordinary_gdn.metal"))
+                .source(include_str!("../../models/qwen4_moe/ordinary_gdn.metal"))
                 .build()?;
             let _ = PRE.set(kernel);
         }
@@ -45,7 +45,7 @@ impl GatedDeltaNet {
                 .inputs(&["q", "k", "value", "decay", "beta", "previous"])
                 .outputs(&["y", "next"])
                 .source(include_str!(
-                    "../../models/qwen4_exp/ordinary_recurrent.metal"
+                    "../../models/qwen4_moe/ordinary_recurrent.metal"
                 ))
                 .build()?;
             let _ = REC.set(kernel);
@@ -60,7 +60,7 @@ impl GatedDeltaNet {
                 self.conv1d.weight(),
                 &self.dt_bias,
                 &self.a_log,
-                &crate::models::qwen4_exp::math::activation_table(ActivationTable::Bf16Silu, t)?,
+                &crate::models::flash_core::math::activation_table(ActivationTable::Bf16Silu, t)?,
             ])
             .output_shapes(&[
                 Shape::from([16, 128]),
@@ -104,7 +104,7 @@ impl GatedDeltaNet {
         let z = p
             .slice_on([0, 0, 8192], [1, 1, 12288], t)?
             .reshape_on([1, 1, 32, 128], t)?;
-        let y = crate::models::qwen4_exp::math::sigmoid_gated_rms_impl(
+        let y = crate::models::flash_core::math::sigmoid_gated_rms_impl(
             &y,
             &z,
             self.norm.weight(),

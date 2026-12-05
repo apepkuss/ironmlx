@@ -164,17 +164,7 @@ impl FlashTextModel {
         } else {
             crate::core::paging_stats::PagingPhase::Prefill
         });
-        let deferred = self.qwen4_m5.is_enabled()
-            && batch == 1
-            && (2..=4).contains(&seq)
-            && mode.is_verify()
-            && self.layer_major_verify
-            && lengths.is_none()
-            && mask.is_none();
         let ids = ids.astype_on(Dtype::Uint32, target)?;
-        if deferred {
-            mlx::transforms::async_eval(&[&ids])?;
-        }
         if let Some(p) = position_ids {
             ensure!(
                 p.shape().as_slice() == [3, dims[0], seq],
@@ -203,11 +193,7 @@ impl FlashTextModel {
                 "Flash embeddings must be [B,S,H]"
             );
         }
-        let tokens = if deferred {
-            Vec::new()
-        } else {
-            ids.to_vec::<u32>()?
-        };
+        let tokens = ids.to_vec::<u32>()?;
         ensure!(
             tokens.iter().all(|&id| id < self.config.vocab_size),
             "invalid Flash token ID"
@@ -290,41 +276,6 @@ impl FlashTextModel {
             for (row, state) in std::mem::take(&mut layer.rows).into_iter().enumerate() {
                 rows[row].layers.push(state);
             }
-        }
-        // A single unpadded row with no captures already has an atomic
-        // forward. Holding a second cache snapshot here forces MLX to copy
-        // all of its QSA histories on every append.
-        if self.config.model_type == "qwen4_moe_text"
-            && batch == 1
-            && lengths[0] == seq
-            && !mode.is_verify()
-            && capture_layers.is_empty()
-        {
-            let row = &mut rows[0];
-            let result = (|| {
-                let context_hidden = Array::zeros([1, seq, 0], Dtype::Bfloat16)?;
-                let output = self.forward_inputs_on(
-                    &tokens,
-                    row,
-                    capture_layers,
-                    position_ids,
-                    embeddings,
-                    target,
-                )?;
-                Ok(DFlash2TargetOutput {
-                    hidden: output.hidden,
-                    context_hidden,
-                })
-            })();
-            for (layer, state) in cache.iter_mut().zip(row.layers.drain(..)) {
-                let LayerCache::Flash(layer) = layer else {
-                    unreachable!()
-                };
-                layer.rows.push(state);
-                layer.refresh_offsets();
-                layer.prefixes.clear();
-            }
-            return result;
         }
         let bases: Vec<_> = rows.iter().map(FlashCache::snapshot).collect();
         let mut prefixes: Vec<Vec<Vec<LayerSnapshot>>> = (0..cache.len())
@@ -436,11 +387,7 @@ impl FlashTextModel {
                     )?);
                     continue;
                 }
-                let input = if deferred {
-                    &[][..]
-                } else {
-                    &tokens[row * seq as usize..row * seq as usize + len as usize]
-                };
+                let input = &tokens[row * seq as usize..row * seq as usize + len as usize];
                 let row_positions = position_ids
                     .map(|p| p.slice(&[0, row as i32, 0][..], &[3, row as i32 + 1, len][..]))
                     .transpose()?;
@@ -457,7 +404,6 @@ impl FlashTextModel {
                 if mode.is_verify() && self.layer_major_verify {
                     let (output, captured) = self.forward_verify_hidden_tokens_on(
                         input,
-                        deferred.then_some(&ids),
                         state,
                         capture_layers,
                         row_positions.as_ref(),
@@ -736,29 +682,11 @@ impl Model for FlashTextModel {
                 mask,
                 cache,
                 &[],
-                if self.use_mtp_hidden() && crate::nn::verify_qmm::is_armed() {
-                    DFlash2TargetForwardMode::SampledVerify
-                } else {
-                    DFlash2TargetForwardMode::Prefill
-                },
+                DFlash2TargetForwardMode::Prefill,
                 target,
             )?
             .hidden)
     }
-    fn supports_exact_batched_speculative_verify(
-        &self,
-        batch_width: usize,
-        context_tokens: usize,
-        verify_width: usize,
-    ) -> bool {
-        // Qwen4 MTP uses the same row-private Q=1 arithmetic in the
-        // ordinary and verification paths, including expert paging.
-        self.use_mtp_hidden()
-            && batch_width > 0
-            && (1..=4).contains(&verify_width)
-            && context_tokens <= self.config.max_position_embeddings as usize
-    }
-
     fn project_hidden_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
         let shape = hidden.shape();
         let dims = shape.as_slice();
@@ -799,21 +727,7 @@ impl Model for FlashTextModel {
                     fixed_bytes_per_sequence: fixed,
                 }
             }),
-            // QSA reads a bounded key budget, so a chunk never holds a dense
-            // score matrix. Its transient is the load plan's temporary
-            // envelope (gathers, expert work and indexer scores sized for
-            // the largest chunk and context) plus the copy-on-write history
-            // appends, which grow with the context.
-            prefill_peak: (cfg.model_type == "qwen4_moe_text" && self.active_pages.is_none()).then(
-                || crate::core::model::PrefillPeak {
-                    fixed_bytes: self
-                        .qsa_scratch_bytes
-                        .saturating_add((4usize << 30) + (32usize << 20)),
-                    bytes_per_token: 1 << 20,
-                    bytes_per_context_token: super::load_plan::QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN
-                        as usize,
-                },
-            ),
+            prefill_peak: None,
         }
     }
     fn num_hidden_layers(&self) -> usize {

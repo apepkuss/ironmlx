@@ -268,7 +268,7 @@ fn router_topk_scores_and_indices(
         && logits.dtype() == mlx::Dtype::Bfloat16
         && matches!(shape, [1..=4, 256])
     {
-        return crate::models::qwen4_exp::qwen4_m5::router_rank_on(logits, norm_topk_prob, target);
+        return crate::models::qwen4_moe::qwen4_m5::router_rank_on(logits, norm_topk_prob, target);
     }
     if crate::nn::moe_fast_path::is_armed()
         && logits.dtype() == mlx::Dtype::Bfloat16
@@ -456,7 +456,7 @@ impl RoutedExperts {
         x: &Array,
         inds: &Array,
         weights: &Array,
-        shared: Option<&crate::models::qwen4_exp::qwen4_m5::SharedStage>,
+        shared: Option<&crate::models::qwen4_moe::qwen4_m5::SharedStage>,
         target: StreamOrDevice,
     ) -> Result<Option<Array>> {
         if let GateUpPath::Split { gate, up } = &self.gate_up {
@@ -469,7 +469,7 @@ impl RoutedExperts {
                 if let (Some(gb), Some(ub), Some(db)) =
                     (&gate.biases, &up.biases, &self.down_biases)
                 {
-                    if let Some(y) = crate::models::qwen4_exp::qwen4_m5::routed_on(
+                    if let Some(y) = crate::models::qwen4_moe::qwen4_m5::routed_on(
                         x,
                         inds,
                         [&gate.weight, &gate.scales, gb],
@@ -1679,7 +1679,7 @@ impl SparseMoeBlock {
     #[cfg(unix)]
     pub(crate) fn forward_qwen4_branch_on(
         &self,
-        branch: &crate::models::qwen4_exp::hyper::HyperBranch,
+        branch: &crate::models::flash_core::math::HyperBranch,
         target: StreamOrDevice,
         layer: i32,
     ) -> Result<Array> {
@@ -1690,7 +1690,7 @@ impl SparseMoeBlock {
         &self,
         x: &Array,
         residual: Option<&Array>,
-        branch: Option<&crate::models::qwen4_exp::hyper::HyperBranch>,
+        branch: Option<&crate::models::flash_core::math::HyperBranch>,
         target: StreamOrDevice,
         layer_idx: i32,
     ) -> Result<Array> {

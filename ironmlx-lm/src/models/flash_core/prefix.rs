@@ -1,6 +1,6 @@
 //! Versioned, row-local durable Flash state. Unlike rollback snapshots this
 //! codec binds validated state to the destination model, never a saved Arc.
-use super::{cache::FlashLayerCache, history::History, text_model::LayerState};
+use super::{cache::FlashLayerCache, history::History, layer_state::LayerState};
 use crate::core::cache::{
     prefix_payload::{PrefixLayerKind, PrefixLayerSpec, PrefixTensorSpec},
     GatedDeltaCache,
@@ -307,14 +307,18 @@ impl FlashLayerCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::qwen4_exp::{attention::QsaState, config::FlashTextConfig, ple::PleState};
+    use crate::models::flash_core::{
+        config::FlashTextConfig, layer_state::PleState, qsa_state::QsaState,
+    };
     use std::sync::Arc;
     fn cfg() -> FlashTextConfig {
-        FlashTextConfig::from_root(
+        FlashTextConfig::parse(
             &serde_json::from_str(include_str!(
                 "../../../tests/fixtures/qwen38_flash_next/config.json"
             ))
             .unwrap(),
+            "qwen4_exp",
+            "qwen4_exp_text",
         )
         .unwrap()
     }

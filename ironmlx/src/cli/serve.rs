@@ -1289,7 +1289,7 @@ fn flash_load_plan(
     architecture: ironmlx_lm::models::ModelArchitecture,
     scheduler_config: SchedulerServeConfig,
     extra_bytes: u64,
-) -> Result<Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>> {
+) -> Result<Option<ironmlx_runtime::core::flash_load::FlashPlan>> {
     if !architecture.uses_flash_graph() {
         return Ok(None);
     }
@@ -1415,7 +1415,11 @@ fn load_dflash2_router(
             )
         }
         ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
-            let plan = flash_plan.as_ref().context("Flash load plan missing")?;
+            let Some(ironmlx_runtime::core::flash_load::FlashPlan::FlashNext(plan)) =
+                flash_plan.as_ref()
+            else {
+                anyhow::bail!("Flash-Next load plan missing");
+            };
             let model = plan.build_model(&loader)?;
             // Flash's retained weights were read and evaluated on the load
             // thread; only the deferred vision tower remains cold.
@@ -1967,7 +1971,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         if architecture == ironmlx_lm::models::ModelArchitecture::Qwen4Moe
             && args.mtp_model_dir.is_some()
         {
-            ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(&model_dir)?
+            ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(&model_dir)?
         } else {
             0
         },
@@ -2159,9 +2163,13 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 )
             }
         }
-        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext
-        | ironmlx_lm::models::ModelArchitecture::Qwen4Moe => {
-            let plan = flash_plan.as_ref().context("Flash load plan missing")?;
+        ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
+            let Some(ironmlx_runtime::core::flash_load::FlashPlan::FlashNext(plan)) =
+                flash_plan.as_ref()
+            else {
+                anyhow::bail!("Flash-Next load plan missing");
+            };
+            anyhow::ensure!(mtp_config.is_none(), "Flash-Next has no MTP head");
             let model = plan.build_model(&loader)?;
             // Flash's retained weights were read and evaluated on the load
             // thread; only the deferred vision tower remains cold.
@@ -2174,14 +2182,43 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             // Flash pages its own history; the generic active-KV offload does not apply.
             let mut flash_args = args.clone();
             flash_args.active_kv_offload = false;
+            serve_with_model(
+                model,
+                tokenizer,
+                &flash_args,
+                scheduler_config,
+                scheduler_runtime_profile,
+                vision_input,
+                static_memory_estimate,
+                load_timer,
+            )
+        }
+        ironmlx_lm::models::ModelArchitecture::Qwen4Moe => {
+            let Some(ironmlx_runtime::core::flash_load::FlashPlan::Qwen4(plan)) =
+                flash_plan.as_ref()
+            else {
+                anyhow::bail!("Qwen4 MoE load plan missing");
+            };
+            let model = plan.build_model(&loader)?;
+            // Qwen4's retained weights were read and evaluated on the load
+            // thread; only the deferred vision tower remains cold.
+            let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
+                component_bytes.text,
+                plan.vision_weight_bytes as usize,
+            );
+            static_memory_estimate.allocated.vision = false;
+            drop(loader);
+            // Qwen4 pages its own history; the generic active-KV offload does not apply.
+            let mut qwen4_args = args.clone();
+            qwen4_args.active_kv_offload = false;
             if let Some(mtp) = mtp_config {
-                flash_args.paged_prefix_cache_dir = None;
-                flash_args.prefix_lru_cache_max_bytes = None;
+                qwen4_args.paged_prefix_cache_dir = None;
+                qwen4_args.prefix_lru_cache_max_bytes = None;
                 return serve_with_mtp_model(
                     model,
                     tokenizer,
                     mtp,
-                    &flash_args,
+                    &qwen4_args,
                     scheduler_config,
                     scheduler_runtime_profile,
                     vision_input,
@@ -2192,7 +2229,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             serve_with_model(
                 model,
                 tokenizer,
-                &flash_args,
+                &qwen4_args,
                 scheduler_config,
                 scheduler_runtime_profile,
                 vision_input,

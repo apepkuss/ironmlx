@@ -9,7 +9,6 @@ use ironmlx_lm::{
     },
     models::qwen4_exp::{
         attention::{QsaAttention, QsaState},
-        config::FlashTextConfig,
         hyper::HyperConnection,
         ple::PleLayer,
         ple_rows::PleRows,
@@ -87,7 +86,7 @@ fn real_hc_gdn_matches_pinned_reference() {
         std::fs::File::open(Path::new(&snapshot).join("config.json")).unwrap(),
     )
     .unwrap();
-    let cfg = FlashTextConfig::from_root(&config).unwrap();
+    let cfg = ironmlx_lm::models::qwen4_exp::config::from_root(&config).unwrap();
     let files = Arc::new(ModelTensorFiles::open(Path::new(&snapshot)).unwrap());
     let mut tensors = HashMap::new();
     let mut payload_hash = Sha256::new();
@@ -124,13 +123,9 @@ fn real_hc_gdn_matches_pinned_reference() {
         }),
         HashMap::new(),
     );
-    let hc = HyperConnection::from_weights_ordinary(
-        &weights,
-        "model.layers.0.attn_hyper_connection",
-        &cfg,
-        true,
-    )
-    .unwrap();
+    let hc =
+        HyperConnection::from_weights(&weights, "model.layers.0.attn_hyper_connection", &cfg, true)
+            .unwrap();
     let gdn =
         GatedDeltaNet::from_flash_weights(&weights, "model.layers.0.linear_attn", &cfg).unwrap();
     let (oracle, _) = mlx::io::load_safetensors(&oracle_path).unwrap();
@@ -167,13 +162,9 @@ fn real_hc_gdn_matches_pinned_reference() {
         cache.offsets(),
         &[metadata["sequence_length"].as_i64().unwrap() as i32]
     );
-    let attention = QsaAttention::from_weights_ordinary(
-        &weights,
-        "model.layers.3.self_attn",
-        &cfg,
-        64 * 1024 * 1024,
-    )
-    .unwrap();
+    let attention =
+        QsaAttention::from_weights(&weights, "model.layers.3.self_attn", &cfg, 64 * 1024 * 1024)
+            .unwrap();
     let mut state = QsaState::new(4096).unwrap();
     let output = attention
         .forward_on(&oracle["attention_input"], &mut state, ().into())

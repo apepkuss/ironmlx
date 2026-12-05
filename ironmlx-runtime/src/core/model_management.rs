@@ -633,11 +633,11 @@ fn engine_model_capabilities_from_config(
     }
     if architecture == ModelArchitecture::Qwen4Moe
         && config["text_config"]["mtp_num_hidden_layers"] == 1
-        && ironmlx_lm::models::qwen4_exp::mtp::embedded_weight_bytes(model_dir).is_ok()
+        && ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(model_dir).is_ok()
     {
         caps.supports_mtp = true;
         caps.supports_speculative_decoding = true;
-        caps.mtp_batch_limit = <ironmlx_lm::models::qwen4_exp::text_model::FlashTextModel as ironmlx_lm::core::speculative_model::MtpSpeculativeModel>::MTP_ADMISSION_BATCH_LIMIT;
+        caps.mtp_batch_limit = <ironmlx_lm::models::qwen4_moe::text_model::Qwen4TextModel as ironmlx_lm::core::speculative_model::MtpSpeculativeModel>::MTP_ADMISSION_BATCH_LIMIT;
     }
     caps
 }
@@ -747,7 +747,7 @@ impl ModelManagement {
     pub async fn preview_load(
         &self,
         request: ModelLoadRequest,
-    ) -> Result<Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>> {
+    ) -> Result<Option<super::flash_load::FlashPlan>> {
         if !request.model_dir.join("config.json").is_file()
             || !super::flash_load::is_flash(&request.model_dir)?
         {

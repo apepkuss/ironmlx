@@ -6,13 +6,14 @@ use super::{
     hyper::HyperConnection,
     math::capture_hc_mean_on,
     paged_moe::PagedMoe,
-    ple::{PleLayer, PleState},
+    ple::PleLayer,
     ple_rows::PleRows,
-    qwen4_m5::Qwen4M5Profile,
 };
+pub use crate::models::flash_core::layer_state::{FlashCache, FlashCacheSnapshot};
+pub(crate) use crate::models::flash_core::layer_state::{LayerSnapshot, LayerState};
 use crate::{
     core::{
-        cache::{gated_delta::GatedDeltaCacheSnapshot, GatedDeltaCache},
+        cache::GatedDeltaCache,
         paged_experts::{ExpertCacheStats, ExpertTableSpec, PagedExperts},
         tensor_file::ModelTensorFiles,
         Loader,
@@ -25,12 +26,11 @@ use mlx::{Array, Dtype, StreamOrDevice};
 use std::sync::{Arc, Mutex};
 
 enum Attention {
-    Linear(Box<super::qwen4_m5::Delta>),
+    Linear(Box<GatedDeltaNet>),
     Sparse(Box<QsaAttention>),
 }
 enum Moe {
     Resident(Arc<Mutex<SparseMoeBlock>>),
-    Qwen4M5(Box<super::qwen4_m5::Experts>),
     Paged(Box<PagedMoe>),
 }
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -87,39 +87,11 @@ impl FlashExecutionOptions {
     }
 }
 struct Layer {
-    decode: Option<mlx::compile::CompiledFn>,
-    sparse_decode: Option<super::ordinary_decode::SparseBlock>,
-    linear_block: Option<super::qwen4_m5::LinearBlock>,
     attention: Attention,
     ple: Option<PleLayer>,
     attn_hc: HyperConnection,
     mlp_hc: HyperConnection,
     mlp: Moe,
-}
-pub(crate) enum LayerState {
-    Linear {
-        gdn: Box<GatedDeltaCache>,
-        ple: Option<PleState>,
-    },
-    Sparse(QsaState),
-}
-#[derive(Clone)]
-pub(crate) enum LayerSnapshot {
-    Linear(GatedDeltaCacheSnapshot, Option<PleState>),
-    Sparse(QsaState),
-}
-
-pub struct FlashCache {
-    pub(crate) layers: Vec<LayerState>,
-    pub position: i32,
-    pub(crate) cap: i32,
-    pub(crate) instance: Arc<()>,
-}
-#[derive(Clone)]
-pub struct FlashCacheSnapshot {
-    layers: Vec<LayerSnapshot>,
-    position: i32,
-    instance: Arc<()>,
 }
 pub struct FlashOutput {
     pub logits: Array,
@@ -128,96 +100,6 @@ pub struct FlashOutput {
 pub struct FlashHiddenOutput {
     pub hidden: Array,
     pub captures: Vec<Array>,
-}
-
-impl FlashCache {
-    pub fn snapshot(&self) -> FlashCacheSnapshot {
-        FlashCacheSnapshot {
-            position: self.position,
-            instance: Arc::clone(&self.instance),
-            layers: self
-                .layers
-                .iter()
-                .map(|state| match state {
-                    LayerState::Linear { gdn, ple } => {
-                        LayerSnapshot::Linear(gdn.snapshot(), ple.clone())
-                    }
-                    LayerState::Sparse(state) => LayerSnapshot::Sparse(state.clone()),
-                })
-                .collect(),
-        }
-    }
-    pub fn restore(&mut self, snapshot: &FlashCacheSnapshot) -> Result<()> {
-        ensure!(
-            Arc::ptr_eq(&self.instance, &snapshot.instance)
-                && self.layers.len() == snapshot.layers.len(),
-            "Flash cache snapshot shape mismatch"
-        );
-        for (state, snapshot) in self.layers.iter_mut().zip(&snapshot.layers) {
-            match (state, snapshot) {
-                (LayerState::Linear { gdn, ple }, LayerSnapshot::Linear(base, base_ple)) => {
-                    gdn.restore(base)?;
-                    *ple = base_ple.clone();
-                }
-                (LayerState::Sparse(state), LayerSnapshot::Sparse(base)) => *state = base.clone(),
-                _ => anyhow::bail!("Flash cache snapshot architecture mismatch"),
-            }
-        }
-        self.position = snapshot.position;
-        Ok(())
-    }
-}
-
-/// What one forward needs to put a [`FlashCache`] back if it fails. Unlike a
-/// [`FlashCacheSnapshot`] it holds no QSA history, so the forward can extend
-/// the histories in place; it is only valid for that one forward.
-pub(crate) struct FlashRollback {
-    layers: Vec<LayerRollback>,
-    position: i32,
-}
-
-enum LayerRollback {
-    Linear(GatedDeltaCacheSnapshot, Option<PleState>),
-    Sparse(super::attention::QsaRollback),
-}
-
-impl FlashCache {
-    pub(crate) fn rollback_point(&self) -> FlashRollback {
-        FlashRollback {
-            position: self.position,
-            layers: self
-                .layers
-                .iter()
-                .map(|state| match state {
-                    LayerState::Linear { gdn, ple } => {
-                        LayerRollback::Linear(gdn.snapshot(), ple.clone())
-                    }
-                    LayerState::Sparse(state) => LayerRollback::Sparse(state.rollback_point()),
-                })
-                .collect(),
-        }
-    }
-
-    pub(crate) fn roll_back(&mut self, point: &FlashRollback) -> Result<()> {
-        ensure!(
-            self.layers.len() == point.layers.len(),
-            "Flash rollback point shape mismatch"
-        );
-        for (state, point) in self.layers.iter_mut().zip(&point.layers) {
-            match (state, point) {
-                (LayerState::Linear { gdn, ple }, LayerRollback::Linear(base, base_ple)) => {
-                    gdn.restore(base)?;
-                    *ple = base_ple.clone();
-                }
-                (LayerState::Sparse(state), LayerRollback::Sparse(point)) => {
-                    state.roll_back(point)?
-                }
-                _ => anyhow::bail!("Flash rollback point architecture mismatch"),
-            }
-        }
-        self.position = point.position;
-        Ok(())
-    }
 }
 
 pub(crate) type GroupPrefixes = Vec<Vec<Vec<LayerSnapshot>>>;
@@ -236,8 +118,6 @@ pub struct FlashTextModel {
     pub(crate) resident_bytes: usize,
     pub(crate) quant: Option<crate::core::weights::QuantMeta>,
     experts: Option<Arc<Mutex<PagedExperts>>>,
-    pub(super) qwen4_m5: Qwen4M5Profile,
-    resident_ple: bool,
     pub(crate) layer_major_verify: bool,
     pub(crate) native_paged_batching: bool,
     pub(crate) native_batch_unqualified: bool,
@@ -246,28 +126,9 @@ pub struct FlashTextModel {
     // Kept until model teardown; does not own KV or paged expert buffers.
     _weight_residency: Option<mlx::memory::WeightResidency>,
     residency_binding_status: std::sync::atomic::AtomicU8,
-    pub(crate) qsa_scratch_bytes: usize,
-    pub(crate) mtp_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl FlashTextModel {
-    pub(super) fn load_resident_ple(&mut self, bytes: u64) -> Result<()> {
-        ensure!(
-            self.qwen4_m5.is_enabled(),
-            "resident PLE requires a Qwen4 M5 profile"
-        );
-        for layer in &self.layers {
-            if let Some(ple) = &layer.ple {
-                ple.load_resident()?;
-            }
-        }
-        self.resident_ple = true;
-        self.resident_bytes = self
-            .resident_bytes
-            .checked_add(usize::try_from(bytes)?)
-            .context("PLE residency overflow")?;
-        Ok(())
-    }
     pub(crate) fn bind_weight_residency(&self, target: StreamOrDevice) {
         if let Some(lease) = &self._weight_residency {
             let result = lease.bind_on(target);
@@ -319,32 +180,7 @@ impl FlashTextModel {
         paging: Option<ExpertPagingOptions>,
         execution: FlashExecutionOptions,
     ) -> Result<Self> {
-        let cfg = FlashTextConfig::from_root(loader.config_raw_value())?;
-        let profile = Qwen4M5Profile::for_model(&cfg.model_type, paging.is_none())?;
-        Self::from_planned_loader(
-            loader,
-            files,
-            ple_cache_bytes,
-            ple_staging_bytes,
-            qsa_scratch_bytes,
-            paging,
-            execution,
-            profile,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_planned_loader(
-        loader: &Loader,
-        files: Arc<ModelTensorFiles>,
-        ple_cache_bytes: usize,
-        ple_staging_bytes: usize,
-        qsa_scratch_bytes: usize,
-        paging: Option<ExpertPagingOptions>,
-        execution: FlashExecutionOptions,
-        qwen4_m5: Qwen4M5Profile,
-    ) -> Result<Self> {
-        let cfg = FlashTextConfig::from_root(loader.config_raw_value())?;
+        let cfg = super::config::from_root(loader.config_raw_value())?;
         let layer_major_verify = execution.verify_order == FlashVerifyOrder::Layer;
         let qualified =
             native_batch_qualified(ironmlx_core::m5_profile::hardware_architecture().as_deref());
@@ -358,9 +194,6 @@ impl FlashTextModel {
         let telemetry = Arc::new(crate::core::paging_stats::PagingTelemetry::new(
             paging.is_some(),
         ));
-        if cfg.model_type == "qwen4_moe_text" {
-            telemetry.set_execution_profile(qwen4_m5.status().as_str());
-        }
         let experts = paging
             .map(|options| -> Result<_> {
                 let mut tables = Vec::new();
@@ -402,14 +235,11 @@ impl FlashTextModel {
         for (index, kind) in cfg.layer_types.iter().enumerate() {
             let prefix = format!("model.layers.{index}");
             let attention = if kind == "linear_attention" {
-                Attention::Linear(Box::new(super::qwen4_m5::Delta::new(
-                    GatedDeltaNet::from_flash_weights_with_layout(
-                        loader,
-                        &format!("{prefix}.linear_attn"),
-                        &cfg,
-                        cfg.model_type == "qwen4_moe_text",
-                    )?,
-                    qwen4_m5,
+                Attention::Linear(Box::new(GatedDeltaNet::from_flash_weights_with_layout(
+                    loader,
+                    &format!("{prefix}.linear_attn"),
+                    &cfg,
+                    false,
                 )?))
             } else {
                 Attention::Sparse(Box::new(QsaAttention::from_weights(
@@ -417,7 +247,6 @@ impl FlashTextModel {
                     &format!("{prefix}.self_attn"),
                     &cfg,
                     qsa_scratch_bytes,
-                    qwen4_m5,
                 )?))
             };
             let ple = cfg
@@ -435,15 +264,11 @@ impl FlashTextModel {
                         ple_cache_bytes,
                         ple_staging_bytes,
                     )?
-                    .with_packed_io(cfg.model_type == "qwen4_moe_text")
                     .with_telemetry(Arc::clone(&telemetry));
                     PleLayer::from_weights(loader, &format!("{prefix}.ple"), &cfg, rows)
                 })
                 .transpose()?;
-            let mut layer = Layer {
-                decode: None,
-                sparse_decode: None,
-                linear_block: None,
+            let layer = Layer {
                 attention,
                 ple,
                 attn_hc: HyperConnection::from_weights(
@@ -451,14 +276,12 @@ impl FlashTextModel {
                     &format!("{prefix}.attn_hyper_connection"),
                     &cfg,
                     true,
-                    qwen4_m5,
                 )?,
                 mlp_hc: HyperConnection::from_weights(
                     loader,
                     &format!("{prefix}.mlp_hyper_connection"),
                     &cfg,
                     true,
-                    qwen4_m5,
                 )?,
                 mlp: if let Some(store) = &experts {
                     Moe::Paged(Box::new(PagedMoe::from_weights(
@@ -469,92 +292,15 @@ impl FlashTextModel {
                         index,
                     )?))
                 } else {
-                    let moe = Box::new(SparseMoeBlock::from_loader_flash(
+                    Moe::Resident(Arc::new(Mutex::new(SparseMoeBlock::from_loader_flash(
                         loader,
                         &format!("{prefix}.mlp"),
                         cfg.num_experts_per_tok,
                         cfg.norm_topk_prob,
-                    )?);
-                    if qwen4_m5.is_enabled() {
-                        Moe::Qwen4M5(Box::new(super::qwen4_m5::Experts::new(*moe)?))
-                    } else {
-                        Moe::Resident(Arc::new(Mutex::new(*moe)))
-                    }
+                    )?)))
                 },
             };
-            if let (Attention::Linear(delta), Moe::Qwen4M5(experts)) =
-                (&layer.attention, &layer.mlp)
-            {
-                layer.linear_block = Some(super::qwen4_m5::LinearBlock::new(
-                    &layer.attn_hc,
-                    delta,
-                    &layer.mlp_hc,
-                    experts,
-                )?);
-            }
-            if cfg.model_type == "qwen4_moe_text" {
-                if let (Attention::Linear(delta), Moe::Resident(experts)) =
-                    (&layer.attention, &layer.mlp)
-                {
-                    layer.decode = Some(super::ordinary_decode::compile_layer(
-                        layer
-                            .attn_hc
-                            .plain_weights()
-                            .context("missing attention mixer")?,
-                        delta.plain_weights().context("missing GDN")?,
-                        layer.mlp_hc.plain_weights().context("missing MLP mixer")?,
-                        experts.clone(),
-                        index as i32,
-                    )?);
-                }
-            }
-            if cfg.model_type == "qwen4_moe_text" {
-                if let (Attention::Sparse(_), Moe::Resident(experts)) =
-                    (&layer.attention, &layer.mlp)
-                {
-                    layer.sparse_decode = Some(super::ordinary_decode::compile_sparse(
-                        layer
-                            .attn_hc
-                            .plain_weights()
-                            .context("missing attention mixer")?,
-                        layer.mlp_hc.plain_weights().context("missing mixer")?,
-                        experts.clone(),
-                        index as i32,
-                    )?);
-                }
-            }
             layers.push(layer);
-        }
-        // Build the fixed B1 plans before the first request. Tracing records
-        // operations and layouts without inferring a token or modifying a request cache.
-        if layers.iter().any(|layer| layer.decode.is_some())
-            && cfg.hidden_size == 2048
-            && cfg.hc_count == 4
-            && cfg.linear_num_key_heads == 16
-            && cfg.linear_num_value_heads == 32
-            && cfg.linear_key_head_dim == 128
-            && cfg.linear_value_head_dim == 128
-            && cfg.linear_conv_kernel_dim == 4
-        {
-            let zeros = |shape: &[i32], dtype| {
-                Array::zeros(shape, dtype)?.contiguous_on(false, StreamOrDevice::Default)
-            };
-            let hidden = zeros(&[1, 1, 8192], Dtype::Bfloat16)?;
-            let conv = zeros(&[1, 3, 8192], Dtype::Bfloat16)?;
-            let state = zeros(&[1, 32, 128, 128], Dtype::Float32)?;
-            let gate = zeros(&[1, 1, 4], Dtype::Bfloat16)?;
-            let branch = zeros(&[1, 1, 2048], Dtype::Bfloat16)?;
-            for layer in &layers {
-                if let Some(graph) = &layer.decode {
-                    graph.invoke_metal_block(&[&hidden, &conv, &state])?;
-                }
-                if let Some(block) = &layer.sparse_decode {
-                    block.before_attention.invoke_metal_block(&[&hidden])?;
-                    block
-                        .after_attention
-                        .invoke_metal_block(&[&hidden, &gate, &branch])?;
-                }
-            }
         }
         let vision_config: Option<crate::models::qwen3_5::VisionConfig> = loader
             .config_raw_value()
@@ -574,7 +320,6 @@ impl FlashTextModel {
                 "model.hyper_connection_mixer",
                 &cfg,
                 false,
-                qwen4_m5,
             )?,
             head: Linear::from_loader(loader, "lm_head")?,
             config: cfg.clone(),
@@ -594,8 +339,6 @@ impl FlashTextModel {
                 .and_then(|n| n.checked_add(paging.map_or(0, |options| options.cache_bytes)))
                 .context("Flash model residency overflow")?,
             experts,
-            qwen4_m5,
-            resident_ple: false,
             active_pages: None,
             paging_telemetry: telemetry,
             layer_major_verify,
@@ -603,16 +346,11 @@ impl FlashTextModel {
             native_batch_unqualified,
             _weight_residency: super::weight_residency::prepare(loader, paging.is_none())?,
             residency_binding_status: std::sync::atomic::AtomicU8::new(0),
-            qsa_scratch_bytes,
-            mtp_enabled: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub(crate) fn active_cache_cost(&self) -> (usize, usize) {
-        let (token, fixed) = super::load_plan::model_cache_cost(
-            &self.config.model_type,
-            self.active_pages.is_some(),
-        );
+        let (token, fixed) = super::load_plan::flash_cache_cost(self.active_pages.is_some());
         (token as usize, fixed as usize)
     }
     /// Configure disposable sparse KV storage before creating request caches.
@@ -665,7 +403,7 @@ impl FlashTextModel {
     /// False with fully resident experts, with batching off, and with `auto`
     /// on a GPU that does not qualify.
     pub fn native_paged_batching_enabled(&self) -> bool {
-        self.expert_paging_enabled() && self.native_paged_batching && !self.use_mtp_hidden()
+        self.expert_paging_enabled() && self.native_paged_batching
     }
 
     pub fn new_cache(&self, cap: i32) -> Result<FlashCache> {
@@ -828,11 +566,9 @@ impl FlashTextModel {
     /// request advances token by token; every projection/attention still has
     /// its Q1 shape. The whole window shares bounded graph submissions and
     /// the currently hot expert table. Prefix snapshots include PLE history.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_verify_hidden_tokens_on(
         &self,
         tokens: &[u32],
-        device_ids: Option<&Array>,
         cache: &mut FlashCache,
         capture_layers: &[usize],
         positions: Option<&Array>,
@@ -842,24 +578,12 @@ impl FlashTextModel {
         let _phase = crate::core::paging_stats::PhaseGuard::enter(
             crate::core::paging_stats::PagingPhase::Verify,
         );
-        let seq = device_ids.map_or(tokens.len() as i32, |a| a.shape().as_slice()[1]);
-        if device_ids.is_some() {
-            ensure!((1..=4).contains(&seq), "invalid device verifier window");
-            self.validate_window(seq, cache, capture_layers)?;
-        } else {
-            self.validate_request(tokens, cache, capture_layers)?;
-        }
+        let seq = tokens.len() as i32;
+        self.validate_request(tokens, cache, capture_layers)?;
         ensure!(seq <= 8, "Flash verifier exceeds qualified Q8 width");
         let base = cache.snapshot();
         let result = (|| {
-            let mut pending_histories = Vec::new();
-            let mut host_tokens = std::borrow::Cow::Borrowed(tokens);
-            let ids = if let Some(a) = device_ids {
-                let bound = Array::try_from((&[self.config.vocab_size - 1][..], ()))?;
-                a.minimum_on(&bound, target)?
-            } else {
-                Array::try_from((tokens, [1, seq]))?
-            };
+            let ids = Array::try_from((tokens, [1, seq]))?;
             let embedding = match embeddings {
                 Some(e) => e.clone(),
                 None => self.embedding.forward_on(&ids, target)?,
@@ -869,114 +593,33 @@ impl FlashTextModel {
             let mut captures = Vec::new();
             let mut prefixes: Vec<Vec<LayerSnapshot>> =
                 (0..self.layers.len()).map(|_| Vec::new()).collect();
-            let mut submitted = SubmittedGroup(None);
-            let _batch = (self.qwen4_m5.is_enabled() && (2..=4).contains(&seq))
-                .then(crate::nn::product_stable_qmm::q1_batch_scope);
             for (index, state) in cache.layers.iter_mut().enumerate() {
-                let layer = &self.layers[index];
-                let linear_ready = layer.linear_block.is_some()
-                    && matches!((&*state,target),(LayerState::Linear{gdn,..},StreamOrDevice::Default) if gdn.offsets()[0]>0);
-                let sparse_ready = matches!(
-                    (&layer.mlp, &layer.attention, &*state),
-                    (Moe::Qwen4M5(_), Attention::Sparse(_), LayerState::Sparse(_))
-                ) && self.active_pages.is_none();
-                if let Some(ids) = device_ids.filter(|_| {
-                    host_tokens.is_empty()
-                        && ((!linear_ready && !sparse_ready)
-                            || (layer.ple.is_some() && !self.resident_ple))
-                }) {
-                    let values = ids.to_vec::<u32>()?;
-                    ensure!(
-                        values.iter().all(|&v| v < self.config.vocab_size),
-                        "invalid Flash token IDs"
+                let mut outputs = Vec::new();
+                for token in 0..seq {
+                    let input = hyper.slice(
+                        &[0, token, 0][..],
+                        &[1, token + 1, self.config.hc_count * self.config.hidden_size][..],
+                    )?;
+                    outputs.push(
+                        self.forward_layer_on(
+                            index,
+                            &tokens[token as usize..token as usize + 1],
+                            state,
+                            base.position + token,
+                            &input,
+                            positions
+                                .map(|p| p.slice(&[0, 0, token][..], &[3, 1, token + 1][..]))
+                                .transpose()?
+                                .as_ref(),
+                            target,
+                        )?,
                     );
-                    host_tokens = std::borrow::Cow::Owned(values);
+                    if matches!(state, LayerState::Linear { .. }) {
+                        prefixes[index].push(state.snapshot());
+                    }
                 }
-                let tokens = host_tokens.as_ref();
-                hyper = match (
-                    &layer.linear_block,
-                    &layer.mlp,
-                    &layer.attention,
-                    &mut *state,
-                ) {
-                    (Some(block), _, Attention::Linear(_), LayerState::Linear { gdn, ple })
-                        if (2..=4).contains(&seq)
-                            && matches!(target, StreamOrDevice::Default)
-                            && gdn.offsets()[0] > 0 =>
-                    {
-                        if let (Some(ple), Some(state)) = (&layer.ple, ple) {
-                            // PLE is causal across positions. Its outputs are inputs to
-                            // the GDN block, so that block can still verify in parallel.
-                            let mut states = Vec::with_capacity(seq as usize);
-                            let lookup = device_ids.filter(|_| tokens.is_empty());
-                            if lookup.is_some() {
-                                pending_histories.push((index, state.history.clone()));
-                            }
-                            let x = &hyper
-                                + &ple.forward_collect_on(
-                                    &hyper,
-                                    tokens,
-                                    lookup.map(|_| &ids),
-                                    state,
-                                    Some(&mut states),
-                                    target,
-                                )?;
-                            let y = block.forward(&x, gdn, Some(&mut prefixes[index]))?;
-                            for (snapshot, ple) in prefixes[index].iter_mut().zip(states) {
-                                if let LayerSnapshot::Linear(_, state) = snapshot {
-                                    *state = Some(ple);
-                                }
-                            }
-                            y
-                        } else {
-                            block.forward(&hyper, gdn, Some(&mut prefixes[index]))?
-                        }
-                    }
-                    (_, Moe::Qwen4M5(moe), Attention::Sparse(attn), LayerState::Sparse(cache))
-                        if (2..=4).contains(&seq) && self.active_pages.is_none() =>
-                    {
-                        let _linear = crate::nn::product_stable_qmm::scope();
-                        let branch = layer.attn_hc.branch_on(&hyper, target)?;
-                        let y =
-                            attn.forward_window_on(&branch.input, cache, positions, true, target)?;
-                        let mlp = layer.mlp_hc.after_branch_on(&branch, &y, target)?;
-                        let _scope = crate::nn::moe_fast_path::scope();
-                        {
-                            moe.forward_branch_on(&mlp, target, index as i32)?
-                        }
-                    }
-                    _ => {
-                        let mut outputs = Vec::new();
-
-                        for token in 0..seq {
-                            let input = hyper.slice(
-                                &[0, token, 0][..],
-                                &[1, token + 1, self.config.hc_count * self.config.hidden_size][..],
-                            )?;
-                            outputs.push(
-                                self.forward_layer_on(
-                                    index,
-                                    &tokens[token as usize..token as usize + 1],
-                                    state,
-                                    base.position + token,
-                                    &input,
-                                    positions
-                                        .map(|p| {
-                                            p.slice(&[0, 0, token][..], &[3, 1, token + 1][..])
-                                        })
-                                        .transpose()?
-                                        .as_ref(),
-                                    target,
-                                )?,
-                            );
-                            if matches!(state, LayerState::Linear { .. }) {
-                                prefixes[index].push(state.snapshot());
-                            }
-                        }
-                        let refs: Vec<&Array> = outputs.iter().collect();
-                        mlx::ops::shape::concatenate_on(&refs, 1, target)?
-                    }
-                };
+                let refs: Vec<&Array> = outputs.iter().collect();
+                hyper = mlx::ops::shape::concatenate_on(&refs, 1, target)?;
                 if capture_layers.binary_search(&index).is_ok() {
                     captures.push(capture_hc_mean_on(
                         &hyper,
@@ -985,18 +628,11 @@ impl FlashTextModel {
                         target,
                     )?);
                 }
-                if index % 4 == 3 || (device_ids.is_some() && index == 0) {
-                    if self.qwen4_m5.is_enabled() {
-                        mlx::transforms::async_eval(&[&hyper])?;
-                        submitted.0 = Some(hyper.clone());
-                    } else {
-                        hyper.eval()?;
-                    }
+                if index % 4 == 3 {
+                    hyper.eval()?;
                 }
             }
-            let hidden = if self.use_mtp_hidden() {
-                hyper
-            } else {
+            let hidden = {
                 let mut mixed = Vec::new();
                 for token in 0..seq {
                     let input = hyper.slice(
@@ -1008,38 +644,10 @@ impl FlashTextModel {
                 let refs: Vec<&Array> = mixed.iter().collect();
                 mlx::ops::shape::concatenate_on(&refs, 1, target)?
             };
-            if let Some(ids) = device_ids {
-                mlx::transforms::async_eval(&[&hidden])?;
-                submitted.0 = Some(hidden.clone());
-                if host_tokens.is_empty() {
-                    let values = ids.to_vec::<u32>()?;
-                    ensure!(
-                        values.iter().all(|&v| v < self.config.vocab_size),
-                        "invalid Flash token IDs"
-                    );
-                    host_tokens = std::borrow::Cow::Owned(values);
-                }
-                for (layer, mut history) in pending_histories {
-                    for (snap, &token) in prefixes[layer].iter_mut().zip(host_tokens.iter()) {
-                        history.advance_token(token)?;
-                        let LayerSnapshot::Linear(_, Some(ple)) = snap else {
-                            anyhow::bail!("missing PLE prefix")
-                        };
-                        ple.history = history.clone();
-                    }
-                    let LayerState::Linear { ple: Some(ple), .. } = &mut cache.layers[layer] else {
-                        anyhow::bail!("missing PLE state")
-                    };
-                    ple.history = history;
-                }
-            }
-            if device_ids.is_none() || !captures.is_empty() {
-                hidden.eval()?;
-            }
+            hidden.eval()?;
             for capture in &captures {
                 capture.eval()?;
             }
-            submitted.0 = None;
             cache.position += seq;
             Ok((FlashHiddenOutput { hidden, captures }, prefixes))
         })();
@@ -1061,51 +669,6 @@ impl FlashTextModel {
         target: StreamOrDevice,
     ) -> Result<Array> {
         let layer = &self.layers[index];
-        if let (Some(block), LayerState::Linear { gdn, ple: None }) =
-            (&layer.linear_block, &mut *state)
-        {
-            if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) && position > 0 {
-                ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
-                return block.forward(input, gdn, None);
-            }
-        }
-        if let (Some(graph), LayerState::Linear { gdn, ple }) = (&layer.decode, &mut *state) {
-            if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) && position > 0 {
-                ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
-                let x = if let (Some(ple), Some(state)) = (&layer.ple, ple) {
-                    input + &ple.forward_on(input, tokens, state, target)?
-                } else {
-                    input.clone()
-                };
-                let [y, conv, recurrent]: [Array; 3] = graph
-                    .invoke_metal_block(&[&x, gdn.conv_state(), gdn.recurrent_state()])?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("Qwen4 decode graph output count"))?;
-                gdn.advance(&[1])?;
-                gdn.update_conv(conv);
-                gdn.update_recurrent(recurrent);
-                return Ok(y);
-            }
-        }
-        if let (Some(block), Attention::Sparse(attention), LayerState::Sparse(state)) =
-            (&layer.sparse_decode, &layer.attention, &mut *state)
-        {
-            if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) {
-                ensure!(state.offset == position, "Qwen4 QSA offset mismatch");
-                let [x, gate] = block
-                    .before_attention
-                    .invoke_metal_block(&[input])?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("Qwen4 attention mixer arity"))?;
-                let y = attention.forward_positions_on(&x, state, positions, target)?;
-                let [out] = block
-                    .after_attention
-                    .invoke_metal_block(&[input, &gate, &y])?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("Qwen4 sparse MLP outputs"))?;
-                return Ok(out);
-            }
-        }
         let branch = self.forward_attention_branch_on(
             index, tokens, state, position, input, positions, target,
         )?;
@@ -1114,10 +677,6 @@ impl FlashTextModel {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("experts poisoned"))?
                 .forward_on(&branch.input, target, index as i32)?,
-            Moe::Qwen4M5(moe) => {
-                let _m5 = crate::nn::moe_fast_path::scope();
-                return moe.forward_branch_on(&branch, target, index as i32);
-            }
             Moe::Paged(moe) => moe.forward_on(&branch.input, target, index as i32)?,
         };
         branch.combine_on(&output, target)
@@ -1150,7 +709,7 @@ impl FlashTextModel {
         let output = match (&layer.attention, &mut *state) {
             (Attention::Linear(gdn), LayerState::Linear { gdn: state, .. }) => {
                 ensure!(state.offsets() == [position], "Flash GDN position mismatch");
-                gdn.forward_on(&branch.input, state, target, index as i32)?
+                gdn.forward_on(&branch.input, None, None, Some(state), target, index as i32)?
             }
             (Attention::Sparse(attention), LayerState::Sparse(state)) => {
                 ensure!(state.offset == position, "Flash QSA position mismatch");
@@ -1250,13 +809,6 @@ impl FlashTextModel {
                             .forward_on(x, target, index as i32)
                     })
                     .collect::<Result<Vec<_>>>()?,
-                Moe::Qwen4M5(moe) => {
-                    let _m5 = crate::nn::moe_fast_path::scope();
-                    inputs
-                        .iter()
-                        .map(|x| moe.forward_on(x, target, index as i32))
-                        .collect::<Result<Vec<_>>>()?
-                }
             };
             let mut per_row: Vec<Vec<Array>> = (0..rows.len()).map(|_| Vec::new()).collect();
             for ((branch, output), r) in branches.into_iter().zip(output).zip(owners) {
@@ -1338,10 +890,7 @@ impl FlashTextModel {
         let mut captures = Vec::new();
         // Resident single-token decode reads nothing back between groups, so
         // its groups are submitted without waiting. Paged paths keep the wait.
-        let nonblocking =
-            (seq == 1 || self.config.model_type == "qwen4_moe_text" || self.qwen4_m5.is_enabled())
-                && self.experts.is_none()
-                && self.active_pages.is_none();
+        let nonblocking = seq == 1 && self.experts.is_none() && self.active_pages.is_none();
         let mut submitted = SubmittedGroup(None);
         for (index, state) in cache.layers.iter_mut().enumerate() {
             hyper = self.forward_layer_on(
@@ -1385,24 +934,12 @@ impl FlashTextModel {
     pub(crate) fn embed_on(&self, ids: &Array, target: StreamOrDevice) -> Result<Array> {
         self.embedding.forward_on(ids, target)
     }
-    pub(crate) fn use_mtp_hidden(&self) -> bool {
-        self.mtp_enabled.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     pub(crate) fn scheduler_hidden_width(&self) -> i32 {
-        if self.use_mtp_hidden() {
-            self.config.hc_count * self.config.hidden_size
-        } else {
-            self.config.hidden_size
-        }
+        self.config.hidden_size
     }
 
     fn scheduler_hidden_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<Array> {
-        if self.use_mtp_hidden() {
-            Ok(hyper.clone())
-        } else {
-            self.mixer.final_mix_on(hyper, target)
-        }
+        self.mixer.final_mix_on(hyper, target)
     }
 
     pub(crate) fn project_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {

@@ -186,15 +186,18 @@ pub fn preflight_model_metadata(model_dir: &Path) -> Result<ModelMetadataPreflig
             "gemma4_assistant" | "gemma4_unified_assistant" => "gemma4_drafter",
             _ => {
                 crate::models::ModelArchitecture::from_model_type(model_type)?;
-                if matches!(model_type, "qwen4_exp" | "qwen4_moe") {
-                    let cfg =
-                        crate::models::qwen4_exp::config::FlashTextConfig::from_root(&config_raw)?;
-                    if model_type == "qwen4_moe" {
-                        crate::models::qwen4_exp::load_plan::validate_checkpoint(
+                match model_type {
+                    "qwen4_exp" => {
+                        crate::models::qwen4_exp::config::from_root(&config_raw)?;
+                    }
+                    "qwen4_moe" => {
+                        let cfg = crate::models::qwen4_moe::config::from_root(&config_raw)?;
+                        crate::models::qwen4_moe::load_plan::validate_checkpoint(
                             &config_raw,
                             &cfg,
                         )?;
                     }
+                    _ => {}
                 }
                 "base"
             }
@@ -590,7 +593,10 @@ impl Loader {
             paged_experts,
         } = sanitize_mode
         {
-            crate::models::qwen4_exp::config::FlashTextConfig::from_root(&config_raw)?;
+            match config_raw["model_type"].as_str() {
+                Some("qwen4_moe") => crate::models::qwen4_moe::config::from_root(&config_raw)?,
+                _ => crate::models::qwen4_exp::config::from_root(&config_raw)?,
+            };
             let files = crate::core::tensor_file::ModelTensorFiles::open(model_dir)?;
             let bytes = files
                 .tensors()

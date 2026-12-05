@@ -1,5 +1,6 @@
-//! Flash-Next text contract. Vision metadata is retained in config.json but
-//! is not admission to the text execution path or a multimodal capability.
+//! Text geometry of a hybrid QSA checkpoint. Each model parses its own
+//! checkpoint through [`FlashTextConfig::parse`] with the model types it
+//! accepts; vision metadata stays in config.json.
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 
@@ -71,30 +72,28 @@ fn default_seed() -> u64 {
 }
 
 impl FlashTextConfig {
-    pub fn from_root(root: &serde_json::Value) -> Result<Self> {
-        let expected_text_type = match root["model_type"].as_str() {
-            Some("qwen4_exp") => "qwen4_exp_text",
-            Some("qwen4_moe") => "qwen4_moe_text",
-            _ => anyhow::bail!("expected qwen4_exp or qwen4_moe checkpoint"),
-        };
-        let cfg: Self = serde_json::from_value(root["text_config"].clone())
-            .context("deserializing Flash-Next text_config")?;
+    /// Parse a checkpoint `config.json` whose root and text `model_type` are
+    /// the ones the calling model expects.
+    pub fn parse(
+        root: &serde_json::Value,
+        model_type: &str,
+        text_model_type: &str,
+    ) -> Result<Self> {
         ensure!(
-            cfg.model_type == expected_text_type,
-            "expected {expected_text_type}"
+            root["model_type"].as_str() == Some(model_type),
+            "expected {model_type} checkpoint"
+        );
+        let cfg: Self = serde_json::from_value(root["text_config"].clone())
+            .context("deserializing hybrid QSA text_config")?;
+        ensure!(
+            cfg.model_type == text_model_type,
+            "expected {text_model_type}"
         );
         cfg.validate()?;
         Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            matches!(
-                self.model_type.as_str(),
-                "qwen4_exp_text" | "qwen4_moe_text"
-            ),
-            "unsupported Flash text model type"
-        );
         for value in [
             self.hidden_size,
             self.head_dim,
@@ -252,44 +251,12 @@ mod tests {
     }
     #[test]
     fn snapshot_contract_uses_text_eos_and_default_seed() {
-        let cfg = FlashTextConfig::from_root(&root()).unwrap();
+        let cfg = FlashTextConfig::parse(&root(), "qwen4_exp", "qwen4_exp_text").unwrap();
         assert_eq!(cfg.eos_token_id, 248044);
         assert_eq!(cfg.seed, 1234);
         assert!(cfg.norm_topk_prob);
         assert_eq!(cfg.ple_layer_ids, [2]);
         assert_eq!(cfg.ple_index(0).unwrap().row_count(), 320001536);
-    }
-
-    #[test]
-    fn qwen4_snapshot_contract_reads_its_own_geometry() {
-        let root: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/qwen4_moe/config.json"
-        ))
-        .unwrap();
-        let cfg = FlashTextConfig::from_root(&root).unwrap();
-        assert_eq!(cfg.model_type, "qwen4_moe_text");
-        assert_eq!(cfg.eos_token_id, 248044);
-        assert_eq!(cfg.seed, 1234);
-        assert_eq!(
-            (
-                cfg.hidden_size,
-                cfg.num_hidden_layers,
-                cfg.num_attention_heads
-            ),
-            (2048, 40, 16)
-        );
-        assert_eq!((cfg.num_experts, cfg.num_experts_per_tok), (256, 8));
-        assert_eq!((cfg.indexer_budget, cfg.indexer_compress_ratio), (2048, 4));
-        assert_eq!(cfg.ple_layer_ids, [2]);
-        assert_eq!(cfg.ple_embed_dim, 2048);
-        assert_eq!(
-            cfg.layer_types
-                .iter()
-                .filter(|kind| *kind == "full_attention")
-                .count(),
-            10
-        );
-        assert_eq!(cfg.ple_index(0).unwrap().row_count(), 160_003_584);
     }
 
     #[test]
@@ -307,10 +274,13 @@ mod tests {
         ] {
             let mut cfg = root();
             cfg["text_config"][key] = value;
-            assert!(FlashTextConfig::from_root(&cfg).is_err(), "{key}");
+            assert!(
+                FlashTextConfig::parse(&cfg, "qwen4_exp", "qwen4_exp_text").is_err(),
+                "{key}"
+            );
         }
         let mut cfg = root();
         cfg["text_config"]["rope_parameters"]["partial_rotary_factor"] = serde_json::json!(0.3);
-        assert!(FlashTextConfig::from_root(&cfg).is_err());
+        assert!(FlashTextConfig::parse(&cfg, "qwen4_exp", "qwen4_exp_text").is_err());
     }
 }

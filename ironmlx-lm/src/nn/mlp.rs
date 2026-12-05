@@ -603,11 +603,11 @@ impl Mlp {
         x: &Array,
         route: &Linear,
         t: StreamOrDevice,
-    ) -> Result<Option<crate::models::qwen4_exp::qwen4_m5::SharedStage>> {
+    ) -> Result<Option<crate::models::qwen4_moe::qwen4_m5::SharedStage>> {
         let GateUp::Separate { gate, up } = &self.gate_up else {
             return Ok(None);
         };
-        crate::models::qwen4_exp::qwen4_m5::shared_stage_on(x, gate, up, &self.down, route, t)
+        crate::models::qwen4_moe::qwen4_m5::shared_stage_on(x, gate, up, &self.down, route, t)
     }
 
     pub(crate) fn qwen4_shared_expert_on(
@@ -620,7 +620,7 @@ impl Mlp {
         let GateUp::Separate { gate, up } = &self.gate_up else {
             return Ok(None);
         };
-        crate::models::qwen4_exp::qwen4_m5::shared_expert_on(
+        crate::models::qwen4_moe::qwen4_m5::shared_expert_on(
             x, routed, gate, up, &self.down, route, target,
         )
     }
