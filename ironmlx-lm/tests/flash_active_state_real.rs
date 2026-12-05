@@ -68,7 +68,8 @@ fn real_qsa_ssd_prefill_decode_rollback_and_forks() {
         HashMap::new(),
     );
     let attention =
-        QsaAttention::from_weights(&weights, "model.layers.3.self_attn", &cfg, 128 << 20).unwrap();
+        QsaAttention::from_weights_ordinary(&weights, "model.layers.3.self_attn", &cfg, 128 << 20)
+            .unwrap();
     let dir = std::env::temp_dir().join(format!("flash-qsa-state-{}", uuid::Uuid::new_v4()));
     let wide = std::env::var("IRONMLX_FLASH_ACTIVE_WIDE").as_deref() == Ok("1");
     let read_cache = if wide { 16 << 20 } else { 64 << 10 };

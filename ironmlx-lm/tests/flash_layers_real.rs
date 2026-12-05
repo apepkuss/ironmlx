@@ -124,9 +124,13 @@ fn real_hc_gdn_matches_pinned_reference() {
         }),
         HashMap::new(),
     );
-    let hc =
-        HyperConnection::from_weights(&weights, "model.layers.0.attn_hyper_connection", &cfg, true)
-            .unwrap();
+    let hc = HyperConnection::from_weights_ordinary(
+        &weights,
+        "model.layers.0.attn_hyper_connection",
+        &cfg,
+        true,
+    )
+    .unwrap();
     let gdn =
         GatedDeltaNet::from_flash_weights(&weights, "model.layers.0.linear_attn", &cfg).unwrap();
     let (oracle, _) = mlx::io::load_safetensors(&oracle_path).unwrap();
@@ -163,9 +167,13 @@ fn real_hc_gdn_matches_pinned_reference() {
         cache.offsets(),
         &[metadata["sequence_length"].as_i64().unwrap() as i32]
     );
-    let attention =
-        QsaAttention::from_weights(&weights, "model.layers.3.self_attn", &cfg, 64 * 1024 * 1024)
-            .unwrap();
+    let attention = QsaAttention::from_weights_ordinary(
+        &weights,
+        "model.layers.3.self_attn",
+        &cfg,
+        64 * 1024 * 1024,
+    )
+    .unwrap();
     let mut state = QsaState::new(4096).unwrap();
     let output = attention
         .forward_on(&oracle["attention_input"], &mut state, ().into())

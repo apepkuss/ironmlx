@@ -519,6 +519,23 @@ fn append(old: &Option<Array>, new: &Array, axis: i32, target: StreamOrDevice) -
 }
 
 impl QsaAttention {
+    /// The layer on the ordinary arithmetic path, M5 kernels off: what
+    /// non-Qwen4 checkpoints always run and the reference oracles pin.
+    pub fn from_weights_ordinary(
+        source: &(impl WeightSource + ?Sized),
+        prefix: &str,
+        cfg: &FlashTextConfig,
+        scratch_bytes: usize,
+    ) -> Result<Self> {
+        Self::from_weights(
+            source,
+            prefix,
+            cfg,
+            scratch_bytes,
+            super::qwen4_m5::Qwen4M5Profile::default(),
+        )
+    }
+
     pub(super) fn from_weights(
         source: &(impl WeightSource + ?Sized),
         prefix: &str,

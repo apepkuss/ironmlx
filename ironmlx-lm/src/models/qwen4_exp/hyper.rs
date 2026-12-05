@@ -327,6 +327,23 @@ impl HyperConnection {
             HyperExecution::Plain(_) => None,
         }
     }
+    /// The connection on the ordinary arithmetic path, M5 kernels off: what
+    /// non-Qwen4 checkpoints always run and the reference oracles pin.
+    pub fn from_weights_ordinary(
+        source: &(impl WeightSource + ?Sized),
+        prefix: &str,
+        cfg: &FlashTextConfig,
+        branch: bool,
+    ) -> Result<Self> {
+        Self::from_weights(
+            source,
+            prefix,
+            cfg,
+            branch,
+            super::qwen4_m5::Qwen4M5Profile::default(),
+        )
+    }
+
     pub(super) fn from_weights(
         source: &(impl WeightSource + ?Sized),
         prefix: &str,
