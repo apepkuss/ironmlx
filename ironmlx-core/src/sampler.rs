@@ -1309,6 +1309,12 @@ fn filter_sampling_support(probs: &[f32], top_p: f32, min_p: f32) -> Vec<(u32, f
             return support;
         }
         let next_limit = candidate_limit.saturating_mul(2).min(vocab);
+        if next_limit == candidate_limit {
+            // Invalid probabilities can make the cutoff unordered even
+            // after sorting the full vocabulary. Let the caller report
+            // the invalid distribution instead of sorting it again.
+            return Vec::new();
+        }
         if next_limit == vocab {
             indexed = probs
                 .iter()
@@ -1705,6 +1711,13 @@ mod tests {
             filter_sampling_probs(&probs, 0.5, 0.0),
             full_sort_sampling_probs(&probs, 0.5, 0.0)
         );
+    }
+
+    #[test]
+    fn top_p_filter_rejects_a_nonfinite_vocabulary() {
+        let probabilities = vec![f32::NAN; INITIAL_SAMPLING_CANDIDATES + 1];
+        let support = filter_sampling_support(&probabilities, 0.95, 0.0);
+        assert!(sample_unnormalized_support(&support, 0.5).is_err());
     }
 
     fn full_sort_sampling_probs(probs: &[f32], top_p: f32, min_p: f32) -> Vec<f32> {

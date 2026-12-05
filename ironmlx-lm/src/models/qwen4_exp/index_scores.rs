@@ -58,17 +58,32 @@ pub(super) fn compute(
     Ok(Some(out.take_at(0)?))
 }
 
+pub(super) fn radix_block_limit(seq: i32, dedicated: bool) -> i32 {
+    // At the 64K boundary the ordinary decode path can receive an empty
+    // fused bitmap. Use partitioned page IDs and pack them separately
+    // for large ordinary decode windows.
+    if seq <= 4 && !dedicated {
+        8192
+    } else {
+        16384
+    }
+}
+
 pub(super) fn select_blocks_on(
     scores: &mlx::Array,
     offset: i32,
     seq: i32,
     ratio: i32,
-    blocks: i32,
     picks: i32,
+    dedicated: bool,
     target: mlx::StreamOrDevice,
 ) -> Result<(mlx::Array, Option<mlx::Array>)> {
     use mlx::{Array, Dtype};
-    if picks == 512 && (513..=16384).contains(&blocks) && scores.dtype() == Dtype::Float32 {
+    let blocks = scores.shape_at(-1);
+    if picks == 512
+        && (513..=radix_block_limit(seq, dedicated)).contains(&blocks)
+        && scores.dtype() == Dtype::Float32
+    {
         static RADIX: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
         if RADIX.get().is_none() {
             let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_select_pages")

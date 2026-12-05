@@ -13724,7 +13724,7 @@ impl<M: Model> Scheduler<M> {
             } else {
                 remaining.min(prefill_chunk_size.max(1))
             };
-            let prefill_plan = self.plan_prefill_chunk(n as usize, pos as usize, 1)?;
+            let prefill_plan = self.plan_prefill_chunk_for(id, n as usize, pos as usize)?;
             if let Some(plan) = prefill_plan.as_ref() {
                 n = plan.selected_tokens as i32;
             }
@@ -14063,11 +14063,23 @@ impl<M: Model> Scheduler<M> {
         let mut row_states = HashMap::with_capacity(active_rows.len());
         let mut stats = MtpSpeculativeStats::default();
         let mut events = Vec::with_capacity(active_rows.len());
-        let dtype = model.cache_dtype();
-        let turboquant_bits = self.kv_cache_turboquant_bits_for_rows(&active_rows)?;
-        let mut final_cache =
-            self.make_model_cache_for_rows(model, &active_rows, final_cap, dtype, turboquant_bits)?;
         let fill_single_row_initial_window = active_rows.len() == 1;
+        // A single dense prefilled row already owns the production cache.
+        // Paged caches still need the destination's storage configuration.
+        let reuse_single_row_cache =
+            fill_single_row_initial_window && self.paged_prefix_cache.is_none();
+        let mut final_cache = if reuse_single_row_cache {
+            None
+        } else {
+            let turboquant_bits = self.kv_cache_turboquant_bits_for_rows(&active_rows)?;
+            Some(self.make_model_cache_for_rows(
+                model,
+                &active_rows,
+                final_cap,
+                model.cache_dtype(),
+                turboquant_bits,
+            )?)
+        };
 
         let mut refused = Vec::new();
         for (dst_row, &row_idx) in active_rows.iter().enumerate() {
@@ -14112,7 +14124,7 @@ impl<M: Model> Scheduler<M> {
                     return Err(error.context(format!("prefill_admitted_mtp_batch row {row_idx}")));
                 }
             };
-            let temp_cache = temp.cache.take().ok_or_else(|| {
+            let mut temp_cache = temp.cache.take().ok_or_else(|| {
                 anyhow!("prefill_admitted_mtp_batch row {row_idx}: temp cache absent")
             })?;
             let mut temp_mtp_state = temp.mtp_state.take().ok_or_else(|| {
@@ -14134,13 +14146,20 @@ impl<M: Model> Scheduler<M> {
             slot.finished = temp_slot.finished;
             slot.finish_reason = temp_slot.finish_reason;
             slot.constraint = temp_slot.constraint.clone();
-            adopt_cache_row_layers(
-                &mut final_cache,
-                &temp_cache,
-                dst_row,
-                0,
-                "prefill_admitted_mtp_batch",
-            )?;
+            if let Some(final_cache) = &mut final_cache {
+                adopt_cache_row_layers(
+                    final_cache,
+                    &temp_cache,
+                    dst_row,
+                    0,
+                    "prefill_admitted_mtp_batch",
+                )?;
+            } else {
+                for layer in &mut temp_cache {
+                    layer.discard_speculative_prefix_capture();
+                }
+                final_cache = Some(temp_cache);
+            }
             events.extend(event);
         }
 
@@ -14150,7 +14169,7 @@ impl<M: Model> Scheduler<M> {
                 .expect("active row implies slot is Some");
             state.finished || refused.iter().any(|(id, _)| *id == state.id)
         });
-        self.cache = Some(final_cache);
+        self.cache = final_cache;
         self.cache_rows = active_rows.clone();
         self.phase = if all_finished {
             Phase::Finished
@@ -14183,26 +14202,19 @@ impl<M: Model> Scheduler<M> {
         if let Some(prefix_lru_cache) = self.prefix_lru_cache.as_ref() {
             temp.share_prefix_lru_cache(Arc::clone(prefix_lru_cache));
         }
-        let temp_id = temp.admit(generate_request_from_state(state)?)?;
+        // The slot and admission reservation must use the same request ID.
+        temp.next_id = state.id.0;
+        temp.admit(generate_request_from_state(state)?)?;
         {
             let temp_state = temp.slots[0]
                 .as_mut()
                 .ok_or_else(|| anyhow!("temp_mtp_scheduler_for_row: temp slot absent"))?;
-            temp_state.id = state.id;
             temp_state.generated_tokens = state.generated_tokens.clone();
             temp_state.real_len = state.real_len;
             temp_state.finished = state.finished;
             temp_state.finish_reason = state.finish_reason;
             temp_state.constraint = state.constraint.clone();
         }
-        temp.request_block_tables.remove(&temp_id);
-        temp.request_block_tables
-            .insert(state.id, RequestBlockTable::new(state.id));
-        anyhow::ensure!(
-            temp_id == RequestId(0),
-            "temp_mtp_scheduler_for_row: unexpected temp id {}",
-            temp_id.0
-        );
         Ok(temp)
     }
 
@@ -14225,11 +14237,11 @@ impl<M: Model> Scheduler<M> {
         if let Some(prefix_lru_cache) = self.prefix_lru_cache.as_ref() {
             temp.share_prefix_lru_cache(Arc::clone(prefix_lru_cache));
         }
-        let temp_id = temp.admit(generate_neural_rebase_request_from_state(state)?)?;
+        temp.next_id = state.id.0;
+        temp.admit(generate_neural_rebase_request_from_state(state)?)?;
         let temp_state = temp.slots[0]
             .as_mut()
             .ok_or_else(|| anyhow!("temp_mtp_rebase_scheduler_for_row: temp slot absent"))?;
-        temp_state.id = state.id;
         temp_state.constraint = state
             .constraint
             .as_ref()
@@ -14239,14 +14251,6 @@ impl<M: Model> Scheduler<M> {
                 Ok::<_, anyhow::Error>(constraint)
             })
             .transpose()?;
-        temp.request_block_tables.remove(&temp_id);
-        temp.request_block_tables
-            .insert(state.id, RequestBlockTable::new(state.id));
-        anyhow::ensure!(
-            temp_id == RequestId(0),
-            "temp_mtp_rebase_scheduler_for_row: unexpected temp id {}",
-            temp_id.0
-        );
         Ok(temp)
     }
 
@@ -24116,6 +24120,21 @@ mod tests {
                 .expect("plan"),
         );
         assert_eq!(own_of(&scheduler, id), remaining(2048));
+        scheduler.evict(id).expect("evict");
+        assert_eq!(governor.snapshot().reserved_bytes, 0);
+
+        // MTP prefills in a temporary scheduler. A later request must keep
+        // its original ID so the chunk planner can find its reservation.
+        let id = scheduler.admit(mk_req(vec![1_u32; 4096])).expect("admit");
+        assert_ne!(id, RequestId(0));
+        scheduler.commit_governor_admission(id);
+        let mut temp = scheduler.temp_mtp_scheduler_for_row(0).expect("MTP row");
+        let first = temp.plan_prefill_chunk_for(id, 1024, 0).expect("plan");
+        assert!(first.as_ref().unwrap().own_reserved_bytes > 0);
+        drop(first);
+        drop(temp.plan_prefill_chunk_for(id, 1024, 1024).expect("plan"));
+        assert_eq!(own_of(&temp, id), remaining(1024));
+        drop(temp);
         scheduler.evict(id).expect("evict");
         assert_eq!(governor.snapshot().reserved_bytes, 0);
     }

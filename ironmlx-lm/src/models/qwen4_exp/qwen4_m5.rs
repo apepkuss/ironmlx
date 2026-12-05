@@ -589,7 +589,6 @@ pub(crate) fn shared_expert_on(
 pub(crate) fn tiled_q8_on(
     x: &Array,
     p: &crate::nn::linear::QuantizedLinearParts<'_>,
-    weights: &std::sync::OnceLock<[Array; 2]>,
     t: StreamOrDevice,
 ) -> Result<Option<Array>> {
     use mlx::{Dtype, MetalKernel, Shape};
@@ -620,24 +619,10 @@ pub(crate) fn tiled_q8_on(
     {
         return Ok(None);
     }
-    if weights.get().is_none() {
-        let w = p
-            .weight
-            .reshape_on([n / 8, 8, k / 256, 64], t)?
-            .transpose_axes_on([0, 2, 1, 3], t)?
-            .contiguous_on(false, t)?;
-        let sb = mlx::ops::shape::stack_on(&[p.scales, b], -1, t)?
-            .reshape_on([n / 8, 8, k / 256, 4, 2], t)?
-            .transpose_axes_on([0, 2, 1, 3, 4], t)?
-            .contiguous_on(false, t)?;
-        mlx::transforms::eval(&[&w, &sb])?;
-        let _ = weights.set([w, sb]);
-    }
-    let [w, sb] = weights.get().unwrap();
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     if SLOT.get().is_none() {
         let kernel = MetalKernel::builder("ironmlx_qwen4_m5_tiled_q8")
-            .inputs(&["x", "w", "params"])
+            .inputs(&["x", "w", "scales", "biases"])
             .outputs(&["y"])
             .source(include_str!("qwen4_m5_q8_tiles.metal"))
             .build()?;
@@ -650,7 +635,7 @@ pub(crate) fn tiled_q8_on(
         .get()
         .unwrap()
         .dispatch_builder()
-        .inputs(&[x, w, sb])
+        .inputs(&[x, p.weight, p.scales, b])
         .output_shapes(&[Shape::from(dims.as_slice())])
         .output_dtypes(&[x.dtype()])
         .template_int("M", m)
@@ -1255,18 +1240,11 @@ mod tests {
                 .map(|i| ((i * 13) % 53) as f32)
                 .collect::<Vec<_>>();
             let scores = Array::try_from((vals.as_slice(), [1, seq, blocks]))?;
-            let selected = select_blocks_on(
-                &scores,
-                offset,
-                seq,
-                4,
-                blocks,
-                512,
-                StreamOrDevice::Default,
-            )?
-            .0
-            .reshape([-1])?
-            .to_vec::<i32>()?;
+            let selected =
+                select_blocks_on(&scores, offset, seq, 4, 512, true, StreamOrDevice::Default)?
+                    .0
+                    .reshape([-1])?
+                    .to_vec::<i32>()?;
             for pos in 0..seq {
                 let end = (offset + pos + 1) / 4;
                 let mut pages = (0..end).collect::<Vec<_>>();
@@ -1280,6 +1258,23 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_selection_at_64k_returns_pages_for_separate_packing() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        let blocks = 16_384;
+        let scores = mlx::ops::constructors::arange(0., f64::from(blocks), 1., Dtype::Float32)?
+            .reshape([1, 1, blocks])?;
+        let (pages, bitmap) =
+            select_blocks_on(&scores, 65_535, 1, 4, 512, false, StreamOrDevice::Default)?;
+        assert!(bitmap.is_none());
+        let mut actual = pages.reshape([-1])?.to_vec::<i32>()?;
+        actual.sort_unstable();
+        assert_eq!(actual, (blocks - 512..blocks).collect::<Vec<_>>());
         Ok(())
     }
 

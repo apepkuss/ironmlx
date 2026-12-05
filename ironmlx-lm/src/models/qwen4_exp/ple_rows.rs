@@ -5,7 +5,7 @@ use super::ple_index::PleIndex;
 use crate::core::paging_stats::{elapsed_us, PagingTelemetry};
 use crate::core::tensor_file::ModelTensorFiles;
 use anyhow::{ensure, Context, Result};
-use mlx::{Array, Dtype, StreamOrDevice};
+use mlx::{Array, StreamOrDevice};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
@@ -231,9 +231,8 @@ impl PleRows {
     /// duplicates. Affine arithmetic uses one fp32 FMA and one BF16 rounding,
     /// matching MLX's gather/dequantize contract for these checkpoint rows.
     ///
-    /// `wait` evaluates the result before returning, which frees the fp32
-    /// staging copy. A caller that gathers several chunks must wait on each;
-    /// one chunk alone stays inside its staging reservation either way.
+    /// `wait` evaluates the result before returning. A caller that gathers
+    /// several chunks must wait on each to bound its staging footprint.
     pub fn gather_on(
         &mut self,
         indices: &[u64],
@@ -373,14 +372,14 @@ impl PleRows {
                             << 16,
                     )
                 };
-                output.push((quant as f32).mul_add(bf16(scales + offset), bf16(biases + offset)));
+                let value = (quant as f32).mul_add(bf16(scales + offset), bf16(biases + offset));
+                output.push(half::bf16::from_f32(value));
             }
         }
         // Source validation also catches edits racing a hot-cache lookup.
         self.files.validate_sources()?;
         let result =
-            Array::try_from((output.as_slice(), [indices.len() as i32, self.width as i32]))?
-                .astype_on(Dtype::Bfloat16, target)?;
+            Array::try_from((output.as_slice(), [indices.len() as i32, self.width as i32]))?;
         if wait {
             result.eval()?;
         }

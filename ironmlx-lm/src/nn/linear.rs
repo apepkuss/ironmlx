@@ -15,7 +15,6 @@ pub struct Linear {
 #[derive(Default)]
 struct PreparedLayouts {
     m5_prepared: std::sync::OnceLock<super::m5_affine4::Prepared>,
-    qwen4_tiles: std::sync::OnceLock<[Array; 2]>,
 }
 
 impl Linear {
@@ -467,12 +466,9 @@ impl Linear {
         let target = target.into();
         if super::product_stable_qmm::q1_batch_armed() {
             if let Some(parts) = self.quantized_parts() {
-                if let Some(output) = crate::models::qwen4_exp::qwen4_m5::tiled_q8_on(
-                    x,
-                    &parts,
-                    &self.layouts.get_or_init(Default::default).qwen4_tiles,
-                    target,
-                )? {
+                if let Some(output) =
+                    crate::models::qwen4_exp::qwen4_m5::tiled_q8_on(x, &parts, target)?
+                {
                     return Ok(output);
                 }
                 if let Some(output) = super::product_stable_qmm::q1_batch_on(x, parts, target)? {

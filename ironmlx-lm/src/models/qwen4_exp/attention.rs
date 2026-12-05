@@ -604,7 +604,9 @@ impl QsaAttention {
         seq == 1
             && !self.m5.is_enabled()
             && cfg.model_type == "qwen4_moe_text"
-            && (4095..262144).contains(&state.offset)
+            // Include decode after a 256K prompt while keeping the page
+            // bitmap within the threadgroup memory budget.
+            && (4095..512 * 1024).contains(&state.offset)
             && cfg.indexer_compress_ratio == 4
             && cfg.num_attention_heads == 16
             && cfg.head_dim == 256
@@ -805,8 +807,8 @@ impl QsaAttention {
                 state.offset,
                 seq,
                 ratio,
-                blocks,
                 picks,
+                self.m5.is_enabled(),
                 target,
             )?
         } else {
@@ -1156,8 +1158,12 @@ impl QsaAttention {
                 let ends: Vec<i32> = (0..seq).map(|t| state.offset + t + 1).collect();
                 let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
                 let pages = selected.as_ref().expect("prefill selection");
+                // Qwen4's generic sparse kernel can produce non-finite values
+                // beyond 32K. The grouped implementation uses standard Metal SIMD.
                 #[cfg(unix)]
-                let grouped = if self.m5.is_enabled() {
+                let grouped = if self.m5.is_enabled()
+                    || (cfg.model_type == "qwen4_moe_text" && state.offset + seq > 32 * 1024)
+                {
                     super::qwen4_m5_sdpa::prefill_on(
                         &q,
                         &k,

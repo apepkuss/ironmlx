@@ -12,15 +12,16 @@ for (uint tile = 0; tile < K / 256; ++tile) {
   }
   for (uint r = 0; r < NR; ++r) {
     uint row = first + r;
-    uint list = ((row / 8) * (K / 256) + tile) * 8 + row % 8;
     auto q = vec<float, 8>(*reinterpret_cast<const device vec<uchar, 8> *>(
-        reinterpret_cast<const device uchar *>(w) + list * 256 + lane * 8));
-    auto sb = *reinterpret_cast<const device bfloat2 *>(params + (list * 4 + lane / 8) * 2);
+        reinterpret_cast<const device uchar *>(w) + row * K + k));
+    uint group = row * (K / 64) + k / 64;
+    float scale = float(scales[group]);
+    float bias = float(biases[group]);
     for (uint m = 0; m < M; ++m) {
       float z = 0;
       for (uint j = 0; j < 8; ++j)
         z += acts[m][j] * q[j];
-      totals[m][r] += float(sb.x) * z + sums[m] * float(sb.y);
+      totals[m][r] += scale * z + sums[m] * bias;
     }
   }
 }
