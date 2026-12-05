@@ -248,6 +248,18 @@ enum AnthropicEffort {
     Max,
 }
 
+impl AnthropicEffort {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum AnthropicThinkingDisplay {
@@ -880,6 +892,19 @@ impl MessagesRequest {
                     if let Some(effort) = reasoning_effort {
                         kwargs["reasoning_effort"] =
                             serde_json::to_value(effort).expect("effort enum serializes");
+                    }
+                } else if let Some(dialect) = dialect {
+                    // Disabled thinking is the template's `off` whatever the
+                    // requested effort; otherwise the template's own level.
+                    let requested = if thinking.enabled() {
+                        reasoning_effort.map(AnthropicEffort::as_str)
+                    } else {
+                        Some("none")
+                    };
+                    if let Some(level) =
+                        requested.and_then(|requested| dialect.template_effort(requested))
+                    {
+                        kwargs["reasoning_effort"] = level.into();
                     }
                 }
                 kwargs
@@ -2692,6 +2717,46 @@ mod tests {
                 disabled.into_chat_request().unwrap().chat_template_kwargs,
                 Some(serde_json::json!({"enable_thinking": false}))
             );
+        }
+
+        #[test]
+        fn qwen4_thinking_maps_onto_template_levels() {
+            let qwen4 = Some(ironmlx_lm::core::native_output::NativeOutputDialect::Qwen4);
+            for (body, level) in [
+                (
+                    serde_json::json!({"thinking": {"type": "disabled"}}),
+                    Some("off"),
+                ),
+                (
+                    serde_json::json!({
+                        "thinking": {"type": "adaptive"},
+                        "output_config": {"effort": "medium"}
+                    }),
+                    Some("high"),
+                ),
+                (
+                    serde_json::json!({
+                        "thinking": {"type": "adaptive"},
+                        "output_config": {"effort": "max"}
+                    }),
+                    Some("xhigh"),
+                ),
+                (serde_json::json!({"thinking": {"type": "adaptive"}}), None),
+            ] {
+                let mut body = body;
+                body["messages"] = serde_json::json!([]);
+                let request: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
+                let kwargs = request
+                    .into_chat_request_for_dialect(qwen4)
+                    .unwrap()
+                    .chat_template_kwargs
+                    .unwrap();
+                assert_eq!(
+                    kwargs.get("reasoning_effort").and_then(|v| v.as_str()),
+                    level,
+                    "{body}"
+                );
+            }
         }
 
         #[test]

@@ -210,6 +210,18 @@ impl ReasoningEffort {
     fn enables_native_reasoning(self) -> bool {
         self != Self::None
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -760,7 +772,7 @@ fn convert_input(
                             let has_body = match &content {
                                 Content::Text(text) => !text.trim().is_empty(),
                                 Content::Parts(parts) => parts.iter().any(|part| matches!(part, ContentPart::Text { text } if !text.trim().is_empty())),
-                                Content::Prepared(_) => unreachable!("native prompt parts are prepared after parsing"),
+                                Content::Prepared(parts) => !parts.is_empty(),
                             };
                             pending_reasoning.take().filter(|_| has_body)
                         } else {
@@ -1194,6 +1206,25 @@ struct PreparedResponse {
     tool_aliases: ToolAliases,
 }
 
+/// Template kwargs for dialects whose template reads its own effort level
+/// (Inkling 2 takes the Responses level as is, Qwen4 its mapped level);
+/// `None` keeps the generic Responses translation.
+fn native_effort_kwargs(
+    dialect: Option<ironmlx_lm::core::native_output::NativeOutputDialect>,
+    effort: Option<ReasoningEffort>,
+) -> Option<serde_json::Value> {
+    let (dialect, effort) = (dialect?, effort?);
+    let level = if dialect == ironmlx_lm::core::native_output::NativeOutputDialect::Inkling2 {
+        serde_json::to_value(effort).expect("effort enum serializes")
+    } else {
+        dialect.template_effort(effort.as_str())?.into()
+    };
+    Some(serde_json::json!({
+        "enable_thinking": effort.enables_native_reasoning(),
+        "reasoning_effort": level,
+    }))
+}
+
 async fn prepare_response<M>(
     state: &AppState<M>,
     mut normalized: NormalizedRequest,
@@ -1201,15 +1232,11 @@ async fn prepare_response<M>(
 where
     M: Model + DenseVlMethods + Send + 'static,
 {
-    if state.tokenizer.native_output_dialect()
-        == Some(ironmlx_lm::core::native_output::NativeOutputDialect::Inkling2)
-    {
-        if let Some(effort) = normalized.reasoning.effort {
-            normalized.chat.chat_template_kwargs = Some(serde_json::json!({
-                "enable_thinking": effort.enables_native_reasoning(),
-                "reasoning_effort": effort,
-            }));
-        }
+    if let Some(kwargs) = native_effort_kwargs(
+        state.tokenizer.native_output_dialect(),
+        normalized.reasoning.effort,
+    ) {
+        normalized.chat.chat_template_kwargs = Some(kwargs);
     }
     let native_output = match normalized.native_output_config(&state.tokenizer) {
         Ok(config) => config,
@@ -3231,6 +3258,34 @@ mod tests {
         assert_eq!(
             normalized.reasoning.summary,
             Some(ReasoningSummaryMode::None)
+        );
+    }
+
+    #[test]
+    fn qwen4_reasoning_efforts_use_template_levels() {
+        use ironmlx_lm::core::native_output::NativeOutputDialect;
+        for (effort, thinking, level) in [
+            (ReasoningEffort::None, false, "off"),
+            (ReasoningEffort::Minimal, true, "low"),
+            (ReasoningEffort::Medium, true, "high"),
+            (ReasoningEffort::High, true, "high"),
+            (ReasoningEffort::Max, true, "xhigh"),
+        ] {
+            assert_eq!(
+                native_effort_kwargs(Some(NativeOutputDialect::Qwen4), Some(effort)),
+                Some(serde_json::json!({"enable_thinking": thinking, "reasoning_effort": level}))
+            );
+        }
+        assert_eq!(
+            native_effort_kwargs(Some(NativeOutputDialect::Qwen4), None),
+            None
+        );
+        assert_eq!(
+            native_effort_kwargs(
+                Some(NativeOutputDialect::Qwen38),
+                Some(ReasoningEffort::High)
+            ),
+            None
         );
     }
 

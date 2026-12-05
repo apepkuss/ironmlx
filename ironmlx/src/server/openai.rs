@@ -251,7 +251,11 @@ impl ChatRequest {
             Some(serde_json::Value::Object(kwargs)) => kwargs,
             Some(_) => anyhow::bail!("chat_template_kwargs must be a JSON object"),
         };
-        if dialect != Some(ironmlx_lm::core::native_output::NativeOutputDialect::Inkling2) {
+        let template_effort =
+            dialect.and_then(|dialect| dialect.template_effort(reasoning_effort.as_str()));
+        if template_effort.is_none()
+            && dialect != Some(ironmlx_lm::core::native_output::NativeOutputDialect::Inkling2)
+        {
             anyhow::ensure!(
                 matches!(
                     reasoning_effort,
@@ -262,7 +266,11 @@ impl ChatRequest {
                 "this model accepts reasoning_effort low, medium or xhigh"
             );
         }
-        let reasoning_effort = serde_json::Value::String(reasoning_effort.as_str().to_owned());
+        let reasoning_effort = serde_json::Value::String(
+            template_effort
+                .unwrap_or(reasoning_effort.as_str())
+                .to_owned(),
+        );
         if let Some(existing) = kwargs.get("reasoning_effort") {
             anyhow::ensure!(
                 existing == &reasoning_effort,
@@ -798,7 +806,7 @@ pub(crate) fn compile_output_constraint_with_native(
             }
             let reasoning = tool_reasoning.filter(|reasoning| {
                 !matches!(options.choice, ToolChoiceConstraint::Auto)
-                    || reasoning.dialect.tool_grammar_keeps_reasoning()
+                    || reasoning.dialect.auto_tool_grammar_wraps_reasoning()
             });
             if let Some(reasoning) = reasoning {
                 return tokenizer.compile_tool_constraint_with_reasoning(
@@ -888,15 +896,21 @@ pub(crate) fn build_agent_messages(
             Content::Parts(_) => anyhow::bail!("message image parts were not flattened"),
         };
         match wire.role.as_str() {
-            "system" | "user" => {
+            "system" | "developer" | "user" => {
                 if !unresolved.is_empty() {
                     anyhow::bail!("all assistant tool calls must receive tool results before the next conversation turn");
                 }
                 if !wire.tool_calls.is_empty() || wire.tool_call_id.is_some() {
                     anyhow::bail!("role `{}` cannot contain tool call fields", wire.role);
                 }
+                // As in Responses: developer instructions are the system turn.
+                let role = if wire.role == "developer" {
+                    "system"
+                } else {
+                    wire.role.as_str()
+                };
                 output.push(AgentMessage {
-                    role: wire.role.clone(),
+                    role: role.to_owned(),
                     content: Some(content),
                     reasoning_content: wire.reasoning_content.clone(),
                     tool_calls: Vec::new(),
@@ -3183,6 +3197,29 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_reasoning_effort_uses_template_levels() {
+        let qwen4 = Some(ironmlx_lm::core::native_output::NativeOutputDialect::Qwen4);
+        for (requested, level) in [
+            ("none", "off"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+        ] {
+            let request: ChatRequest = serde_json::from_value(serde_json::json!({
+                "messages": [{"role": "user", "content": "Solve it"}],
+                "reasoning_effort": requested
+            }))
+            .unwrap();
+            assert_eq!(
+                request.resolved_chat_template_kwargs(qwen4).unwrap(),
+                Some(serde_json::json!({"reasoning_effort": level})),
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
     fn qwen38_reasoning_effort_rejects_conflicting_template_kwarg() {
         let request: ChatRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "Solve it"}],
@@ -3862,6 +3899,20 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("orphan"));
+    }
+
+    #[test]
+    fn tool_history_reads_developer_instructions_as_system_turn() {
+        let request: ChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [
+                {"role": "developer", "content": "Use tools."},
+                {"role": "user", "content": "weather"}
+            ]
+        }))
+        .unwrap();
+        let messages = build_agent_messages(&request.messages, &request.messages).unwrap();
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content.as_deref(), Some("Use tools."));
     }
 
     #[tokio::test]

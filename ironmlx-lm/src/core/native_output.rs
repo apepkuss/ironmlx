@@ -59,6 +59,24 @@ impl NativeOutputDialect {
         }
     }
 
+    /// The template's own level for an API reasoning effort (the OpenAI and
+    /// Anthropic vocabulary: `none`, `minimal`, `low`, `medium`, `high`,
+    /// `xhigh`, `max`), or `None` when this dialect keeps the protocol's own
+    /// translation. Qwen4 has `off`, `low`, `high` and `xhigh`: `medium`, the
+    /// APIs' default, takes the template's default `high`.
+    pub fn template_effort(self, requested: &str) -> Option<&'static str> {
+        match self {
+            Self::Qwen4 => match requested {
+                "none" => Some("off"),
+                "minimal" | "low" => Some("low"),
+                "medium" | "high" => Some("high"),
+                "xhigh" | "max" => Some("xhigh"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// `kwargs` with [`Self::default_reasoning_effort`] filled in when the
     /// request leaves `reasoning_effort` out; `None` when nothing changes.
     pub fn with_default_reasoning_effort(
@@ -238,6 +256,14 @@ impl NativeOutputDialect {
     /// the model's first choice and it answers in text instead of calling.
     pub fn tool_grammar_keeps_reasoning(self) -> bool {
         matches!(self, Self::Inkling2)
+    }
+
+    /// Whether an automatic tool choice parses enabled reasoning as its own
+    /// section. Qwen4's constraint vocabulary spells `<tool_call>` as text,
+    /// so reasoning that mentions a call would otherwise open the lazy call
+    /// grammar inside the reasoning and never reach `</think>`.
+    pub fn auto_tool_grammar_wraps_reasoning(self) -> bool {
+        matches!(self, Self::Inkling2 | Self::Qwen4)
     }
 
     /// Whether a response hides reasoning this dialect produced although the
@@ -630,6 +656,28 @@ mod tests {
         assert!(!dialect
             .reasoning_enabled(Some(&serde_json::json!({"reasoning_effort": "off"})))
             .unwrap());
+    }
+
+    #[test]
+    fn qwen4_maps_api_efforts_onto_template_levels() {
+        let dialect = NativeOutputDialect::Qwen4;
+        for (requested, level) in [
+            ("none", "off"),
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+        ] {
+            assert_eq!(
+                dialect.template_effort(requested),
+                Some(level),
+                "{requested}"
+            );
+        }
+        assert_eq!(dialect.template_effort("bogus"), None);
+        assert_eq!(NativeOutputDialect::Qwen38.template_effort("medium"), None);
     }
 
     #[test]

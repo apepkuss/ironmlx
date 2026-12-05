@@ -67,6 +67,12 @@ fn native_weather_call(dialect: ToolDialect) -> &'static str {
             "<parameter=city>Tokyo</parameter>\n",
             "</function>\n</tool_call>"
         ),
+        ToolDialect::Qwen4 => concat!(
+            "<tool_call>\n<function=get_weather>\n",
+            "<parameter=days>\n2\n</parameter>\n",
+            "<parameter=city>\nTokyo\n</parameter>\n",
+            "</function>\n</tool_call>"
+        ),
         ToolDialect::Gemma => concat!(
             "<|tool_call>call:get_weather{days:2,",
             "city:<|\"|>Tokyo<|\"|>}<tool_call|>"

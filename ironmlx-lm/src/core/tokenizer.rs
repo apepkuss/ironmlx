@@ -148,7 +148,7 @@ impl Tokenizer {
             return Ok(Self {
                 inner: TokenizerBackend::Qwen4(Box::new(inner)),
                 chat: None,
-                tool_dialect: Some(ToolDialect::Qwen35),
+                tool_dialect: Some(ToolDialect::Qwen4),
                 native_output_dialect: Some(NativeOutputDialect::Qwen4),
                 constraint: Some(constraint),
                 eos_token_ids,
@@ -504,6 +504,11 @@ impl Tokenizer {
         let Some(native) = native.filter(|native| native.reasoning_enabled) else {
             return Ok(plan);
         };
+        // Qwen4 reasons unconstrained on its MTP fast path; the reservation
+        // matters where a tool or JSON grammar must still fit after thought.
+        if plan.is_none() && native.dialect == NativeOutputDialect::Qwen4 {
+            return Ok(plan);
+        }
         let Some(budget) = crate::core::reasoning_budget::ReasoningBudget::automatic(
             native.dialect,
             max_output_tokens,
@@ -529,6 +534,9 @@ impl Tokenizer {
         match (self.tool_dialect, self.constraint.as_ref()) {
             (Some(ToolDialect::Qwen35), Some(constraint)) => {
                 constraint.compile_qwen_tools(tools, options)
+            }
+            (Some(ToolDialect::Qwen4), Some(constraint)) => {
+                constraint.compile_qwen_dialect_tools(ToolDialect::Qwen4, tools, options, None)
             }
             (Some(ToolDialect::Gemma), Some(constraint)) => {
                 constraint.compile_gemma_tools(tools, options)
@@ -566,6 +574,12 @@ impl Tokenizer {
             (Some(ToolDialect::Qwen35), Some(constraint)) => {
                 constraint.compile_qwen_tools_with_output(tools, options, Some(output_schema))
             }
+            (Some(ToolDialect::Qwen4), Some(constraint)) => constraint.compile_qwen_dialect_tools(
+                ToolDialect::Qwen4,
+                tools,
+                options,
+                Some(output_schema),
+            ),
             (Some(ToolDialect::Gemma), Some(constraint)) => {
                 constraint.compile_gemma_tools_with_output(tools, options, Some(output_schema))
             }
