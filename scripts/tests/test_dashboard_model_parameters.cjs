@@ -68,7 +68,7 @@ test('model parameter help explains the three capacity fields in each language',
   }
   assert.match(translations.en.context_size_help, /Read-only/i);
   for (const language of ['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko']) {
-    assert.equal(translations[language].default_max_output_tokens, 'MAX OUTPUT TOKENS');
+    assert.equal(translations[language].default_max_output_tokens === 'MAX OUTPUT TOKENS', language === 'en');
     for (const detail of ['budget', 'priority', 'scope']) {
       assert.ok(translations[language][`default_max_output_tokens_help_${detail}`],
         `${language} output budget ${detail}`);
