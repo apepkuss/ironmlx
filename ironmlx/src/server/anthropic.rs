@@ -2650,7 +2650,7 @@ mod tests {
         fn content_text(content: &Content) -> Option<&str> {
             match content {
                 Content::Text(text) => Some(text),
-                Content::Parts(_) => None,
+                Content::Parts(_) | Content::Prepared(_) => None,
             }
         }
 

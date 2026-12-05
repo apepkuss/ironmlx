@@ -358,6 +358,9 @@ impl FlashTextModel {
         let telemetry = Arc::new(crate::core::paging_stats::PagingTelemetry::new(
             paging.is_some(),
         ));
+        if cfg.model_type == "qwen4_moe_text" {
+            telemetry.set_execution_profile(qwen4_m5.status().as_str());
+        }
         let experts = paging
             .map(|options| -> Result<_> {
                 let mut tables = Vec::new();
@@ -606,7 +609,10 @@ impl FlashTextModel {
     }
 
     pub(crate) fn active_cache_cost(&self) -> (usize, usize) {
-        let (token, fixed) = super::load_plan::flash_cache_cost(self.active_pages.is_some());
+        let (token, fixed) = super::load_plan::model_cache_cost(
+            &self.config.model_type,
+            self.active_pages.is_some(),
+        );
         (token as usize, fixed as usize)
     }
     /// Configure disposable sparse KV storage before creating request caches.

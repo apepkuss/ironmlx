@@ -43,11 +43,14 @@ pub struct ModelMeta {
 }
 
 /// Transient memory one prefill chunk needs beyond what it writes to the
-/// cache, for a model whose attention does not grow it with the context.
+/// cache, for a model whose attention holds no context-sized score matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillPeak {
     pub fixed_bytes: usize,
     pub bytes_per_token: usize,
+    /// Transient per token already in the context, e.g. history that a
+    /// chunk's append copies before the old buffer is released.
+    pub bytes_per_context_token: usize,
 }
 
 impl ModelMeta {

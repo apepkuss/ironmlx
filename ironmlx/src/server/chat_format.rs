@@ -207,7 +207,7 @@ mod tests {
         let cm = ChatMessage::text("assistant", "ok");
         let flat = match &cm.content {
             Content::Text(t) => t.clone(),
-            Content::Parts(_) => panic!("expected Text"),
+            Content::Parts(_) | Content::Prepared(_) => panic!("expected Text"),
         };
         assert_eq!(cm.role, "assistant");
         assert_eq!(flat, "ok");

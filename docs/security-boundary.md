@@ -27,7 +27,7 @@ Limits are enforced before expensive preprocessing:
 | Resource | Limit |
 | --- | ---: |
 | HTTP request body | 32 MiB |
-| Text content per request | 2 MiB |
+| Text content per request | 16 MiB |
 | Images per request | 8 |
 | Decoded bytes per image | 10 MiB |
 | Total decoded image bytes | 24 MiB |
@@ -55,7 +55,7 @@ An accepted image is then resized for the model. Qwen models keep its aspect rat
 | 413 | `image_dimensions_exceeded` | Width or height exceeds 8192 px |
 | 413 | `image_pixel_budget_exceeded` | One image exceeds the pixel budget |
 | 413 | `image_total_pixel_budget_exceeded` | All images exceed the request pixel budget |
-| 413 | `text_content_too_large` | Request text exceeds 2 MiB |
+| 413 | `text_content_too_large` | Request text exceeds 16 MiB |
 | 400 | `image_decode_failed` | The image cannot be decoded within safety limits |
 
 LAN authentication is deliberately applied around the entire router, so new inference or administrative endpoints are protected by default rather than relying on a route-by-route allowlist.

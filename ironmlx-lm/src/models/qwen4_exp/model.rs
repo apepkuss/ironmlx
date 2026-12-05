@@ -791,12 +791,29 @@ impl Model for FlashTextModel {
             max_position_embeddings: cfg.max_position_embeddings as i32,
             spatial_merge_size: 2,
             // The same per-token and per-sequence cost the scheduler charges
-            // through `scheduler_cache_cost`.
-            cache_cost: Some(crate::core::model::CacheCost {
-                bytes_per_token: super::load_plan::FLASH_CACHE_BYTES_PER_TOKEN as usize,
-                fixed_bytes_per_sequence: super::load_plan::FLASH_FIXED_BYTES_PER_SEQUENCE as usize,
+            // through `scheduler_resident_cache_cost`.
+            cache_cost: Some({
+                let (per_token, fixed) = self.active_cache_cost();
+                crate::core::model::CacheCost {
+                    bytes_per_token: per_token,
+                    fixed_bytes_per_sequence: fixed,
+                }
             }),
-            prefill_peak: None,
+            // QSA reads a bounded key budget, so a chunk never holds a dense
+            // score matrix. Its transient is the load plan's temporary
+            // envelope (gathers, expert work and indexer scores sized for
+            // the largest chunk and context) plus the copy-on-write history
+            // appends, which grow with the context.
+            prefill_peak: (cfg.model_type == "qwen4_moe_text" && self.active_pages.is_none()).then(
+                || crate::core::model::PrefillPeak {
+                    fixed_bytes: self
+                        .qsa_scratch_bytes
+                        .saturating_add((4usize << 30) + (32usize << 20)),
+                    bytes_per_token: 1 << 20,
+                    bytes_per_context_token: super::load_plan::QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN
+                        as usize,
+                },
+            ),
         }
     }
     fn num_hidden_layers(&self) -> usize {

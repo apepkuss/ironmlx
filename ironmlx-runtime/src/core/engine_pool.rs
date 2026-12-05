@@ -3305,9 +3305,15 @@ fn flash_reserved_peak(
     batch: usize,
     cap: usize,
     paging: Option<&ironmlx_lm::core::paging_stats::PagingTelemetry>,
+    architecture: ModelArchitecture,
 ) -> usize {
     let active = paging.is_some_and(|p| p.active_state_enabled());
-    let (token, fixed) = ironmlx_lm::models::qwen4_exp::load_plan::flash_cache_cost(active);
+    let text_model_type = match architecture {
+        ModelArchitecture::Qwen4Moe => "qwen4_moe_text",
+        _ => "qwen4_exp_text",
+    };
+    let (token, fixed) =
+        ironmlx_lm::models::qwen4_exp::load_plan::model_cache_cost(text_model_type, active);
     weights.saturating_add(
         batch.saturating_mul(
             cap.saturating_mul(token as usize)
@@ -3318,7 +3324,7 @@ fn flash_reserved_peak(
 
 impl EngineVariant {
     fn flash_peak_bytes(&self) -> Option<usize> {
-        let Self::Qwen38FlashNext(state, _) = self else {
+        let Self::Qwen38FlashNext(state, architecture) = self else {
             return None;
         };
         Some(flash_reserved_peak(
@@ -3326,6 +3332,7 @@ impl EngineVariant {
             state.b_max,
             state.effective_cap_max,
             state.health_collector.paging.as_deref(),
+            *architecture,
         ))
     }
 
@@ -5031,19 +5038,43 @@ mod tests {
     #[test]
     fn loaded_flash_reservation_uses_active_storage_contract() {
         use ironmlx_lm::core::{active_pages::ActivePagesStats, paging_stats::PagingTelemetry};
+        use ironmlx_lm::models::ModelArchitecture;
         let paging = PagingTelemetry::new(false);
         assert_eq!(
-            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging)),
+            super::flash_reserved_peak(
+                4usize << 30,
+                2,
+                32768,
+                Some(&paging),
+                ModelArchitecture::Qwen38FlashNext
+            ),
             20usize << 30
         );
         paging.attach_active_state(std::sync::Arc::new(ActivePagesStats::default()));
         assert_eq!(
-            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging)),
+            super::flash_reserved_peak(
+                4usize << 30,
+                2,
+                32768,
+                Some(&paging),
+                ModelArchitecture::Qwen38FlashNext
+            ),
             11usize << 30
         );
         assert_eq!(
-            super::flash_reserved_peak(4usize << 30, 2, 32768, None),
+            super::flash_reserved_peak(
+                4usize << 30,
+                2,
+                32768,
+                None,
+                ModelArchitecture::Qwen38FlashNext
+            ),
             20usize << 30
+        );
+        // Qwen4 charges its own attention-history cost.
+        assert_eq!(
+            super::flash_reserved_peak(4usize << 30, 1, 32768, None, ModelArchitecture::Qwen4Moe),
+            (4usize << 30) + 32768 * 58_608 + (2usize << 30)
         );
     }
 
@@ -6037,7 +6068,8 @@ mod tests {
 
     // One worker: a load blocking it would starve every other request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    #[serial_test::serial(engine_pool_load_hold)]
+    // Holds a model-load reservation in the global governor.
+    #[serial_test::serial(engine_pool_load_hold, model_load_governor)]
     async fn queries_do_not_wait_for_a_blocked_load_and_failure_is_reported() {
         let pool = EnginePoolState::new_dynamic(runtime_config(), None).expect("pool");
         let model_dir = write_minimal_model_config("qwen3_5");
@@ -6101,7 +6133,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial(engine_pool_load_hold)]
+    // Holds a model-load reservation in the global governor.
+    #[serial_test::serial(engine_pool_load_hold, model_load_governor)]
     async fn caller_disconnect_cannot_strand_a_load_in_loading() {
         let pool = EnginePoolState::new_dynamic(runtime_config(), None).expect("pool");
         let model_dir = write_minimal_model_config("qwen3_5");

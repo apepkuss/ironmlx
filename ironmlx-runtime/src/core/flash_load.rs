@@ -30,7 +30,28 @@ pub fn plan(
 /// EnginePool's planned resident ceilings include bounded expert/PLE caches
 /// which may not have materialized yet. The process sample remains a floor.
 pub(crate) fn available_bytes(minimum_occupied: usize, limit: Option<usize>) -> Result<usize> {
-    Ok(admission_budgets(minimum_occupied, limit)?.now)
+    Ok(admission_budgets(minimum_occupied, limit, BudgetCeiling::HardWatermark)?.now)
+}
+
+/// What a Flash load plan's budget is measured up to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudgetCeiling {
+    HardWatermark,
+    /// The target the governor admits the load's reservation against.
+    /// Qwen4 MoE sizes its M5 projections and MTP tables from the plan's
+    /// headroom: a plan between this target and the hard watermark keeps
+    /// them, then fails admission instead of leaving them out.
+    ReservationTarget,
+}
+
+impl BudgetCeiling {
+    fn for_model(path: &Path) -> Result<Self> {
+        Ok(if read_model_type(path)? == "qwen4_moe" {
+            Self::ReservationTarget
+        } else {
+            Self::HardWatermark
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +62,11 @@ struct AdmissionBudgets {
     host_recovered: usize,
 }
 
-fn admission_budgets(minimum_occupied: usize, limit: Option<usize>) -> Result<AdmissionBudgets> {
+fn admission_budgets(
+    minimum_occupied: usize,
+    limit: Option<usize>,
+    ceiling: BudgetCeiling,
+) -> Result<AdmissionBudgets> {
     let physical = super::memory_budget::system_total_ram_bytes();
     let memory = mlx::memory::snapshot();
     // A just-unloaded model may have released its buffers within the poll
@@ -77,9 +102,15 @@ fn admission_budgets(minimum_occupied: usize, limit: Option<usize>) -> Result<Ad
             .saturating_sub(occupied)
             .min(limit.unwrap_or(usize::MAX))
     };
-    Ok(AdmissionBudgets {
-        now: budget(telemetry.hard_watermark_bytes),
-        host_recovered: budget(governor.hard_watermark_without_host_limit(&telemetry)),
+    Ok(match ceiling {
+        BudgetCeiling::HardWatermark => AdmissionBudgets {
+            now: budget(telemetry.hard_watermark_bytes),
+            host_recovered: budget(governor.hard_watermark_without_host_limit(&telemetry)),
+        },
+        BudgetCeiling::ReservationTarget => AdmissionBudgets {
+            now: budget(governor.reservation_target_for(&telemetry)),
+            host_recovered: budget(governor.reservation_target_without_host_limit(&telemetry)),
+        },
     })
 }
 
@@ -192,14 +223,15 @@ enum AdmissionAttempt<P> {
 fn classify_attempt<P>(
     budgets: AdmissionBudgets,
     inspect: impl Fn(usize) -> Result<P>,
-    residency_rank: impl Fn(&P) -> u8,
+    capability_rank: impl Fn(&P) -> u8,
 ) -> AdmissionAttempt<P> {
     match inspect(budgets.now) {
         Ok(plan) if budgets.host_recovered <= budgets.now => AdmissionAttempt::Ready(plan),
         Ok(plan) => match inspect(budgets.host_recovered) {
-            // Auto would move experts to SSD for this process's lifetime. A
-            // smaller SSD cache alone is the normal state of a busy small Mac.
-            Ok(better) if residency_rank(&better) > residency_rank(&plan) => {
+            // Auto would move experts to SSD, or Qwen4 would leave its M5
+            // path, for this process's lifetime. A smaller SSD cache alone is
+            // the normal state of a busy small Mac.
+            Ok(better) if capability_rank(&better) > capability_rank(&plan) => {
                 AdmissionAttempt::HostShort {
                     error: None,
                     degraded: Some(plan),
@@ -235,17 +267,16 @@ pub(crate) struct FlashAdmission<'a> {
 
 impl FlashAdmission<'_> {
     pub(crate) fn poll(&mut self) -> AdmissionStep {
-        let budgets = match admission_budgets(self.request.minimum_occupied, self.request.limit) {
+        let budgets = match BudgetCeiling::for_model(self.request.path).and_then(|ceiling| {
+            admission_budgets(self.request.minimum_occupied, self.request.limit, ceiling)
+        }) {
             Ok(budgets) => budgets,
             Err(error) => return AdmissionStep::Done(Err(error)),
         };
         let attempt = classify_attempt(
             budgets,
             |available| self.request.inspect(available),
-            |plan: &FlashLoadPlan| match plan.residency.mode {
-                ironmlx_lm::core::residency::ExpertResidency::Ssd => 0,
-                _ => 1,
-            },
+            |plan: &FlashLoadPlan| plan.capability_rank(),
         );
         match attempt {
             AdmissionAttempt::Ready(plan) => {
@@ -361,7 +392,8 @@ pub fn plan_with_active_occupied(
     minimum_occupied: usize,
     active: &super::cache::ActiveKvOffloadConfig,
 ) -> Result<FlashLoadPlan> {
-    let available = available_bytes(minimum_occupied, limit)?;
+    let available =
+        admission_budgets(minimum_occupied, limit, BudgetCeiling::for_model(path)?)?.now;
     let mut request = FlashLoadRequest::new(available as u64, batch, cap, chunk, draft_bytes);
     if active.enabled && read_model_type(path)? == "qwen4_exp" {
         request.active_pages = Some(

@@ -6,7 +6,10 @@ use image::{DynamicImage, ImageFormat, ImageReader};
 pub const MAX_IMAGE_COUNT: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_TOTAL_IMAGE_BYTES: usize = 24 * 1024 * 1024;
-pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Room for a 1M-token prompt (Qwen4 MoE) at up to 16 bytes per token while
+/// staying under the 32 MiB request body limit; prompts past the model's
+/// context are rejected by token count, not by this byte bound.
+pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_SIDE: u32 = 8192;
 pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 pub const MAX_TOTAL_IMAGE_PIXELS: u64 = 33_554_432;
@@ -64,7 +67,7 @@ impl ImageInputError {
             Self::DimensionsExceeded => "An image dimension exceeds 8192 pixels.",
             Self::PixelBudgetExceeded => "An image exceeds the 16 megapixel limit.",
             Self::TotalPixelBudgetExceeded => "Images exceed the 32 megapixel request limit.",
-            Self::TextTooLarge => "Text content exceeds the 2 MiB request limit.",
+            Self::TextTooLarge => "Text content exceeds the 16 MiB request limit.",
             Self::DecodeFailed => "The image could not be decoded safely.",
         }
     }

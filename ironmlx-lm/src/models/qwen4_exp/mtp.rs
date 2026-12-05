@@ -114,7 +114,7 @@ impl MtpSpeculativeModel for FlashTextModel {
         );
         let cfg = &self.config;
         let mut head = Qwen4Mtp {
-            target_head: if self.qwen4_m5.is_enabled() {
+            target_head: if self.qwen4_m5.mtp_tables_enabled() {
                 super::qwen4_m5_head::GreedyHead::new(&self.head)?
             } else {
                 None

@@ -484,6 +484,7 @@ impl Model for Inkling2Model {
             prefill_peak: self.oq.then_some(PrefillPeak {
                 fixed_bytes: 1280 << 20,
                 bytes_per_token: 400 << 10,
+                bytes_per_context_token: 0,
             }),
         }
     }

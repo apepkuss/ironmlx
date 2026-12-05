@@ -772,15 +772,43 @@ impl ProcessMemoryGovernor {
         snapshot
     }
 
-    /// The hard watermark if host memory stopped limiting this process: what
-    /// this machine and Metal can admit once reclaim by other processes ends.
-    pub fn hard_watermark_without_host_limit(&self, snapshot: &MemoryGovernorSnapshot) -> usize {
-        let ceiling = snapshot
+    /// The total that reservations (model loads, requests, prefill chunks)
+    /// are admitted against: usage plus reservations must stay below it.
+    pub fn reservation_target_for(&self, snapshot: &MemoryGovernorSnapshot) -> usize {
+        ratio_bytes(
+            snapshot.effective_ceiling_bytes,
+            self.config.prefill_headroom_ratio,
+        )
+    }
+
+    /// What this machine and Metal can admit once reclaim by other
+    /// processes ends: the effective ceiling without the host's share.
+    fn ceiling_without_host_limit(snapshot: &MemoryGovernorSnapshot) -> usize {
+        snapshot
             .metal_ceiling_bytes
             .map_or(snapshot.static_ceiling_bytes, |metal| {
                 metal.min(snapshot.static_ceiling_bytes)
-            });
-        ratio_bytes(ceiling, self.config.hard_ratio)
+            })
+    }
+
+    /// The hard watermark if host memory stopped limiting this process.
+    pub fn hard_watermark_without_host_limit(&self, snapshot: &MemoryGovernorSnapshot) -> usize {
+        ratio_bytes(
+            Self::ceiling_without_host_limit(snapshot),
+            self.config.hard_ratio,
+        )
+    }
+
+    /// [`Self::reservation_target_for`] if host memory stopped limiting
+    /// this process.
+    pub fn reservation_target_without_host_limit(
+        &self,
+        snapshot: &MemoryGovernorSnapshot,
+    ) -> usize {
+        ratio_bytes(
+            Self::ceiling_without_host_limit(snapshot),
+            self.config.prefill_headroom_ratio,
+        )
     }
 
     pub fn update(&self, telemetry: MemoryTelemetry) -> MemoryGovernorSnapshot {
@@ -886,10 +914,7 @@ impl ProcessMemoryGovernor {
     }
 
     pub fn reservation_target_bytes(&self) -> usize {
-        ratio_bytes(
-            self.snapshot().effective_ceiling_bytes,
-            self.config.prefill_headroom_ratio,
-        )
+        self.reservation_target_for(&self.snapshot())
     }
 
     pub fn try_reserve_model_load(
@@ -995,10 +1020,7 @@ impl ProcessMemoryGovernor {
                 level: snapshot.pressure_level,
             });
         }
-        let target = ratio_bytes(
-            snapshot.effective_ceiling_bytes,
-            self.config.prefill_headroom_ratio,
-        );
+        let target = self.reservation_target_for(&snapshot);
         let counted = MemoryGovernorSnapshot {
             reserved_bytes: snapshot.reserved_bytes.saturating_sub(excluded_bytes),
             ..snapshot
@@ -1301,10 +1323,7 @@ impl ProcessMemoryGovernor {
         if snapshot.effective_ceiling_bytes == 0 || snapshot.telemetry_degraded {
             return Err(PrefillGuardError::TelemetryUnavailable);
         }
-        let target = ratio_bytes(
-            snapshot.effective_ceiling_bytes,
-            self.config.prefill_headroom_ratio,
-        );
+        let target = self.reservation_target_for(&snapshot);
         // Buffer cache growth is left out of the baseline: the cache limit
         // is itself sized to the headroom, so counting it here would leave
         // no chunk any room whenever headroom is short. The reservation
@@ -1465,7 +1484,8 @@ pub fn estimate_prefill_peak_growth(
     if let (1, Some(peak)) = (batch, meta.prefill_peak) {
         return kv_growth
             .saturating_add(peak.fixed_bytes)
-            .saturating_add(peak.bytes_per_token.saturating_mul(query));
+            .saturating_add(peak.bytes_per_token.saturating_mul(query))
+            .saturating_add(peak.bytes_per_context_token.saturating_mul(kv_len));
     }
     let score_peak = (meta.num_attention_heads.max(1) as usize)
         .saturating_mul(query)
@@ -2644,6 +2664,7 @@ mod tests {
             prefill_peak: Some(PrefillPeak {
                 fixed_bytes: 1280 << 20,
                 bytes_per_token: 400 << 10,
+                bytes_per_context_token: 0,
             }),
         };
         // The model's own peak does not grow with the context; the generic
@@ -2659,6 +2680,20 @@ mod tests {
         assert!(
             estimate_prefill_peak_growth(&generic, 2048, 57_344, 1)
                 > 4 * estimate_prefill_peak_growth(&meta, 2048, 57_344, 1)
+        );
+        // A model's context-proportional transient (copy-on-write history)
+        // grows linearly with the context, without a score matrix.
+        let copying = ModelMeta {
+            prefill_peak: Some(PrefillPeak {
+                bytes_per_context_token: 1000,
+                ..meta.prefill_peak.unwrap()
+            }),
+            ..meta
+        };
+        assert_eq!(
+            estimate_prefill_peak_growth(&copying, 2048, 57_344, 1)
+                - estimate_prefill_peak_growth(&copying, 2048, 0, 1),
+            57_344_000
         );
         // Several rows fall back to the generic estimate.
         assert_eq!(

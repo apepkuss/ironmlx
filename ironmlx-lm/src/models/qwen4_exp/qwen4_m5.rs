@@ -3,15 +3,52 @@ use crate::models::qwen4_exp::math::ActivationTable;
 use crate::nn::moe_fast_path;
 use anyhow::{bail, Context, Result};
 
+/// Why the Qwen4 M5 path is or is not in use, as reported in health.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Qwen4M5Status {
+    /// Not a Qwen4 MoE model.
+    #[default]
+    NotApplicable,
+    Enabled,
+    /// Enabled without the MTP vocabulary tables, which did not fit.
+    EnabledWithoutMtpTables,
+    DisabledByEnvironment,
+    DisabledPagedExperts,
+    DisabledUnsupportedGpu,
+    /// Its dedicated weights did not fit beside the configured context.
+    DisabledInsufficientMemory,
+}
+
+impl Qwen4M5Status {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotApplicable => "qwen4_m5_not_applicable",
+            Self::Enabled => "qwen4_m5_enabled",
+            Self::EnabledWithoutMtpTables => "qwen4_m5_enabled_without_mtp_tables",
+            Self::DisabledByEnvironment => "qwen4_m5_disabled_by_environment",
+            Self::DisabledPagedExperts => "qwen4_m5_disabled_paged_experts",
+            Self::DisabledUnsupportedGpu => "qwen4_m5_disabled_unsupported_gpu",
+            Self::DisabledInsufficientMemory => "qwen4_m5_disabled_insufficient_memory",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Qwen4M5Profile {
     enabled: bool,
+    mtp_tables: bool,
+    status: Qwen4M5Status,
 }
 
 impl Qwen4M5Profile {
     pub(super) fn for_model(model_type: &str, resident_experts: bool) -> Result<Self> {
-        if model_type != "qwen4_moe_text" || !resident_experts {
-            return Ok(Self { enabled: false });
+        let disabled = |status| Self {
+            enabled: false,
+            mtp_tables: false,
+            status,
+        };
+        if model_type != "qwen4_moe_text" {
+            return Ok(disabled(Qwen4M5Status::NotApplicable));
         }
         let requested = match std::env::var("IRONMLX_QWEN4_M5") {
             Ok(mode) if mode == "on" => true,
@@ -20,15 +57,62 @@ impl Qwen4M5Profile {
             Err(std::env::VarError::NotPresent) => true,
             Err(err) => return Err(err).context("reading IRONMLX_QWEN4_M5"),
         };
-        let enabled = requested
-            && crate::nn::m5_affine4::tensor_unit_available()
-            && mlx::metal::nax_available().unwrap_or(false);
-        tracing::info!(requested, enabled, "Qwen4 MoE M5 profile");
-        Ok(Self { enabled })
+        let profile = if !requested {
+            disabled(Qwen4M5Status::DisabledByEnvironment)
+        } else if !resident_experts {
+            disabled(Qwen4M5Status::DisabledPagedExperts)
+        } else if !(crate::nn::m5_affine4::tensor_unit_available()
+            && mlx::metal::nax_available().unwrap_or(false))
+        {
+            disabled(Qwen4M5Status::DisabledUnsupportedGpu)
+        } else {
+            Self {
+                enabled: true,
+                mtp_tables: true,
+                status: Qwen4M5Status::Enabled,
+            }
+        };
+        tracing::debug!(
+            requested,
+            eligible = profile.enabled,
+            status = profile.status.as_str(),
+            "Qwen4 MoE M5 profile"
+        );
+        Ok(profile)
+    }
+
+    /// The M5 path without its MTP vocabulary tables: drafts use the
+    /// ordinary projection.
+    pub(super) fn without_mtp_tables(self) -> Self {
+        Self {
+            mtp_tables: false,
+            status: if self.enabled {
+                Qwen4M5Status::EnabledWithoutMtpTables
+            } else {
+                self.status
+            },
+            ..self
+        }
+    }
+
+    pub(super) fn disabled_for_memory() -> Self {
+        Self {
+            enabled: false,
+            mtp_tables: false,
+            status: Qwen4M5Status::DisabledInsufficientMemory,
+        }
     }
 
     pub(super) fn is_enabled(self) -> bool {
         self.enabled
+    }
+
+    pub(super) fn mtp_tables_enabled(self) -> bool {
+        self.enabled && self.mtp_tables
+    }
+
+    pub(crate) fn status(self) -> Qwen4M5Status {
+        self.status
     }
 
     pub(super) fn cos_sin_on(
@@ -1283,7 +1367,11 @@ mod tests {
         if let Ok(root) = std::env::var("MLX_DIR") {
             mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
         }
-        let profile = Qwen4M5Profile { enabled: true };
+        let profile = Qwen4M5Profile {
+            enabled: true,
+            mtp_tables: true,
+            status: Qwen4M5Status::Enabled,
+        };
         let rope =
             crate::nn::Mrope::new_reference_power(256, 10_000_000., 0.25, &[11, 11, 10], true)
                 .context("reference rope setup")?;
