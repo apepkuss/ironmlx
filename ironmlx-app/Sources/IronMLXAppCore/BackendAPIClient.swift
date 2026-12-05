@@ -198,6 +198,7 @@ public struct BackendAPIClient: Sendable {
         modelDir: String,
         setDefault: Bool = true,
         maxCacheCap: Int? = nil,
+        maxSequences: Int? = nil,
         pinned: Bool = false,
         mtpModelDir: String? = nil,
         mtpDraftTokens: Int? = nil,
@@ -212,6 +213,7 @@ public struct BackendAPIClient: Sendable {
             modelDir: modelDir,
             setDefault: setDefault,
             maxCacheCap: maxCacheCap,
+            maxSequences: maxSequences,
             pinned: pinned,
             mtpModelDir: mtpModelDir,
             mtpDraftTokens: mtpDraftTokens,
@@ -230,6 +232,7 @@ public struct BackendAPIClient: Sendable {
         modelDir: String,
         setDefault: Bool = true,
         maxCacheCap: Int? = nil,
+        maxSequences: Int? = nil,
         pinned: Bool = false,
         mtpModelDir: String? = nil,
         mtpDraftTokens: Int? = nil,
@@ -245,6 +248,7 @@ public struct BackendAPIClient: Sendable {
             modelDir: modelDir,
             setDefault: setDefault,
             maxCacheCap: maxCacheCap,
+            maxSequences: maxSequences,
             pinned: pinned,
             mtpModelDir: mtpModelDir,
             mtpDraftTokens: mtpDraftTokens,
@@ -263,6 +267,7 @@ public struct BackendAPIClient: Sendable {
         modelDir: String,
         setDefault: Bool = true,
         maxCacheCap: Int? = nil,
+        maxSequences: Int? = nil,
         pinned: Bool = false,
         mtpModelDir: String? = nil,
         mtpDraftTokens: Int? = nil,
@@ -279,6 +284,7 @@ public struct BackendAPIClient: Sendable {
             modelDir: modelDir,
             setDefault: setDefault,
             maxCacheCap: maxCacheCap,
+            maxSequences: maxSequences,
             pinned: pinned,
             mtpModelDir: mtpModelDir,
             mtpDraftTokens: mtpDraftTokens,
@@ -383,6 +389,7 @@ public struct BackendAPIClient: Sendable {
         modelDir: String,
         setDefault: Bool = false,
         maxCacheCap: Int? = nil,
+        maxSequences: Int? = nil,
         pinned: Bool? = nil,
         mtpModelDir: String? = nil,
         mtpDraftTokens: Int? = nil,
@@ -396,6 +403,7 @@ public struct BackendAPIClient: Sendable {
             modelDir: modelDir,
             setDefault: setDefault,
             maxCacheCap: maxCacheCap,
+            maxSequences: maxSequences,
             pinned: pinned,
             mtpModelDir: mtpModelDir,
             mtpDraftTokens: mtpDraftTokens,
@@ -498,6 +506,8 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
     public var modelDir: String
     public var setDefault: Bool
     public var maxCacheCap: Int?
+    /// This model's concurrent requests; absent keeps the global value.
+    public var maxSequences: Int?
     public var defaultMaxOutputTokens: Int?
     public var pinned: Bool?
     public var mtpModelDir: String?
@@ -521,6 +531,7 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
         case modelDir = "model_dir"
         case setDefault = "set_default"
         case maxCacheCap = "max_cache_cap"
+        case maxSequences = "max_sequences"
         case defaultMaxOutputTokens = "default_max_output_tokens"
         case pinned
         case mtpModelDir = "mtp_model_dir"
@@ -541,6 +552,7 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
         modelDir: String,
         setDefault: Bool,
         maxCacheCap: Int? = nil,
+        maxSequences: Int? = nil,
         pinned: Bool? = nil,
         mtpModelDir: String? = nil,
         mtpDraftTokens: Int? = nil,
@@ -557,6 +569,7 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
         self.modelDir = modelDir
         self.setDefault = setDefault
         self.maxCacheCap = audio == nil && decision == nil ? maxCacheCap : nil
+        self.maxSequences = audio == nil && decision == nil ? maxSequences : nil
         self.defaultMaxOutputTokens = audio == nil && decision == nil ? samplingDefaults.defaultMaxOutputTokens : nil
         self.pinned = pinned
         self.mtpModelDir = audio == nil && decision == nil ? mtpModelDir : nil

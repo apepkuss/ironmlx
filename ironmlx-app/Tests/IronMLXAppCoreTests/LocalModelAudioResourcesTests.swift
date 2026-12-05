@@ -236,7 +236,7 @@ private actor AudioRecordingClient: BackendModelLoading {
     func updateASRSettings(model: String, settings: BackendASRSettings) async throws {}
     func waitUntilReady(timeout: TimeInterval) async throws {}
     func registerModel(
-        model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, pinned: Bool?,
+        model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, maxSequences: Int?, pinned: Bool?,
         mtpModelDir: String?, mtpDraftTokens: Int?, promptLookup: BackendPromptLookupConfig?,
         samplingDefaults: BackendSamplingDefaults, audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
@@ -248,7 +248,7 @@ private actor AudioRecordingClient: BackendModelLoading {
         )
     }
     func loadModel(
-        model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, pinned: Bool,
+        model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, maxSequences: Int?, pinned: Bool,
         mtpModelDir: String?, mtpDraftTokens: Int?, promptLookup: BackendPromptLookupConfig?,
         reloadWhenIdle: Bool, samplingDefaults: BackendSamplingDefaults, audio: BackendAudioResources?,
         decision: BackendDecisionSettings?

@@ -8,6 +8,7 @@ public struct BackendRecoveryModel: Codable, Equatable, Sendable {
     public var isDefault: Bool
     public var pinned: Bool
     public var maxCacheCap: Int?
+    public var maxSequences: Int?
     public var mtpModelDir: String?
     public var mtpDraftTokens: Int?
     public var dflash2ModelDir: String?
@@ -24,6 +25,7 @@ public struct BackendRecoveryModel: Codable, Equatable, Sendable {
         isDefault: Bool,
         pinned: Bool,
         maxCacheCap: Int?,
+        maxSequences: Int? = nil,
         mtpModelDir: String?,
         mtpDraftTokens: Int?,
         dflash2ModelDir: String? = nil,
@@ -41,6 +43,7 @@ public struct BackendRecoveryModel: Codable, Equatable, Sendable {
         self.isDefault = isDefault
         self.pinned = pinned
         self.maxCacheCap = maxCacheCap
+        self.maxSequences = maxSequences
         self.mtpModelDir = mtpModelDir
         self.mtpDraftTokens = mtpDraftTokens
         self.dflash2ModelDir = dflash2ModelDir
@@ -126,6 +129,7 @@ extension BackendRecoveryModel {
                     activeKvOffloadEnabled: config.activeKvOffload == true
                 )
                 : nil,
+            maxSequences: supportsKvCache ? parameters?.maxSequencesValue : nil,
             mtpModelDir: mtpRuntime?.modelDir,
             mtpDraftTokens: mtpRuntime?.draftTokens,
             dflash2ModelDir: dflash2Runtime?.draftModelDir,
@@ -157,6 +161,7 @@ extension BackendRecoveryModel {
             isDefault: loaded.isDefault,
             pinned: loaded.pinned,
             maxCacheCap: configured?.maxCacheCap,
+            maxSequences: configured?.maxSequences,
             mtpModelDir: loaded.mtpModelDir,
             mtpDraftTokens: loaded.mtpDraftTokens,
             promptLookup: loaded.promptLookup,
@@ -191,6 +196,7 @@ extension BackendRecoveryModel {
                 modelDir: resolvedModel,
                 setDefault: setDefault,
                 maxCacheCap: maxCacheCap,
+                maxSequences: maxSequences,
                 pinned: pinned,
                 mtpModelDir: mtpModelDir,
                 mtpDraftTokens: mtpDraftTokens,
@@ -220,6 +226,7 @@ extension BackendRecoveryModel {
                 modelDir: resolvedModel,
                 setDefault: setDefault,
                 maxCacheCap: model.maxCacheCap,
+                maxSequences: model.maxSequences,
                 pinned: model.pinned,
                 mtpModelDir: model.mtpModelDir,
                 mtpDraftTokens: model.mtpDraftTokens,

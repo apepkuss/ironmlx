@@ -516,7 +516,7 @@ mod tests {
 
         let capability = anyhow::Error::from(ModelCapabilityError {
             code: DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,
-            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE,
+            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE.into(),
         })
         .context("loading engine model `alpha`");
         let response = ApiError::engine_resolution(capability).into_response(ApiProtocol::OpenAi);
@@ -596,7 +596,7 @@ mod tests {
 
         let capability = anyhow::Error::from(ModelCapabilityError {
             code: DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,
-            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE,
+            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE.into(),
         });
         let response = ApiError::engine_resolution(request_load_failed("alpha", capability, true))
             .into_response(ApiProtocol::OpenAi);

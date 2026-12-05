@@ -6,6 +6,7 @@ struct LocalModelRegistration: Equatable, Sendable {
     var modelDir: String
     var setDefault: Bool
     var maxCacheCap: Int?
+    var maxSequences: Int?
     /// `nil` leaves the backend's pinned state as it is.
     var pinned: Bool?
     var mtpModelDir: String?

@@ -155,9 +155,14 @@ pub const DIFFUSION_GEMMA_SAMPLING_UNSUPPORTED_MESSAGE: &str =
 
 pub const MODEL_TASK_MISMATCH_CODE: &str = "model_task_mismatch";
 
+/// A per-model concurrency above the number of requests the model's MTP
+/// decodes together.
+pub const MTP_MAX_SEQUENCES_EXCEEDED_CODE: &str = "mtp_max_sequences_exceeded";
+
 /// Every code a [`ModelCapabilityError`] carries.
-pub const MODEL_CAPABILITY_CODES: [&str; 5] = [
+pub const MODEL_CAPABILITY_CODES: [&str; 6] = [
     MODEL_TASK_MISMATCH_CODE,
+    MTP_MAX_SEQUENCES_EXCEEDED_CODE,
     DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,
     DIFFUSION_GEMMA_PROMPT_LOOKUP_UNSUPPORTED_CODE,
     DIFFUSION_GEMMA_KV_CACHE_UNSUPPORTED_CODE,
@@ -167,12 +172,12 @@ pub const MODEL_CAPABILITY_CODES: [&str; 5] = [
 #[derive(Debug)]
 pub struct ModelCapabilityError {
     pub code: &'static str,
-    pub message: &'static str,
+    pub message: std::borrow::Cow<'static, str>,
 }
 
 impl std::fmt::Display for ModelCapabilityError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.message)
+        formatter.write_str(&self.message)
     }
 }
 
@@ -185,6 +190,7 @@ struct PendingModelReload {
     model_reference: String,
     model_dir: PathBuf,
     max_cache_cap_override: Option<usize>,
+    max_sequences_override: Option<usize>,
     default_max_output_tokens: Option<usize>,
     sampling_defaults_override: SamplingDefaults,
     mtp: Option<crate::core::engine_pool::EngineMtpSettings>,
@@ -206,6 +212,9 @@ pub struct ModelLoadRequest {
     pub model_reference: String,
     pub model_dir: PathBuf,
     pub max_cache_cap_override: Option<usize>,
+    /// This model's concurrent requests, in place of the global
+    /// `--max-sequences`.
+    pub max_sequences_override: Option<usize>,
     pub default_max_output_tokens: Option<usize>,
     pub sampling_defaults: SamplingDefaults,
     pub mtp: Option<crate::core::engine_pool::EngineMtpSettings>,
@@ -226,6 +235,7 @@ impl ModelLoadRequest {
             model_id: self.model_reference.clone(),
             model_dir: &self.model_dir,
             max_cache_cap_override: self.max_cache_cap_override,
+            max_sequences_override: self.max_sequences_override,
             default_max_output_tokens: self.default_max_output_tokens,
             sampling_defaults_override: self.sampling_defaults,
             mtp: self.mtp.clone(),
@@ -241,6 +251,7 @@ pub struct EngineModelBuildRequest<'a> {
     pub model_id: String,
     pub model_dir: &'a Path,
     pub max_cache_cap_override: Option<usize>,
+    pub max_sequences_override: Option<usize>,
     pub default_max_output_tokens: Option<usize>,
     pub sampling_defaults_override: SamplingDefaults,
     pub mtp: Option<crate::core::engine_pool::EngineMtpSettings>,
@@ -258,12 +269,26 @@ pub fn build_engine_model_config(
         model_id,
         model_dir,
         max_cache_cap_override,
+        max_sequences_override,
         default_max_output_tokens,
         sampling_defaults_override,
         mtp,
         prompt_lookup,
         pinned,
     } = request;
+    // The model's own concurrency resolves exactly as `--max-sequences`
+    // would for it alone.
+    let model_args;
+    let args = match max_sequences_override {
+        Some(max_sequences) => {
+            model_args = SchedulerResolutionOptions {
+                b_max: Some(max_sequences),
+                ..args.clone()
+            };
+            &model_args
+        }
+        None => args,
+    };
     if model_dir.join("config.json").is_file()
         && matches!(
             read_model_type_if_present(model_dir)?.as_deref(),
@@ -273,6 +298,7 @@ pub fn build_engine_model_config(
         if audio.is_some()
             || decision.is_some()
             || max_cache_cap_override.is_some()
+            || max_sequences_override.is_some()
             || default_max_output_tokens.is_some()
             || mtp.is_some()
             || prompt_lookup.is_some()
@@ -303,6 +329,7 @@ pub fn build_engine_model_config(
         if audio.is_some()
             || decision.is_some()
             || max_cache_cap_override.is_some()
+            || max_sequences_override.is_some()
             || default_max_output_tokens.is_some()
             || mtp.is_some()
             || prompt_lookup.is_some()
@@ -310,7 +337,8 @@ pub fn build_engine_model_config(
         {
             return Err(ModelCapabilityError {
                 code: MODEL_TASK_MISMATCH_CODE,
-                message: "Embedding models do not accept audio, decision or generation settings.",
+                message: "Embedding models do not accept audio, decision or generation settings."
+                    .into(),
             }
             .into());
         }
@@ -331,6 +359,7 @@ pub fn build_engine_model_config(
         }
         if audio.is_some()
             || max_cache_cap_override.is_some()
+            || max_sequences_override.is_some()
             || default_max_output_tokens.is_some()
             || mtp.is_some()
             || prompt_lookup.is_some()
@@ -362,6 +391,7 @@ pub fn build_engine_model_config(
     };
     if let Some(audio) = audio {
         if max_cache_cap_override.is_some()
+            || max_sequences_override.is_some()
             || default_max_output_tokens.is_some()
             || mtp.is_some()
             || prompt_lookup.is_some()
@@ -392,6 +422,7 @@ pub fn build_engine_model_config(
     let model_type = read_model_type(model_dir)?;
     if model_type == "qwen_image_2_1" {
         if max_cache_cap_override.is_some()
+            || max_sequences_override.is_some()
             || default_max_output_tokens.is_some()
             || mtp.is_some()
             || prompt_lookup.is_some()
@@ -422,6 +453,9 @@ pub fn build_engine_model_config(
     let architecture = ModelArchitecture::from_model_type(&model_type)?;
     let capabilities = engine_model_capabilities(architecture, model_dir)?;
     if architecture == ModelArchitecture::DiffusionGemma {
+        if max_sequences_override.is_some() {
+            bail!("DiffusionGemma does not accept a per-model concurrent requests setting");
+        }
         validate_diffusion_gemma_model_request(
             max_cache_cap_override,
             sampling_defaults_override,
@@ -472,6 +506,9 @@ pub fn build_engine_model_config(
             );
         }
     }
+    if let Some(limit) = capabilities.mtp_batch_limit.filter(|_| mtp.is_some()) {
+        validate_mtp_max_sequences(max_sequences_override, limit)?;
+    }
     if apply_adaptive_mtp_scheduler_defaults(args, architecture, mtp.is_some(), &mut resolved) {
         tracing::info!(
             "ironmlx app: adaptive MTP scheduler default applied model_id={} b_max={}",
@@ -500,6 +537,24 @@ pub fn build_engine_model_config(
     })
 }
 
+/// A model's own concurrency may not exceed what its MTP decodes together:
+/// the requests past the limit would only wait while holding KV budget.
+fn validate_mtp_max_sequences(max_sequences: Option<usize>, limit: usize) -> Result<()> {
+    match max_sequences {
+        Some(max_sequences) if max_sequences > limit => Err(ModelCapabilityError {
+            code: MTP_MAX_SEQUENCES_EXCEEDED_CODE,
+            message: format!(
+                "With MTP on, this model decodes at most {limit} requests together; \
+                 set its concurrent requests to {limit} or fewer (now {max_sequences}), \
+                 or turn MTP off."
+            )
+            .into(),
+        }
+        .into()),
+        _ => Ok(()),
+    }
+}
+
 fn validate_diffusion_gemma_model_request(
     max_cache_cap_override: Option<usize>,
     sampling_defaults: SamplingDefaults,
@@ -509,17 +564,17 @@ fn validate_diffusion_gemma_model_request(
     let error = if mtp.is_some() {
         Some(ModelCapabilityError {
             code: DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,
-            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE,
+            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE.into(),
         })
     } else if prompt_lookup.is_some() {
         Some(ModelCapabilityError {
             code: DIFFUSION_GEMMA_PROMPT_LOOKUP_UNSUPPORTED_CODE,
-            message: DIFFUSION_GEMMA_PROMPT_LOOKUP_UNSUPPORTED_MESSAGE,
+            message: DIFFUSION_GEMMA_PROMPT_LOOKUP_UNSUPPORTED_MESSAGE.into(),
         })
     } else if max_cache_cap_override.is_some() {
         Some(ModelCapabilityError {
             code: DIFFUSION_GEMMA_KV_CACHE_UNSUPPORTED_CODE,
-            message: DIFFUSION_GEMMA_KV_CACHE_UNSUPPORTED_MESSAGE,
+            message: DIFFUSION_GEMMA_KV_CACHE_UNSUPPORTED_MESSAGE.into(),
         })
     } else if sampling_defaults.top_p.is_some()
         || sampling_defaults.top_k.is_some()
@@ -527,7 +582,7 @@ fn validate_diffusion_gemma_model_request(
     {
         Some(ModelCapabilityError {
             code: DIFFUSION_GEMMA_SAMPLING_UNSUPPORTED_CODE,
-            message: DIFFUSION_GEMMA_SAMPLING_UNSUPPORTED_MESSAGE,
+            message: DIFFUSION_GEMMA_SAMPLING_UNSUPPORTED_MESSAGE.into(),
         })
     } else {
         None
@@ -582,6 +637,7 @@ fn engine_model_capabilities_from_config(
     {
         caps.supports_mtp = true;
         caps.supports_speculative_decoding = true;
+        caps.mtp_batch_limit = <ironmlx_lm::models::qwen4_exp::text_model::FlashTextModel as ironmlx_lm::core::speculative_model::MtpSpeculativeModel>::MTP_ADMISSION_BATCH_LIMIT;
     }
     caps
 }
@@ -745,6 +801,7 @@ impl ModelManagement {
             model_reference: parsed.model_reference.clone(),
             model_dir: parsed.model_dir.clone(),
             max_cache_cap_override: parsed.max_cache_cap_override,
+            max_sequences_override: parsed.max_sequences_override,
             default_max_output_tokens: parsed.default_max_output_tokens,
             sampling_defaults_override: parsed.sampling_defaults,
             mtp: parsed.mtp.clone(),
@@ -875,6 +932,7 @@ impl ModelManagement {
                 model_id: reload.model_reference.clone(),
                 model_dir: &reload.model_dir,
                 max_cache_cap_override: reload.max_cache_cap_override,
+                max_sequences_override: reload.max_sequences_override,
                 default_max_output_tokens: reload.default_max_output_tokens,
                 sampling_defaults_override: reload.sampling_defaults_override,
                 mtp: reload.mtp.clone(),
@@ -952,6 +1010,7 @@ impl ModelManagement {
                         model_id: reload.model_reference.clone(),
                         model_dir: &reload.model_dir,
                         max_cache_cap_override: reload.max_cache_cap_override,
+                        max_sequences_override: reload.max_sequences_override,
                         default_max_output_tokens: reload.default_max_output_tokens,
                         sampling_defaults_override: reload.sampling_defaults_override,
                         mtp: reload.mtp.clone(),
@@ -1309,5 +1368,17 @@ mod tests {
             .expect("a broken profile warns");
         assert_eq!(unusable.code, "scheduler_profile_unusable");
         assert_eq!(unusable.message, SCHEDULER_PROFILE_UNUSABLE_WARNING);
+    }
+
+    #[test]
+    fn mtp_refuses_a_model_concurrency_past_its_batch_limit() {
+        assert!(validate_mtp_max_sequences(None, 4).is_ok());
+        assert!(validate_mtp_max_sequences(Some(4), 4).is_ok());
+        let error = validate_mtp_max_sequences(Some(5), 4).expect_err("5 > 4");
+        let error = error
+            .downcast_ref::<ModelCapabilityError>()
+            .expect("stable capability error");
+        assert_eq!(error.code, MTP_MAX_SEQUENCES_EXCEEDED_CODE);
+        assert!(error.message.contains("at most 4"), "{}", error.message);
     }
 }

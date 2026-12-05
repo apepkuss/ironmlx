@@ -71,12 +71,12 @@ private actor ASRSettingsLoader: BackendModelLoading {
     var applied: [String: BackendASRSettings] = [:]
     func updateASRSettings(model: String, settings: BackendASRSettings) async throws { applied[model] = settings }
     func waitUntilReady(timeout: TimeInterval) async throws {}
-    func registerModel(model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, pinned: Bool?,
+    func registerModel(model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, maxSequences: Int?, pinned: Bool?,
         mtpModelDir: String?, mtpDraftTokens: Int?, promptLookup: BackendPromptLookupConfig?,
         samplingDefaults: BackendSamplingDefaults, audio: BackendAudioResources?, decision: BackendDecisionSettings?) async throws -> BackendModelAdminResponse {
         BackendModelAdminResponse(success: true, status: "registered", model: model, loadedModels: [])
     }
-    func loadModel(model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, pinned: Bool,
+    func loadModel(model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, maxSequences: Int?, pinned: Bool,
         mtpModelDir: String?, mtpDraftTokens: Int?, promptLookup: BackendPromptLookupConfig?, reloadWhenIdle: Bool,
         samplingDefaults: BackendSamplingDefaults, audio: BackendAudioResources?, decision: BackendDecisionSettings?) async throws -> BackendModelAdminResponse {
         throw BackendAPIError.serverResponse(statusCode: 501, body: "No weight loading in this settings test")

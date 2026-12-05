@@ -433,6 +433,9 @@ pub struct EngineModelCapabilities {
     pub supports_speculative_decoding: bool,
     pub supports_kv_cache: bool,
     pub supported_sampling_parameters: &'static [&'static str],
+    /// Most requests the model's MTP decodes together, when it declares a
+    /// limit; a per-model concurrency above it is refused with MTP on.
+    pub mtp_batch_limit: Option<usize>,
 }
 
 impl EngineModelCapabilities {
@@ -470,6 +473,7 @@ impl EngineModelCapabilities {
             supports_speculative_decoding: false,
             supports_kv_cache: false,
             supported_sampling_parameters: &["seed", "size", "inference_steps"],
+            mtp_batch_limit: None,
         }
     }
 
@@ -500,6 +504,7 @@ impl EngineModelCapabilities {
             supports_speculative_decoding: false,
             supports_kv_cache: false,
             supported_sampling_parameters: &[],
+            mtp_batch_limit: None,
         }
     }
 
@@ -540,6 +545,7 @@ impl EngineModelCapabilities {
                     "seed",
                 ]
             },
+            mtp_batch_limit: None,
         }
     }
 }

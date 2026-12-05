@@ -83,8 +83,8 @@ test('model parameters retain generation rows and a separate hidden ASR section'
     ['modal-alias-input', 'modal-model-type', 'modal-context-size'],
     ['modal-reasoning-capability', 'modal-reasoning-efforts', 'modal-reasoning-default'],
     ['modal-asr-duration', 'modal-asr-output-tokens'],
-    ['modal-max-tokens', 'modal-max-output-tokens', 'modal-temperature'],
-    ['modal-top-p', 'modal-top-k', 'modal-repeat-penalty'],
+    ['modal-max-tokens', 'modal-max-output-tokens', 'modal-max-sequences'],
+    ['modal-temperature', 'modal-top-p', 'modal-top-k', 'modal-repeat-penalty'],
   ];
   assert.equal(rows.length, expected.length);
   assert.match(rows[1][0], /id="modal-reasoning-metadata-row" hidden/);
@@ -101,7 +101,7 @@ test('model parameters retain generation rows and a separate hidden ASR section'
     assert.equal((row.match(/class="modal-field"/g) || []).length, expected[index].length);
     assert.ok(positions.every(position => position >= 0));
     assert.ok(positions.every((position, field) => field === 0 || positions[field - 1] < position));
-    assert.equal((row.match(/class="profile-help-trigger"/g) || []).length, [1, 1, 2, 2, 0][index]);
+    assert.equal((row.match(/class="profile-help-trigger"/g) || []).length, [1, 1, 2, 3, 0][index]);
   }
 });
 

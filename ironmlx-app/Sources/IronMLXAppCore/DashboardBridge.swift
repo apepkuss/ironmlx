@@ -1649,6 +1649,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                                 modelDir: targetPath,
                                 setDefault: loaded.isDefault,
                                 maxCacheCap: parameters?.maxCacheCap,
+                                maxSequences: parameters?.maxSequencesValue,
                                 pinned: loaded.pinned,
                                 mtpModelDir: loaded.mtpModelDir,
                                 mtpDraftTokens: loaded.mtpDraftTokens,
@@ -1929,6 +1930,9 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         modelDir: loadModelPath,
                         setDefault: setDefault,
                         maxCacheCap: maxCacheCap,
+                        maxSequences: capabilities?.supportsKvCache != false
+                            ? self.parameterStore.parameters(for: model)?.maxSequencesValue
+                            : nil,
                         pinned: pinned,
                         mtpModelDir: loadMtpRuntime?.modelDir,
                         mtpDraftTokens: loadMtpRuntime?.draftTokens,
@@ -2836,6 +2840,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                             parameterStore: self.parameterStore,
                             activeKvOffloadEnabled: config.activeKvOffload == true
                         ),
+                        maxSequences: self.parameterStore.parameters(for: model)?.maxSequencesValue,
                         pinned: config.pinnedModelReferences.contains(model),
                         mtpModelDir: mtpRuntime?.modelDir,
                         mtpDraftTokens: mtpRuntime?.draftTokens,
@@ -3062,6 +3067,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         modelDir: resolvedModel,
                         setDefault: loaded.isDefault,
                         maxCacheCap: parameters.maxCacheCap,
+                        maxSequences: parameters.maxSequencesValue,
                         pinned: loaded.pinned,
                         mtpModelDir: mtpRuntime?.modelDir,
                         mtpDraftTokens: mtpRuntime?.draftTokens,

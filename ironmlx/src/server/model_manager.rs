@@ -437,6 +437,12 @@ fn parse_load_model_request(
         Some(0) => return Err(AdminError::invalid_max_cache_cap()),
         value => value,
     };
+    if request.max_sequences == Some(0) {
+        return Err(AdminError::bad_request_with_code(
+            "max_sequences must be greater than zero",
+            Some("invalid_max_sequences"),
+        ));
+    }
     if request.default_max_output_tokens == Some(0) {
         return Err(AdminError::bad_request_with_code(
             "default_max_output_tokens must be greater than zero",
@@ -496,6 +502,7 @@ fn parse_load_model_request(
         model_reference,
         model_dir,
         max_cache_cap_override,
+        max_sequences_override: request.max_sequences,
         default_max_output_tokens: request.default_max_output_tokens,
         sampling_defaults: request.sampling_defaults,
         mtp,
@@ -986,6 +993,9 @@ struct LoadModelRequest {
     repo_id: Option<String>,
     set_default: Option<bool>,
     max_cache_cap: Option<usize>,
+    /// This model's concurrent requests; the global `--max-sequences` when
+    /// absent.
+    max_sequences: Option<usize>,
     default_max_output_tokens: Option<usize>,
     pinned: Option<bool>,
     mtp_model_dir: Option<String>,
@@ -1721,6 +1731,7 @@ mod tests {
             model_id: "tts-test".to_owned(),
             model_dir: path,
             max_cache_cap_override: None,
+            max_sequences_override: None,
             default_max_output_tokens: None,
             sampling_defaults_override: SamplingDefaults::default(),
             mtp: None,
@@ -2052,6 +2063,7 @@ mod tests {
                     model_id: id.to_string(),
                     model_dir: &model_dir,
                     max_cache_cap_override: Some(cache_cap),
+                    max_sequences_override: None,
                     default_max_output_tokens: default_budget,
                     sampling_defaults_override: SamplingDefaults::default(),
                     mtp: None,
@@ -2507,6 +2519,7 @@ mod tests {
                 model_id: "gemma4-test".to_string(),
                 model_dir: &base,
                 max_cache_cap_override: None,
+                max_sequences_override: None,
                 default_max_output_tokens: Some(8192),
                 sampling_defaults_override: SamplingDefaults::default(),
                 mtp: Some(ironmlx_runtime::core::engine_pool::EngineMtpSettings {
@@ -2553,6 +2566,7 @@ mod tests {
                 model_id: "diffusion-gemma-test".to_string(),
                 model_dir: &model,
                 max_cache_cap_override: None,
+                max_sequences_override: None,
                 default_max_output_tokens: None,
                 sampling_defaults_override: SamplingDefaults {
                     temperature: Some(0.7),
@@ -2611,6 +2625,7 @@ mod tests {
                 model_id: "diffusion-gemma-test".to_string(),
                 model_dir: &model,
                 max_cache_cap_override: Some(4096),
+                max_sequences_override: None,
                 default_max_output_tokens: None,
                 sampling_defaults_override: SamplingDefaults::default(),
                 mtp: None,
@@ -2632,6 +2647,42 @@ mod tests {
         let admin = AdminError::from_load_error(error);
         assert_eq!(admin.code, Some(DIFFUSION_GEMMA_KV_CACHE_UNSUPPORTED_CODE));
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn per_model_max_sequences_replaces_the_global_value() {
+        let model_dir = unique_temp_dir("per-model-max-sequences");
+        write_config(
+            &model_dir,
+            &gemma4_base_config("gemma4", "gemma4_text", 2560),
+        );
+        let b_max = |max_sequences_override| {
+            build_engine_model_config(
+                &SchedulerResolutionOptions::from(&serve_args()),
+                EngineModelBuildRequest {
+                    audio: None,
+                    decision: None,
+                    model_id: "gemma4-test".to_string(),
+                    model_dir: &model_dir,
+                    max_cache_cap_override: None,
+                    max_sequences_override,
+                    default_max_output_tokens: None,
+                    sampling_defaults_override: SamplingDefaults::default(),
+                    mtp: None,
+                    prompt_lookup: None,
+                    pinned: false,
+                },
+            )
+            .expect("build model config")
+            .config
+            .scheduler_runtime_profile
+            .expect("causal profile")
+            .config
+            .b_max
+        };
+        assert_eq!(b_max(None), 1);
+        assert_eq!(b_max(Some(3)), 3);
+        std::fs::remove_dir_all(model_dir).expect("cleanup");
     }
 
     #[test]

@@ -477,6 +477,9 @@ public enum LocalModelBackendRegistrar {
                     activeKvOffloadEnabled: activeKvOffloadEnabled
                 )
                 : nil,
+            maxSequences: capabilities?.supportsKvCache != false
+                ? parameters?.maxSequencesValue
+                : nil,
             pinned: model.pinned,
             mtpModelDir: mtpRuntime?.modelDir,
             mtpDraftTokens: mtpRuntime?.draftTokens,
@@ -506,6 +509,7 @@ public enum LocalModelBackendRegistrar {
             modelDir: registration.modelDir,
             setDefault: registration.setDefault,
             maxCacheCap: registration.maxCacheCap,
+            maxSequences: registration.maxSequences,
             pinned: registration.pinned,
             mtpModelDir: registration.mtpModelDir,
             mtpDraftTokens: registration.mtpDraftTokens,

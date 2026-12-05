@@ -7086,7 +7086,7 @@ mod tests {
             fixture.hook.fail_with(Some(|| {
                 ModelCapabilityError {
                     code: DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,
-                    message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE,
+                    message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE.into(),
                 }
                 .into()
             }));
