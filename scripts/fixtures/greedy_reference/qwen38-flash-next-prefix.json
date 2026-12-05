@@ -1,0 +1,53 @@
+{
+  "setup": {
+    "model": "standalone/qwen3-8-flash-next-4bit-e398281c/snapshots/d5fe7052703f142f839108bb1ace5486de238ab1",
+    "server_args": [
+      "--paged-prefix-cache-dir"
+    ],
+    "server_env": {},
+    "cases": [
+      "prefix"
+    ],
+    "concurrency": 1
+  },
+  "engaged": {
+    "mtp": false,
+    "dflash2": false,
+    "prefix_hits": true,
+    "active_pages": false,
+    "experts": "full",
+    "profile": null
+  },
+  "recorded": {
+    "date": "2026-12-06",
+    "commit": "b6ada72235aabe5f5aeaff8bb41b59e0d0cbde94",
+    "machine": {
+      "chip": "Apple M5 Max",
+      "memory_gib": 128,
+      "macos": "26.4"
+    }
+  },
+  "outputs": {
+    "prefix-first": {
+      "content": "Based on the data provided, **Record 0042** states:\n\n\"Record 0042: warehouse 8 holds 59",
+      "reasoning": null,
+      "finish_reason": "length",
+      "prompt_tokens": 6296,
+      "completion_tokens": 32
+    },
+    "prefix-second": {
+      "content": "Based on the data provided, **Record 0199** states:\n\n\"Record 0199: warehouse 12 holds 8",
+      "reasoning": null,
+      "finish_reason": "length",
+      "prompt_tokens": 6296,
+      "completion_tokens": 32
+    },
+    "prefix-repeat": {
+      "content": "Based on the data provided, **Record 0042** states:\n\n\"Record 0042: warehouse 8 holds 59",
+      "reasoning": null,
+      "finish_reason": "length",
+      "prompt_tokens": 6296,
+      "completion_tokens": 32
+    }
+  }
+}

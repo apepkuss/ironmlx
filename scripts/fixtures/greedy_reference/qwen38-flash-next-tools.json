@@ -1,0 +1,100 @@
+{
+  "setup": {
+    "model": "standalone/qwen3-8-flash-next-4bit-e398281c/snapshots/d5fe7052703f142f839108bb1ace5486de238ab1",
+    "server_args": [],
+    "server_env": {},
+    "cases": [
+      "tools"
+    ],
+    "concurrency": 1
+  },
+  "engaged": {
+    "mtp": false,
+    "dflash2": false,
+    "prefix_hits": false,
+    "active_pages": false,
+    "experts": "full",
+    "profile": null
+  },
+  "recorded": {
+    "date": "2026-12-06",
+    "commit": "b6ada72235aabe5f5aeaff8bb41b59e0d0cbde94",
+    "machine": {
+      "chip": "Apple M5 Max",
+      "memory_gib": 128,
+      "macos": "26.4"
+    }
+  },
+  "outputs": {
+    "tools-auto": {
+      "content": null,
+      "reasoning": null,
+      "finish_reason": "tool_calls",
+      "prompt_tokens": 320,
+      "completion_tokens": 39,
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Paris\",\"unit\":\"celsius\"}"
+        }
+      ]
+    },
+    "tools-parallel": {
+      "content": "I'll read both files for you.\n\n",
+      "reasoning": null,
+      "finish_reason": "tool_calls",
+      "prompt_tokens": 319,
+      "completion_tokens": 61,
+      "tool_calls": [
+        {
+          "name": "read_file",
+          "arguments": "{\"path\":\"a.txt\"}"
+        },
+        {
+          "name": "read_file",
+          "arguments": "{\"path\":\"b.txt\"}"
+        }
+      ]
+    },
+    "tools-required": {
+      "content": null,
+      "reasoning": null,
+      "finish_reason": "tool_calls",
+      "prompt_tokens": 312,
+      "completion_tokens": 40,
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Tokyo\",\"unit\":\"celsius\"}"
+        }
+      ]
+    },
+    "tools-named": {
+      "content": null,
+      "reasoning": null,
+      "finish_reason": "tool_calls",
+      "prompt_tokens": 316,
+      "completion_tokens": 26,
+      "tool_calls": [
+        {
+          "name": "read_file",
+          "arguments": "{\"path\":\"config.json\"}"
+        }
+      ]
+    },
+    "tools-result": {
+      "content": "The weather in Paris is currently 18°C and cloudy.",
+      "reasoning": null,
+      "finish_reason": "stop",
+      "prompt_tokens": 390,
+      "completion_tokens": 14
+    },
+    "json-schema": {
+      "content": "{\"name\": \"Elara Vance\", \"age\": 34}",
+      "reasoning": null,
+      "finish_reason": "stop",
+      "prompt_tokens": 87,
+      "completion_tokens": 16
+    }
+  }
+}

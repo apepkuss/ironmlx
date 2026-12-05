@@ -1,0 +1,53 @@
+{
+  "setup": {
+    "model": "huggingface/mlx-community--Qwen4-35B-A3B-oQ4e-mtp/snapshots/1818a053e7a73515b84be7661dd628c4db7e375f",
+    "server_args": [
+      "--paged-prefix-cache-dir"
+    ],
+    "server_env": {},
+    "cases": [
+      "prefix"
+    ],
+    "concurrency": 1
+  },
+  "engaged": {
+    "mtp": false,
+    "dflash2": false,
+    "prefix_hits": true,
+    "active_pages": false,
+    "experts": "full",
+    "profile": "qwen4_m5_enabled"
+  },
+  "recorded": {
+    "date": "2026-12-06",
+    "commit": "b6ada72235aabe5f5aeaff8bb41b59e0d0cbde94",
+    "machine": {
+      "chip": "Apple M5 Max",
+      "memory_gib": 128,
+      "macos": "26.4"
+    }
+  },
+  "outputs": {
+    "prefix-first": {
+      "content": "Record 0042 is held by **warehouse 8**, which holds 598 crates of item 525.",
+      "reasoning": null,
+      "finish_reason": "stop",
+      "prompt_tokens": 6307,
+      "completion_tokens": 29
+    },
+    "prefix-second": {
+      "content": "Based on the provided records, **warehouse 12** holds record 0199.\n\n**Record 0199:** warehouse 1",
+      "reasoning": null,
+      "finish_reason": "length",
+      "prompt_tokens": 6307,
+      "completion_tokens": 32
+    },
+    "prefix-repeat": {
+      "content": "Record 0042 is held by **warehouse 8**, which holds 598 crates of item 525.",
+      "reasoning": null,
+      "finish_reason": "stop",
+      "prompt_tokens": 6307,
+      "completion_tokens": 29
+    }
+  }
+}

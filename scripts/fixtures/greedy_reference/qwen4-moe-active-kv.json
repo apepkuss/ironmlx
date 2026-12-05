@@ -1,0 +1,42 @@
+{
+  "setup": {
+    "model": "huggingface/mlx-community--Qwen4-35B-A3B-oQ4e-mtp/snapshots/1818a053e7a73515b84be7661dd628c4db7e375f",
+    "server_args": [
+      "--max-cache-cap",
+      "81920",
+      "--paged-prefix-cache-dir",
+      "--active-kv-offload"
+    ],
+    "server_env": {},
+    "cases": [
+      "long40k"
+    ],
+    "concurrency": 1
+  },
+  "engaged": {
+    "mtp": false,
+    "dflash2": false,
+    "prefix_hits": false,
+    "active_pages": true,
+    "experts": "full",
+    "profile": "qwen4_m5_enabled"
+  },
+  "recorded": {
+    "date": "2026-12-06",
+    "commit": "b6ada72235aabe5f5aeaff8bb41b59e0d0cbde94",
+    "machine": {
+      "chip": "Apple M5 Max",
+      "memory_gib": 128,
+      "macos": "26.4"
+    }
+  },
+  "outputs": {
+    "long40k": {
+      "content": "Record 0137 is held by **warehouse 1**, which holds **903 crates** of item 6699.",
+      "reasoning": null,
+      "finish_reason": "stop",
+      "prompt_tokens": 40336,
+      "completion_tokens": 31
+    }
+  }
+}

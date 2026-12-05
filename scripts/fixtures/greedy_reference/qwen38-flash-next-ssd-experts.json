@@ -1,0 +1,72 @@
+{
+  "setup": {
+    "model": "standalone/qwen3-8-flash-next-4bit-e398281c/snapshots/d5fe7052703f142f839108bb1ace5486de238ab1",
+    "server_args": [],
+    "server_env": {
+      "IRONMLX_FLASH_EXPERT_RESIDENCY": "ssd"
+    },
+    "cases": [
+      "text",
+      "long"
+    ],
+    "concurrency": 1
+  },
+  "engaged": {
+    "mtp": false,
+    "dflash2": false,
+    "prefix_hits": false,
+    "active_pages": false,
+    "experts": "ssd",
+    "profile": null
+  },
+  "recorded": {
+    "date": "2026-12-06",
+    "commit": "b6ada72235aabe5f5aeaff8bb41b59e0d0cbde94",
+    "machine": {
+      "chip": "Apple M5 Max",
+      "memory_gib": 128,
+      "macos": "26.4"
+    }
+  },
+  "outputs": {
+    "text-0": {
+      "content": "2",
+      "reasoning": null,
+      "finish_reason": "stop",
+      "prompt_tokens": 21,
+      "completion_tokens": 2
+    },
+    "text-1": {
+      "content": "Recursion is a programming technique where a function solves a problem by calling itself to handle smaller, simpler sub-problems. This process continues until a base case is reached, which stops the recursion and allows the results to be combined to solve the",
+      "reasoning": null,
+      "finish_reason": "length",
+      "prompt_tokens": 19,
+      "completion_tokens": 48
+    },
+    "text-2": {
+      "content": "```python\ndef add(a, b):\n    return a + b\n```",
+      "reasoning": null,
+      "finish_reason": "stop",
+      "prompt_tokens": 21,
+      "completion_tokens": 18
+    },
+    "text-3": {
+      "content": "我是通义千问，由阿里巴巴通义实验室独立开发的大型语言模型，致力于为您提供精准、高效且自然的智能辅助服务。",
+      "reasoning": null,
+      "finish_reason": "stop",
+      "prompt_tokens": 17,
+      "completion_tokens": 29
+    },
+    "long": {
+      "content": "Based on the data provided:\n\n**Record 0137:** warehouse 1 holds 903 crates of item 6699.",
+      "reasoning": null,
+      "finish_reason": "length",
+      "prompt_tokens": 6304,
+      "completion_tokens": 32
+    },
+    "stream-text-1": {
+      "content": "Recursion is a programming technique where a function solves a problem by calling itself to handle smaller, simpler sub-problems. This process continues until a base case is reached, which stops the recursion and allows the results to be combined to solve the",
+      "finish_reason": "length"
+    }
+  }
+}
