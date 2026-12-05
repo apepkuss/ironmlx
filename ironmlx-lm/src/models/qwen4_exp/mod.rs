@@ -56,3 +56,9 @@ pub(crate) mod gdn_kernel;
 pub mod mtp;
 
 mod draft_alignment;
+
+/// Most pixels a Qwen4 MoE input image keeps by default (8192 image tokens),
+/// unless `--max-image-pixels` sets another limit within the checkpoint's own
+/// 16,777,216. On M5 Max one image costs about 3 s at 4 MP, 10 s at 8 MP and
+/// 33 s at 16 MP; 8 MP keeps a Retina laptop screenshot at full resolution.
+pub const QWEN4_DEFAULT_MAX_IMAGE_PIXELS: i32 = 8_388_608;

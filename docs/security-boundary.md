@@ -37,7 +37,7 @@ Limits are enforced before expensive preprocessing:
 | Decoder allocation per image | 96 MiB |
 | Concurrent image preprocessing jobs | 2 |
 
-An accepted image is then resized for the model. Qwen models keep its aspect ratio, align both sides to 32 px and bring its pixel count into the range their checkpoint's `preprocessor_config.json` gives (Qwen3.x: 65,536 to 16,777,216). `ironmlx serve --max-image-pixels` lowers that maximum; it defaults to 4,194,304. Each 32×32 block becomes one image token, so the default allows at most 4,096 per image. When an image exceeds that maximum, the response carries an `x-ironmlx-image-notice` header naming each downscaled image by its position in the request and its original size, for example `downscaled to the 4194304-pixel limit: image 1 (4032x3024)`.
+An accepted image is then resized for the model. Qwen models keep its aspect ratio, align both sides to 32 px and bring its pixel count into the range their checkpoint's `preprocessor_config.json` gives (Qwen3.x: 65,536 to 16,777,216). `ironmlx serve --max-image-pixels` lowers that maximum; it defaults to 4,194,304, and to 8,388,608 for Qwen4 MoE. Each 32×32 block becomes one image token, so the default allows at most 4,096 per image (Qwen4 MoE: 8,192). When an image exceeds that maximum, the response carries an `x-ironmlx-image-notice` header naming each downscaled image by its position in the request and its original size, for example `downscaled to the 4194304-pixel limit: image 1 (4032x3024)`.
 
 ## Stable security error codes
 

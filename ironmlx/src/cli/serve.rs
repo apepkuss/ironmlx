@@ -157,7 +157,8 @@ pub struct ServeArgs {
 
     /// Most pixels an input image is resized to, within the model's own
     /// processor limit (Qwen3.x: 16,777,216). Each 32x32 pixels becomes one
-    /// image token. Defaults to 4,194,304 (4096 image tokens).
+    /// image token. Defaults to 4,194,304 (4096 image tokens); Qwen4 MoE
+    /// defaults to 8,388,608.
     #[arg(long = "max-image-pixels", value_parser = clap::value_parser!(i32).range(1..))]
     pub max_image_pixels: Option<i32>,
 
