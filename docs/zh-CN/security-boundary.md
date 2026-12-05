@@ -34,7 +34,7 @@ OpenAI 兼容 API 仅接受严格的 `data:image/jpeg;base64,...`、PNG 或 WebP
 Anthropic 兼容 API 接受同样的受控 base64 source。IronMLX 永远不会抓取 HTTP/HTTPS
 图片 URL。跨机器客户端必须自行读取图片并上传内容。
 
-资源会在昂贵的预处理前限制：请求体 32 MiB、文本 2 MiB、每次最多 8 张图片、每张
+资源会在昂贵的预处理前限制：请求体 32 MiB、文本 16 MiB、每次最多 8 张图片、每张
 解码 10 MiB、总解码 24 MiB、宽高 8192 像素、单张像素 16,777,216、总像素 33,554,432、
 单张 decoder 分配 96 MiB，以及最多 2 个并发预处理任务。
 
@@ -59,7 +59,7 @@ Anthropic 兼容 API 接受同样的受控 base64 source。IronMLX 永远不会�
 | 413 | `image_dimensions_exceeded` | 宽或高超过 8192 像素 |
 | 413 | `image_pixel_budget_exceeded` | 单张图片超过像素预算 |
 | 413 | `image_total_pixel_budget_exceeded` | 图片总像素超过预算 |
-| 413 | `text_content_too_large` | 请求文本超过 2 MiB |
+| 413 | `text_content_too_large` | 请求文本超过 16 MiB |
 | 400 | `image_decode_failed` | 图片无法在安全限制内解码 |
 
 LAN 认证包裹整个 router，新推理或管理 endpoint 默认受到保护，不依赖逐路由白名单。
