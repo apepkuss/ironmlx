@@ -121,7 +121,12 @@ fn flash_active_full_vocab_quality_and_b2_b4_isolation() {
             .unwrap();
     let plan = FlashLoadPlan::inspect(Path::new(&path), &request).unwrap();
     let loader = plan.open_loader(Path::new(&path)).unwrap();
-    let model = plan.build_model(&loader).unwrap();
+    let model = plan
+        .build_model(
+            &loader,
+            ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
+        )
+        .unwrap();
     drop(loader);
     let prompt: Vec<u32> = (0..len).map(|i| 1000 + ((i * 13) % 10000) as u32).collect();
     let mut cache = model

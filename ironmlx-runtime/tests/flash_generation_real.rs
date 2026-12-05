@@ -76,6 +76,7 @@ fn flash_ordinary_and_real_dflash2_generation_match_exactly() {
             pack_bytes: 64 * 1024 * 1024,
         }),
         FlashExecutionOptions::from_environment().unwrap(),
+        ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
     )
     .unwrap();
     drop(loader);

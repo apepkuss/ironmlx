@@ -751,7 +751,10 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
                 anyhow::bail!("Flash-Next load plan missing");
             };
             anyhow::ensure!(args.mtp_model_dir.is_none(), "Flash-Next has no MTP head");
-            let model = plan.build_model(&loader)?;
+            let model = plan.build_model(
+                &loader,
+                ironmlx_runtime::core::resident_weights::ResidentWeightsMode::Auto,
+            )?;
             if let Some(family) = dflash2_family {
                 run_generation_with_dflash2_model(
                     &model, family, &tokenizer, &loader, model_type, &args,
@@ -766,7 +769,10 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
             else {
                 anyhow::bail!("Qwen4 MoE load plan missing");
             };
-            let model = plan.build_model(&loader)?;
+            let model = plan.build_model(
+                &loader,
+                ironmlx_runtime::core::resident_weights::ResidentWeightsMode::Auto,
+            )?;
             if let Some(draft_dir) = &args.mtp_model_dir {
                 let validation = ironmlx_runtime::core::model_validation::validate_mtp_pair(
                     &model_dir,

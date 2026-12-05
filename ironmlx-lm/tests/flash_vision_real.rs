@@ -74,6 +74,7 @@ fn flash_image_tower_positions_full_graph_and_speculative_restore() {
             pack_bytes: 2 << 30,
         }),
         FlashExecutionOptions::from_environment().unwrap(),
+        ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
     )
     .unwrap();
     drop(loader);

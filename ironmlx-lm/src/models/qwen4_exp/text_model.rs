@@ -125,10 +125,16 @@ pub struct FlashTextModel {
     pub(crate) vision_config: Option<crate::models::qwen3_5::VisionConfig>,
     // Kept until model teardown; does not own KV or paged expert buffers.
     _weight_residency: Option<mlx::memory::WeightResidency>,
+    weight_residency_report: Option<crate::core::residency::ResidentModel>,
     residency_binding_status: std::sync::atomic::AtomicU8,
 }
 
 impl FlashTextModel {
+    /// What was decided for the text-weight lease; `None` while experts are
+    /// paged, which keeps no lease.
+    pub fn weight_residency_report(&self) -> Option<crate::core::residency::ResidentModel> {
+        self.weight_residency_report
+    }
     pub(crate) fn bind_weight_residency(&self, target: StreamOrDevice) {
         if let Some(lease) = &self._weight_residency {
             let result = lease.bind_on(target);
@@ -168,9 +174,11 @@ impl FlashTextModel {
             qsa_scratch_bytes,
             None,
             FlashExecutionOptions::default(),
+            crate::core::residency::ResidentWeightsMode::Auto,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_loader_with_paging(
         loader: &Loader,
         files: Arc<ModelTensorFiles>,
@@ -179,6 +187,7 @@ impl FlashTextModel {
         qsa_scratch_bytes: usize,
         paging: Option<ExpertPagingOptions>,
         execution: FlashExecutionOptions,
+        resident_weights: crate::core::residency::ResidentWeightsMode,
     ) -> Result<Self> {
         let cfg = super::config::from_root(loader.config_raw_value())?;
         let layer_major_verify = execution.verify_order == FlashVerifyOrder::Layer;
@@ -310,6 +319,8 @@ impl FlashTextModel {
             .transpose()?;
         let vision =
             crate::models::vision::VisionSlot::from_loader(loader, vision_config.as_ref())?;
+        let (weight_residency, weight_residency_report) =
+            super::weight_residency::prepare(loader, paging.is_none(), resident_weights)?;
         Ok(Self {
             vision,
             vision_config,
@@ -344,7 +355,8 @@ impl FlashTextModel {
             layer_major_verify,
             native_paged_batching,
             native_batch_unqualified,
-            _weight_residency: super::weight_residency::prepare(loader, paging.is_none())?,
+            _weight_residency: weight_residency,
+            weight_residency_report,
             residency_binding_status: std::sync::atomic::AtomicU8::new(0),
         })
     }

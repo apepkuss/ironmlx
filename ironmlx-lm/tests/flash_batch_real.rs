@@ -72,6 +72,7 @@ fn flash_ragged_b4_matches_b1_and_preserves_inactive_and_adopted_rows() {
             pack_bytes: 64 * 1024 * 1024,
         }),
         FlashExecutionOptions::from_environment().unwrap(),
+        ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
     )
     .unwrap();
     drop(loader);

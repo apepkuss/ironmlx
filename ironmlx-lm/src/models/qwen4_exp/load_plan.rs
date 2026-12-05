@@ -333,7 +333,13 @@ impl FlashLoadPlan {
             )
         }
     }
-    pub fn build_model(&self, loader: &Loader) -> Result<FlashTextModel> {
+    /// `resident_weights`: the user's `--resident-weights`, which the
+    /// model's text-weight lease follows.
+    pub fn build_model(
+        &self,
+        loader: &Loader,
+        resident_weights: crate::core::residency::ResidentWeightsMode,
+    ) -> Result<FlashTextModel> {
         let mut model = FlashTextModel::from_loader_with_paging(
             loader,
             Arc::new(ModelTensorFiles::open(loader.model_dir())?),
@@ -342,6 +348,7 @@ impl FlashLoadPlan {
             self.qsa_scratch_bytes,
             self.paging,
             self.execution,
+            resident_weights,
         )?;
         if let Some(config) = &self.active_pages {
             model = model.with_active_state(config.clone())?;

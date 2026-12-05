@@ -110,6 +110,62 @@ impl ResidencyRequest {
     }
 }
 
+/// `--resident-weights`: the user's switch, which every model's residency
+/// follows, whatever mechanism the model keeps its weights resident with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidentWeightsMode {
+    /// Resident when the model's own rule finds the weights fit.
+    #[default]
+    Auto,
+    /// Resident whatever their size.
+    On,
+    Off,
+}
+
+impl std::str::FromStr for ResidentWeightsMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            other => Err(format!("invalid value {other:?}: expected auto, on or off")),
+        }
+    }
+}
+
+/// What was decided for one model's weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidentDecision {
+    Resident,
+    /// `--resident-weights off`.
+    Off,
+    /// `auto`, and the weights do not fit beside what is already resident.
+    TooLarge,
+    /// The request to MLX failed; the weights are not resident.
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ResidentModel {
+    pub decision: ResidentDecision,
+    pub weight_bytes: usize,
+    /// Bytes this load made resident. Smaller than `weight_bytes` when the
+    /// model keeps part of its weights in buffers of its own.
+    pub resident_bytes: usize,
+}
+
+/// Everything the process keeps resident, the one ledger every model's
+/// decision counts against: weights pinned
+/// ([`mlx::memory::pin_resident`]) plus weight leases
+/// ([`mlx::memory::WeightResidency`]).
+pub fn resident_ledger_bytes() -> usize {
+    mlx::memory::pinned_bytes().saturating_add(mlx::memory::weight_residency_stats().reserved_bytes)
+}
+
 /// Unpin `replaced`, which the caller is about to drop, and pin
 /// `replacement` when any of `replaced` was pinned: the replacement keeps
 /// the residency the load decided for the originals. Returns the bytes newly

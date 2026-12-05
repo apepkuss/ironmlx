@@ -257,14 +257,26 @@ fn real_flash_resident_decode_digest() {
             .unwrap();
         let plan = Qwen4LoadPlan::inspect(&snapshot, &request).unwrap();
         let loader = plan.open_loader(&snapshot).unwrap();
-        Box::new(plan.build_model(&loader).unwrap())
+        Box::new(
+            plan.build_model(
+                &loader,
+                ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
+            )
+            .unwrap(),
+        )
     } else {
         let request = FlashLoadRequest::new(USABLE_BYTES, 1, MAX_CACHE_CAP, PREFILL_CHUNK, 0)
             .with_environment()
             .unwrap();
         let plan = FlashLoadPlan::inspect(&snapshot, &request).unwrap();
         let loader = plan.open_loader(&snapshot).unwrap();
-        Box::new(plan.build_model(&loader).unwrap())
+        Box::new(
+            plan.build_model(
+                &loader,
+                ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
+            )
+            .unwrap(),
+        )
     };
 
     let mut results = serde_json::Map::new();

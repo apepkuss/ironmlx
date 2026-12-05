@@ -358,6 +358,9 @@ pub struct ServeArgs {
     /// the weights are at most two thirds of the device's recommended working
     /// set. `on`: whatever their size. `off`: never. Resident memory cannot
     /// be compressed or swapped, so it is taken from the rest of the machine.
+    /// Qwen4 MoE and Flash-Next hold their text weights with a lease that is
+    /// withdrawn under memory pressure instead: `auto` keeps it while every
+    /// expert is in memory and everything resident fits the working set.
     #[arg(long = "resident-weights", default_value = "auto")]
     pub resident_weights: ironmlx_runtime::core::resident_weights::ResidentWeightsMode,
 }
@@ -970,6 +973,23 @@ fn serve_runtime() -> Result<tokio::runtime::Runtime> {
         .context("tokio::Runtime::new")
 }
 
+/// Flash models keep their text weights resident with a lease of their own
+/// instead of the generic pins: record what was decided beside the pins, so
+/// it shows in health and later decisions count it.
+fn record_flash_residency(
+    args: &ServeArgs,
+    report: Option<ironmlx_runtime::core::resident_weights::ResidentModel>,
+) -> Result<()> {
+    if let Some(report) = report {
+        ironmlx_runtime::core::resident_weights::record_model_residency(
+            &format!("{} (text weights)", single_model_id(args)?),
+            args.resident_weights,
+            report,
+        );
+    }
+    Ok(())
+}
+
 fn single_model_id(args: &ServeArgs) -> Result<String> {
     if let Some(model_id) = args.model_id.as_deref() {
         let model_id = model_id.trim();
@@ -1420,7 +1440,8 @@ fn load_dflash2_router(
             else {
                 anyhow::bail!("Flash-Next load plan missing");
             };
-            let model = plan.build_model(&loader)?;
+            let model = plan.build_model(&loader, args.resident_weights)?;
+            record_flash_residency(args, model.weight_residency_report())?;
             // Flash's retained weights were read and evaluated on the load
             // thread; only the deferred vision tower remains cold.
             let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
@@ -2170,7 +2191,8 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 anyhow::bail!("Flash-Next load plan missing");
             };
             anyhow::ensure!(mtp_config.is_none(), "Flash-Next has no MTP head");
-            let model = plan.build_model(&loader)?;
+            let model = plan.build_model(&loader, args.resident_weights)?;
+            record_flash_residency(&args, model.weight_residency_report())?;
             // Flash's retained weights were read and evaluated on the load
             // thread; only the deferred vision tower remains cold.
             let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
@@ -2199,7 +2221,8 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             else {
                 anyhow::bail!("Qwen4 MoE load plan missing");
             };
-            let model = plan.build_model(&loader)?;
+            let model = plan.build_model(&loader, args.resident_weights)?;
+            record_flash_residency(&args, model.weight_residency_report())?;
             // Qwen4's retained weights were read and evaluated on the load
             // thread; only the deferred vision tower remains cold.
             let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(

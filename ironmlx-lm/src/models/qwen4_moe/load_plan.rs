@@ -471,7 +471,13 @@ impl Qwen4LoadPlan {
             )
         }
     }
-    pub fn build_model(&self, loader: &Loader) -> Result<Qwen4TextModel> {
+    /// `resident_weights`: the user's `--resident-weights`, which the
+    /// model's text-weight lease follows.
+    pub fn build_model(
+        &self,
+        loader: &Loader,
+        resident_weights: crate::core::residency::ResidentWeightsMode,
+    ) -> Result<Qwen4TextModel> {
         let mut model = Qwen4TextModel::from_planned_loader(
             loader,
             Arc::new(ModelTensorFiles::open(loader.model_dir())?),
@@ -481,6 +487,7 @@ impl Qwen4LoadPlan {
             self.paging,
             self.execution,
             self.m5,
+            resident_weights,
         )?;
         if self.resident_ple_bytes > 0 {
             model.load_resident_ple(self.resident_ple_bytes)?;

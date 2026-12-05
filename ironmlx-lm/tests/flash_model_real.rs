@@ -57,6 +57,7 @@ fn real_flash_text_prefill_and_decode() {
             pack_bytes,
         }),
         FlashExecutionOptions::from_environment().unwrap(),
+        ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
     )
     .unwrap();
     drop(loader);

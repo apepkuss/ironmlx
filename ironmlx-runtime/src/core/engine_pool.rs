@@ -3302,6 +3302,23 @@ impl EngineSlot {
     }
 }
 
+/// Flash models keep their text weights resident with a lease of their own
+/// instead of the generic pins: record what was decided beside the pins, so
+/// it shows in health and later decisions count it.
+fn record_flash_residency(
+    model_id: &str,
+    runtime: &EngineRuntimeOptions,
+    report: Option<crate::core::resident_weights::ResidentModel>,
+) {
+    if let Some(report) = report {
+        crate::core::resident_weights::record_model_residency(
+            &format!("{model_id} (text weights)"),
+            runtime.resident_weights,
+            report,
+        );
+    }
+}
+
 /// Reserved peak of a loaded Flash-graph model: its weights plus the request
 /// state `cache_cost` charges per token and per sequence, given whether its
 /// request KV is paged.
@@ -4040,12 +4057,16 @@ async fn load_engine_variant(
     let component_bytes = loader.loaded_tensor_component_bytes();
     let static_memory_estimate =
         StaticMemoryEstimate::from_allocated_weights(component_bytes.text, component_bytes.vision);
-    crate::core::resident_weights::pin_loaded_weights(
-        runtime.resident_weights,
-        &model.id,
-        loader.loaded_tensors(),
-        loader.loaded_tensor_bytes(),
-    );
+    if flash_plan.is_none() {
+        // Flash models keep their text weights resident with a lease of
+        // their own (`record_flash_residency`), as the CLI does.
+        crate::core::resident_weights::pin_loaded_weights(
+            runtime.resident_weights,
+            &model.id,
+            loader.loaded_tensors(),
+            loader.loaded_tensor_bytes(),
+        );
+    }
     let tokenizer =
         run_load_section(|| Tokenizer::from_loader(&loader)).context("Tokenizer::from_loader")?;
     let model_type = loader
@@ -4214,7 +4235,8 @@ async fn load_engine_variant(
             let Some(super::flash_load::FlashPlan::FlashNext(plan)) = flash_plan.as_ref() else {
                 bail!("Flash-Next load plan missing");
             };
-            let model_impl = plan.build_model(&loader)?;
+            let model_impl = plan.build_model(&loader, runtime.resident_weights)?;
+            record_flash_residency(&model.id, runtime, model_impl.weight_residency_report());
             // The Flash loader already materialized the retained weights;
             // only the deferred vision tower remains cold.
             let mut estimate = StaticMemoryEstimate::from_allocated_weights(
@@ -4247,7 +4269,8 @@ async fn load_engine_variant(
             let Some(super::flash_load::FlashPlan::Qwen4(plan)) = flash_plan.as_ref() else {
                 bail!("Qwen4 MoE load plan missing");
             };
-            let model_impl = plan.build_model(&loader)?;
+            let model_impl = plan.build_model(&loader, runtime.resident_weights)?;
+            record_flash_residency(&model.id, runtime, model_impl.weight_residency_report());
             // The Qwen4 loader already materialized the retained weights;
             // only the deferred vision tower remains cold.
             let mut estimate = StaticMemoryEstimate::from_allocated_weights(

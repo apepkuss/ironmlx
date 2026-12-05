@@ -131,6 +131,7 @@ pub struct Qwen4TextModel {
     pub(crate) vision_config: Option<crate::models::qwen3_5::VisionConfig>,
     // Kept until model teardown; does not own KV or paged expert buffers.
     _weight_residency: Option<mlx::memory::WeightResidency>,
+    weight_residency_report: Option<crate::core::residency::ResidentModel>,
     residency_binding_status: std::sync::atomic::AtomicU8,
     pub(crate) qsa_scratch_bytes: usize,
     pub(crate) mtp_enabled: std::sync::atomic::AtomicBool,
@@ -153,6 +154,11 @@ impl Qwen4TextModel {
             .checked_add(usize::try_from(bytes)?)
             .context("PLE residency overflow")?;
         Ok(())
+    }
+    /// What was decided for the text-weight lease; `None` while experts are
+    /// paged, which keeps no lease.
+    pub fn weight_residency_report(&self) -> Option<crate::core::residency::ResidentModel> {
+        self.weight_residency_report
     }
     pub(crate) fn bind_weight_residency(&self, target: StreamOrDevice) {
         if let Some(lease) = &self._weight_residency {
@@ -193,9 +199,11 @@ impl Qwen4TextModel {
             qsa_scratch_bytes,
             None,
             Qwen4ExecutionOptions::default(),
+            crate::core::residency::ResidentWeightsMode::Auto,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_loader_with_paging(
         loader: &Loader,
         files: Arc<ModelTensorFiles>,
@@ -204,6 +212,7 @@ impl Qwen4TextModel {
         qsa_scratch_bytes: usize,
         paging: Option<ExpertPagingOptions>,
         execution: Qwen4ExecutionOptions,
+        resident_weights: crate::core::residency::ResidentWeightsMode,
     ) -> Result<Self> {
         let profile = Qwen4M5Profile::for_model(paging.is_none())?;
         Self::from_planned_loader(
@@ -215,6 +224,7 @@ impl Qwen4TextModel {
             paging,
             execution,
             profile,
+            resident_weights,
         )
     }
 
@@ -228,6 +238,7 @@ impl Qwen4TextModel {
         paging: Option<ExpertPagingOptions>,
         execution: Qwen4ExecutionOptions,
         qwen4_m5: Qwen4M5Profile,
+        resident_weights: crate::core::residency::ResidentWeightsMode,
     ) -> Result<Self> {
         let cfg = super::config::from_root(loader.config_raw_value())?;
         let layer_major_verify = execution.verify_order == FlashVerifyOrder::Layer;
@@ -441,6 +452,8 @@ impl Qwen4TextModel {
             .transpose()?;
         let vision =
             crate::models::vision::VisionSlot::from_loader(loader, vision_config.as_ref())?;
+        let (weight_residency, weight_residency_report) =
+            super::weight_residency::prepare(loader, paging.is_none(), resident_weights)?;
         Ok(Self {
             vision,
             vision_config,
@@ -477,7 +490,8 @@ impl Qwen4TextModel {
             layer_major_verify,
             native_paged_batching,
             native_batch_unqualified,
-            _weight_residency: super::weight_residency::prepare(loader, paging.is_none())?,
+            _weight_residency: weight_residency,
+            weight_residency_report,
             residency_binding_status: std::sync::atomic::AtomicU8::new(0),
             qsa_scratch_bytes,
             mtp_enabled: std::sync::atomic::AtomicBool::new(false),

@@ -64,7 +64,12 @@ fn flash_long_paged_b4_matches_independent_rows_across_sparse_boundary() {
             .unwrap();
     let plan = FlashLoadPlan::inspect(Path::new(&path), &request).unwrap();
     let loader = plan.open_loader(Path::new(&path)).unwrap();
-    let model = plan.build_model(&loader).unwrap();
+    let model = plan
+        .build_model(
+            &loader,
+            ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
+        )
+        .unwrap();
     drop(loader);
     let lengths = [63, 127, 1024, 2049];
     let max = 2049;
