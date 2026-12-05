@@ -649,3 +649,4 @@ mod tests {
 }
 
 pub mod image_input;
+pub(crate) mod image_notice;

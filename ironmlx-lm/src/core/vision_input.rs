@@ -107,6 +107,18 @@ impl VisionInputConfig {
         })
     }
 
+    /// Most pixels an input image keeps before the processor scales it down,
+    /// for configurations whose limit a server sets (`--max-image-pixels`).
+    pub fn max_image_pixels(&self) -> Option<u64> {
+        match self {
+            Self::Qwen { pixel_bounds, .. }
+            | Self::Qwen38Flash { pixel_bounds, .. }
+            | Self::Qwen4 { pixel_bounds, .. } => u64::try_from(pixel_bounds.max_pixels).ok(),
+            Self::Inkling2 { max_pixels, .. } => u64::try_from(*max_pixels).ok(),
+            _ => None,
+        }
+    }
+
     pub fn validate_image_input(&self) -> Result<(), crate::core::image_input::ImageInputError> {
         if matches!(self, Self::TextOnly) {
             Err(crate::core::image_input::ImageInputError::ModelUnsupported)

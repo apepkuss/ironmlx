@@ -640,6 +640,23 @@ pub async fn expand_image_parts_in_messages(
         super::image_input::ImageCountExceeded::check(images)?;
     }
     let decoded = decode_openai_messages(messages)?;
+    if let Some(limit) = vision_input.max_image_pixels() {
+        let downscaled = decoded
+            .iter()
+            .flat_map(|message| &message.parts)
+            .filter_map(|part| match part {
+                DecodedPart::Image(bytes) => Some(bytes),
+                DecodedPart::Text(_) => None,
+            })
+            .enumerate()
+            .filter_map(|(index, bytes)| {
+                let (width, height, _) =
+                    ironmlx_lm::core::image_input::inspect_image(bytes).ok()?;
+                (u64::from(width) * u64::from(height) > limit).then_some((index + 1, width, height))
+            })
+            .collect::<Vec<_>>();
+        super::image_notice::record(limit, &downscaled);
+    }
     expand_decoded_messages_bounded(decoded, vision_input.clone()).await
 }
 

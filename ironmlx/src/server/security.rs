@@ -399,6 +399,7 @@ pub async fn serve_bound(
 }
 
 async fn serve_listeners(listeners: BoundListeners, router: Router, label: &str) -> Result<()> {
+    let router = router.layer(axum::middleware::from_fn(super::image_notice::attach));
     let local_router =
         local_management_router(router.clone()).layer(axum::Extension(super::webrtc::Network {
             ip: listeners.local_addr.ip(),
