@@ -395,7 +395,7 @@ pub fn plan_with_active_occupied(
     let available =
         admission_budgets(minimum_occupied, limit, BudgetCeiling::for_model(path)?)?.now;
     let mut request = FlashLoadRequest::new(available as u64, batch, cap, chunk, draft_bytes);
-    if active.enabled && read_model_type(path)? == "qwen4_exp" {
+    if active.enabled && matches!(read_model_type(path)?.as_str(), "qwen4_exp" | "qwen4_moe") {
         request.active_pages = Some(
             ironmlx_lm::core::active_pages::ActivePagesConfig::for_memory(
                 active.root.join("flash"),

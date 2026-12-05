@@ -525,12 +525,14 @@ pub(crate) fn validate_active_config(
     cfg: &FlashTextConfig,
 ) -> Result<()> {
     config.validate()?;
+    // Qwen3.8 Flash-Next (24 query heads) and Qwen4 MoE (16) share the
+    // paged KV layout: 2 KV heads, D256, ratio-4 pages.
     ensure!(
-        cfg.num_attention_heads == 24
+        matches!(cfg.num_attention_heads, 16 | 24)
             && cfg.num_key_value_heads == 2
             && cfg.head_dim == 256
             && cfg.indexer_compress_ratio == 4,
-        "Flash active-state paging requires qualified 24/2-head D256 ratio-4 geometry"
+        "Flash active-state paging requires qualified 24/2- or 16/2-head D256 ratio-4 geometry"
     );
     let token_bytes = cfg.num_key_value_heads as u64 * cfg.head_dim as u64 * 4;
     let query_bytes = (cfg.indexer_budget as u64)
@@ -617,6 +619,7 @@ mod tests {
         .unwrap();
         let text = &mut root["text_config"];
         text["model_type"] = "qwen4_moe_text".into();
+        text["num_attention_heads"] = 16.into();
         text["num_hidden_layers"] = 40.into();
         text["layer_types"] = (0..40)
             .map(|i| {
@@ -638,5 +641,15 @@ mod tests {
         // Qwen3.8 Flash-Next keeps its qualified reservation.
         assert_eq!(model_cache_cost("qwen4_exp_text", false).0, 196_608);
         assert_eq!(model_cache_cost("qwen4_moe_text", true).0, 16_384);
+
+        // SSD KV paging accepts Qwen4's 16 query heads, not arbitrary ones.
+        let active = crate::core::active_pages::ActivePagesConfig::for_memory(
+            std::env::temp_dir().join("qwen4-active-geometry"),
+            128 * GIB,
+        );
+        validate_active_config(&active, &cfg).unwrap();
+        let mut wide = cfg.clone();
+        wide.num_attention_heads = 32;
+        assert!(validate_active_config(&active, &wide).is_err());
     }
 }
