@@ -686,14 +686,18 @@ impl QsaAttention {
                 None,
             ));
         }
-        let required = (seq as usize)
-            .checked_mul(total as usize)
-            .and_then(|n| n.checked_mul(4))
+        // Block scores take `seq * total * 4` bytes. An image keeps its whole
+        // placeholder run in one prefill chunk, which can exceed the reserved
+        // scratch; such chunks score and select their query rows in tiles.
+        // Every row's selection depends only on its own position, so tiling
+        // returns the same blocks.
+        let row_bytes = (total as usize)
+            .checked_mul(4)
             .ok_or_else(|| anyhow::anyhow!("QSA scratch overflow"))?;
-        ensure!(
-            required <= self.scratch_bytes && required / 4 <= i32::MAX as usize,
-            "QSA mask exceeds scratch reservation; chunk prefill"
-        );
+        let tile_rows = (self.scratch_bytes / row_bytes)
+            .min(i32::MAX as usize / total as usize)
+            .min(seq as usize) as i32;
+        ensure!(tile_rows > 0, "QSA mask exceeds scratch reservation");
         let query = projected.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
         let fused = if index_query.is_some() {
             index_query
@@ -791,58 +795,93 @@ impl QsaAttention {
             .block_keys
             .as_ref()
             .context("missing pooled QSA keys")?;
-        let accelerated =
-            if self.m5.is_enabled() || (cfg.model_type == "qwen4_moe_text" && seq == 1) {
-                super::index_scores::compute(&query, prefix, state.block_tail.as_ref(), target)?
+        // Selects blocks for `rows` query rows whose first row sits at
+        // `offset`; `query` holds exactly those rows on axis 2.
+        let select_rows = |query: &Array, offset: i32, rows: i32| -> Result<_> {
+            let accelerated =
+                if self.m5.is_enabled() || (cfg.model_type == "qwen4_moe_text" && rows == 1) {
+                    super::index_scores::compute(query, prefix, state.block_tail.as_ref(), target)?
+                } else {
+                    None
+                };
+            let scores = if let Some(scores) = accelerated {
+                scores
             } else {
-                None
+                let pooled = state
+                    .pooled_keys_on(target)?
+                    .context("missing pooled QSA keys")?;
+                let keys_t = transpose_axes_on(
+                    &pooled.astype_on(Dtype::Float32, target)?,
+                    [0, 1, 3, 2],
+                    target,
+                )?;
+                let scores = mlx::ops::matmul::matmul_on(
+                    &query.astype_on(Dtype::Float32, target)?,
+                    &keys_t,
+                    target,
+                )?;
+                let zero = Array::try_from((&[0f32][..], ()))?;
+                let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
+                let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
+                divide_on(&scores, &scale, target)?
             };
-        let scores = if let Some(scores) = accelerated {
-            scores
-        } else {
-            let pooled = state
-                .pooled_keys_on(target)?
-                .context("missing pooled QSA keys")?;
-            let keys_t = transpose_axes_on(
-                &pooled.astype_on(Dtype::Float32, target)?,
-                [0, 1, 3, 2],
-                target,
-            )?;
-            let scores = mlx::ops::matmul::matmul_on(
-                &query.astype_on(Dtype::Float32, target)?,
-                &keys_t,
-                target,
-            )?;
-            let zero = Array::try_from((&[0f32][..], ()))?;
-            let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
-            let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
-            divide_on(&scores, &scale, target)?
-        };
-        let (selected, flags) = if self.m5.is_enabled() || cfg.model_type == "qwen4_moe_text" {
-            super::index_scores::select_blocks_on(&scores, state.offset, seq, ratio, picks, target)?
-        } else {
-            let mut valid = Vec::with_capacity((seq * blocks) as usize);
-            for t in 0..seq {
-                for block in 0..blocks {
-                    valid.push(block < (state.offset + t + 1) / ratio);
-                }
-            }
-            let valid = Array::try_from((valid.as_slice(), [1, seq, blocks]))?;
-            let neginf = Array::try_from((&[f32::NEG_INFINITY][..], ()))?;
-            let scores = mlx::ops::indexing::where_on(&valid, &scores, &neginf, target)?;
-            let selected = mlx::ops::sort::argpartition_on(&scores, -picks, -1, target)?
-                .slice(&[0, 0, blocks - picks][..], &[1, seq, blocks][..])?
-                .astype_on(Dtype::Int32, target)?;
-            // Sentinels must precede real blocks after sorting, including future
-            // blocks invalidated independently for every causal query position.
-            let counts: Vec<i32> = (0..seq).map(|t| (state.offset + t + 1) / ratio).collect();
-            let counts = Array::try_from((counts.as_slice(), [1, seq, 1]))?;
-            let valid = selected.less_on(&counts, target)?;
-            let sentinel = Array::try_from((&[-1_i32][..], ()))?;
-            (
-                mlx::ops::indexing::where_on(&valid, &selected, &sentinel, target)?,
-                None,
+            Ok(
+                if self.m5.is_enabled() || cfg.model_type == "qwen4_moe_text" {
+                    super::index_scores::select_blocks_on(
+                        &scores, offset, rows, ratio, picks, target,
+                    )?
+                } else {
+                    let mut valid = Vec::with_capacity((rows * blocks) as usize);
+                    for t in 0..rows {
+                        for block in 0..blocks {
+                            valid.push(block < (offset + t + 1) / ratio);
+                        }
+                    }
+                    let valid = Array::try_from((valid.as_slice(), [1, rows, blocks]))?;
+                    let neginf = Array::try_from((&[f32::NEG_INFINITY][..], ()))?;
+                    let scores = mlx::ops::indexing::where_on(&valid, &scores, &neginf, target)?;
+                    let selected = mlx::ops::sort::argpartition_on(&scores, -picks, -1, target)?
+                        .slice(&[0, 0, blocks - picks][..], &[1, rows, blocks][..])?
+                        .astype_on(Dtype::Int32, target)?;
+                    // Sentinels must precede real blocks after sorting, including future
+                    // blocks invalidated independently for every causal query position.
+                    let counts: Vec<i32> = (0..rows).map(|t| (offset + t + 1) / ratio).collect();
+                    let counts = Array::try_from((counts.as_slice(), [1, rows, 1]))?;
+                    let valid = selected.less_on(&counts, target)?;
+                    let sentinel = Array::try_from((&[-1_i32][..], ()))?;
+                    (
+                        mlx::ops::indexing::where_on(&valid, &selected, &sentinel, target)?,
+                        None,
+                    )
+                },
             )
+        };
+        let (selected, flags) = if tile_rows >= seq {
+            select_rows(&query, state.offset, seq)?
+        } else {
+            // Even tiles keep every tile a multi-row prefill selection, which
+            // has no decode flags. Each tile is evaluated before the next is
+            // scored so only one tile's scores are alive.
+            let tiles = (seq + tile_rows - 1) / tile_rows;
+            let step = (seq + tiles - 1) / tiles;
+            let dims = query.shape().as_slice().to_vec();
+            ensure!(dims.len() == 4 && dims[2] == seq, "QSA index query layout");
+            let mut parts = Vec::with_capacity(tiles as usize);
+            let mut start = 0;
+            while start < seq {
+                let rows = step.min(seq - start);
+                let rows_query = query.slice_on(
+                    [0, 0, start, 0],
+                    [dims[0], dims[1], start + rows, dims[3]],
+                    target,
+                )?;
+                let (part, _) = select_rows(&rows_query, state.offset + start, rows)?;
+                mlx::transforms::eval(&[&part])?;
+                parts.push(part);
+                start += rows;
+            }
+            let parts = parts.iter().collect::<Vec<_>>();
+            (mlx::ops::shape::concatenate_on(&parts, 1, target)?, None)
         };
         if seq > 1
             || self.ordinary_sparse_decode(state, seq, projected.dtype())
