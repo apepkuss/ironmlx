@@ -58,16 +58,12 @@ pub(super) fn compute(
     Ok(Some(out.take_at(0)?))
 }
 
-pub(super) fn radix_block_limit(seq: i32, dedicated: bool) -> i32 {
-    // At the 64K boundary the ordinary decode path can receive an empty
-    // fused bitmap. Use partitioned page IDs and pack them separately
-    // for large ordinary decode windows.
-    if seq <= 4 && !dedicated {
-        8192
-    } else {
-        16384
-    }
-}
+/// Most pages the radix selection reads per row. Each of its 256 lanes holds
+/// `blocks / 256` keys rounded up to a power of two; at 64 keys per lane
+/// (contexts past 32K) it returned garbage page IDs on M5 Max, so larger
+/// windows use partitioned selection, which also keeps the ordinary 64K
+/// decode from receiving an empty fused bitmap.
+pub(super) const RADIX_BLOCK_LIMIT: i32 = 8192;
 
 pub(super) fn select_blocks_on(
     scores: &mlx::Array,
@@ -75,13 +71,12 @@ pub(super) fn select_blocks_on(
     seq: i32,
     ratio: i32,
     picks: i32,
-    dedicated: bool,
     target: mlx::StreamOrDevice,
 ) -> Result<(mlx::Array, Option<mlx::Array>)> {
     use mlx::{Array, Dtype};
     let blocks = scores.shape_at(-1);
     if picks == 512
-        && (513..=radix_block_limit(seq, dedicated)).contains(&blocks)
+        && (513..=RADIX_BLOCK_LIMIT).contains(&blocks)
         && scores.dtype() == Dtype::Float32
     {
         static RADIX: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();

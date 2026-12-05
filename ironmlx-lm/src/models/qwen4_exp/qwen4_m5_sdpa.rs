@@ -203,7 +203,7 @@ pub(super) fn prefill_on(
             .build()?;
         let _ = SLOT.set(kernel);
     }
-    let pages = if len / ratio <= super::index_scores::radix_block_limit(seq, false) {
+    let pages = if len / ratio <= super::index_scores::RADIX_BLOCK_LIMIT {
         selected.clone()
     } else {
         mlx::ops::sort::sort_on(&selected.astype_on(Dtype::Int32, target)?, -1, target)?

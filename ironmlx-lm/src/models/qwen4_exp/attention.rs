@@ -819,15 +819,7 @@ impl QsaAttention {
             divide_on(&scores, &scale, target)?
         };
         let (selected, flags) = if self.m5.is_enabled() || cfg.model_type == "qwen4_moe_text" {
-            super::index_scores::select_blocks_on(
-                &scores,
-                state.offset,
-                seq,
-                ratio,
-                picks,
-                self.m5.is_enabled(),
-                target,
-            )?
+            super::index_scores::select_blocks_on(&scores, state.offset, seq, ratio, picks, target)?
         } else {
             let mut valid = Vec::with_capacity((seq * blocks) as usize);
             for t in 0..seq {

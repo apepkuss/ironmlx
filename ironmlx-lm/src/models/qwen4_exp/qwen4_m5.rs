@@ -1318,28 +1318,28 @@ mod tests {
         if let Ok(root) = std::env::var("MLX_DIR") {
             mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
         }
-        for (offset, seq) in [(2043, 9), (30720, 3), (32759, 9)] {
+        for (offset, seq) in [(2043, 9), (30720, 3), (32759, 9), (48_000, 9), (65_000, 9)] {
             let blocks = (offset + seq) / 4;
             let vals = (0..seq * blocks)
                 .map(|i| ((i * 13) % 53) as f32)
                 .collect::<Vec<_>>();
             let scores = Array::try_from((vals.as_slice(), [1, seq, blocks]))?;
-            let selected =
-                select_blocks_on(&scores, offset, seq, 4, 512, true, StreamOrDevice::Default)?
-                    .0
-                    .reshape([-1])?
-                    .to_vec::<i32>()?;
+            let selected = select_blocks_on(&scores, offset, seq, 4, 512, StreamOrDevice::Default)?
+                .0
+                .reshape([-1])?
+                .to_vec::<i32>()?;
             for pos in 0..seq {
+                // Past the radix limit, partitioned selection returns the
+                // same pages unordered.
+                let mut row = selected[pos as usize * 512..(pos + 1) as usize * 512].to_vec();
+                row.sort_unstable();
                 let end = (offset + pos + 1) / 4;
                 let mut pages = (0..end).collect::<Vec<_>>();
                 pages.sort_by_key(|p| (vals[(pos * blocks + *p) as usize] as i32, *p));
                 let mut expected = vec![-1; (512 - end).max(0) as usize];
                 expected.extend_from_slice(&pages[pages.len().saturating_sub(512)..]);
                 expected.sort_unstable();
-                assert_eq!(
-                    &selected[pos as usize * 512..(pos + 1) as usize * 512],
-                    expected
-                );
+                assert_eq!(row, expected, "offset {offset} row {pos}");
             }
         }
         Ok(())
@@ -1354,7 +1354,7 @@ mod tests {
         let scores = mlx::ops::constructors::arange(0., f64::from(blocks), 1., Dtype::Float32)?
             .reshape([1, 1, blocks])?;
         let (pages, bitmap) =
-            select_blocks_on(&scores, 65_535, 1, 4, 512, false, StreamOrDevice::Default)?;
+            select_blocks_on(&scores, 65_535, 1, 4, 512, StreamOrDevice::Default)?;
         assert!(bitmap.is_none());
         let mut actual = pages.reshape([-1])?.to_vec::<i32>()?;
         actual.sort_unstable();
