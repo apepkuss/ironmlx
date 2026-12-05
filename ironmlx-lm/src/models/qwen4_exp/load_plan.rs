@@ -596,6 +596,29 @@ pub fn flash_cache_cost(tiered: bool) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn qwen4_root() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_moe/config.json"
+        ))
+        .unwrap()
+    }
+
+    fn flash_root() -> serde_json::Value {
+        let mut root: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen38_flash_next/config.json"
+        ))
+        .unwrap();
+        // The Flash-Next fixture omits the checkpoint's base quantization.
+        root["quantization"] = serde_json::json!({"bits": 4, "group_size": 32, "mode": "affine"});
+        root
+    }
+
+    fn checkpoint_accepts(root: &serde_json::Value) -> bool {
+        let cfg = FlashTextConfig::from_root(root).unwrap();
+        validate_checkpoint(root, &cfg).is_ok()
+    }
+
     #[test]
     fn low_memory_defaults_bound_cache_without_relaxing_state_cost() {
         let low = FlashLoadRequest::new(24 * GIB, 1, 4096, 512, 0);
@@ -613,25 +636,7 @@ mod tests {
 
     #[test]
     fn qwen4_state_cost_follows_its_attention_geometry() {
-        let mut root: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/qwen38_flash_next/config.json"
-        ))
-        .unwrap();
-        let text = &mut root["text_config"];
-        text["model_type"] = "qwen4_moe_text".into();
-        text["num_attention_heads"] = 16.into();
-        text["num_hidden_layers"] = 40.into();
-        text["layer_types"] = (0..40)
-            .map(|i| {
-                if i % 4 == 3 {
-                    "full_attention"
-                } else {
-                    "linear_attention"
-                }
-            })
-            .collect::<Vec<_>>()
-            .into();
-        root["model_type"] = "qwen4_moe".into();
+        let root = qwen4_root();
         let cfg = FlashTextConfig::from_root(&root).unwrap();
         assert_eq!(qwen4_persistent_bytes_per_token(&cfg), 26_048);
         assert_eq!(
@@ -651,5 +656,42 @@ mod tests {
         let mut wide = cfg.clone();
         wide.num_attention_heads = 32;
         assert!(validate_active_config(&active, &wide).is_err());
+    }
+
+    #[test]
+    fn checkpoint_geometry_accepts_each_model_and_rejects_the_other() {
+        assert!(checkpoint_accepts(&qwen4_root()));
+        assert!(checkpoint_accepts(&flash_root()));
+
+        // Each model is checked against its own geometry, not the other's.
+        let mut qwen4_with_flash_width = qwen4_root();
+        qwen4_with_flash_width["text_config"]["hidden_size"] = 2560.into();
+        assert!(!checkpoint_accepts(&qwen4_with_flash_width));
+        let mut flash_with_qwen4_heads = flash_root();
+        flash_with_qwen4_heads["text_config"]["num_attention_heads"] = 16.into();
+        assert!(!checkpoint_accepts(&flash_with_qwen4_heads));
+    }
+
+    #[test]
+    fn qwen4_checkpoint_rejects_unsupported_mtp_quantization_and_vision() {
+        let mut two_mtp_layers = qwen4_root();
+        two_mtp_layers["text_config"]["mtp_num_hidden_layers"] = 2.into();
+        assert!(!checkpoint_accepts(&two_mtp_layers));
+
+        let mut flash_quant_group = qwen4_root();
+        flash_quant_group["quantization"]["group_size"] = 32.into();
+        assert!(!checkpoint_accepts(&flash_quant_group));
+
+        let mut eight_bit = qwen4_root();
+        eight_bit["quantization"]["bits"] = 8.into();
+        assert!(!checkpoint_accepts(&eight_bit));
+
+        let mut deep_vision = qwen4_root();
+        deep_vision["vision_config"]["depth"] = 32.into();
+        assert!(!checkpoint_accepts(&deep_vision));
+
+        let mut text_only = qwen4_root();
+        text_only.as_object_mut().unwrap().remove("vision_config");
+        assert!(checkpoint_accepts(&text_only));
     }
 }

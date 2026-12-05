@@ -261,6 +261,38 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_snapshot_contract_reads_its_own_geometry() {
+        let root: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_moe/config.json"
+        ))
+        .unwrap();
+        let cfg = FlashTextConfig::from_root(&root).unwrap();
+        assert_eq!(cfg.model_type, "qwen4_moe_text");
+        assert_eq!(cfg.eos_token_id, 248044);
+        assert_eq!(cfg.seed, 1234);
+        assert_eq!(
+            (
+                cfg.hidden_size,
+                cfg.num_hidden_layers,
+                cfg.num_attention_heads
+            ),
+            (2048, 40, 16)
+        );
+        assert_eq!((cfg.num_experts, cfg.num_experts_per_tok), (256, 8));
+        assert_eq!((cfg.indexer_budget, cfg.indexer_compress_ratio), (2048, 4));
+        assert_eq!(cfg.ple_layer_ids, [2]);
+        assert_eq!(cfg.ple_embed_dim, 2048);
+        assert_eq!(
+            cfg.layer_types
+                .iter()
+                .filter(|kind| *kind == "full_attention")
+                .count(),
+            10
+        );
+        assert_eq!(cfg.ple_index(0).unwrap().row_count(), 160_003_584);
+    }
+
+    #[test]
     fn rejects_incompatible_geometry_before_loading_weights() {
         for (key, value) in [
             ("hc_count", serde_json::json!(i32::MAX)),
