@@ -179,8 +179,8 @@ impl Qwen4Tokenizer {
                     let reasoning = message
                         .get("reasoning_content")
                         .or_else(|| message.get("reasoning"));
-                    if let Some(reasoning) = reasoning.and_then(Value::as_str) {
-                        prompt.data(reasoning.trim());
+                    if let Some(reasoning) = reasoning {
+                        prompt.data(reasoning_text(reasoning)?.trim());
                     }
                 }
                 prompt.control("</think>");
@@ -413,6 +413,38 @@ impl Prompt {
     }
 }
 
+/// The think-block text of `reasoning_content`: a string as is, a list of
+/// parts with its strings and text parts (`type` absent or `"text"`)
+/// concatenated and any other part as JSON text, nothing for `null`.
+fn reasoning_text(reasoning: &Value) -> Result<String> {
+    Ok(match reasoning {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                match part {
+                    Value::String(text) => out.push_str(text),
+                    Value::Object(fields)
+                        if fields
+                            .get("type")
+                            .is_none_or(|kind| kind.is_null() || kind == "text") =>
+                    {
+                        match fields.get("text") {
+                            None => {}
+                            Some(Value::String(text)) => out.push_str(text),
+                            Some(other) => out.push_str(&json_text(other)?),
+                        }
+                    }
+                    other => out.push_str(&json_text(other)?),
+                }
+            }
+            out
+        }
+        other => json_text(other)?,
+    })
+}
+
 fn json_text(value: &Value) -> Result<String> {
     struct Formatter;
     impl serde_json::ser::Formatter for Formatter {
@@ -476,6 +508,18 @@ mod tests {
         ];
         super::reorder_tools(&mut images);
         assert_eq!(images[1]["tool_call_id"], "second");
+    }
+
+    #[test]
+    fn qwen4_reasoning_parts_render_like_the_reference() {
+        let text = |value| super::reasoning_text(&value).unwrap();
+        assert_eq!(text(json!(null)), "");
+        assert_eq!(text(json!("plan")), "plan");
+        assert_eq!(text(json!([{"type": "text", "text": "plan"}])), "plan");
+        assert_eq!(
+            text(json!(["a", {"text": "b"}, {"type": "text"}, {"type": "image", "x": 1}])),
+            r#"ab{"type": "image", "x": 1}"#
+        );
     }
 
     #[test]
