@@ -1,6 +1,8 @@
 use std::{
+    future::Future,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -196,8 +198,18 @@ impl SseDisconnect {
     }
 }
 
+/// Idle gap after which a stream sends an SSE comment. Prefill emits
+/// nothing (a 1M-token prompt takes over half an hour), and clients or
+/// proxies with a body idle timeout, such as undici's 300 s, would drop the
+/// request. Every SSE client skips comment lines.
+const SSE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SSE_KEEP_ALIVE: &[u8] = b": keep-alive\n\n";
+
 pub(crate) struct DisconnectAwareSseReceiver {
     inner: ReceiverStream<SseItem>,
+    keep_alive_interval: Duration,
+    // Armed on the first poll, which runs inside the server's runtime.
+    keep_alive: Option<Pin<Box<tokio::time::Sleep>>>,
     disconnect_tx: watch::Sender<bool>,
 }
 
@@ -205,7 +217,20 @@ impl Stream for DisconnectAwareSseReceiver {
     type Item = SseItem;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(context)
+        let deadline = tokio::time::Instant::now() + self.keep_alive_interval;
+        let item = Pin::new(&mut self.inner).poll_next(context);
+        let keep_alive = self
+            .keep_alive
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+        if item.is_ready() {
+            keep_alive.as_mut().reset(deadline);
+            return item;
+        }
+        if keep_alive.as_mut().poll(context).is_pending() {
+            return Poll::Pending;
+        }
+        keep_alive.as_mut().reset(deadline);
+        Poll::Ready(Some(Ok(Bytes::from_static(SSE_KEEP_ALIVE))))
     }
 }
 
@@ -222,12 +247,25 @@ pub(crate) fn disconnect_aware_sse_channel(
     DisconnectAwareSseReceiver,
     SseDisconnect,
 ) {
+    sse_channel_with_keep_alive(capacity, SSE_KEEP_ALIVE_INTERVAL)
+}
+
+fn sse_channel_with_keep_alive(
+    capacity: usize,
+    keep_alive_interval: Duration,
+) -> (
+    mpsc::Sender<SseItem>,
+    DisconnectAwareSseReceiver,
+    SseDisconnect,
+) {
     let (tx, rx) = mpsc::channel(capacity);
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
     (
         tx,
         DisconnectAwareSseReceiver {
             inner: ReceiverStream::new(rx),
+            keep_alive_interval,
+            keep_alive: None,
             disconnect_tx,
         },
         SseDisconnect {
@@ -773,6 +811,51 @@ mod tests {
             .await
             .expect("SSE body drop must publish disconnect");
         assert!(disconnect.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn idle_sse_stream_sends_comment_keep_alives_between_events() {
+        let (tx, mut rx, _disconnect) =
+            sse_channel_with_keep_alive(4, std::time::Duration::from_millis(20));
+        // Silence (prefill) yields comments, repeatedly.
+        for _ in 0..2 {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(2), rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(&item[..], SSE_KEEP_ALIVE);
+        }
+        // Buffered events go out first and unchanged.
+        tx.send(Ok(Bytes::from_static(b"data: 1\n\n")))
+            .await
+            .unwrap();
+        tx.send(Ok(Bytes::from_static(b"data: 2\n\n")))
+            .await
+            .unwrap();
+        assert_eq!(
+            &tokio::time::timeout(std::time::Duration::from_secs(2), rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()[..],
+            b"data: 1\n\n"
+        );
+        assert_eq!(
+            &tokio::time::timeout(std::time::Duration::from_secs(2), rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()[..],
+            b"data: 2\n\n"
+        );
+        drop(tx);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
