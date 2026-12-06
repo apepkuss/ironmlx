@@ -86,6 +86,21 @@ fn decode_slots_on(selected: &Array, blocks: i32, target: StreamOrDevice) -> Res
 /// Bool `[1,1,1,total]` mask for one decode row: every selected completed
 /// block plus the incomplete tail, built without reading `selected` back to
 /// the host. `selected` holds `picks` Int32 block indices with `-1` sentinels.
+/// Key counts where the pinned MLX single-query SDPA switches between its
+/// one- and two-pass kernels or changes the two-pass block count, on any
+/// device class. MLX routes a masked verifier window by its total key count,
+/// so a row on the other side of one of these from the total would reduce in
+/// a different order than its own Q1 decode did.
+const MLX_VECTOR_ROUTE_EDGES: [i32; 6] = [1024, 4096, 8192, 16384, 32768, 65536];
+
+/// Whether rows ending at `first_end..=total` may straddle an MLX route edge,
+/// on either side of it.
+fn crosses_vector_route_edge(first_end: i32, total: i32) -> bool {
+    MLX_VECTOR_ROUTE_EDGES
+        .iter()
+        .any(|&edge| first_end <= edge && edge <= total)
+}
+
 fn decode_mask_on(
     selected: &Array,
     total: i32,
@@ -736,33 +751,66 @@ impl QsaAttention {
                 let selected = selected.as_ref().expect("Qwen4 verify block selection");
                 let picks = selected.shape().as_slice()[2];
                 let total = state.offset + seq;
-                let mut masks = Vec::with_capacity(seq as usize);
-                for pos in 0..seq {
+                let scale = (hd as f32).powf(-0.5);
+                let row_mask = |pos: i32| -> Result<Array> {
                     let end = state.offset + pos + 1;
                     let row = selected.slice(&[0, pos, 0][..], &[1, pos + 1, picks][..])?;
-                    let mask = if end / cfg.indexer_compress_ratio <= picks {
-                        mlx::ops::constructors::ones_on([1, 1, 1, end], Dtype::Bool, target)?
+                    if end / cfg.indexer_compress_ratio <= picks {
+                        Ok(mlx::ops::constructors::ones_on(
+                            [1, 1, 1, end],
+                            Dtype::Bool,
+                            target,
+                        )?)
                     } else {
-                        decode_mask_on(&row, end, cfg.indexer_compress_ratio, target)?
-                    };
-                    masks.push(if end == total {
-                        mask
-                    } else {
-                        let padding = Array::zeros_on([1, 1, 1, total - end], Dtype::Bool, target)?;
-                        concatenate_on(&[&mask, &padding], 3, target)?
-                    });
+                        decode_mask_on(&row, end, cfg.indexer_compress_ratio, target)
+                    }
+                };
+                if crosses_vector_route_edge(state.offset + 1, total) {
+                    // Each row sees exactly its own keys, so MLX routes it
+                    // as it routed that position's Q1 decode.
+                    let mut rows = Vec::with_capacity(seq as usize);
+                    for pos in 0..seq {
+                        let end = state.offset + pos + 1;
+                        let q = q.slice(&[0, 0, pos, 0][..], &[1, heads, pos + 1, hd][..])?;
+                        let k = k.slice(&[0, 0, 0, 0][..], &[1, kv, end, hd][..])?;
+                        let v = v.slice(&[0, 0, 0, 0][..], &[1, kv, end, hd][..])?;
+                        rows.push(mlx::fast::scaled_dot_product_attention_on(
+                            &q,
+                            &k,
+                            &v,
+                            scale,
+                            "",
+                            Some(&row_mask(pos)?),
+                            None,
+                            target,
+                        )?);
+                    }
+                    concatenate_on(&rows.iter().collect::<Vec<_>>(), 2, target)?
+                } else {
+                    let mut masks = Vec::with_capacity(seq as usize);
+                    for pos in 0..seq {
+                        let end = state.offset + pos + 1;
+                        let mask = row_mask(pos)?;
+                        masks.push(if end == total {
+                            mask
+                        } else {
+                            let padding =
+                                Array::zeros_on([1, 1, 1, total - end], Dtype::Bool, target)?;
+                            concatenate_on(&[&mask, &padding], 3, target)?
+                        });
+                    }
+                    let mask = concatenate_on(&masks.iter().collect::<Vec<_>>(), 2, target)?;
+                    mlx::fast::scaled_dot_product_attention_on(
+                        &q,
+                        &k,
+                        &v,
+                        scale,
+                        "",
+                        Some(&mask),
+                        None,
+                        target,
+                    )?
                 }
-                let mask = concatenate_on(&masks.iter().collect::<Vec<_>>(), 2, target)?;
-                mlx::fast::scaled_dot_product_attention_on(
-                    &q,
-                    &k,
-                    &v,
-                    (hd as f32).powf(-0.5),
-                    "",
-                    Some(&mask),
-                    None,
-                    target,
-                )?
             } else if seq > 1 {
                 let ends: Vec<i32> = (0..seq).map(|t| state.offset + t + 1).collect();
                 let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
@@ -1095,5 +1143,72 @@ mod tests {
             slots.astype(Dtype::Int32).unwrap().to_vec::<i32>().unwrap(),
             [513, 513, 0, 512, 513, 513, 513]
         );
+    }
+
+    /// The verifier's masked window must reduce every row exactly as the Q1
+    /// decode of that row did, unless the window is split at a route edge.
+    /// Guards the edge list against the pinned MLX routing on this device.
+    #[test]
+    fn verifier_window_rows_match_q1_attention_away_from_route_edges() {
+        let (heads, kv, hd, seq) = (16, 2, 256, 4);
+        let longest = MLX_VECTOR_ROUTE_EDGES[MLX_VECTOR_ROUTE_EDGES.len() - 1] + seq + 2;
+        let sample = |seed: u64, shape: &[i32]| {
+            let key = mlx::random::key(seed).unwrap();
+            mlx::random::normal()
+                .shape(shape)
+                .dtype(Dtype::Bfloat16)
+                .key(&key)
+                .sample()
+                .unwrap()
+        };
+        let q = sample(41, &[1, heads, seq, hd]);
+        let k = sample(42, &[1, kv, longest, hd]);
+        let v = sample(43, &[1, kv, longest, hd]);
+        let scale = (hd as f32).powf(-0.5);
+        let target: StreamOrDevice = ().into();
+        let bits = |a: &Array| a.astype(Dtype::Float32).unwrap().to_vec::<f32>().unwrap();
+        let prefix =
+            |a: &Array, end: i32| a.slice(&[0, 0, 0, 0][..], &[1, kv, end, hd][..]).unwrap();
+        let sdpa = |q: &Array, k: &Array, v: &Array, mask: Option<&Array>| {
+            mlx::fast::scaled_dot_product_attention_on(q, k, v, scale, "", mask, None, target)
+                .unwrap()
+        };
+        let mut offsets = vec![600, 1500, 3000, 12000];
+        for edge in MLX_VECTOR_ROUTE_EDGES {
+            offsets.extend(edge - seq - 1..=edge + 1);
+        }
+        for offset in offsets {
+            let total = offset + seq;
+            let mut visible = Vec::with_capacity((seq * total) as usize);
+            for pos in 0..seq {
+                visible.extend((0..total).map(|key| key <= offset + pos));
+            }
+            let mask = Array::try_from((visible.as_slice(), [1, 1, seq, total])).unwrap();
+            let window = sdpa(&q, &prefix(&k, total), &prefix(&v, total), Some(&mask));
+            let mut matches = true;
+            for pos in 0..seq {
+                let end = offset + pos + 1;
+                let row_q = q
+                    .slice(&[0, 0, pos, 0][..], &[1, heads, pos + 1, hd][..])
+                    .unwrap();
+                let (row_k, row_v) = (prefix(&k, end), prefix(&v, end));
+                let q1 = bits(&sdpa(&row_q, &row_k, &row_v, None));
+                let ones =
+                    Array::try_from((vec![true; end as usize].as_slice(), [1, 1, 1, end])).unwrap();
+                assert_eq!(
+                    bits(&sdpa(&row_q, &row_k, &row_v, Some(&ones))),
+                    q1,
+                    "a split row with an all-visible mask must equal Q1 at {end}"
+                );
+                let row = window
+                    .slice(&[0, 0, pos, 0][..], &[1, heads, pos + 1, hd][..])
+                    .unwrap();
+                matches &= bits(&row) == q1;
+            }
+            assert!(
+                matches || crosses_vector_route_edge(offset + 1, total),
+                "window ending at {total} differs from Q1 without crossing a listed MLX route edge"
+            );
+        }
     }
 }
