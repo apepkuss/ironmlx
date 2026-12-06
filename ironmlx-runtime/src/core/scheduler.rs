@@ -4279,6 +4279,56 @@ fn try_save_prefill_checkpoint(
     )
 }
 
+/// Where the checkpoints of a prefill that saves whole prefixes start: the
+/// first is kept at this many tokens, each later one at half as many again
+/// as the one before (see [`prefill_checkpoint_is_kept`]).
+const WHOLE_PREFIX_CHECKPOINT_FIRST: usize = 2048;
+
+/// The number of whole-prefix checkpoint positions at or below `len`:
+/// 2048, 3072, 4608, ..., each half as long again as the one before.
+fn whole_prefix_checkpoint_step(len: usize) -> u32 {
+    let mut step = 0;
+    let mut bound = WHOLE_PREFIX_CHECKPOINT_FIRST;
+    while bound <= len {
+        step += 1;
+        bound += bound / 2;
+    }
+    step
+}
+
+/// Whether a prefill checkpoint of `len` tokens, saved after the line's
+/// previous position `previous` while prefilling a prompt of `prompt_len`
+/// tokens, is saved at all (in the prefix LRU cache and, see
+/// [`prefill_checkpoint_goes_to_disk`], on disk).
+///
+/// A Flash cache saves each prefix whole: a checkpoint costs its full
+/// length in copies and writes, so one at every chunk makes a long prefill
+/// copy and write about its length squared over the chunk size. Such a
+/// line keeps only the first checkpoint at or past each of a geometric run
+/// of positions, each half as long again as the one before: all of them
+/// cost about three times the longest, while a later prompt that diverges
+/// inside this one recomputes at most a third of what it shares. The split
+/// point and the whole prompt are always kept: the next turn and the same
+/// prompt sent again restore them. So is the last checkpoint before them
+/// (the next chunk would reach the prompt's end), for a prompt that differs
+/// from this one only in its last chunk, such as an edited last message.
+/// Other caches keep every checkpoint.
+fn prefill_checkpoint_is_kept(
+    cache: &[LayerCache],
+    previous: usize,
+    len: usize,
+    prompt_len: usize,
+    split_point: bool,
+) -> bool {
+    split_point
+        || len >= prompt_len
+        || !cache
+            .iter()
+            .any(|layer| matches!(layer, LayerCache::Flash(_)))
+        || len.saturating_add(len.saturating_sub(previous)) >= prompt_len
+        || whole_prefix_checkpoint_step(previous) != whole_prefix_checkpoint_step(len)
+}
+
 /// Whether a prefill checkpoint of `len` tokens, saved after the line's
 /// previous position `previous` while prefilling a prompt of `prompt_len`
 /// tokens, is worth writing to disk.
@@ -4672,25 +4722,28 @@ struct MtpPrefixCheckpoint {
 }
 
 impl MtpPrefixCheckpoint {
-    /// The checkpoint after prefilling `previous..len` of `prompt_ids`.
+    /// The checkpoint after prefilling `previous..len` of `prompt_ids`;
+    /// `None` when [`prefill_checkpoint_is_kept`] skips it.
     fn after_chunk(
         config: Option<&PagedPrefixCacheConfig>,
         cache: &[LayerCache],
         prompt_ids: &[u32],
         previous: usize,
         len: usize,
-    ) -> Self {
+    ) -> Option<Self> {
         let preferred = len == prefix_split_point(config, prompt_ids, previous);
-        Self {
-            to_disk: prefill_checkpoint_goes_to_disk(
-                cache,
-                previous,
-                len,
-                prompt_ids.len(),
+        prefill_checkpoint_is_kept(cache, previous, len, prompt_ids.len(), preferred).then(|| {
+            Self {
+                to_disk: prefill_checkpoint_goes_to_disk(
+                    cache,
+                    previous,
+                    len,
+                    prompt_ids.len(),
+                    preferred,
+                ),
                 preferred,
-            ),
-            preferred,
-        }
+            }
+        })
     }
 }
 
@@ -14010,14 +14063,20 @@ impl<M: Model> Scheduler<M> {
             let new_pos = pos + n;
             let redundant = new_pos as usize == prompt_ids.len()
                 && whole_prompt_save_is_redundant(self.paged_prefix_cache.as_ref(), &prompt_ids);
-            if let Some(cache) = self.cache.as_deref_mut().filter(|_| !redundant) {
-                let checkpoint = MtpPrefixCheckpoint::after_chunk(
-                    self.paged_prefix_cache.as_ref(),
-                    cache,
-                    &prompt_ids,
-                    pos as usize,
-                    new_pos as usize,
-                );
+            let checkpoint = self
+                .cache
+                .as_deref()
+                .filter(|_| !redundant)
+                .and_then(|cache| {
+                    MtpPrefixCheckpoint::after_chunk(
+                        self.paged_prefix_cache.as_ref(),
+                        cache,
+                        &prompt_ids,
+                        pos as usize,
+                        new_pos as usize,
+                    )
+                });
+            if let (Some(cache), Some(checkpoint)) = (self.cache.as_deref_mut(), checkpoint) {
                 match try_save_paged_prefix_for_prompt_with_mtp(
                     model,
                     mtp,
@@ -19251,6 +19310,13 @@ impl<M: Model> Scheduler<M> {
                 &handle.prompt_ids,
                 handle.chunk_start as usize,
             );
+            let kept = prefill_checkpoint_is_kept(
+                &handle.temp_cache,
+                handle.chunk_start as usize,
+                chunk_end as usize,
+                handle.prompt_ids.len(),
+                chunk_end as usize == split,
+            );
             let to_disk = prefill_checkpoint_goes_to_disk(
                 &handle.temp_cache,
                 handle.chunk_start as usize,
@@ -19258,15 +19324,20 @@ impl<M: Model> Scheduler<M> {
                 handle.prompt_ids.len(),
                 chunk_end as usize == split,
             );
-            match try_save_prefill_checkpoint(
-                self.paged_prefix_cache.as_ref(),
-                self.prefix_lru_cache.as_ref(),
-                &mut handle.temp_cache,
-                &handle.prompt_ids[..chunk_end as usize],
-                &handle.prefix_fingerprint,
-                to_disk,
-                chunk_end as usize == split,
-            ) {
+            let saved = if kept {
+                try_save_prefill_checkpoint(
+                    self.paged_prefix_cache.as_ref(),
+                    self.prefix_lru_cache.as_ref(),
+                    &mut handle.temp_cache,
+                    &handle.prompt_ids[..chunk_end as usize],
+                    &handle.prefix_fingerprint,
+                    to_disk,
+                    chunk_end as usize == split,
+                )
+            } else {
+                Ok(None)
+            };
+            match saved {
                 Ok(Some(key)) => {
                     tracing::debug!(
                         "prefix cache boundary accepted during mid-admit chunk: key={key}"
@@ -19887,14 +19958,18 @@ impl<M: Model> Scheduler<M> {
         handle.last_prompt_hidden = Some(chunk_last_hidden.clone());
         let redundant = new_pos as usize == handle.prompt_ids.len()
             && whole_prompt_save_is_redundant(self.paged_prefix_cache.as_ref(), &handle.prompt_ids);
-        if !redundant {
-            let checkpoint = MtpPrefixCheckpoint::after_chunk(
-                self.paged_prefix_cache.as_ref(),
-                &handle.temp_cache,
-                &handle.prompt_ids,
-                handle.chunk_start as usize,
-                new_pos as usize,
-            );
+        let checkpoint = (!redundant)
+            .then(|| {
+                MtpPrefixCheckpoint::after_chunk(
+                    self.paged_prefix_cache.as_ref(),
+                    &handle.temp_cache,
+                    &handle.prompt_ids,
+                    handle.chunk_start as usize,
+                    new_pos as usize,
+                )
+            })
+            .flatten();
+        if let Some(checkpoint) = checkpoint {
             match try_save_paged_prefix_for_prompt_with_mtp(
                 model,
                 mtp,
