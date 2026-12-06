@@ -101,6 +101,39 @@ pub trait MtpSpeculativeModel: Model {
         false
     }
 
+    /// The format of the prefix state this head's `cache` keeps when it is
+    /// not dense K/V layers, which a saved prefix names in its key. `None`:
+    /// the cache's dense layers are the whole state.
+    fn mtp_prefix_state_format(&self, _mtp: &Self::MtpHead, _cache: &MtpCache) -> Option<String> {
+        None
+    }
+
+    /// One row's state in the format [`Self::mtp_prefix_state_format`]
+    /// names, as it stands after `main_len` prompt positions.
+    fn mtp_prefix_state_for_row(
+        &self,
+        _mtp: &Self::MtpHead,
+        _cache: &MtpCache,
+        _row: usize,
+        _main_len: i32,
+    ) -> Result<Vec<Array>> {
+        Err(anyhow!("this MTP head keeps no prefix state of its own"))
+    }
+
+    /// Replace one row with state [`Self::mtp_prefix_state_for_row`] wrote
+    /// for `main_len` prompt positions. Validates everything first: on
+    /// error the row is unchanged.
+    fn restore_mtp_prefix_state_for_row(
+        &self,
+        _mtp: &Self::MtpHead,
+        _cache: &mut MtpCache,
+        _row: usize,
+        _state: &[Array],
+        _main_len: i32,
+    ) -> Result<()> {
+        Err(anyhow!("this MTP head keeps no prefix state of its own"))
+    }
+
     fn supports_affine8_b4_mtp_exact_hot_path(
         &self,
         _batch_width: usize,

@@ -74,6 +74,7 @@ fn whole_spec(kind: &str, token_ids: Vec<i32>, entry: &PagedPrefixEntry) -> Page
         mtp_layers: vec![],
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
+        mtp_state: None,
     }
 }
 
@@ -558,6 +559,7 @@ fn block_entry() -> (PagedPrefixKeySpec, PagedPrefixEntry) {
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
         last_logits: None,
+        mtp_state: Vec::new(),
     };
     let spec = PagedPrefixKeySpec {
         entry_kind: PrefixEntryKind::ImmutableBlock,
@@ -571,6 +573,7 @@ fn block_entry() -> (PagedPrefixKeySpec, PagedPrefixEntry) {
         mtp_layers: vec![],
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
+        mtp_state: None,
     };
     (spec, entry)
 }

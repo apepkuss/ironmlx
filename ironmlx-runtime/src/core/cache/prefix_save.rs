@@ -221,7 +221,7 @@ fn writer_loop(profile: PrefixSaveProfile, worker: Arc<Mutex<State>>, notify: Ar
             }
         };
         let started = Instant::now();
-        let bytes = job.frozen.spec.payload_bytes();
+        let bytes = job.frozen.payload_bytes();
         let checkpoint = |n: usize| -> Result<()> {
             anyhow::ensure!(!job.cancel.load(Ordering::Acquire), "prefix_save_cancelled");
             let memory = global_process_memory_governor().sample_process();
@@ -376,7 +376,7 @@ fn cancel_model_for(model: &str, reason: &str, unloading: bool) -> usize {
                 s.stats.frozen_bytes = s
                     .stats
                     .frozen_bytes
-                    .saturating_sub(job.frozen.spec.payload_bytes());
+                    .saturating_sub(job.frozen.payload_bytes());
                 s.stats.cancelled_total += 1;
                 cancelled.push(job);
             } else {
@@ -478,7 +478,7 @@ pub(super) fn pending(
         return Ok(None);
     };
     let _restore = global_process_memory_governor()
-        .try_reserve(spec.payload_bytes(), "prefix_pending_restore")
+        .try_reserve(frozen.payload_bytes(), "prefix_pending_restore")
         .map_err(|e| anyhow::anyhow!("pending restore budget: {e:?}"))?;
     let entry = frozen.thaw()?;
     c.state
@@ -622,7 +622,7 @@ pub fn save(
 ) -> Result<Option<String>> {
     let c = controller();
     let key = PagedPrefixStore::key_for(spec);
-    let size = spec.payload_bytes();
+    let size = spec.payload_bytes().saturating_add(entry.mtp_state_bytes());
     store.validate_capture(spec, entry)?;
     anyhow::ensure!(
         spec.main_layers

@@ -3796,10 +3796,37 @@ fn save_flash_prefix_for_row(
     save_mode: crate::core::cache::prefix_save::PrefixSaveMode,
     preferred: bool,
 ) -> Result<Option<String>> {
-    use crate::core::cache::prefix_save::PrefixSaveMode;
     let Some((entry, _)) = prefix_entry_for_row(cache, cache_row)? else {
         return Ok(None);
     };
+    save_flash_prefix_entry(
+        store,
+        prefix_lru_cache,
+        entry,
+        spec,
+        cached_len,
+        save_mode,
+        preferred,
+        cache_row,
+        None,
+    )
+}
+
+/// Save a whole Flash prefix entry already taken from `cache_row` (and, with
+/// an MTP head, from `mtp_row`).
+#[allow(clippy::too_many_arguments)]
+fn save_flash_prefix_entry(
+    store: Option<PagedPrefixStore>,
+    prefix_lru_cache: Option<&PrefixLruCacheHandle>,
+    entry: PagedPrefixEntry,
+    spec: PagedPrefixKeySpec,
+    cached_len: i32,
+    save_mode: crate::core::cache::prefix_save::PrefixSaveMode,
+    preferred: bool,
+    cache_row: usize,
+    mtp_row: Option<usize>,
+) -> Result<Option<String>> {
+    use crate::core::cache::prefix_save::PrefixSaveMode;
     let key = PagedPrefixStore::key_for(&spec);
     let mut kept = false;
     if let Some(store) = &store {
@@ -3820,7 +3847,7 @@ fn save_flash_prefix_for_row(
                         "saved",
                         &key,
                         cache_row,
-                        None,
+                        mtp_row,
                         entry.observability_stats(cached_len),
                         save_started.elapsed().as_micros(),
                     );
@@ -3839,8 +3866,8 @@ fn save_flash_prefix_for_row(
         aligned_len: 0,
         private: entry,
     };
-    kept |=
-        try_insert_prefix_lru_entry(prefix_lru_cache, spec, segmented, cache_row, None)?.is_some();
+    kept |= try_insert_prefix_lru_entry(prefix_lru_cache, spec, segmented, cache_row, mtp_row)?
+        .is_some();
     Ok(kept.then_some(key))
 }
 
@@ -4406,18 +4433,70 @@ fn mtp_last_hidden_spec(dtype: Dtype, hidden_size: i32) -> PrefixTensorSpec {
     }
 }
 
+/// Restore one prefix entry into a main row and its MTP row. A head that
+/// keeps its own state restores it first and checks it before anything
+/// changes; a main restore that then fails empties that MTP row again.
 #[allow(clippy::too_many_arguments)]
-fn try_restore_paged_prefix_for_prompt_with_mtp(
+fn restore_mtp_prefix_rows<M: MtpSpeculativeModel>(
+    model: &M,
+    mtp: &M::MtpHead,
+    main_cache: &mut [LayerCache],
+    main_cache_row: usize,
+    mtp_cache: &mut MtpCache,
+    mtp_cache_row: usize,
+    entry: &SegmentedPrefixEntry,
+    cached_len: i32,
+    block_size: i32,
+) -> Result<()> {
+    if entry.private.mtp_state.is_empty() {
+        restore_segmented_prefix_entry_for_rows(
+            main_cache,
+            entry,
+            &[main_cache_row],
+            cached_len,
+            block_size,
+        )?;
+        return mtp_cache.restore_prefix_layers_for_row_on(
+            &entry.private.mtp_layers,
+            mtp_cache_row,
+            cached_len,
+            (),
+        );
+    }
+    model.restore_mtp_prefix_state_for_row(
+        mtp,
+        mtp_cache,
+        mtp_cache_row,
+        &entry.private.mtp_state,
+        cached_len,
+    )?;
+    if let Err(error) = restore_segmented_prefix_entry_for_rows(
+        main_cache,
+        entry,
+        &[main_cache_row],
+        cached_len,
+        block_size,
+    ) {
+        mtp_cache.reset_qsa_row(mtp_cache_row)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_restore_paged_prefix_for_prompt_with_mtp<M: MtpSpeculativeModel>(
+    model: &M,
+    mtp: &M::MtpHead,
     config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     main_cache: &mut [LayerCache],
     mtp_cache: &mut MtpCache,
     prompt_ids: &[u32],
-    hidden_size: i32,
-    hidden_dtype: Dtype,
     fingerprint: &PrefixFingerprint,
 ) -> Result<Option<(i32, Array)>> {
     try_restore_paged_prefix_for_prompt_with_mtp_row(
+        model,
+        mtp,
         config,
         prefix_lru_cache,
         main_cache,
@@ -4425,14 +4504,14 @@ fn try_restore_paged_prefix_for_prompt_with_mtp(
         mtp_cache,
         0,
         prompt_ids,
-        hidden_size,
-        hidden_dtype,
         fingerprint,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_restore_paged_prefix_for_prompt_with_mtp_row(
+fn try_restore_paged_prefix_for_prompt_with_mtp_row<M: MtpSpeculativeModel>(
+    model: &M,
+    mtp: &M::MtpHead,
     config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     main_cache: &mut [LayerCache],
@@ -4440,8 +4519,6 @@ fn try_restore_paged_prefix_for_prompt_with_mtp_row(
     mtp_cache: &mut MtpCache,
     mtp_cache_row: usize,
     prompt_ids: &[u32],
-    hidden_size: i32,
-    hidden_dtype: Dtype,
     fingerprint: &PrefixFingerprint,
 ) -> Result<Option<(i32, Array)>> {
     let Some(config) = config else {
@@ -4451,9 +4528,21 @@ fn try_restore_paged_prefix_for_prompt_with_mtp_row(
         return Ok(None);
     }
     let store = config.store();
-    for (restore_len, cached_len) in
-        paged_prefix_restore_candidates(store.as_ref(), prefix_lru_cache, config, prompt_ids)?
-    {
+    let Some(candidates) = flash_tolerant_restore_candidates(
+        store.as_ref(),
+        prefix_lru_cache,
+        config,
+        main_cache,
+        prompt_ids,
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
+    let state_format = model.mtp_prefix_state_format(mtp, mtp_cache);
+    let hidden_size = model.mtp_hidden_size(mtp);
+    let hidden_dtype = model.mtp_hidden_dtype(mtp);
+    for (restore_len, cached_len) in candidates {
         let Some(mut spec) = prefix_key_spec_for_caches(
             &config.model_id,
             &prompt_ids[..restore_len],
@@ -4465,7 +4554,10 @@ fn try_restore_paged_prefix_for_prompt_with_mtp_row(
         else {
             return Ok(None);
         };
-        spec.mtp_layers = mtp_layer_specs_for_cache(mtp_cache, cached_len);
+        if state_format.is_none() {
+            spec.mtp_layers = mtp_layer_specs_for_cache(mtp_cache, cached_len);
+        }
+        spec.mtp_state = state_format.clone();
         spec.mtp_last_hidden = Some(mtp_last_hidden_spec(hidden_dtype, hidden_size));
         if let Some(hit) = try_load_prefix_lru_entry(prefix_lru_cache, &spec)? {
             let PrefixLruHit {
@@ -4475,19 +4567,20 @@ fn try_restore_paged_prefix_for_prompt_with_mtp_row(
                 stats,
                 load_us,
             } = hit;
-            restore_segmented_prefix_entry_for_rows(
+            if let Err(error) = restore_mtp_prefix_rows(
+                model,
+                mtp,
                 main_cache,
+                main_cache_row,
+                mtp_cache,
+                mtp_cache_row,
                 &entry,
-                &[main_cache_row],
                 cached_len,
                 config.block_size,
-            )?;
-            mtp_cache.restore_prefix_layers_for_row_on(
-                &entry.private.mtp_layers,
-                mtp_cache_row,
-                cached_len,
-                (),
-            )?;
+            ) {
+                reject_flash_prefix(store.as_ref(), prefix_lru_cache, &spec, &entry, error)?;
+                continue;
+            }
             let last_hidden = entry
                 .private
                 .mtp_last_hidden
@@ -4531,24 +4624,25 @@ fn try_restore_paged_prefix_for_prompt_with_mtp_row(
         } = hit;
         try_insert_prefix_lru_entry(
             prefix_lru_cache,
-            spec,
+            spec.clone(),
             entry.clone(),
             main_cache_row,
             Some(mtp_cache_row),
         )?;
-        restore_segmented_prefix_entry_for_rows(
+        if let Err(error) = restore_mtp_prefix_rows(
+            model,
+            mtp,
             main_cache,
+            main_cache_row,
+            mtp_cache,
+            mtp_cache_row,
             &entry,
-            &[main_cache_row],
             cached_len,
             config.block_size,
-        )?;
-        mtp_cache.restore_prefix_layers_for_row_on(
-            &entry.private.mtp_layers,
-            mtp_cache_row,
-            cached_len,
-            (),
-        )?;
+        ) {
+            reject_flash_prefix(Some(store), prefix_lru_cache, &spec, &entry, error)?;
+            continue;
+        }
         let last_hidden = entry
             .private
             .mtp_last_hidden
@@ -4568,7 +4662,42 @@ fn try_restore_paged_prefix_for_prompt_with_mtp_row(
     Ok(None)
 }
 
-fn try_save_paged_prefix_for_prompt_with_mtp(
+/// Where a prefill checkpoint goes, as the prefill loop decides it for a
+/// Flash main cache: on disk too (`to_disk`), and whether it is the
+/// prompt's split point (`preferred`).
+#[derive(Clone, Copy)]
+struct MtpPrefixCheckpoint {
+    to_disk: bool,
+    preferred: bool,
+}
+
+impl MtpPrefixCheckpoint {
+    /// The checkpoint after prefilling `previous..len` of `prompt_ids`.
+    fn after_chunk(
+        config: Option<&PagedPrefixCacheConfig>,
+        cache: &[LayerCache],
+        prompt_ids: &[u32],
+        previous: usize,
+        len: usize,
+    ) -> Self {
+        let preferred = len == prefix_split_point(config, prompt_ids, previous);
+        Self {
+            to_disk: prefill_checkpoint_goes_to_disk(
+                cache,
+                previous,
+                len,
+                prompt_ids.len(),
+                preferred,
+            ),
+            preferred,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_save_paged_prefix_for_prompt_with_mtp<M: MtpSpeculativeModel>(
+    model: &M,
+    mtp: &M::MtpHead,
     config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     main_cache: &mut [LayerCache],
@@ -4576,8 +4705,11 @@ fn try_save_paged_prefix_for_prompt_with_mtp(
     last_hidden: &Array,
     prompt_ids: &[u32],
     fingerprint: &PrefixFingerprint,
+    checkpoint: MtpPrefixCheckpoint,
 ) -> Result<Option<String>> {
     try_save_paged_prefix_for_prompt_with_mtp_row(
+        model,
+        mtp,
         config,
         prefix_lru_cache,
         main_cache,
@@ -4587,11 +4719,14 @@ fn try_save_paged_prefix_for_prompt_with_mtp(
         last_hidden,
         prompt_ids,
         fingerprint,
+        checkpoint,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_save_paged_prefix_for_prompt_with_mtp_row(
+fn try_save_paged_prefix_for_prompt_with_mtp_row<M: MtpSpeculativeModel>(
+    model: &M,
+    mtp: &M::MtpHead,
     config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     main_cache: &mut [LayerCache],
@@ -4601,6 +4736,7 @@ fn try_save_paged_prefix_for_prompt_with_mtp_row(
     last_hidden: &Array,
     prompt_ids: &[u32],
     fingerprint: &PrefixFingerprint,
+    checkpoint: MtpPrefixCheckpoint,
 ) -> Result<Option<String>> {
     let Some(config) = config else {
         return Ok(None);
@@ -4620,11 +4756,14 @@ fn try_save_paged_prefix_for_prompt_with_mtp_row(
             prompt_ids.len()
         );
     }
-    let mtp_cached_len = mtp_cache_row_cached_len(mtp_cache, mtp_cache_row)?;
-    if mtp_cached_len != cached_len {
-        anyhow::bail!(
-            "try_save_paged_prefix_for_prompt_with_mtp: MTP row {mtp_cache_row} cached_len {mtp_cached_len} != main {cached_len}"
-        );
+    let state_format = model.mtp_prefix_state_format(mtp, mtp_cache);
+    if state_format.is_none() {
+        let mtp_cached_len = mtp_cache_row_cached_len(mtp_cache, mtp_cache_row)?;
+        if mtp_cached_len != cached_len {
+            anyhow::bail!(
+                "try_save_paged_prefix_for_prompt_with_mtp: MTP row {mtp_cache_row} cached_len {mtp_cached_len} != main {cached_len}"
+            );
+        }
     }
     let Some(mut spec) = prefix_key_spec_for_caches(
         &config.model_id,
@@ -4637,6 +4776,51 @@ fn try_save_paged_prefix_for_prompt_with_mtp_row(
     else {
         return Ok(None);
     };
+    if spec
+        .main_layers
+        .iter()
+        .any(|layer| layer.kind == ironmlx_lm::core::cache::prefix_payload::PrefixLayerKind::Flash)
+    {
+        // A Flash prefix is saved whole, like the ordinary Flash path.
+        let Some((mut entry, _)) = prefix_entry_for_row(main_cache, main_cache_row)? else {
+            return Ok(None);
+        };
+        match state_format {
+            Some(format) => {
+                entry.mtp_state =
+                    model.mtp_prefix_state_for_row(mtp, mtp_cache, mtp_cache_row, cached_len)?;
+                spec.mtp_state = Some(format);
+            }
+            None => {
+                let (mtp_layers, mtp_cached_len) =
+                    mtp_cache.prefix_layers_for_row_on(mtp_cache_row, ())?;
+                if mtp_cached_len != cached_len {
+                    anyhow::bail!(
+                        "try_save_paged_prefix_for_prompt_with_mtp: MTP row {mtp_cache_row} cached_len {mtp_cached_len} != main {cached_len}"
+                    );
+                }
+                entry.mtp_layers = mtp_layers;
+                spec.mtp_layers = entry.mtp_layer_specs();
+            }
+        }
+        entry.mtp_last_hidden = Some(last_hidden.clone());
+        spec.mtp_last_hidden = entry.mtp_last_hidden_spec();
+        return save_flash_prefix_entry(
+            config.store().filter(|_| checkpoint.to_disk),
+            prefix_lru_cache,
+            entry,
+            spec,
+            cached_len,
+            config.save_mode,
+            checkpoint.preferred,
+            main_cache_row,
+            Some(mtp_cache_row),
+        );
+    }
+    anyhow::ensure!(
+        state_format.is_none(),
+        "an MTP head with its own prefix state needs a Flash main cache"
+    );
     spec.mtp_layers = mtp_layer_specs_for_cache(mtp_cache, cached_len);
     spec.mtp_last_hidden = Some(PrefixTensorSpec::from_array(last_hidden));
     let store = config.store();
@@ -13679,6 +13863,8 @@ impl<M: Model> Scheduler<M> {
         let mut ordinary_prefill_is_adaptive_chunked = false;
         if let Some((restore_len, restored_last_hidden)) =
             try_restore_paged_prefix_for_prompt_with_mtp(
+                model,
+                mtp,
                 self.paged_prefix_cache.as_ref(),
                 self.prefix_lru_cache.as_ref(),
                 self.cache
@@ -13689,8 +13875,6 @@ impl<M: Model> Scheduler<M> {
                     .as_mut_slice(),
                 &mut mtp_cache,
                 &prompt_ids,
-                model.mtp_hidden_size(mtp),
-                model.mtp_hidden_dtype(mtp),
                 &prefix_fingerprint,
             )?
         {
@@ -13827,7 +14011,16 @@ impl<M: Model> Scheduler<M> {
             let redundant = new_pos as usize == prompt_ids.len()
                 && whole_prompt_save_is_redundant(self.paged_prefix_cache.as_ref(), &prompt_ids);
             if let Some(cache) = self.cache.as_deref_mut().filter(|_| !redundant) {
+                let checkpoint = MtpPrefixCheckpoint::after_chunk(
+                    self.paged_prefix_cache.as_ref(),
+                    cache,
+                    &prompt_ids,
+                    pos as usize,
+                    new_pos as usize,
+                );
                 match try_save_paged_prefix_for_prompt_with_mtp(
+                    model,
+                    mtp,
                     self.paged_prefix_cache.as_ref(),
                     self.prefix_lru_cache.as_ref(),
                     cache,
@@ -13835,6 +14028,7 @@ impl<M: Model> Scheduler<M> {
                     &chunk_last_hidden,
                     &prompt_ids[..new_pos as usize],
                     &prefix_fingerprint,
+                    checkpoint,
                 ) {
                     Ok(Some(key)) => {
                         tracing::debug!("paged SSD prefix cache MTP saved: key={key}");
@@ -19414,13 +19608,13 @@ impl<M: Model> Scheduler<M> {
         let mut last_prompt_hidden = None;
         if let Some((restore_len, restored_last_hidden)) =
             try_restore_paged_prefix_for_prompt_with_mtp(
+                model,
+                mtp,
                 self.paged_prefix_cache.as_ref(),
                 self.prefix_lru_cache.as_ref(),
                 &mut temp_cache,
                 &mut mtp_cache,
                 &prompt_ids,
-                model.mtp_hidden_size(mtp),
-                model.mtp_hidden_dtype(mtp),
                 &prefix_fingerprint,
             )?
         {
@@ -19694,7 +19888,16 @@ impl<M: Model> Scheduler<M> {
         let redundant = new_pos as usize == handle.prompt_ids.len()
             && whole_prompt_save_is_redundant(self.paged_prefix_cache.as_ref(), &handle.prompt_ids);
         if !redundant {
+            let checkpoint = MtpPrefixCheckpoint::after_chunk(
+                self.paged_prefix_cache.as_ref(),
+                &handle.temp_cache,
+                &handle.prompt_ids,
+                handle.chunk_start as usize,
+                new_pos as usize,
+            );
             match try_save_paged_prefix_for_prompt_with_mtp(
+                model,
+                mtp,
                 self.paged_prefix_cache.as_ref(),
                 self.prefix_lru_cache.as_ref(),
                 &mut handle.temp_cache,
@@ -19702,6 +19905,7 @@ impl<M: Model> Scheduler<M> {
                 &chunk_last_hidden,
                 &handle.prompt_ids[..new_pos as usize],
                 &handle.prefix_fingerprint,
+                checkpoint,
             ) {
                 Ok(Some(key)) => {
                     tracing::debug!("paged SSD prefix cache MTP mid-admit saved: key={key}");
@@ -23501,6 +23705,7 @@ mod tests {
                 mtp_layers: Vec::new(),
                 mtp_last_hidden: None,
                 gemma4_drafter_last_hidden: None,
+                mtp_state: None,
             };
             match store_queue.try_admit(
                 store.clone(),
@@ -23663,6 +23868,7 @@ mod tests {
                 mtp_last_hidden: None,
                 gemma4_drafter_last_hidden: None,
                 last_logits: None,
+                mtp_state: Vec::new(),
             };
             let spec = PagedPrefixKeySpec {
                 entry_kind: PrefixEntryKind::WholePrefix,
@@ -23676,6 +23882,7 @@ mod tests {
                 mtp_layers: vec![],
                 mtp_last_hidden: None,
                 gemma4_drafter_last_hidden: None,
+                mtp_state: None,
             };
             cache
                 .lock()

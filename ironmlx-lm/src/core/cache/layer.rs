@@ -575,6 +575,7 @@ pub fn prefix_key_spec_for_caches(
         mtp_layers: vec![],
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
+        mtp_state: None,
     }))
 }
 
@@ -686,6 +687,7 @@ fn entry_from_layers(main_layers: Vec<PrefixLayerPayload>) -> PagedPrefixEntry {
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
         last_logits: None,
+        mtp_state: Vec::new(),
     }
 }
 
@@ -1156,6 +1158,7 @@ pub fn paged_prefix_key_spec_for_full_caches(
         mtp_layers: vec![],
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
+        mtp_state: None,
     }))
 }
 
@@ -1186,6 +1189,7 @@ pub fn paged_prefix_layers_for_row(
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
         last_logits: None,
+        mtp_state: Vec::new(),
     }))
 }
 

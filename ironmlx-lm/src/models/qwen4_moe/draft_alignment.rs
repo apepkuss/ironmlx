@@ -96,6 +96,17 @@ fn alignment_pass(model: &AlignmentModel, h: &Array, t: Stream) -> Result<Array>
     Ok(post.take_at(0)?)
 }
 impl DraftAlignment {
+    /// The teacher-forced samples kept so far; the fitted model is derived
+    /// from them.
+    pub(super) fn samples(&self) -> Option<&(Array, Array)> {
+        self.samples.as_ref()
+    }
+    pub(super) fn from_samples(samples: Option<(Array, Array)>) -> Self {
+        Self {
+            samples,
+            model: None,
+        }
+    }
     pub(super) fn record(&mut self, draft: &Array, shifted: &Array, t: Stream) -> Result<()> {
         let dims = draft.shape();
         let &[1, n, w] = dims.as_slice() else {

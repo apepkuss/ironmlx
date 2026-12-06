@@ -2129,6 +2129,8 @@ struct KeyMaterial<'a> {
     mtp_layers: Vec<MtpLayerSpecMetadata>,
     mtp_last_hidden: Option<TensorSpecMetadata>,
     gemma4_drafter_last_hidden: Option<TensorSpecMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtp_state: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2147,6 +2149,8 @@ struct PrefixMetadata {
     mtp_layers: Vec<MtpLayerSpecMetadata>,
     mtp_last_hidden: Option<TensorSpecMetadata>,
     gemma4_drafter_last_hidden: Option<TensorSpecMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mtp_state: Option<String>,
 }
 
 impl PagedPrefixStore {
@@ -2223,6 +2227,7 @@ impl PagedPrefixStore {
                 .gemma4_drafter_last_hidden
                 .as_ref()
                 .map(tensor_metadata),
+            mtp_state: spec.mtp_state.as_deref(),
         };
         let json = serde_json::to_string(&material)
             .expect("PagedPrefixStore::key_for serializes fixed metadata");
@@ -2866,6 +2871,7 @@ impl PagedPrefixStore {
             }
             if !spec.mtp_layers.is_empty()
                 || spec.mtp_last_hidden.is_some()
+                || spec.mtp_state.is_some()
                 || spec.gemma4_drafter_last_hidden.is_some()
                 || spec
                     .main_layers
@@ -2884,7 +2890,14 @@ impl PagedPrefixStore {
                 );
             }
         }
-        if spec.mtp_layers.is_empty() && spec.mtp_last_hidden.is_some() {
+        if spec.mtp_state.is_some() {
+            // A head with its own state format keeps no dense MTP layers.
+            if !spec.mtp_layers.is_empty() || spec.mtp_last_hidden.is_none() {
+                anyhow::bail!(
+                    "PagedPrefixStore: MTP state requires mtp_last_hidden and no MTP layers"
+                );
+            }
+        } else if spec.mtp_layers.is_empty() && spec.mtp_last_hidden.is_some() {
             anyhow::bail!("PagedPrefixStore: mtp_last_hidden cannot be present without mtp_layers");
         }
         if !spec.mtp_layers.is_empty() && spec.mtp_last_hidden.is_none() {
@@ -2920,6 +2933,9 @@ impl PagedPrefixStore {
                 entry.mtp_layers.len(),
                 spec.mtp_layers.len()
             );
+        }
+        if spec.mtp_state.is_some() == entry.mtp_state.is_empty() {
+            anyhow::bail!("PagedPrefixStore: MTP state payload does not match the spec");
         }
         for (idx, (layer_spec, payload)) in spec
             .main_layers
@@ -3354,6 +3370,7 @@ fn metadata_for(spec: &PagedPrefixKeySpec, key: &str) -> Result<PrefixMetadata> 
             .gemma4_drafter_last_hidden
             .as_ref()
             .map(tensor_metadata),
+        mtp_state: spec.mtp_state.clone(),
     })
 }
 
@@ -3458,6 +3475,9 @@ fn insert_entry_tensors(entry: &PagedPrefixEntry, tensors: &mut HashMap<String, 
     if let Some(logits) = &entry.last_logits {
         tensors.insert(LAST_LOGITS_NAME.to_string(), logits.clone());
     }
+    for (idx, tensor) in entry.mtp_state.iter().enumerate() {
+        tensors.insert(mtp_state_name(idx), tensor.clone());
+    }
 }
 
 pub(super) fn entry_from_tensors(
@@ -3523,6 +3543,17 @@ pub(super) fn entry_from_tensors(
 
     // Optional and outside the key (see `PagedPrefixEntry::last_logits`).
     let last_logits = tensors.remove(LAST_LOGITS_NAME);
+    // Shapes outside the key: the model that names the format validates them.
+    let mut mtp_state = Vec::new();
+    if spec.mtp_state.is_some() {
+        while let Some(tensor) = tensors.remove(&mtp_state_name(mtp_state.len())) {
+            mtp_state.push(tensor);
+        }
+        anyhow::ensure!(
+            !mtp_state.is_empty(),
+            "PagedPrefixStore: missing MTP state tensors"
+        );
+    }
 
     Ok(PagedPrefixEntry {
         main_layers,
@@ -3530,6 +3561,7 @@ pub(super) fn entry_from_tensors(
         mtp_last_hidden,
         gemma4_drafter_last_hidden,
         last_logits,
+        mtp_state,
     })
 }
 
@@ -3598,6 +3630,10 @@ fn mtp_v_name(layer_idx: usize) -> String {
 /// Tensor name of [`PagedPrefixEntry::last_logits`] in a private payload.
 const LAST_LOGITS_NAME: &str = "last_logits";
 
+fn mtp_state_name(idx: usize) -> String {
+    format!("mtp_state_{idx:04}")
+}
+
 fn mtp_last_hidden_name() -> String {
     "mtp_last_hidden".to_owned()
 }
@@ -3651,6 +3687,7 @@ mod tests {
             mtp_layers,
             mtp_last_hidden,
             gemma4_drafter_last_hidden: None,
+            mtp_state: None,
         }
     }
 
@@ -3763,6 +3800,7 @@ mod tests {
             mtp_last_hidden: Some(mtp_last_hidden),
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         };
 
         let stats = entry.observability_stats(3);
@@ -3801,6 +3839,7 @@ mod tests {
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         };
         let wanted = spec(vec![1, 2], 2, None, entry.main_layer_specs(), vec![], None);
         let missed = store.load_observed(&wanted).expect("miss load");
@@ -3862,6 +3901,7 @@ mod tests {
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         };
         let mut wanted = spec(
             vec![1, 2, 3, 4],
@@ -3918,6 +3958,7 @@ mod tests {
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         }
     }
 
@@ -4528,6 +4569,7 @@ mod tests {
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         };
 
         let len2 = spec(vec![1, 2], 2, None, entry.main_layer_specs(), vec![], None);
@@ -4664,6 +4706,7 @@ mod tests {
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         };
         let wanted = spec(vec![1, 2], 2, None, entry.main_layer_specs(), vec![], None);
 
@@ -4706,6 +4749,7 @@ mod tests {
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         };
         let wanted = spec(vec![1, 2], 2, None, entry.main_layer_specs(), vec![], None);
         let key = store.save(&wanted, &entry).expect("save");
@@ -4783,6 +4827,7 @@ mod tests {
             mtp_last_hidden: Some(mtp_last_hidden.clone()),
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         };
         let spec = spec(
             vec![1, 2, 3],
@@ -4872,6 +4917,7 @@ mod tests {
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         };
         let wanted = spec(vec![1, 2], 2, None, entry.main_layer_specs(), vec![], None);
         store.save(&wanted, &entry).expect("save");
@@ -4930,6 +4976,7 @@ mod tests {
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
             last_logits: None,
+            mtp_state: Vec::new(),
         }
     }
 
@@ -5484,6 +5531,7 @@ pub(super) mod flash_durable_tests {
             mtp_layers: vec![],
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
+            mtp_state: None,
         };
         (
             PagedPrefixStore::new(root).with_max_bytes(1024 * 1024),

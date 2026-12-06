@@ -2235,8 +2235,6 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             let mut qwen4_args = args.clone();
             qwen4_args.active_kv_offload = false;
             if let Some(mtp) = mtp_config {
-                qwen4_args.paged_prefix_cache_dir = None;
-                qwen4_args.prefix_lru_cache_max_bytes = None;
                 return serve_with_mtp_model(
                     model,
                     tokenizer,

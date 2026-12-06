@@ -27,6 +27,7 @@ fn sample_entry() -> PagedPrefixEntry {
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
         last_logits: None,
+        mtp_state: Vec::new(),
     }
 }
 
@@ -39,6 +40,7 @@ fn sample_dense_entry() -> PagedPrefixEntry {
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
         last_logits: None,
+        mtp_state: Vec::new(),
     }
 }
 
@@ -55,6 +57,7 @@ fn sample_linear_entry() -> PagedPrefixEntry {
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
         last_logits: None,
+        mtp_state: Vec::new(),
     }
 }
 

@@ -14,6 +14,16 @@ pub(super) struct ContextVocabulary {
     projected: Option<(Array, Array, Array, Array)>,
 }
 impl ContextVocabulary {
+    /// The recorded ids in ascending order; the projection is derived from them.
+    pub(super) fn ids(&self) -> Vec<u32> {
+        self.prompt.iter().copied().collect()
+    }
+    pub(super) fn from_ids(ids: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            prompt: std::sync::Arc::new(ids.into_iter().collect()),
+            projected: None,
+        }
+    }
     pub(super) fn record(&mut self, tokens: &Array) -> Result<()> {
         let ids = tokens
             .astype(Dtype::Uint32)?

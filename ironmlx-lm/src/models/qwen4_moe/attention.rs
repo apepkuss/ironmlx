@@ -112,6 +112,10 @@ fn decode_mask_on(
 }
 
 impl QsaAttention {
+    pub(super) fn config(&self) -> &FlashTextConfig {
+        &self.cfg
+    }
+
     /// The layer on the ordinary arithmetic path, M5 kernels off: what
     /// non-Qwen4 checkpoints always run and the reference oracles pin.
     pub fn from_weights_ordinary(

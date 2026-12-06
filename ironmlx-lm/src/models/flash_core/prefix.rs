@@ -1,6 +1,9 @@
 //! Versioned, row-local durable Flash state. Unlike rollback snapshots this
 //! codec binds validated state to the destination model, never a saved Arc.
-use super::{cache::FlashLayerCache, history::History, layer_state::LayerState};
+use super::{
+    cache::FlashLayerCache, config::FlashTextConfig, history::History, layer_state::LayerState,
+    qsa_state::QsaState,
+};
 use crate::core::cache::{
     prefix_payload::{PrefixLayerKind, PrefixLayerSpec, PrefixTensorSpec},
     GatedDeltaCache,
@@ -15,6 +18,145 @@ fn spec(dtype: Dtype, shape: impl Into<Vec<i32>>) -> PrefixTensorSpec {
         dtype,
         shape: shape.into(),
     }
+}
+
+/// Tensor layout of one durable QSA row of `len` positions: keys, values,
+/// raw indexer keys, MRoPE positions and the completed block keys, padded to
+/// the most blocks `len` positions can complete.
+pub(crate) fn qsa_durable_specs(cfg: &FlashTextConfig, len: i32) -> Vec<PrefixTensorSpec> {
+    vec![
+        spec(
+            Dtype::Bfloat16,
+            vec![1, cfg.num_key_value_heads, len, cfg.head_dim],
+        ),
+        spec(
+            Dtype::Bfloat16,
+            vec![1, cfg.num_key_value_heads, len, cfg.head_dim],
+        ),
+        spec(Dtype::Bfloat16, vec![1, len, cfg.indexer_head_dim]),
+        spec(Dtype::Int32, vec![3, 1, len]),
+        spec(
+            Dtype::Bfloat16,
+            vec![
+                1,
+                1,
+                (len / cfg.indexer_compress_ratio).max(1),
+                cfg.indexer_head_dim,
+            ],
+        ),
+    ]
+}
+
+/// One QSA row as [`qsa_durable_specs`] lays it out, and how many completed
+/// blocks the padded block keys hold.
+pub(crate) fn qsa_durable_tensors(
+    qsa: &QsaState,
+    cfg: &FlashTextConfig,
+) -> Result<(Vec<Array>, i32)> {
+    let expected = qsa_durable_specs(cfg, qsa.offset);
+    let (keys, values) = if let Some(history) = &qsa.paged {
+        history.materialize(().into())?
+    } else {
+        let (keys, values) = qsa.resident_kv_on(().into())?;
+        (
+            keys.contiguous_on(false, ())?,
+            values.contiguous_on(false, ())?,
+        )
+    };
+    let mut arrays = vec![
+        keys,
+        values,
+        qsa.raw_keys_on(().into())?,
+        qsa.position_history_on(().into())?
+            .context("incomplete Flash sparse positions")?,
+    ];
+    let mut blocks = 0;
+    let block = if let Some(block) = &qsa.pooled_keys_on(().into())? {
+        blocks = block.shape().as_slice()[2];
+        let capacity = expected[4].shape[2];
+        ensure!(
+            (1..=capacity).contains(&blocks),
+            "invalid Flash block count"
+        );
+        if blocks < capacity {
+            concatenate(
+                &[
+                    block,
+                    &Array::zeros(
+                        [1, 1, capacity - blocks, expected[4].shape[3]],
+                        block.dtype(),
+                    )?,
+                ],
+                2,
+            )?
+        } else {
+            block.clone()
+        }
+    } else {
+        Array::zeros(expected[4].shape.as_slice(), expected[4].dtype)?
+    };
+    arrays.push(block);
+    Ok((arrays, blocks))
+}
+
+/// Checks durable QSA tensors against [`qsa_durable_specs`] without reading
+/// any history back.
+pub(crate) fn validate_qsa_durable(
+    tensors: &[Array],
+    cfg: &FlashTextConfig,
+    len: i32,
+    blocks: i32,
+) -> Result<()> {
+    let expected = qsa_durable_specs(cfg, len);
+    ensure!(
+        tensors.len() == expected.len(),
+        "QSA prefix tensor count mismatch"
+    );
+    for (tensor, spec) in tensors.iter().zip(&expected) {
+        ensure!(
+            tensor.dtype() == spec.dtype && tensor.shape().as_slice() == spec.shape,
+            "QSA prefix tensor layout mismatch"
+        );
+    }
+    ensure!(
+        (0..=len / cfg.indexer_compress_ratio).contains(&blocks),
+        "QSA prefix block count mismatch"
+    );
+    ensure!(
+        tensors[3].to_vec::<i32>()?.iter().all(|&p| p >= 0),
+        "negative Flash MRoPE position"
+    );
+    Ok(())
+}
+
+/// `template` holding the validated durable row instead of its own history.
+/// The template keeps its capacity and the drafting context slot is empty.
+pub(crate) fn qsa_from_durable(
+    template: &QsaState,
+    tensors: &[Array],
+    len: i32,
+    blocks: i32,
+) -> Result<QsaState> {
+    let mut qsa = template.clone();
+    // Import a bounded durable prefix into a fresh logical history;
+    // the next append may convert it to SSD under this model's policy.
+    qsa.reset();
+    qsa.keys = Some(History::exact(tensors[0].clone(), 2)?);
+    qsa.values = Some(History::exact(tensors[1].clone(), 2)?);
+    qsa.raw_index_keys = Some(History::exact(tensors[2].clone(), 1)?);
+    qsa.positions = Some(tensors[3].clone());
+    qsa.block_keys = if blocks > 0 {
+        Some(slice_strided(
+            &tensors[4],
+            [0, 0, 0, 0],
+            [1, 1, blocks, tensors[4].shape().as_slice()[3]],
+            [1, 1, 1, 1],
+        )?)
+    } else {
+        None
+    };
+    qsa.offset = len;
+    Ok(qsa)
 }
 
 impl FlashLayerCache {
@@ -72,29 +214,7 @@ impl FlashLayerCache {
                     },
                 ));
             }
-            LayerState::Sparse(_) => {
-                tensors.extend([
-                    spec(
-                        Dtype::Bfloat16,
-                        vec![1, cfg.num_key_value_heads, len, cfg.head_dim],
-                    ),
-                    spec(
-                        Dtype::Bfloat16,
-                        vec![1, cfg.num_key_value_heads, len, cfg.head_dim],
-                    ),
-                    spec(Dtype::Bfloat16, vec![1, len, cfg.indexer_head_dim]),
-                    spec(Dtype::Int32, vec![3, 1, len]),
-                    spec(
-                        Dtype::Bfloat16,
-                        vec![
-                            1,
-                            1,
-                            (len / cfg.indexer_compress_ratio).max(1),
-                            cfg.indexer_head_dim,
-                        ],
-                    ),
-                ]);
-            }
+            LayerState::Sparse(_) => tensors.extend(qsa_durable_specs(cfg, len)),
         }
         Ok(PrefixLayerSpec {
             kind: PrefixLayerKind::Flash,
@@ -143,47 +263,12 @@ impl FlashLayerCache {
             }
             LayerState::Sparse(qsa) => {
                 meta[2] = 1;
-                let (keys, values) = if let Some(history) = &qsa.paged {
-                    history.materialize(().into())?
-                } else {
-                    let (keys, values) = qsa.resident_kv_on(().into())?;
-                    (
-                        keys.contiguous_on(false, ())?,
-                        values.contiguous_on(false, ())?,
-                    )
-                };
-                let mut arrays = vec![
-                    keys,
-                    values,
-                    qsa.raw_keys_on(().into())?,
-                    qsa.position_history_on(().into())?
-                        .context("incomplete Flash sparse positions")?,
-                ];
-                let block = if let Some(block) = &qsa.pooled_keys_on(().into())? {
-                    meta[5] = block.shape().as_slice()[2];
-                    let capacity = expected.tensors[5].shape[2];
-                    ensure!(
-                        (1..=capacity).contains(&meta[5]),
-                        "invalid Flash block count"
-                    );
-                    if meta[5] < capacity {
-                        concatenate(
-                            &[
-                                block,
-                                &Array::zeros(
-                                    [1, 1, capacity - meta[5], expected.tensors[5].shape[3]],
-                                    block.dtype(),
-                                )?,
-                            ],
-                            2,
-                        )?
-                    } else {
-                        block.clone()
-                    }
-                } else {
-                    zero(5)?
-                };
-                arrays.push(block);
+                let cfg = self
+                    .prefix_config
+                    .as_ref()
+                    .context("Flash durable layout unavailable")?;
+                let (arrays, blocks) = qsa_durable_tensors(qsa, cfg)?;
+                meta[5] = blocks;
                 arrays
             }
         };
@@ -275,26 +360,7 @@ impl FlashLayerCache {
                 }
             }
             LayerState::Sparse(qsa) => {
-                let mut qsa = qsa.clone();
-                // Import a bounded durable prefix into a fresh logical history;
-                // the next append may convert it to SSD under this model's policy.
-                qsa.reset();
-                qsa.keys = Some(History::exact(tensors[1].clone(), 2)?);
-                qsa.values = Some(History::exact(tensors[2].clone(), 2)?);
-                qsa.raw_index_keys = Some(History::exact(tensors[3].clone(), 1)?);
-                qsa.positions = Some(tensors[4].clone());
-                qsa.block_keys = if meta[5] > 0 {
-                    Some(slice_strided(
-                        &tensors[5],
-                        [0, 0, 0, 0],
-                        [1, 1, meta[5], tensors[5].shape().as_slice()[3]],
-                        [1, 1, 1, 1],
-                    )?)
-                } else {
-                    None
-                };
-                qsa.offset = len;
-                LayerState::Sparse(qsa)
+                LayerState::Sparse(qsa_from_durable(qsa, &tensors[1..], len, meta[5])?)
             }
         };
         self.rows[row] = restored;

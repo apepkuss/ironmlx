@@ -80,6 +80,21 @@ impl MtpCache {
         Ok(result)
     }
 
+    pub(crate) fn qsa_rows(&self) -> Result<&[QsaState]> {
+        self.qsa_rows
+            .as_deref()
+            .ok_or_else(|| anyhow!("Qwen4 MTP requires QSA cache"))
+    }
+
+    /// Empty one row of a cache with QSA histories; a dense cache is left
+    /// as it is.
+    pub fn reset_qsa_row(&mut self, row: usize) -> Result<()> {
+        if let Some(rows) = &mut self.qsa_rows {
+            rows.get_mut(row).context("MTP cache row missing")?.reset();
+        }
+        Ok(())
+    }
+
     pub(crate) fn qsa_rows_mut(&mut self) -> Result<&mut [QsaState]> {
         self.qsa_rows
             .as_deref_mut()

@@ -1,15 +1,20 @@
 //! Qwen4's embedded MTP decoder consumes the target's unmixed HC streams.
 use super::{
-    attention::{DraftContextAccess, QsaAttention, QsaState},
+    attention::{DraftContext, DraftContextAccess, QsaAttention, QsaState},
+    draft_alignment::DraftAlignment,
     hyper::HyperConnection,
     math::{grouped_residual_rms_on, GroupedRms},
     model::row_lengths,
+    qwen4_m5_draft::ContextVocabulary,
     text_model::Qwen4TextModel,
 };
 use crate::core::{cache::MtpCache, speculative_model::MtpSpeculativeModel, Loader, Model};
+use crate::models::flash_core::prefix::{
+    qsa_durable_tensors, qsa_from_durable, validate_qsa_durable,
+};
 use crate::models::qwen3_5_moe::SparseMoeBlock;
 use crate::nn::{Linear, MtpStepOutput};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use mlx::{Array, Dtype, StreamOrDevice};
 
 /// Bytes retained when the embedded draft is enabled. The checkpoint index
@@ -85,9 +90,144 @@ impl Qwen4TextModel {
     }
 }
 
+/// Version of the MTP prefix state [`Qwen4TextModel`] saves: one QSA row in
+/// the shared durable layout, then the draft context it was primed with.
+const MTP_PREFIX_STATE_VERSION: i32 = 1;
+/// Alignment samples a draft context keeps at most (see `DraftAlignment`).
+const MTP_ALIGNMENT_ROWS: i32 = 1024;
+
+impl Qwen4TextModel {
+    /// MTP positions primed after `main_len` prompt positions. The M5 prime
+    /// skips the first position, which has no preceding target hidden state.
+    fn mtp_prefix_len(&self, main_len: i32) -> i32 {
+        main_len - i32::from(self.qwen4_m5.is_enabled())
+    }
+}
+
 impl MtpSpeculativeModel for Qwen4TextModel {
     type MtpHead = Qwen4Mtp;
     const MTP_ADMISSION_BATCH_LIMIT: Option<usize> = Some(4);
+
+    fn mtp_prefix_state_format(&self, _mtp: &Qwen4Mtp, cache: &MtpCache) -> Option<String> {
+        cache.qsa_rows().ok()?;
+        // The two arithmetic paths prime different positions.
+        let path = if self.qwen4_m5.is_enabled() {
+            "m5"
+        } else {
+            "ordinary"
+        };
+        Some(format!("qwen4-mtp-qsa-v{MTP_PREFIX_STATE_VERSION}:{path}"))
+    }
+
+    fn mtp_prefix_state_for_row(
+        &self,
+        mtp: &Qwen4Mtp,
+        cache: &MtpCache,
+        row: usize,
+        main_len: i32,
+    ) -> Result<Vec<Array>> {
+        let mut state = cache
+            .qsa_rows()?
+            .get(row)
+            .context("Qwen4 MTP cache row missing")?
+            .clone();
+        let len = state.offset;
+        ensure!(
+            len > 0 && len == self.mtp_prefix_len(main_len),
+            "Qwen4 MTP row holds {len} positions after {main_len} prompt positions"
+        );
+        let (mut tensors, blocks) = qsa_durable_tensors(&state, mtp.attention.config())?;
+        let context = state.draft_context();
+        let ids = context.vocabulary.ids();
+        let samples = context.alignment.samples().cloned();
+        let meta = [
+            MTP_PREFIX_STATE_VERSION,
+            i32::from(context.origin_consumed),
+            len,
+            blocks,
+            i32::try_from(ids.len())?,
+            i32::from(samples.is_some()),
+        ];
+        tensors.insert(0, Array::try_from((meta.as_slice(), [6]))?);
+        let vocabulary = if ids.is_empty() { vec![0] } else { ids };
+        tensors.push(Array::try_from((
+            vocabulary.as_slice(),
+            [i32::try_from(vocabulary.len())?],
+        ))?);
+        if let Some((draft, main)) = samples {
+            tensors.extend([draft, main]);
+        }
+        Ok(tensors)
+    }
+
+    fn restore_mtp_prefix_state_for_row(
+        &self,
+        mtp: &Qwen4Mtp,
+        cache: &mut MtpCache,
+        row: usize,
+        state: &[Array],
+        main_len: i32,
+    ) -> Result<()> {
+        ensure!(
+            matches!(state.len(), 7 | 9)
+                && state[0].dtype() == Dtype::Int32
+                && state[0].shape().as_slice() == [6],
+            "Qwen4 MTP prefix state layout mismatch"
+        );
+        let meta = state[0].to_vec::<i32>()?;
+        let [version, origin, len, blocks, vocabulary, sampled] = meta[..] else {
+            anyhow::bail!("Qwen4 MTP prefix metadata mismatch");
+        };
+        ensure!(
+            version == MTP_PREFIX_STATE_VERSION
+                && (0..=1).contains(&origin)
+                && len > 0
+                && len == self.mtp_prefix_len(main_len)
+                && (0..=1).contains(&sampled)
+                && state.len() == 7 + 2 * sampled as usize
+                && (0..=16_384).contains(&vocabulary),
+            "Qwen4 MTP prefix metadata mismatch"
+        );
+        validate_qsa_durable(&state[1..6], mtp.attention.config(), len, blocks)?;
+        ensure!(
+            state[6].dtype() == Dtype::Uint32 && state[6].shape().as_slice() == [vocabulary.max(1)],
+            "Qwen4 MTP prefix vocabulary layout mismatch"
+        );
+        let samples = if sampled == 1 {
+            let width = self.mtp_hidden_size(mtp);
+            let shape = state[7].shape();
+            let rows = shape.as_slice().first().copied().unwrap_or_default();
+            ensure!(
+                shape.as_slice() == [rows, width]
+                    && (1..=MTP_ALIGNMENT_ROWS).contains(&rows)
+                    && state[8].shape() == shape
+                    && state[8].dtype() == state[7].dtype(),
+                "Qwen4 MTP prefix alignment layout mismatch"
+            );
+            Some((state[7].clone(), state[8].clone()))
+        } else {
+            None
+        };
+        let ids = if vocabulary == 0 {
+            Vec::new()
+        } else {
+            state[6].to_vec::<u32>()?
+        };
+        let rows = cache.qsa_rows_mut()?;
+        let template = rows.get(row).context("Qwen4 MTP cache row missing")?;
+        ensure!(
+            len <= template.cap,
+            "Qwen4 MTP prefix exceeds the row capacity"
+        );
+        let mut restored = qsa_from_durable(template, &state[1..6], len, blocks)?;
+        *restored.draft_context() = DraftContext {
+            origin_consumed: origin == 1,
+            vocabulary: ContextVocabulary::from_ids(ids),
+            alignment: DraftAlignment::from_samples(samples),
+        };
+        rows[row] = restored;
+        Ok(())
+    }
 
     fn has_parallel_mtp_verifier(&self) -> bool {
         self.qwen4_m5.is_enabled() && self.layer_major_verify

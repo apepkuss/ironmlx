@@ -34,9 +34,10 @@ M5 profile verifies the drafts together and uses a fixed two drafts per step.
 With a larger limit, each request starts at the configured count and adjusts
 between one and that count from its acceptance rate and verification cost. At
 most four MTP requests decode together; with a limit above 4, the server logs a
-warning at startup and further requests wait in the admission queue. Qwen4 uses a
-request-local QSA history while MTP is enabled.
-Persistent prefix reuse is available when using ordinary decoding.
+warning at startup and further requests wait in the admission queue. Persistent
+prefix reuse also works with Qwen4 MTP: a saved prefix keeps the MTP head's QSA
+history and draft context, so a restored request drafts exactly as if it had
+prefilled the whole prompt.
 
 ## Current constraints
 

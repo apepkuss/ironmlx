@@ -67,10 +67,15 @@ impl FrozenPrefix {
             });
         }
         ensure!(
-            tensors.iter().map(|t| t.bytes.len()).sum::<usize>() == spec.payload_bytes(),
+            tensors.iter().map(|t| t.bytes.len()).sum::<usize>()
+                == spec.payload_bytes() + entry.mtp_state_bytes(),
             "frozen prefix payload mismatch"
         );
         Ok(Arc::new(Self { spec, tensors }))
+    }
+    /// Bytes held, including those the key spec does not size.
+    pub fn payload_bytes(&self) -> usize {
+        self.tensors.iter().map(|t| t.bytes.len()).sum()
     }
     pub fn thaw(&self) -> Result<PagedPrefixEntry> {
         let mut arrays = HashMap::new();
