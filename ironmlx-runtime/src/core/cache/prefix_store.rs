@@ -86,6 +86,10 @@ pub struct PagedPrefixCacheConfig {
     /// template's generation suffix is saved without it (see
     /// [`ChatTurnBoundary`]).
     turn_boundary: Option<ChatTurnBoundary>,
+    /// Whether a chat prompt's next turn repeats all of it: the template
+    /// adds no generation suffix (see
+    /// [`ChatTurnBoundary::whole_prompt_continues`]).
+    continues_whole_prompt: bool,
 }
 
 impl PagedPrefixCacheConfig {
@@ -113,6 +117,7 @@ impl PagedPrefixCacheConfig {
             max_disk_bytes,
             save_mode: Default::default(),
             turn_boundary: None,
+            continues_whole_prompt: false,
         };
         config.validate()?;
         Ok(config)
@@ -132,6 +137,7 @@ impl PagedPrefixCacheConfig {
             max_pages,
             max_disk_bytes: None,
             turn_boundary: None,
+            continues_whole_prompt: false,
             save_mode: Default::default(),
         };
         config.validate()?;
@@ -141,6 +147,17 @@ impl PagedPrefixCacheConfig {
     pub(crate) fn with_turn_boundary(mut self, turn_boundary: Option<ChatTurnBoundary>) -> Self {
         self.turn_boundary = turn_boundary;
         self
+    }
+
+    pub(crate) fn with_continues_whole_prompt(mut self, continues: bool) -> Self {
+        self.continues_whole_prompt = continues;
+        self
+    }
+
+    /// Whether a follow-up chat turn starts with the whole of this chat's
+    /// prompts (the template adds no generation suffix).
+    pub(crate) fn continues_whole_prompt(&self) -> bool {
+        self.continues_whole_prompt
     }
 
     /// The length of `prompt_ids` a follow-up chat turn shares, when the

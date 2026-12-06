@@ -3430,6 +3430,23 @@ fn whole_prompt_save_is_redundant(
     config.is_some_and(|config| config.turn_reusable_len(prompt_ids).is_some())
 }
 
+/// Whether saving a prompt of `prompt_len` tokens at its split point `split`
+/// (from [`prefix_split_point`]) would only duplicate the whole prompt saved
+/// after it. When the template's next turn repeats the whole prompt
+/// ([`PagedPrefixCacheConfig::continues_whole_prompt`]), that turn restores
+/// the whole prompt; the split point just before the last token serves only
+/// the same prompt sent again, which instead restores an earlier checkpoint
+/// of this prefill and recomputes the rest in the same chunks. The prefill
+/// still splits there: only the save, about as long as the whole prompt's,
+/// is skipped.
+fn split_save_is_redundant(
+    config: Option<&PagedPrefixCacheConfig>,
+    prompt_len: usize,
+    split: usize,
+) -> bool {
+    split + 1 == prompt_len && config.is_some_and(PagedPrefixCacheConfig::continues_whole_prompt)
+}
+
 fn try_save_turn_boundary_prefix(
     config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
@@ -4325,8 +4342,14 @@ fn prefill_checkpoint_is_kept(
         || !cache
             .iter()
             .any(|layer| matches!(layer, LayerCache::Flash(_)))
-        || len.saturating_add(len.saturating_sub(previous)) >= prompt_len
+        || is_last_checkpoint_before_end(previous, len, prompt_len)
         || whole_prefix_checkpoint_step(previous) != whole_prefix_checkpoint_step(len)
+}
+
+/// Whether a prefill checkpoint after the chunk `previous..len` is the last
+/// one before the prompt's end: a next chunk as long would reach it.
+fn is_last_checkpoint_before_end(previous: usize, len: usize, prompt_len: usize) -> bool {
+    len.saturating_add(len.saturating_sub(previous)) >= prompt_len
 }
 
 /// Whether a prefill checkpoint of `len` tokens, saved after the line's
@@ -4712,18 +4735,21 @@ fn try_restore_paged_prefix_for_prompt_with_mtp_row<M: MtpSpeculativeModel>(
     Ok(None)
 }
 
-/// Where a prefill checkpoint goes, as the prefill loop decides it for a
-/// Flash main cache: on disk too (`to_disk`), and whether it is the
-/// prompt's split point (`preferred`).
+/// Where a prefill checkpoint goes, as the chunked prefill loop decides it:
+/// on disk too (`to_disk`), and whether a save that keeps only some
+/// boundaries keeps it (`preferred`): the prompt's split point, or when the
+/// whole prompt supersedes that, the whole prompt and the last checkpoint
+/// before it, which the same prompt sent again restores.
 #[derive(Clone, Copy)]
-struct MtpPrefixCheckpoint {
+struct PrefillCheckpoint {
     to_disk: bool,
     preferred: bool,
 }
 
-impl MtpPrefixCheckpoint {
+impl PrefillCheckpoint {
     /// The checkpoint after prefilling `previous..len` of `prompt_ids`;
-    /// `None` when [`prefill_checkpoint_is_kept`] skips it.
+    /// `None` when [`prefill_checkpoint_is_kept`] skips it, or it is a split
+    /// point the whole prompt supersedes ([`split_save_is_redundant`]).
     fn after_chunk(
         config: Option<&PagedPrefixCacheConfig>,
         cache: &[LayerCache],
@@ -4731,7 +4757,15 @@ impl MtpPrefixCheckpoint {
         previous: usize,
         len: usize,
     ) -> Option<Self> {
-        let preferred = len == prefix_split_point(config, prompt_ids, previous);
+        let split = prefix_split_point(config, prompt_ids, previous);
+        let split_superseded = split_save_is_redundant(config, prompt_ids.len(), split);
+        if len == split && split_superseded {
+            return None;
+        }
+        let preferred = len == split
+            || (split_superseded
+                && (len == prompt_ids.len()
+                    || is_last_checkpoint_before_end(previous, len, prompt_ids.len())));
         prefill_checkpoint_is_kept(cache, previous, len, prompt_ids.len(), preferred).then(|| {
             Self {
                 to_disk: prefill_checkpoint_goes_to_disk(
@@ -4758,7 +4792,7 @@ fn try_save_paged_prefix_for_prompt_with_mtp<M: MtpSpeculativeModel>(
     last_hidden: &Array,
     prompt_ids: &[u32],
     fingerprint: &PrefixFingerprint,
-    checkpoint: MtpPrefixCheckpoint,
+    checkpoint: PrefillCheckpoint,
 ) -> Result<Option<String>> {
     try_save_paged_prefix_for_prompt_with_mtp_row(
         model,
@@ -4789,7 +4823,7 @@ fn try_save_paged_prefix_for_prompt_with_mtp_row<M: MtpSpeculativeModel>(
     last_hidden: &Array,
     prompt_ids: &[u32],
     fingerprint: &PrefixFingerprint,
-    checkpoint: MtpPrefixCheckpoint,
+    checkpoint: PrefillCheckpoint,
 ) -> Result<Option<String>> {
     let Some(config) = config else {
         return Ok(None);
@@ -5478,6 +5512,9 @@ fn forward_batched_text_cold_miss_with_paged_prefix<M: Model>(
     mlx::transforms::eval(&[&prefix_logits])?;
 
     for (row, ids) in prompt_ids.iter().enumerate() {
+        if split_save_is_redundant(prefix_cache_config, ids.len(), split_at[row]) {
+            continue;
+        }
         try_save_batched_text_prefix_row(
             prefix_cache_config,
             prefix_lru_cache,
@@ -5654,7 +5691,9 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
             if per_row_lens[row] == 0 {
                 continue;
             }
-            if pos + 1 == split_at[row] {
+            if pos + 1 == split_at[row]
+                && !split_save_is_redundant(prefix_cache_config, ids.len(), split_at[row])
+            {
                 match try_save_paged_prefix_for_prompt_row(
                     prefix_cache_config,
                     prefix_lru_cache,
@@ -5930,6 +5969,13 @@ fn forward_batched_vl_cold_miss_with_paged_prefix<M: Model + DenseVlMethods>(
     mlx::transforms::eval(&[&prefix_logits])?;
 
     for row in 0..b {
+        if split_save_is_redundant(
+            prefix_cache_config,
+            prompt_ids_u32[row].len(),
+            split_at[row],
+        ) {
+            continue;
+        }
         try_save_batched_vl_prefix_row(
             prefix_cache_config,
             prefix_lru_cache,
@@ -6357,7 +6403,9 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
             let ids = &prompt_ids[row];
             let ids_u32 = &prompt_ids_u32[row];
             let fingerprint = &fingerprints[row];
-            if pos + 1 == split_at[row] {
+            if pos + 1 == split_at[row]
+                && !split_save_is_redundant(prefix_cache_config, ids_u32.len(), split_at[row])
+            {
                 match try_save_paged_prefix_for_prompt_row(
                     prefix_cache_config,
                     prefix_lru_cache,
@@ -14068,7 +14116,7 @@ impl<M: Model> Scheduler<M> {
                 .as_deref()
                 .filter(|_| !redundant)
                 .and_then(|cache| {
-                    MtpPrefixCheckpoint::after_chunk(
+                    PrefillCheckpoint::after_chunk(
                         self.paged_prefix_cache.as_ref(),
                         cache,
                         &prompt_ids,
@@ -17508,13 +17556,22 @@ impl<M: Model> Scheduler<M> {
                         // slice_update/concatenate cache writes it depends on via attention.
                         mlx::transforms::eval(&[&prefix_hidden])?;
 
-                        match try_save_paged_prefix_for_prompt(
+                        let saved = if split_save_is_redundant(
                             paged_prefix_cache_config.as_ref(),
-                            prefix_lru_cache.as_ref(),
-                            prefill_cache,
-                            &prompt_ids_u32[..prefix_len as usize],
-                            &vl_prefix_fingerprint,
+                            prompt_ids_u32.len(),
+                            prefix_len as usize,
                         ) {
+                            Ok(None)
+                        } else {
+                            try_save_paged_prefix_for_prompt(
+                                paged_prefix_cache_config.as_ref(),
+                                prefix_lru_cache.as_ref(),
+                                prefill_cache,
+                                &prompt_ids_u32[..prefix_len as usize],
+                                &vl_prefix_fingerprint,
+                            )
+                        };
+                        match saved {
                             Ok(Some(key)) => {
                                 tracing::debug!("prefix cache VL boundary accepted: key={key}");
                             }
@@ -17725,13 +17782,22 @@ impl<M: Model> Scheduler<M> {
                     // all-NaN read-after-write rationale; same b==1 split-prefill hazard).
                     mlx::transforms::eval(&[&prefix_hidden])?;
 
-                    match try_save_paged_prefix_for_prompt(
+                    let saved = if split_save_is_redundant(
                         paged_prefix_cache_config.as_ref(),
-                        prefix_lru_cache.as_ref(),
-                        prefill_cache,
-                        &prompt_ids[..prefix_len as usize],
-                        &PrefixFingerprint::text(),
+                        prompt_ids.len(),
+                        prefix_len as usize,
                     ) {
+                        Ok(None)
+                    } else {
+                        try_save_paged_prefix_for_prompt(
+                            paged_prefix_cache_config.as_ref(),
+                            prefix_lru_cache.as_ref(),
+                            prefill_cache,
+                            &prompt_ids[..prefix_len as usize],
+                            &PrefixFingerprint::text(),
+                        )
+                    };
+                    match saved {
                         Ok(Some(key)) => {
                             tracing::debug!("prefix cache boundary accepted: key={key}");
                         }
@@ -19305,37 +19371,24 @@ impl<M: Model> Scheduler<M> {
             mlx::transforms::eval(&[&logits])?;
             handle.last_logits = Some(logits);
         } else {
-            let split = prefix_split_point(
+            let checkpoint = PrefillCheckpoint::after_chunk(
                 self.paged_prefix_cache.as_ref(),
+                &handle.temp_cache,
                 &handle.prompt_ids,
                 handle.chunk_start as usize,
-            );
-            let kept = prefill_checkpoint_is_kept(
-                &handle.temp_cache,
-                handle.chunk_start as usize,
                 chunk_end as usize,
-                handle.prompt_ids.len(),
-                chunk_end as usize == split,
             );
-            let to_disk = prefill_checkpoint_goes_to_disk(
-                &handle.temp_cache,
-                handle.chunk_start as usize,
-                chunk_end as usize,
-                handle.prompt_ids.len(),
-                chunk_end as usize == split,
-            );
-            let saved = if kept {
-                try_save_prefill_checkpoint(
+            let saved = match checkpoint {
+                Some(checkpoint) => try_save_prefill_checkpoint(
                     self.paged_prefix_cache.as_ref(),
                     self.prefix_lru_cache.as_ref(),
                     &mut handle.temp_cache,
                     &handle.prompt_ids[..chunk_end as usize],
                     &handle.prefix_fingerprint,
-                    to_disk,
-                    chunk_end as usize == split,
-                )
-            } else {
-                Ok(None)
+                    checkpoint.to_disk,
+                    checkpoint.preferred,
+                ),
+                None => Ok(None),
             };
             match saved {
                 Ok(Some(key)) => {
@@ -19960,7 +20013,7 @@ impl<M: Model> Scheduler<M> {
             && whole_prompt_save_is_redundant(self.paged_prefix_cache.as_ref(), &handle.prompt_ids);
         let checkpoint = (!redundant)
             .then(|| {
-                MtpPrefixCheckpoint::after_chunk(
+                PrefillCheckpoint::after_chunk(
                     self.paged_prefix_cache.as_ref(),
                     &handle.temp_cache,
                     &handle.prompt_ids,

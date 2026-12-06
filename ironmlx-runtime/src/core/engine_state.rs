@@ -857,11 +857,16 @@ fn with_chat_turn_boundary(
     paged_prefix_cache.map(|mut config| {
         namespace_m1_prefix_cache(&mut config, plan.as_deref());
         let turn_boundary = crate::core::chat_prefix::ChatTurnBoundary::probe(tokenizer);
+        let continues_whole_prompt = turn_boundary.is_none()
+            && crate::core::chat_prefix::ChatTurnBoundary::whole_prompt_continues(tokenizer);
         tracing::info!(
             generation_suffixes = ?turn_boundary.as_ref().map(|b| b.suffixes()),
+            continues_whole_prompt,
             "paged prefix cache chat turn boundary"
         );
-        config.with_turn_boundary(turn_boundary)
+        config
+            .with_turn_boundary(turn_boundary)
+            .with_continues_whole_prompt(continues_whole_prompt)
     })
 }
 
