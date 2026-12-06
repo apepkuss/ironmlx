@@ -278,6 +278,9 @@ struct MtpBatchedFillContext {
     input_hidden: Array,
     input_token: Array,
     draft_tokens: Vec<Array>,
+    /// Under a decoding constraint, the mask each draft token was chosen
+    /// under (see [`MtpDeviceDraftResult::constraint_masks`]).
+    draft_masks: Vec<ironmlx_lm::core::constrained::SimpleVob>,
     mtp_cache_snapshot: MtpCacheSnapshot,
     deferred_tail_commit: Option<MtpDeferredTailCommit>,
 }
@@ -285,6 +288,10 @@ struct MtpBatchedFillContext {
 struct MtpDeviceDraftResult {
     tokens: Vec<Array>,
     cache_snapshot: MtpCacheSnapshot,
+    /// Under a decoding constraint, the mask each draft token was chosen
+    /// under. They are the target's masks for the same positions: a draft
+    /// token is always allowed, so the grammar walks the same states.
+    constraint_masks: Vec<ironmlx_lm::core::constrained::SimpleVob>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12477,6 +12484,7 @@ impl<M: Model> Scheduler<M> {
                         input_hidden: row.last_hidden.clone(),
                         input_token,
                         draft_tokens: Vec::with_capacity(input.expected_draft_tokens.len()),
+                        draft_masks: Vec::new(),
                         mtp_cache_snapshot: row.mtp_cache.snapshot(),
                         deferred_tail_commit: row.deferred_tail_commit.take(),
                     });
@@ -15120,13 +15128,14 @@ impl<M: Model> Scheduler<M> {
                 let sampling_start = Instant::now();
                 let next_token = if let Some(constraint) = draft_constraints.get_mut(&ctx.row_idx) {
                     let logits = slice_logits_row_position(&output.logits, 0, 1)?;
-                    let logits = ironmlx_lm::core::constrained::apply_token_mask(
-                        &logits,
-                        &constraint.compute_mask()?,
-                    )?;
+                    // The GPU runs the draft step while the grammar computes its mask.
+                    mlx::transforms::async_eval(&[&logits, &output.hidden_states])?;
+                    let mask = constraint.compute_mask()?;
+                    let logits = ironmlx_lm::core::constrained::apply_token_mask(&logits, &mask)?;
                     let sampled = mlx::ops::reduction::argmax(&logits, -1, false)?;
                     let token: u32 = sampled.item()?;
                     constraint.commit_token(token)?;
+                    ctx.draft_masks.push(mask);
                     (&[token][..], &[1_i32, 1_i32][..]).try_into()?
                 } else {
                     let sampled = mlx::ops::reduction::argmax(&output.logits, -1, false)?;
@@ -15168,13 +15177,14 @@ impl<M: Model> Scheduler<M> {
                 let sampling_start = Instant::now();
                 let next_token = if let Some(constraint) = draft_constraints.get_mut(&ctx.row_idx) {
                     let logits = slice_logits_row(&output.logits, 0)?;
-                    let logits = ironmlx_lm::core::constrained::apply_token_mask(
-                        &logits,
-                        &constraint.compute_mask()?,
-                    )?;
+                    // The GPU runs the draft step while the grammar computes its mask.
+                    mlx::transforms::async_eval(&[&logits, &output.hidden_states])?;
+                    let mask = constraint.compute_mask()?;
+                    let logits = ironmlx_lm::core::constrained::apply_token_mask(&logits, &mask)?;
                     let sampled = mlx::ops::reduction::argmax(&logits, -1, false)?;
                     let token: u32 = sampled.item()?;
                     constraint.commit_token(token)?;
+                    ctx.draft_masks.push(mask);
                     (&[token][..], &[1_i32, 1_i32][..]).try_into()?
                 } else {
                     mlx::ops::reduction::argmax(&output.logits, -1, false)?
@@ -15256,6 +15266,7 @@ impl<M: Model> Scheduler<M> {
                 input_hidden: row_state.last_hidden.clone(),
                 input_token,
                 draft_tokens: Vec::with_capacity(draft_budget),
+                draft_masks: Vec::new(),
                 mtp_cache_snapshot: row_state.mtp_cache.snapshot(),
                 deferred_tail_commit: row_state.deferred_tail_commit.take(),
             });
@@ -15422,6 +15433,7 @@ impl<M: Model> Scheduler<M> {
                     let logits = output
                         .logits
                         .reshape(&[active_indices.len() as i32, vocab][..])?;
+                    mlx::transforms::async_eval(&[&logits, &output.hidden_states])?;
                     let masks = active_indices
                         .iter()
                         .map(|&ctx_idx| {
@@ -15433,6 +15445,11 @@ impl<M: Model> Scheduler<M> {
                         .collect::<Result<Vec<_>>>()?;
                     let logits =
                         ironmlx_lm::core::constrained::apply_batch_token_masks(&logits, &masks)?;
+                    for (&ctx_idx, mask) in active_indices.iter().zip(&masks) {
+                        if let Some(mask) = mask {
+                            contexts[ctx_idx].draft_masks.push(mask.clone());
+                        }
+                    }
                     mlx::ops::reduction::argmax(&logits, -1, false)?
                         .reshape(&[active_indices.len() as i32, 1_i32][..])?
                 };
@@ -15620,24 +15637,26 @@ impl<M: Model> Scheduler<M> {
                     max_verify_len
                 ));
             }
+            // Target masks per row: the drafter's, plus the one after the
+            // last draft token, computed while the GPU verifies.
             let mut speculative_masks = vec![None; b];
-            for (ctx_idx, ctx) in contexts.iter().enumerate() {
-                let Some(constraint) = self.slots[ctx.row_idx]
-                    .as_ref()
-                    .and_then(|state| state.constraint.as_ref())
-                else {
+            if !draft_constraints.is_empty() {
+                mlx::transforms::async_eval(&[&verified_logits])?;
+            }
+            for (ctx_idx, ctx) in contexts.iter_mut().enumerate() {
+                let Some(after_draft) = draft_constraints.get_mut(&ctx.row_idx) else {
                     continue;
                 };
-                let sync_start = Instant::now();
-                let draft_tokens = ctx
-                    .draft_tokens
-                    .iter()
-                    .map(Array::item::<u32>)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
-                add_elapsed_us(&mut stats.draft_host_sync_us, sync_start);
-                speculative_masks[cache_row_for_ctx[ctx_idx]] =
-                    Some(constraint.speculative_masks(&draft_tokens)?);
+                let mut masks = std::mem::take(&mut ctx.draft_masks);
+                anyhow::ensure!(
+                    masks.len() == ctx.draft_tokens.len(),
+                    "constrained MTP row {} has {} masks for {} draft tokens",
+                    ctx.row_idx,
+                    masks.len(),
+                    ctx.draft_tokens.len()
+                );
+                masks.push(after_draft.compute_mask()?);
+                speculative_masks[cache_row_for_ctx[ctx_idx]] = Some(masks);
             }
             let verified_logits = ironmlx_lm::core::constrained::apply_speculative_token_masks(
                 &verified_logits,
@@ -15950,11 +15969,11 @@ impl<M: Model> Scheduler<M> {
                     tokens_to_append.truncate(stop_idx + 1);
                 }
                 tokens_to_append.truncate(ctx.remaining);
-                if let Some(constraint) = self.slots[ctx.row_idx]
-                    .as_ref()
-                    .and_then(|slot| slot.constraint.as_ref())
-                {
-                    constraint.truncate_invalid_speculative_bonus(&mut tokens_to_append)?;
+                if let Some(masks) = speculative_masks[cache_row_for_ctx[ctx_idx]].as_ref() {
+                    ironmlx_lm::core::constrained::ConstraintSession::truncate_invalid_speculative_bonus_with_masks(
+                        masks,
+                        &mut tokens_to_append,
+                    )?;
                 }
                 let committed_tokens = tokens_to_append.len();
                 row_state.pending_tokens.extend(tokens_to_append);
@@ -16438,6 +16457,22 @@ impl<M: Model> Scheduler<M> {
             )?
         };
         add_elapsed_us(&mut stats.verify_forward_us, verify_forward_start);
+        // Target masks for every verified position: the drafter's, plus the
+        // one after the last draft token, computed while the GPU verifies.
+        let speculative_masks = match draft_constraint.as_mut() {
+            Some(after_draft) => {
+                mlx::transforms::async_eval(&[&verified_hidden])?;
+                let mut masks = draft_result.constraint_masks;
+                anyhow::ensure!(
+                    masks.len() == draft_budget,
+                    "constrained MTP draft has {} masks for {draft_budget} tokens",
+                    masks.len()
+                );
+                masks.push(after_draft.compute_mask()?);
+                Some(masks)
+            }
+            None => None,
+        };
         let (draft_tokens, resolution) =
             if draft_budget == 0 && sampler.is_pipelinable() && constraint.is_none() {
                 let resolution = resolve_greedy_verified_hidden_until_mismatch(
@@ -16468,17 +16503,10 @@ impl<M: Model> Scheduler<M> {
                         window.projection,
                         mlx::StreamOrDevice::default(),
                     )?;
-                    let verified_logits = if let Some(constraint) = constraint.as_ref() {
-                        let draft_arr = draft_arr
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("constrained MTP draft array is absent"))?;
-                        let sync_start = Instant::now();
-                        let draft_tokens: Vec<u32> = draft_arr.to_vec()?;
-                        stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
-                        add_elapsed_us(&mut stats.draft_host_sync_us, sync_start);
+                    let verified_logits = if let Some(masks) = speculative_masks.as_ref() {
                         ironmlx_lm::core::constrained::apply_speculative_token_masks(
                             &verified_logits,
-                            &[Some(constraint.speculative_masks(&draft_tokens)?)],
+                            &[Some(masks.clone())],
                         )?
                     } else {
                         verified_logits
@@ -16540,10 +16568,10 @@ impl<M: Model> Scheduler<M> {
                 let draft_tokens: Vec<u32> = draft_arr.to_vec()?;
                 stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
                 add_elapsed_us(&mut stats.draft_host_sync_us, sync_start);
-                let verified_logits = if let Some(constraint) = constraint.as_ref() {
+                let verified_logits = if let Some(masks) = speculative_masks.as_ref() {
                     ironmlx_lm::core::constrained::apply_speculative_token_masks(
                         &verified_logits,
-                        &[Some(constraint.speculative_masks(&draft_tokens)?)],
+                        &[Some(masks.clone())],
                     )?
                 } else {
                     verified_logits
@@ -16655,8 +16683,11 @@ impl<M: Model> Scheduler<M> {
             tokens_to_append.truncate(stop_idx + 1);
         }
         tokens_to_append.truncate(remaining);
-        if let Some(constraint) = constraint.as_ref() {
-            constraint.truncate_invalid_speculative_bonus(&mut tokens_to_append)?;
+        if let Some(masks) = speculative_masks.as_ref() {
+            ironmlx_lm::core::constrained::ConstraintSession::truncate_invalid_speculative_bonus_with_masks(
+                masks,
+                &mut tokens_to_append,
+            )?;
         }
         let committed_tokens = tokens_to_append.len();
         if self.b_max == 1
@@ -16767,6 +16798,7 @@ impl<M: Model> Scheduler<M> {
     {
         let cache_snapshot = row_state.mtp_cache.snapshot();
         let mut tokens = Vec::with_capacity(draft_budget);
+        let mut constraint_masks = Vec::new();
         let mut input_hidden = row_state.last_hidden.clone();
         let mut input_token: Array = (&[current_token][..], &[1_i32, 1_i32][..]).try_into()?;
         let start_pos = history_len
@@ -16819,13 +16851,15 @@ impl<M: Model> Scheduler<M> {
             let sampling_start = Instant::now();
             let next_token = if let Some(constraint) = constraint.as_mut() {
                 let row_logits = slice_logits_row(&output.logits, 0)?;
-                let row_logits = ironmlx_lm::core::constrained::apply_token_mask(
-                    &row_logits,
-                    &constraint.compute_mask()?,
-                )?;
+                // The GPU runs the draft step while the grammar computes its mask.
+                mlx::transforms::async_eval(&[&row_logits, &output.hidden_states])?;
+                let mask = constraint.compute_mask()?;
+                let row_logits =
+                    ironmlx_lm::core::constrained::apply_token_mask(&row_logits, &mask)?;
                 let next = mlx::ops::reduction::argmax(&row_logits, -1, false)?;
                 let token = next.item::<u32>()?;
                 constraint.commit_token(token)?;
+                constraint_masks.push(mask);
                 (&[token][..], &[1_i32, 1_i32][..]).try_into()?
             } else {
                 mlx::ops::reduction::argmax(&output.logits, -1, false)?
@@ -16839,6 +16873,7 @@ impl<M: Model> Scheduler<M> {
         Ok(MtpDeviceDraftResult {
             tokens,
             cache_snapshot,
+            constraint_masks,
         })
     }
 

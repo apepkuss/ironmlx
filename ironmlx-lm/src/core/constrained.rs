@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context};
 use llguidance::api::TopLevelGrammar;
-use llguidance::toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie};
+pub use llguidance::toktrie::SimpleVob;
+use llguidance::toktrie::{ApproximateTokEnv, TokEnv, TokRxInfo, TokTrie};
 use llguidance::{token_bytes_from_tokenizer_json, Matcher, ParserFactory};
 use serde_json::{Map, Value};
 
