@@ -1575,8 +1575,25 @@ pub fn cancel_process_async_prefix_store_model(model_id: &str) -> usize {
             .map_or(0, |queue| queue.cancel_model(model_id))
 }
 
+/// How long an unloaded model's queued Flash prefix writes may keep running.
+const PREFIX_UNLOAD_SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long process exit waits for queued Flash prefix writes.
+pub const PREFIX_EXIT_FLUSH: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Unload hook for a model that left without memory pressure (manual or TTL):
+/// its queued Flash prefix writes finish in the background before the
+/// remainder is cancelled; other queued stores are cancelled now.
+pub fn settle_process_async_prefix_store_model(model_id: &str) -> usize {
+    let flash = super::prefix_save::settle_model(model_id, PREFIX_UNLOAD_SETTLE);
+    flash
+        + PROCESS_PREFIX_STORE_QUEUE
+            .get()
+            .map_or(0, |queue| queue.cancel_model(model_id))
+}
+
+/// Wait up to [`PREFIX_EXIT_FLUSH`] for queued prefix writes, then cancel the rest.
 pub fn shutdown_process_async_prefix_store_queue() {
-    if !super::prefix_save::wait_idle(std::time::Duration::from_secs(2)) {
+    if !super::prefix_save::wait_idle(PREFIX_EXIT_FLUSH) {
         super::prefix_save::preempt_for_foreground();
     }
     if let Some(queue) = PROCESS_PREFIX_STORE_QUEUE.get() {

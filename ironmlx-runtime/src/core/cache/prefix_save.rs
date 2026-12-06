@@ -1,15 +1,15 @@
 //! Adaptive persistence for completed Flash prefixes. In-flight generation
-//! state is never offloaded. All retained snapshots are owned CPU bytes.
+//! state is never offloaded. A retained snapshot shares the evaluated buffers
+//! of the prefix cache entry it was taken from (see
+//! [`super::prefix_stream::HeldArray`]); the background writer only reads them.
 use super::{
     prefix_store::{
         PagedPrefixLoadResult, PagedPrefixLoadStatus, PagedPrefixStore, PrefixLoadSource,
     },
     prefix_stream::{FrozenPrefix, WriteControl},
 };
-use crate::core::process_memory::{
-    global_process_memory_governor, MemoryReservation, PressureLevel,
-};
-use anyhow::{Context, Result};
+use crate::core::process_memory::{global_process_memory_governor, PressureLevel};
+use anyhow::Result;
 use ironmlx_lm::core::cache::prefix_payload::{PagedPrefixEntry, PagedPrefixKeySpec};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -57,19 +57,14 @@ pub struct PrefixSaveProfile {
     pub chunk_bytes: usize,
 }
 impl PrefixSaveProfile {
-    fn capture_peak(self, payload: usize, tokens: usize) -> Option<usize> {
-        payload
-            .checked_mul(2)?
-            .checked_add(self.chunk_bytes)?
-            .checked_add(tokens.checked_mul(12)?)?
-            .checked_add(MIB)
-    }
-    fn fits(self, peak: usize, headroom: usize, held: usize, legacy: usize) -> bool {
-        peak <= self
-            .budget_bytes
-            .saturating_sub(held)
-            .saturating_sub(legacy.saturating_mul(2))
-            && peak <= headroom / 4
+    /// Whether a snapshot of `size` bytes may queue while `held` bytes of
+    /// snapshots wait or are being written. A snapshot shares its buffers
+    /// with the prefix cache entry it was taken from, so it allocates no
+    /// payload of its own: what it can cost is keeping those buffers alive
+    /// after the hot cache drops the entry. The writer takes one snapshot of
+    /// any size when idle; more queue only within `budget_bytes`.
+    fn admits(self, size: usize, held: usize, idle: bool) -> bool {
+        idle || held.saturating_add(size) <= self.budget_bytes
     }
     pub fn for_ram(ram: usize) -> Self {
         if ram <= 32 * GIB {
@@ -100,6 +95,8 @@ impl PrefixSaveProfile {
 pub struct PrefixPersistenceStats {
     pub scope: &'static str,
     pub pending_jobs: usize,
+    /// Bytes held by queued snapshots, the quantity `budget_bytes` bounds.
+    /// Same as `frozen_bytes`; the name is kept for existing clients.
     pub reserved_peak_bytes: usize,
     pub frozen_bytes: usize,
     pub queued_total: u64,
@@ -133,7 +130,9 @@ struct Pending {
     queued_at: Instant,
     frozen: Arc<FrozenPrefix>,
     cancel: Arc<AtomicBool>,
-    lease: Arc<MemoryReservation>,
+    /// Whether this is the boundary the save prefers; other kept checkpoints
+    /// yield to a preferred save that would not fit beside them.
+    preferred: bool,
 }
 struct Recent {
     root: PathBuf,
@@ -158,12 +157,11 @@ struct State {
     captures: HashMap<(PathBuf, String), (String, Arc<AtomicBool>)>,
 }
 struct Job {
+    preferred: bool,
     volume: u64,
     store: PagedPrefixStore,
     frozen: Arc<FrozenPrefix>,
     cancel: Arc<AtomicBool>,
-    peak: usize,
-    _lease: Arc<MemoryReservation>,
 }
 struct Controller {
     profile: PrefixSaveProfile,
@@ -301,11 +299,9 @@ fn writer_loop(profile: PrefixSaveProfile, worker: Arc<Mutex<State>>, notify: Ar
                 tracing::warn!(%error, model=%job.frozen.spec.model_id, "Flash background prefix save did not commit");
             }
         }
-        let peak = job.peak;
-        // Release bytes and the governor lease before publishing idle status.
+        // Release the held buffers before publishing idle status.
         drop(job);
         state.stats.pending_jobs = state.stats.pending_jobs.saturating_sub(1);
-        state.stats.reserved_peak_bytes = state.stats.reserved_peak_bytes.saturating_sub(peak);
         state.stats.frozen_bytes = state.stats.frozen_bytes.saturating_sub(bytes);
     }
 }
@@ -334,9 +330,11 @@ pub(super) fn admit_legacy(admit: impl FnOnce() -> bool) -> bool {
 }
 pub fn snapshot() -> PrefixPersistenceSnapshot {
     let c = controller();
+    let mut stats = c.state.lock().expect("prefix state").stats.clone();
+    stats.reserved_peak_bytes = stats.frozen_bytes;
     PrefixPersistenceSnapshot {
         profile: c.profile,
-        stats: c.state.lock().expect("prefix state").stats.clone(),
+        stats,
     }
 }
 pub fn busy() -> bool {
@@ -350,61 +348,142 @@ pub fn cancel_model(model: &str) -> usize {
     cancel_model_for(model, "model_unloaded", true)
 }
 fn cancel_model_for(model: &str, reason: &str, unloading: bool) -> usize {
-    if let Some(c) = CONTROLLER.get() {
-        let mut s = c.state.lock().expect("prefix state");
-        let mut count = 0;
-        for pending in s.pending.values() {
-            if pending.frozen.spec.model_id == model {
-                count += usize::from(!pending.cancel.swap(true, Ordering::AcqRel));
-            }
+    let Some(c) = CONTROLLER.get() else {
+        return 0;
+    };
+    let mut s = c.state.lock().expect("prefix state");
+    let mut count = 0;
+    for pending in s.pending.values() {
+        if pending.frozen.spec.model_id == model {
+            count += usize::from(!pending.cancel.swap(true, Ordering::AcqRel));
         }
-        for (name, cancel) in s.captures.values() {
-            if name == model {
-                count += usize::from(!cancel.swap(true, Ordering::AcqRel));
-            }
-        }
-        let mut cancelled = Vec::new();
-        let mut keep = VecDeque::new();
-        while let Some(job) = s.jobs.pop_front() {
-            if job.frozen.spec.model_id == model {
-                s.pending.remove(&(
-                    job.store.root().to_owned(),
-                    PagedPrefixStore::key_for(&job.frozen.spec),
-                ));
-                s.stats.pending_jobs = s.stats.pending_jobs.saturating_sub(1);
-                s.stats.reserved_peak_bytes = s.stats.reserved_peak_bytes.saturating_sub(job.peak);
-                s.stats.frozen_bytes = s
-                    .stats
-                    .frozen_bytes
-                    .saturating_sub(job.frozen.payload_bytes());
-                s.stats.cancelled_total += 1;
-                cancelled.push(job);
-            } else {
-                keep.push_back(job);
-            }
-        }
-        s.jobs = keep;
-        if !cancelled.is_empty() {
-            s.stats.last_status = "cancelled".into();
-            s.stats.last_reason = reason.into();
-            s.stats.last_model = model.into();
-        }
-        if unloading {
-            s.recent.retain(|r| r.spec.model_id != model);
-            s.prefill.remove(model);
-            s.feedback
-                .retain(|k, _| !k.starts_with(&format!("{model}|")));
-        } else {
-            s.last_pressure = Some(Instant::now());
-        }
-        drop(cancelled);
-        drop(s);
-        count
-    } else {
-        0
     }
+    count += cancel_captures(&s, model);
+    let cancelled = drop_queued(&mut s, |job| job.frozen.spec.model_id == model);
+    if !cancelled.is_empty() {
+        s.stats.last_status = "cancelled".into();
+        s.stats.last_reason = reason.into();
+        s.stats.last_model = model.into();
+    }
+    if unloading {
+        forget_model(&mut s, model);
+    } else {
+        s.last_pressure = Some(Instant::now());
+    }
+    drop(s);
+    drop(cancelled);
+    count
 }
-
+fn cancel_captures(s: &State, model: &str) -> usize {
+    s.captures
+        .values()
+        .filter(|(name, _)| name == model)
+        .map(|(_, cancel)| usize::from(!cancel.swap(true, Ordering::AcqRel)))
+        .sum()
+}
+fn forget_model(s: &mut State, model: &str) {
+    s.recent.retain(|r| r.spec.model_id != model);
+    s.prefill.remove(model);
+    s.feedback
+        .retain(|k, _| !k.starts_with(&format!("{model}|")));
+}
+/// Remove queued (not active) jobs matching `matches`; the caller drops the
+/// returned jobs after releasing the state lock.
+fn drop_queued(s: &mut State, matches: impl Fn(&Job) -> bool) -> Vec<Job> {
+    let mut cancelled = Vec::new();
+    let mut keep = VecDeque::new();
+    while let Some(job) = s.jobs.pop_front() {
+        if !matches(&job) {
+            keep.push_back(job);
+            continue;
+        }
+        job.cancel.store(true, Ordering::Release);
+        s.pending.remove(&(
+            job.store.root().to_owned(),
+            PagedPrefixStore::key_for(&job.frozen.spec),
+        ));
+        s.stats.pending_jobs = s.stats.pending_jobs.saturating_sub(1);
+        s.stats.frozen_bytes = s
+            .stats
+            .frozen_bytes
+            .saturating_sub(job.frozen.payload_bytes());
+        s.stats.cancelled_total += 1;
+        cancelled.push(job);
+    }
+    s.jobs = keep;
+    cancelled
+}
+/// Let the writes already queued for an unloaded model finish within
+/// `timeout`, then cancel whatever is left. Writes hold only their own
+/// buffers, and a foreground allocation that does not fit still preempts them
+/// (see [`preempt_for_foreground`]). Writes queued later, by a reload of the
+/// same model, are not touched. Returns the number of writes left to settle.
+pub fn settle_model(model: &str, timeout: Duration) -> usize {
+    let Some(c) = CONTROLLER.get() else {
+        return 0;
+    };
+    let flags = {
+        let mut s = c.state.lock().expect("prefix state");
+        cancel_captures(&s, model);
+        forget_model(&mut s, model);
+        s.pending
+            .values()
+            .filter(|p| p.frozen.spec.model_id == model)
+            .map(|p| Arc::clone(&p.cancel))
+            .collect::<Vec<_>>()
+    };
+    let left = flags.len();
+    if left == 0 {
+        return 0;
+    }
+    tracing::info!(
+        model,
+        writes = left,
+        timeout_ms = timeout.as_millis() as u64,
+        "settling Flash prefix writes of unloaded model"
+    );
+    let state = Arc::clone(&c.state);
+    let name = model.to_owned();
+    let settle = move || {
+        let ours = |cancel: &Arc<AtomicBool>| flags.iter().any(|f| Arc::ptr_eq(f, cancel));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = state
+                .lock()
+                .expect("prefix state")
+                .pending
+                .values()
+                .any(|p| ours(&p.cancel));
+            if !remaining {
+                return;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for flag in &flags {
+            flag.store(true, Ordering::Release);
+        }
+        let mut s = state.lock().expect("prefix state");
+        let cancelled = drop_queued(&mut s, |job| ours(&job.cancel));
+        s.stats.last_status = "cancelled".into();
+        s.stats.last_reason = "model_unloaded:settle_timeout".into();
+        s.stats.last_model = name.clone();
+        drop(s);
+        drop(cancelled);
+        tracing::warn!(model = %name, "Flash prefix writes of unloaded model did not finish in time; cancelled");
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("ironmlx-prefix-settle".into())
+        .spawn(settle)
+    {
+        tracing::warn!(%error, "could not spawn prefix settle thread; cancelling now");
+        cancel_model_for(model, "model_unloaded", true);
+        return 0;
+    }
+    left
+}
 /// Foreground allocation takes precedence over optional persistence.
 pub fn preempt_for_foreground() -> bool {
     let Some(c) = CONTROLLER.get() else {
@@ -472,14 +551,12 @@ pub(super) fn pending(
         s.pending
             .get(&(store.root().to_owned(), key.clone()))
             .filter(|p| !p.cancel.load(Ordering::Acquire) && p.frozen.spec == *spec)
-            .map(|p| (Arc::clone(&p.frozen), Arc::clone(&p.lease)))
+            .map(|p| Arc::clone(&p.frozen))
     };
-    let Some((frozen, _lease)) = frozen else {
+    let Some(frozen) = frozen else {
         return Ok(None);
     };
-    let _restore = global_process_memory_governor()
-        .try_reserve(frozen.payload_bytes(), "prefix_pending_restore")
-        .map_err(|e| anyhow::anyhow!("pending restore budget: {e:?}"))?;
+    // Shares the snapshot's buffers: nothing to reserve.
     let entry = frozen.thaw()?;
     c.state
         .lock()
@@ -681,18 +758,12 @@ pub fn save(
     }
     let governor = global_process_memory_governor();
     let memory = governor.refresh_process();
-    let peak = c
-        .profile
-        .capture_peak(size, spec.token_ids.len())
-        .context("prefix capture reservation overflow")?;
-    let headroom = memory
-        .soft_watermark_bytes
-        .saturating_sub(memory.current_usage_bytes)
-        .saturating_sub(memory.reserved_bytes);
     let disk = available_disk(store.root());
     let mut s = c.state.lock().expect("prefix state");
     s.stats.last_mode = "auto".into();
-    if !preferred {
+    // A boundary the save does not prefer (a prefill checkpoint before the
+    // prompt's reusable end) is written only by an idle writer.
+    if !preferred && s.stats.pending_jobs > 0 {
         skip(&mut s, "non_preferred_boundary", &spec.model_id);
         return Ok(None);
     }
@@ -750,15 +821,6 @@ pub fn save(
         s.last_pressure = None;
     }
     let legacy = super::prefix_store::process_async_prefix_store_queue().stats();
-    if !c.profile.fits(
-        peak,
-        headroom,
-        s.stats.reserved_peak_bytes,
-        legacy.pending_bytes,
-    ) {
-        skip(&mut s, "memory_budget", &spec.model_id);
-        return Ok(None);
-    }
     let Some((free, volume)) = disk else {
         skip(&mut s, "disk_telemetry", &spec.model_id);
         return Ok(None);
@@ -779,25 +841,47 @@ pub fn save(
         s.rate_updated = None;
         s.last_volume = Some(volume);
     }
-    let drain = s
-        .stats
-        .effective_write_bytes_per_second
-        .map(|rate| s.stats.frozen_bytes as f64 / rate.max(1.))
-        .unwrap_or(0.);
-    let age = s
-        .pending
-        .values()
-        .map(|p| p.queued_at.elapsed().as_secs_f64())
-        .fold(0., f64::max);
-    let drain = drain.max(age);
-    let jobs_limit = if drain > 2. || s.stats.throttled {
-        1
-    } else {
-        c.profile.max_jobs
+    // Load of the writer: (jobs, held bytes, oldest queued age in seconds),
+    // over every pending write or only the preferred ones.
+    let load = |s: &State, preferred_only: bool| {
+        s.pending
+            .values()
+            .filter(|p| p.preferred || !preferred_only)
+            .fold((0, 0, 0f64), |(jobs, held, age), p| {
+                (
+                    jobs + 1,
+                    held + p.frozen.payload_bytes(),
+                    p.queued_at.elapsed().as_secs_f64().max(age),
+                )
+            })
     };
-    if drain > 5. || s.stats.pending_jobs >= jobs_limit || legacy.pending_jobs > 0 {
-        skip(&mut s, "writer_backpressure", &spec.model_id);
-        return Ok(None);
+    let blocked = |s: &State, (jobs, held, age): (usize, usize, f64)| {
+        // Captures in progress count as jobs but are not pending yet.
+        let jobs = jobs + s.captures.len();
+        if !c.profile.admits(size, held, jobs == 0) {
+            return Some("memory_budget");
+        }
+        let drain = s
+            .stats
+            .effective_write_bytes_per_second
+            .map_or(0., |rate| held as f64 / rate.max(1.))
+            .max(age);
+        let jobs_limit = if drain > 2. || s.stats.throttled {
+            1
+        } else {
+            c.profile.max_jobs
+        };
+        (drain > 5. || jobs >= jobs_limit || legacy.pending_jobs > 0)
+            .then_some("writer_backpressure")
+    };
+    let mut yield_checkpoints = false;
+    if let Some(reason) = blocked(&s, load(&s, false)) {
+        if preferred && blocked(&s, load(&s, true)).is_none() {
+            yield_checkpoints = true;
+        } else {
+            skip(&mut s, reason, &spec.model_id);
+            return Ok(None);
+        }
     }
     let estimated_restore_ms = s
         .stats
@@ -820,26 +904,29 @@ pub fn save(
         skip(&mut s, "low_expected_benefit", &spec.model_id);
         return Ok(None);
     }
-    let lease = match governor.try_reserve(peak, "prefix_snapshot") {
-        Ok(lease) => Arc::new(lease),
-        Err(_) => {
-            skip(&mut s, "governor_reservation", &spec.model_id);
-            return Ok(None);
+    let yielded = if yield_checkpoints {
+        for p in s.pending.values().filter(|p| !p.preferred) {
+            p.cancel.store(true, Ordering::Release);
         }
+        let yielded = drop_queued(&mut s, |job| !job.preferred);
+        tracing::info!(model=%spec.model_id, tokens=spec.cached_len, "Flash prefix checkpoint writes yield to the preferred boundary");
+        yielded
+    } else {
+        Vec::new()
     };
-    // Reserve before any CPU copy or MLX compact materialization. Register a
-    // cancellation token before capture so unloading also interrupts CPU copies.
+    // Register a cancellation token before capture so unloading also
+    // interrupts materialization.
     let cancel = Arc::new(AtomicBool::new(false));
     s.captures.insert(
         (store.root().to_owned(), key.clone()),
         (spec.model_id.clone(), Arc::clone(&cancel)),
     );
     s.stats.pending_jobs += 1;
-    s.stats.reserved_peak_bytes += peak;
     s.stats.last_status = "capturing".into();
     s.stats.last_model = spec.model_id.clone();
     s.stats.last_reason.clear();
     drop(s);
+    drop(yielded);
     let begin = Instant::now();
     let checkpoint = |_: usize| -> Result<()> {
         let memory = governor.sample_process();
@@ -873,7 +960,6 @@ pub fn save(
                 .map(ToString::to_string)
                 .unwrap_or_else(|| "save_cancelled".into());
             s.stats.pending_jobs -= 1;
-            s.stats.reserved_peak_bytes -= peak;
             if cancel.load(Ordering::Acquire)
                 || result
                     .as_ref()
@@ -909,20 +995,19 @@ pub fn save(
             queued_at: begin,
             frozen: Arc::clone(&frozen),
             cancel: Arc::clone(&cancel),
-            lease: Arc::clone(&lease),
+            preferred,
         },
     );
     s.jobs.push_back(Job {
+        preferred,
         volume,
         store: store.clone(),
         frozen,
         cancel,
-        peak,
-        _lease: lease,
     });
     s.stats.queued_total += 1;
     c.wake.notify_one();
-    tracing::info!(model=%spec.model_id,tokens=spec.cached_len,capture_us=begin.elapsed().as_micros(),size,peak,"Flash prefix queued; not yet durable");
+    tracing::info!(model=%spec.model_id,tokens=spec.cached_len,capture_us=begin.elapsed().as_micros(),size,"Flash prefix queued; not yet durable");
     Ok(Some(key))
 }
 
@@ -960,17 +1045,14 @@ mod tests {
         assert!("async".parse::<PrefixSaveMode>().is_err());
     }
     #[test]
-    fn snapshot_admission_checks_peak_held_budget_and_quarter_headroom() {
+    fn idle_writer_takes_any_snapshot_and_busy_writer_queues_within_budget() {
         let low = PrefixSaveProfile::for_ram(32 * GIB);
         let high = PrefixSaveProfile::for_ram(128 * GIB);
-        let large = 583_598_570; // measured Stage 7 16K artifact, not a 32G hardware result
-        assert!(!low.fits(low.capture_peak(large, 16385).unwrap(), 16 * GIB, 0, 0));
-        let peak = high.capture_peak(large, 16385).unwrap();
-        assert!(high.fits(peak, 16 * GIB, 0, 0));
-        assert!(!high.fits(peak, 4 * GIB, 0, 0));
-        assert!(!high.fits(peak, 32 * GIB, 3 * GIB, 0));
-        assert!(!high.fits(peak, 32 * GIB, 2 * GIB, 512 * MIB));
-        assert!(high.capture_peak(usize::MAX, 1).is_none());
+        assert!(low.admits(16 * GIB, 0, true));
+        assert!(!low.admits(MIB, 512 * MIB, false));
+        assert!(high.admits(GIB, 3 * GIB, false));
+        assert!(!high.admits(GIB + 1, 3 * GIB, false));
+        assert!(!high.admits(usize::MAX, 1, false));
     }
     #[test]
     #[serial_test::serial(mlx_metal)]
@@ -1041,7 +1123,6 @@ mod tests {
         tensors[0] = mlx::Array::try_from((&[1_i32, 0, 0, 512, 0, 0][..], &[6][..])).unwrap();
         let governor = global_process_memory_governor();
         governor.refresh_process();
-        let original_reserved = governor.snapshot().reserved_bytes;
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1082,7 +1163,6 @@ mod tests {
         }
         let mut queued_spec = spec.clone();
         queued_spec.model_id.push_str("-queued");
-        let reserved_before_second = governor.snapshot().reserved_bytes;
         let queued = save(&store, &queued_spec, &entry, PrefixSaveMode::Auto, true).unwrap();
         if actual.max_jobs == 1 {
             assert!(
@@ -1091,14 +1171,11 @@ mod tests {
             );
             assert_eq!(snapshot().stats.last_reason, "writer_backpressure");
             assert_eq!(snapshot().stats.pending_jobs, 1);
-            assert_eq!(governor.snapshot().reserved_bytes, reserved_before_second);
             assert_eq!(cancel_model(&queued_spec.model_id), 0);
         } else {
             queued.expect("two-job tier admits a second snapshot");
             assert_eq!(snapshot().stats.pending_jobs, 2);
-            assert!(governor.snapshot().reserved_bytes > reserved_before_second);
             cancel_model(&queued_spec.model_id);
-            assert_eq!(governor.snapshot().reserved_bytes, reserved_before_second);
         }
         assert_eq!(
             snapshot().stats.pending_jobs,
@@ -1118,7 +1195,6 @@ mod tests {
         cancel_model(&spec.model_id);
         assert!(wait_idle(Duration::from_secs(2)));
         assert!(!store.wp8_entry_dir(&spec).exists());
-        assert_eq!(governor.snapshot().reserved_bytes, original_reserved);
         save(&store, &spec, &entry, PrefixSaveMode::Auto, true)
             .unwrap()
             .expect("admitted for foreground preemption");
@@ -1126,7 +1202,6 @@ mod tests {
             .try_reserve(usize::MAX / 2, "foreground_priority_probe")
             .is_err());
         assert!(wait_idle(Duration::from_secs(2)));
-        assert_eq!(governor.snapshot().reserved_bytes, original_reserved);
         assert!(save(&store, &spec, &entry, PrefixSaveMode::Auto, true)
             .unwrap()
             .is_none());
@@ -1143,7 +1218,6 @@ mod tests {
             store.load_observed(&spec).unwrap().source,
             Some(PrefixLoadSource::Ssd)
         );
-        assert_eq!(governor.snapshot().reserved_bytes, original_reserved);
         assert!(snapshot().stats.pending_snapshot_hits > 0);
         assert!(snapshot().stats.committed_total > 0);
         let mut different_contract = spec.clone();
@@ -1159,6 +1233,79 @@ mod tests {
         .expect("different block contract must not coalesce");
         assert!(wait_idle(Duration::from_secs(5)));
         assert!(store.contains_persisted(&different_contract).unwrap());
+
+        // A checkpoint is written only by an idle writer, and yields to the
+        // preferred boundary when both do not fit.
+        let stall = || {
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(root.join(".writer.lock"))
+                .unwrap();
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+            lock
+        };
+        let renamed = |suffix: &str| {
+            let mut other = spec.clone();
+            other.model_id = format!("{}-{suffix}", spec.model_id);
+            other
+        };
+        let lock = stall();
+        let checkpoint = renamed("checkpoint");
+        save(&store, &checkpoint, &entry, PrefixSaveMode::Auto, false)
+            .unwrap()
+            .expect("idle writer takes a checkpoint");
+        let second_checkpoint = renamed("checkpoint-2");
+        assert!(save(
+            &store,
+            &second_checkpoint,
+            &entry,
+            PrefixSaveMode::Auto,
+            false
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(snapshot().stats.last_reason, "non_preferred_boundary");
+        let boundary = renamed("boundary");
+        save(&store, &boundary, &entry, PrefixSaveMode::Auto, true)
+            .unwrap()
+            .expect("preferred boundary is admitted beside or instead of a checkpoint");
+        drop(lock);
+        assert!(wait_idle(Duration::from_secs(5)));
+        assert!(store.contains_persisted(&boundary).unwrap());
+        assert_eq!(
+            store.contains_persisted(&checkpoint).unwrap(),
+            actual.max_jobs > 1,
+            "a single-slot writer drops the checkpoint for the boundary"
+        );
+
+        // Unloading lets queued writes finish; a timeout cancels the rest.
+        let lock = stall();
+        let settled = renamed("settled");
+        save(&store, &settled, &entry, PrefixSaveMode::Auto, true)
+            .unwrap()
+            .expect("admitted");
+        assert_eq!(settle_model(&settled.model_id, Duration::from_secs(10)), 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(busy(), "settling does not cancel at once");
+        drop(lock);
+        assert!(wait_idle(Duration::from_secs(5)));
+        assert!(store.contains_persisted(&settled).unwrap());
+        let lock = stall();
+        let timed_out = renamed("timed-out");
+        save(&store, &timed_out, &entry, PrefixSaveMode::Auto, true)
+            .unwrap()
+            .expect("admitted");
+        assert_eq!(
+            settle_model(&timed_out.model_id, Duration::from_millis(50)),
+            1
+        );
+        assert!(wait_idle(Duration::from_secs(5)));
+        drop(lock);
+        assert!(!store.contains_persisted(&timed_out).unwrap());
+        assert_eq!(snapshot().stats.last_status, "cancelled");
+
         std::fs::remove_dir_all(root).unwrap();
         cancel_model(&spec.model_id);
         println!("tier_verified={ram}");

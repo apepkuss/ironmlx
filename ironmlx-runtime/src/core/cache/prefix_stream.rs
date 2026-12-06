@@ -1,5 +1,7 @@
-//! Byte-owned snapshots and bounded safetensors writes. The disk worker never
-//! owns MLX arrays, lazy graphs, model instances, or borrowed request state.
+//! Immutable prefix snapshots and bounded safetensors writes. A snapshot holds
+//! evaluated MLX arrays (see [`HeldArray`]), sharing their buffers with the
+//! cache entry it was taken from instead of copying them; the disk worker only
+//! reads their bytes and never builds or evaluates a graph.
 use anyhow::{ensure, Context, Result};
 use ironmlx_lm::core::cache::prefix_payload::{
     PagedPrefixEntry, PagedPrefixKeySpec, PrefixTensorSpec,
@@ -8,11 +10,49 @@ use mlx::{Array, Dtype};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs::File, io::Write, path::Path, sync::Arc};
 
+/// An evaluated, row-contiguous MLX array whose status is already
+/// `available`, made so on the thread that owned it.
+///
+/// Reading such an array's shape, dtype and bytes, cloning it and dropping it
+/// change no MLX state but reference counts, which are atomic; MLX's
+/// allocator frees a buffer under its own lock. Its buffer is never written
+/// again: MLX reuses an input buffer for an output only when nothing else
+/// holds it, and this array holds it. So any thread may read it, which is
+/// what `Sync` asserts here; [`Array`] itself is not `Sync` because its
+/// first availability check after evaluation writes the shared state, which
+/// [`HeldArray::new`] has already done.
+pub(crate) struct HeldArray(Array);
+
+// SAFETY: see the type's documentation; only reads and clones are exposed.
+unsafe impl Sync for HeldArray {}
+
+impl HeldArray {
+    /// Evaluate a row-contiguous form of `array` on the calling thread, which
+    /// must own it. An array already row-contiguous keeps its buffer.
+    pub fn new(array: &Array) -> Result<Self> {
+        let compact = array.contiguous(false)?;
+        compact.eval()?;
+        ensure!(
+            compact.is_available(),
+            "held prefix array not available after evaluation"
+        );
+        Ok(Self(compact))
+    }
+    fn nbytes(&self) -> Result<usize> {
+        self.0
+            .size()
+            .checked_mul(self.0.dtype().byte_size())
+            .context("prefix tensor bytes overflow")
+    }
+}
+
 pub(crate) struct FrozenTensor {
     name: String,
     spec: PrefixTensorSpec,
-    bytes: Vec<u8>,
+    array: HeldArray,
 }
+/// A complete prefix entry, frozen for a background write: its tensors are
+/// [`HeldArray`]s sharing the entry's buffers.
 pub(crate) struct FrozenPrefix {
     pub spec: PagedPrefixKeySpec,
     tensors: Vec<FrozenTensor>,
@@ -35,55 +75,44 @@ impl WriteControl<'_> {
     }
 }
 impl FrozenPrefix {
+    /// Freeze `entry` on the thread that owns its arrays. Tensors that are
+    /// already row-contiguous are shared, not copied.
     pub fn capture(
         spec: PagedPrefixKeySpec,
         entry: &PagedPrefixEntry,
         control: &WriteControl<'_>,
     ) -> Result<Arc<Self>> {
-        let chunk_bytes = control.chunk_bytes;
         control.check(0)?;
         let arrays = super::prefix_store::entry_tensors(entry);
         let mut tensors = Vec::with_capacity(arrays.len());
         for (name, array) in sorted(arrays) {
             control.check(0)?;
-            let compact = array.contiguous(false)?;
-            compact.eval()?;
-            let tensor_spec = PrefixTensorSpec::from_array(&compact);
-            let len = compact
-                .size()
-                .checked_mul(compact.dtype().byte_size())
-                .context("snapshot size overflow")?;
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(len)?;
-            bytes.resize(len, 0);
-            for (i, chunk) in bytes.chunks_mut(chunk_bytes.max(1)).enumerate() {
-                control.check(chunk.len())?;
-                compact.read_bytes_into(i * chunk_bytes.max(1), chunk)?;
-            }
+            let array = HeldArray::new(&array)?;
             tensors.push(FrozenTensor {
                 name,
-                spec: tensor_spec,
-                bytes,
+                spec: PrefixTensorSpec::from_array(&array.0),
+                array,
             });
         }
+        let frozen = Self { spec, tensors };
         ensure!(
-            tensors.iter().map(|t| t.bytes.len()).sum::<usize>()
-                == spec.payload_bytes() + entry.mtp_state_bytes(),
+            frozen.payload_bytes() == frozen.spec.payload_bytes() + entry.mtp_state_bytes(),
             "frozen prefix payload mismatch"
         );
-        Ok(Arc::new(Self { spec, tensors }))
+        Ok(Arc::new(frozen))
     }
     /// Bytes held, including those the key spec does not size.
     pub fn payload_bytes(&self) -> usize {
-        self.tensors.iter().map(|t| t.bytes.len()).sum()
+        self.tensors
+            .iter()
+            .map(|t| t.array.nbytes().unwrap_or(0))
+            .sum()
     }
+    /// The entry again, sharing the held buffers.
     pub fn thaw(&self) -> Result<PagedPrefixEntry> {
         let mut arrays = HashMap::new();
         for t in &self.tensors {
-            arrays.insert(
-                t.name.clone(),
-                Array::from_bytes(&t.bytes, &t.spec.shape, t.spec.dtype)?,
-            );
+            arrays.insert(t.name.clone(), t.array.0.clone());
         }
         super::prefix_store::entry_from_tensors(&self.spec, &mut arrays)
     }
@@ -91,7 +120,7 @@ impl FrozenPrefix {
         let views: Vec<_> = self
             .tensors
             .iter()
-            .map(|t| (t.name.as_str(), &t.spec, Source::Bytes(t.bytes.as_slice())))
+            .map(|t| (t.name.as_str(), &t.spec, Source::Held(&t.array)))
             .collect();
         write_tensors(path, &self.spec, &views, control)
     }
@@ -103,7 +132,7 @@ fn sorted(arrays: HashMap<String, Array>) -> Vec<(String, Array)> {
 }
 enum Source<'a> {
     Array(&'a Array),
-    Bytes(&'a [u8]),
+    Held(&'a HeldArray),
 }
 pub(crate) fn write_entry(
     path: &Path,
@@ -192,21 +221,18 @@ fn write_tensors(
     write(&(header.len() as u64).to_le_bytes())?;
     write(&header)?;
     // One reusable IO buffer, never a full-record CPU serialization buffer.
-    let mut scratch = if tensors
-        .iter()
-        .any(|(_, _, s)| matches!(s, Source::Array(_)))
-    {
-        vec![0u8; control.chunk_bytes.min(offset.max(1))]
-    } else {
-        Vec::new()
+    let mut scratch = vec![0u8; control.chunk_bytes.min(offset.max(1))];
+    let mut copy_out = |array: &Array, len: usize| -> Result<()> {
+        for start in (0..len).step_by(scratch.len()) {
+            let n = (len - start).min(scratch.len());
+            array.read_bytes_into(start, &mut scratch[..n])?;
+            write(&scratch[..n])?;
+        }
+        Ok(())
     };
     for (_, _, source) in tensors {
         match source {
-            Source::Bytes(bytes) => {
-                for chunk in bytes.chunks(control.chunk_bytes) {
-                    write(chunk)?;
-                }
-            }
+            Source::Held(held) => copy_out(&held.0, held.nbytes()?)?,
             Source::Array(array) => {
                 control.check(0)?;
                 let compact = array.contiguous(false)?;
@@ -215,11 +241,7 @@ fn write_tensors(
                     .size()
                     .checked_mul(compact.dtype().byte_size())
                     .context("prefix tensor bytes overflow")?;
-                for start in (0..len).step_by(scratch.len()) {
-                    let n = (len - start).min(scratch.len());
-                    compact.read_bytes_into(start, &mut scratch[..n])?;
-                    write(&scratch[..n])?;
-                }
+                copy_out(&compact, len)?;
             }
         }
     }
@@ -274,6 +296,57 @@ mod tests {
             assert_eq!(left, right);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+    /// A frozen prefix is read by the disk worker while the thread that froze
+    /// it keeps using (and finally drops) the same arrays: every read sees the
+    /// bytes frozen, and the last reference may go on the worker.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn held_arrays_read_the_same_bytes_on_other_threads_while_the_owner_computes() {
+        let root = std::env::temp_dir().join("unused-prefix-held");
+        let (_, spec, entry) = fixture(&root);
+        let frozen = FrozenPrefix::capture(spec, &entry, &WriteControl::sync()).unwrap();
+        let read_all = |frozen: &FrozenPrefix| -> Vec<Vec<u8>> {
+            frozen
+                .tensors
+                .iter()
+                .map(|t| {
+                    let mut bytes = vec![0; t.array.nbytes().unwrap()];
+                    t.array.0.read_bytes_into(0, &mut bytes).unwrap();
+                    bytes
+                })
+                .collect()
+        };
+        let expected = Arc::new(read_all(&frozen));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let frozen = Arc::clone(&frozen);
+                let expected = Arc::clone(&expected);
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        let mut seen = Vec::new();
+                        for t in &frozen.tensors {
+                            let mut bytes = vec![0; t.array.nbytes().unwrap()];
+                            t.array.0.read_bytes_into(0, &mut bytes).unwrap();
+                            seen.push(bytes);
+                        }
+                        assert_eq!(&seen, &*expected);
+                    }
+                })
+            })
+            .collect();
+        // The owner keeps building graphs on the frozen arrays' sources.
+        for _ in 0..50 {
+            for array in super::super::prefix_store::entry_tensors(&entry).values() {
+                let sum = mlx::ops::add(array, array).unwrap();
+                sum.eval().unwrap();
+            }
+        }
+        drop(entry);
+        drop(frozen);
+        for reader in readers {
+            reader.join().unwrap();
+        }
     }
     #[test]
     #[serial_test::serial(mlx_metal)]

@@ -3146,7 +3146,7 @@ impl EngineSlot {
             load_attempts,
         };
         self.publish_metrics_state(&state);
-        crate::core::cache::cancel_process_async_prefix_store_model(&self.model.id);
+        crate::core::cache::settle_process_async_prefix_store_model(&self.model.id);
         self.notify.notify_waiters();
         true
     }
@@ -3200,7 +3200,7 @@ impl EngineSlot {
             load_attempts,
         };
         self.publish_metrics_state(&state);
-        crate::core::cache::cancel_process_async_prefix_store_model(&self.model.id);
+        crate::core::cache::settle_process_async_prefix_store_model(&self.model.id);
         self.notify.notify_waiters();
         Ok(())
     }
@@ -3220,7 +3220,7 @@ impl EngineSlot {
                             load_attempts,
                         };
                         slot.publish_metrics_state(&state);
-                        crate::core::cache::cancel_process_async_prefix_store_model(&slot.model.id);
+                        crate::core::cache::settle_process_async_prefix_store_model(&slot.model.id);
                         slot.notify.notify_waiters();
                     }
                     break;

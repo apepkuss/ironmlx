@@ -12,6 +12,13 @@ impl Array {
         Array(inner)
     }
 
+    /// Whether this array has been evaluated and its data is ready. The first
+    /// call after evaluation records that (a write to the shared array state),
+    /// so call it on the thread that owns the array before sharing it.
+    pub fn is_available(&self) -> bool {
+        mlx_sys::array::ffi::array_is_available(&self.0)
+    }
+
     /// Copy an already-evaluated row-contiguous byte span, preserving dtype bits.
     pub fn read_bytes_into(&self, offset: usize, output: &mut [u8]) -> Result<()> {
         mlx_sys::array::ffi::array_read_bytes(self.as_inner(), offset, output)
