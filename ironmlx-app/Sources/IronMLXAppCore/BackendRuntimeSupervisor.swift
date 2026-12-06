@@ -308,10 +308,20 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
     }
 
     public func stopForAppQuit() async {
+        await stopForAppQuit(onSlow: nil)
+    }
+
+    /// `onSlow` runs once if the backend is still finishing its cache writes after a second.
+    public func stopForAppQuit(onSlow: (@MainActor () -> Void)?) async {
         recoveryTask?.cancel()
         stableWindowTask?.cancel()
-        await processManager.stopForAppQuit()
+        await processManager.stopForAppQuit(onSlow: onSlow)
         processManager.markStoppedAfterPlannedTermination()
+    }
+
+    /// Lets a stopping backend exit without finishing its cache writes.
+    public func hurryStop() {
+        processManager.hurryStop()
     }
 
     public func retryAfterFailure() async -> BackendRestartResult {
