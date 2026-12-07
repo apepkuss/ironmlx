@@ -16852,12 +16852,19 @@ impl<M: Model> Scheduler<M> {
             let next_token = if let Some(constraint) = constraint.as_mut() {
                 let row_logits = slice_logits_row(&output.logits, 0)?;
                 // The GPU runs the draft step while the grammar computes its mask.
-                mlx::transforms::async_eval(&[&row_logits, &output.hidden_states])?;
+                let unmasked = mlx::ops::reduction::argmax(&row_logits, -1, false)?;
+                mlx::transforms::async_eval(&[&unmasked, &output.hidden_states])?;
                 let mask = constraint.compute_mask()?;
-                let row_logits =
-                    ironmlx_lm::core::constrained::apply_token_mask(&row_logits, &mask)?;
-                let next = mlx::ops::reduction::argmax(&row_logits, -1, false)?;
-                let token = next.item::<u32>()?;
+                // An allowed unmasked winner is also the masked one: masking
+                // only removes candidates, and no earlier index ties with it.
+                let token = match unmasked.item::<u32>()? {
+                    token if mask.is_allowed(token) => token,
+                    _ => {
+                        let row_logits =
+                            ironmlx_lm::core::constrained::apply_token_mask(&row_logits, &mask)?;
+                        mlx::ops::reduction::argmax(&row_logits, -1, false)?.item::<u32>()?
+                    }
+                };
                 constraint.commit_token(token)?;
                 constraint_masks.push(mask);
                 (&[token][..], &[1_i32, 1_i32][..]).try_into()?
