@@ -58,6 +58,47 @@ pub(super) fn compute(
     Ok(Some(out.take_at(0)?))
 }
 
+/// Prefill head reduction of MLX's FP32 index products `[1, 4, seq, blocks]`
+/// in one pass: the same ReLU, head sum and scale division as the unfused
+/// `maximum`, `sum` and `divide`, without their three intermediate arrays.
+pub(super) fn reduce_heads(
+    products: &mlx::Array,
+    head_dim: i32,
+    target: mlx::StreamOrDevice,
+) -> Result<Option<mlx::Array>> {
+    use std::sync::OnceLock;
+    let shape = products.shape();
+    let &[1, 4, seq, blocks] = shape.as_slice() else {
+        return Ok(None);
+    };
+    if products.dtype() != mlx::Dtype::Float32 {
+        return Ok(None);
+    }
+    static KERNEL: OnceLock<mlx::MetalKernel> = OnceLock::new();
+    if KERNEL.get().is_none() {
+        let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_index_head_sum")
+            .inputs(&["products", "scale"])
+            .outputs(&["scores"])
+            .source(include_str!("index_head_sum.metal"))
+            .build()?;
+        let _ = KERNEL.set(kernel);
+    }
+    let scale = mlx::Array::try_from((&[(head_dim as f32).sqrt()][..], [1]))?;
+    let count = seq as usize * blocks as usize;
+    let mut out = KERNEL
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[products, &scale])
+        .output_shapes(&[mlx::Shape::from([1, seq, blocks])])
+        .output_dtypes(&[mlx::Dtype::Float32])
+        .grid(count.div_ceil(4) as i32, 1, 1)
+        .threadgroup(256, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(Some(out.take_at(0)?))
+}
+
 /// Most pages the radix selection reads per row. Each of its 256 lanes holds
 /// `blocks / 256` keys rounded up to a power of two; at 64 keys per lane
 /// (contexts past 32K) it returned garbage page IDs on M5 Max, so larger
@@ -131,6 +172,35 @@ pub(super) fn select_blocks_on(
                 None
             },
         ));
+    }
+    // Prefill rows past the radix window: the same cutoff with keys reread
+    // from memory, in place of a partition and sort over every page. Decode
+    // rows keep the partitioned path, which also yields their flags.
+    if picks == 512 && blocks > RADIX_BLOCK_LIMIT && seq > 4 && scores.dtype() == Dtype::Float32 {
+        static WIDE: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
+        if WIDE.get().is_none() {
+            let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_select_pages_wide")
+                .inputs(&["scores", "start"])
+                .outputs(&["selected"])
+                .ensure_row_contiguous(false)
+                .source(include_str!("select_pages_wide.metal"))
+                .build()?;
+            let _ = WIDE.set(kernel);
+        }
+        let start = Array::try_from((&[offset][..], [1]))?;
+        let mut output = WIDE
+            .get()
+            .unwrap()
+            .dispatch_builder()
+            .inputs(&[scores, &start])
+            .output_shapes(&[mlx::Shape::from([1, seq, picks])])
+            .output_dtypes(&[Dtype::Int32])
+            .template_int("RATIO", ratio)
+            .grid(256, seq, 1)
+            .threadgroup(256, 1, 1)
+            .stream(target)
+            .dispatch()?;
+        return Ok((output.take_at(0)?, None));
     }
     let counts = if seq == 1 {
         None

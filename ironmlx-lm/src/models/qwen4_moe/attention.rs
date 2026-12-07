@@ -426,10 +426,14 @@ impl QsaAttention {
                     &keys_t,
                     target,
                 )?;
-                let zero = Array::try_from((&[0f32][..], ()))?;
-                let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
-                let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
-                divide_on(&scores, &scale, target)?
+                if let Some(scores) = super::index_scores::reduce_heads(&scores, hd, target)? {
+                    scores
+                } else {
+                    let zero = Array::try_from((&[0f32][..], ()))?;
+                    let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
+                    let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
+                    divide_on(&scores, &scale, target)?
+                }
             };
             super::index_scores::select_blocks_on(&scores, offset, rows, ratio, picks, target)
         };

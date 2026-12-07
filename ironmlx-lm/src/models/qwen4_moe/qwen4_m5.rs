@@ -1479,11 +1479,47 @@ mod tests {
     }
 
     #[test]
+    fn prefill_head_sum_matches_mlx_ops_bitwise() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        let target = StreamOrDevice::Default;
+        // 37 x 1003 scores leave a partial last group of four.
+        let products = mlx::random::normal()
+            .shape(&[1, 4, 37, 1003])
+            .key(&mlx::random::key(5)?)
+            .sample()?;
+        let expected = &products
+            .maximum_on(&Array::try_from((&[0f32][..], ()))?, target)?
+            .sum_on(1, false, target)?
+            / &Array::try_from((&[128f32.sqrt()][..], ()))?;
+        let actual = super::super::index_scores::reduce_heads(&products, 128, target)?.unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+        let bits = |a: &Array| -> Result<Vec<u32>> {
+            Ok(a.reshape([-1])?
+                .to_vec::<f32>()?
+                .iter()
+                .map(|v| v.to_bits())
+                .collect())
+        };
+        assert_eq!(bits(&actual)?, bits(&expected)?);
+        Ok(())
+    }
+
+    #[test]
     fn select_pages_keeps_tied_boundary_and_masks_future_pages() -> Result<()> {
         if let Ok(root) = std::env::var("MLX_DIR") {
             mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
         }
-        for (offset, seq) in [(2043, 9), (30720, 3), (32759, 9), (48_000, 9), (65_000, 9)] {
+        for (offset, seq) in [
+            (2043, 9),
+            (30720, 3),
+            (32759, 9),
+            (48_000, 9),
+            (65_000, 9),
+            (131_000, 70),
+            (1_048_000, 5),
+        ] {
             let blocks = (offset + seq) / 4;
             let vals = (0..seq * blocks)
                 .map(|i| ((i * 13) % 53) as f32)
@@ -1495,8 +1531,11 @@ mod tests {
                 .to_vec::<i32>()?;
             for pos in 0..seq {
                 // Past the radix limit, partitioned selection returns the
-                // same pages unordered.
+                // same pages unordered; prefill rows keep logical order.
                 let mut row = selected[pos as usize * 512..(pos + 1) as usize * 512].to_vec();
+                if seq > 4 {
+                    assert!(row.is_sorted(), "offset {offset} row {pos} order");
+                }
                 row.sort_unstable();
                 let end = (offset + pos + 1) / 4;
                 let mut pages = (0..end).collect::<Vec<_>>();
