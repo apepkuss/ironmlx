@@ -40,7 +40,6 @@ pub fn embedded_weight_bytes(path: &std::path::Path) -> Result<u64> {
 
 pub struct Qwen4Mtp {
     target_head: Option<super::qwen4_m5_head::GreedyHead>,
-    projected_embeddings: Option<Array>,
     embedding_norm: GroupedRms,
     hidden_norm: GroupedRms,
     embedding_projection: Linear,
@@ -73,14 +72,12 @@ impl Qwen4TextModel {
         } else {
             grouped_residual_rms_on
         };
-        let embedded = if let Some(table) = &mtp.projected_embeddings {
-            mlx::ops::indexing::take_on(table, token_ids, 0, target)?
-        } else {
-            let embedded = self.embed_on(token_ids, target)?;
-            let embedded = norm(&embedded, &mtp.embedding_norm, target)?;
-            mtp.embedding_projection.forward_on(&embedded, target)?
-        }
-        .reshape_on([batch, seq, 1, cfg.hidden_size], target)?;
+        let embedded = self.embed_on(token_ids, target)?;
+        let embedded = norm(&embedded, &mtp.embedding_norm, target)?;
+        let embedded = mtp
+            .embedding_projection
+            .forward_on(&embedded, target)?
+            .reshape_on([batch, seq, 1, cfg.hidden_size], target)?;
         let streams = norm(hidden, &mtp.hidden_norm, target)?
             .reshape_on([batch, seq, cfg.hc_count, cfg.hidden_size], target)?;
         let streams = mtp.hidden_projection.forward_on(&streams, target)?;
@@ -249,13 +246,12 @@ impl MtpSpeculativeModel for Qwen4TextModel {
 
     fn load_mtp_head(&self, loader: &Loader) -> Result<Self::MtpHead> {
         let cfg = &self.config;
-        let mut head = Qwen4Mtp {
+        let head = Qwen4Mtp {
             target_head: if self.qwen4_m5.mtp_tables_enabled() {
                 super::qwen4_m5_head::GreedyHead::new(&self.head)?
             } else {
                 None
             },
-            projected_embeddings: None,
             embedding_norm: GroupedRms::new(
                 loader.tensor("mtp.pre_fc_norm_embedding.weight")?,
                 cfg.hidden_size,
@@ -310,33 +306,6 @@ impl MtpSpeculativeModel for Qwen4TextModel {
                 self.qwen4_m5,
             )?,
         };
-        if head.target_head.is_some() {
-            let target = StreamOrDevice::default();
-            let mut blocks = Vec::new();
-            for begin in (0..cfg.vocab_size).step_by(512) {
-                let end = (begin + 512).min(cfg.vocab_size);
-                let ids = mlx::ops::constructors::arange_on(
-                    f64::from(begin),
-                    f64::from(end),
-                    1.,
-                    Dtype::Uint32,
-                    target,
-                )?
-                .reshape_on([1, (end - begin) as i32], target)?;
-                let raw = self.embed_on(&ids, target)?;
-                let norm = grouped_residual_rms_on(&raw, &head.embedding_norm, target)?;
-                let projected = head
-                    .embedding_projection
-                    .forward_on(&norm, target)?
-                    .reshape_on([(end - begin) as i32, cfg.hidden_size], target)?;
-                projected.eval()?;
-                blocks.push(projected);
-            }
-            let refs = blocks.iter().collect::<Vec<_>>();
-            let table = mlx::ops::shape::concatenate_on(&refs, 0, target)?;
-            table.eval()?;
-            head.projected_embeddings = Some(table);
-        }
         self.mtp_enabled
             .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(head)

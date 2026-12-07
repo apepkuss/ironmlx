@@ -362,23 +362,15 @@ impl Qwen4LoadPlan {
         let mut m5_headroom_bytes = 0u64;
         let mut m5_required_bytes = 0u64;
         if m5.is_enabled() {
-            // Short verifier projections use concatenated HC/QSA weights and
-            // striped affine8 matrices alongside the prefill layout.
+            // The M5 profile adds one joined copy of each branch HC down and
+            // injection projection. Attention projections are joined on every
+            // profile and their split views share the joined buffer.
             let mut projections = 0u64;
             for (name, info) in files.tensors() {
-                let copies = if name.contains(".self_attn.")
-                    && (name.contains("_proj.") || name.contains(".o_proj."))
-                {
-                    2
-                } else if name.contains(".linear_attn.in_proj")
-                    || name.contains(".linear_attn.out_proj.")
-                    || name.contains(".input_mix_weight_down.")
-                    || name.contains(".block_inject_weight.")
-                {
-                    1
-                } else {
-                    0
-                };
+                let copies = u64::from(
+                    name.contains(".input_mix_weight_down.")
+                        || name.contains(".block_inject_weight."),
+                );
                 projections = projections
                     .checked_add(
                         info.bytes()
@@ -388,12 +380,12 @@ impl Qwen4LoadPlan {
                     .context("Qwen4 projection budget overflow")?;
             }
             let mtp_tables = if request.draft_bytes != 0 {
-                // Vocabulary tables, exact verifier bounds and request-local
-                // prompt examples and gathered output rows.
+                // The four-bit verifier head with its exact bounds, and
+                // request-local prompt examples and gathered output rows.
                 let vocab = u64::from(cfg.vocab_size);
                 let h = u64::try_from(cfg.hidden_size)?;
                 vocab
-                    .checked_mul(h * 2 + h / 2 + h / 64 * 4 + 4)
+                    .checked_mul(h / 2 + h / 64 * 4 + 4)
                     .and_then(|table| {
                         table.checked_add((residency.sequences as u64).checked_mul(128 * MIB)?)
                     })
