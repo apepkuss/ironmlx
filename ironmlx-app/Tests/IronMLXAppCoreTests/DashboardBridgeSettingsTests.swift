@@ -776,7 +776,7 @@ private actor CountingDFlash2HealthClient: DashboardModelStatusFetching {
     #expect(html.contains(#"class="modal-row model-params-setting-row model-params-reasoning-row" id="modal-reasoning-metadata-row" hidden"#))
     #expect(html.contains(#"<div class="model-params-output-section">"#))
     #expect(html.contains(#"class="modal-row model-params-setting-row model-params-capacity-row""#))
-    #expect(html.contains(#"class="modal-row model-params-setting-row" id="modal-causal-sampling-row""#))
+    #expect(html.contains(#"class="modal-row model-params-setting-row model-params-sampling-row" id="modal-causal-sampling-row""#))
     #expect(html.contains(".model-params-modal {\n    width: 640px;\n    max-width: calc(100vw - 32px);"))
     #expect(html.contains(".model-params-output-section {\n    border-top: 0.5px solid var(--border);"))
     #expect(html.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"))
