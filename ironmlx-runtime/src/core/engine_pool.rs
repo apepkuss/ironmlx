@@ -4374,6 +4374,19 @@ async fn load_engine_variant(
             let mut qwen4_runtime = runtime.clone();
             qwen4_runtime.kv_cache_turboquant_bits = None;
             qwen4_runtime.active_kv_offload = crate::core::cache::ActiveKvOffloadConfig::disabled();
+            // Drafts pay off only with the M5 layer-major verifier. Elsewhere
+            // verifying a draft costs as much as decoding it, so MTP would
+            // only add its weights and per-row state.
+            let mtp_config = mtp_config.filter(|_| {
+                let verifier = model_impl.has_parallel_mtp_verifier();
+                if !verifier {
+                    tracing::warn!(
+                        model = %model.id,
+                        "Qwen4 MTP not loaded: this configuration has no parallel draft verifier"
+                    );
+                }
+                verifier
+            });
             if let Some(mtp) = mtp_config {
                 let state = build_mtp_causal_state(
                     model_impl,

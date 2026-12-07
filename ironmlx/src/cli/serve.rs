@@ -2264,6 +2264,18 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             // Qwen4 pages its own history; the generic active-KV offload does not apply.
             let mut qwen4_args = args.clone();
             qwen4_args.active_kv_offload = false;
+            // Drafts pay off only with the M5 layer-major verifier. Elsewhere
+            // verifying a draft costs as much as decoding it, so MTP would
+            // only add its weights and per-row state.
+            let mtp_config = mtp_config.filter(|_| {
+                let verifier = model.has_parallel_mtp_verifier();
+                if !verifier {
+                    tracing::warn!(
+                        "Qwen4 MTP not loaded: this configuration has no parallel draft verifier"
+                    );
+                }
+                verifier
+            });
             if let Some(mtp) = mtp_config {
                 return serve_with_mtp_model(
                     model,
