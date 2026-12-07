@@ -915,9 +915,12 @@ impl Model for Qwen4TextModel {
         verify_width: usize,
     ) -> bool {
         // Qwen4 MTP uses the same row-private Q=1 arithmetic in the
-        // ordinary and verification paths, including expert paging.
+        // ordinary and verification paths, including expert paging. Several
+        // rows verify one at a time, so where ordinary decode runs them as
+        // one batch, MTP serves a single row and retires when a second joins.
         self.use_mtp_hidden()
-            && batch_width > 0
+            && (batch_width == 1
+                || (batch_width > 1 && !self.batched_decode_ready(StreamOrDevice::Default)))
             && (1..=4).contains(&verify_width)
             && context_tokens <= self.config.max_position_embeddings as usize
     }

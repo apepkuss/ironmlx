@@ -1212,13 +1212,13 @@ impl Qwen4TextModel {
     pub(crate) const DECODE_ROWS: usize = super::qwen4_m5::BatchLinearBlock::MAX_ROWS;
 
     /// Whether one decode token from each of several requests can run as one
-    /// batch: resident M5 experts and scheduler hidden states mixed down.
+    /// batch: resident M5 experts. With MTP loaded the rows keep their
+    /// unmixed streams, as single-token decode does.
     pub(crate) fn batched_decode_ready(&self, target: StreamOrDevice) -> bool {
         matches!(target, StreamOrDevice::Default)
             && self.qwen4_m5.is_enabled()
             && self.experts.is_none()
             && self.active_pages.is_none()
-            && !self.use_mtp_hidden()
             && self
                 .layers
                 .iter()
@@ -1361,11 +1361,14 @@ impl Qwen4TextModel {
                 submitted.0 = Some(hyper.clone());
             }
         }
-        let mixed = {
+        // The MTP head reads the unmixed streams; the head mixes them later.
+        let mixed = if self.use_mtp_hidden() {
+            hyper
+        } else {
             let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
             self.mixer.final_mix_on(&hyper, target)?
         };
-        let hidden_width = self.config.hidden_size;
+        let hidden_width = self.scheduler_hidden_width();
         let hidden = (0..count as i32)
             .map(|r| mixed.slice(&[0, r, 0][..], &[1, r + 1, hidden_width][..]))
             .collect::<std::result::Result<Vec<_>, _>>()?;
