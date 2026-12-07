@@ -1372,18 +1372,30 @@ fn load_dflash2_router(
     model_dir: &Path,
     architecture: ironmlx_lm::models::ModelArchitecture,
     family: DFlash2TargetFamily,
-    resolved_scheduler: ResolvedSchedulerRuntime,
+    mut resolved_scheduler: ResolvedSchedulerRuntime,
     mut load_timer: LoadStageTimer,
     startup: &mut DFlash2Startup,
 ) -> Result<axum::Router> {
+    startup.enter_stage(LoadStage::ReadingWeights)?;
+    let observer = startup.observer();
+    let flash_plan = flash_load_plan(
+        args,
+        model_dir,
+        architecture,
+        resolved_scheduler.scheduler_config,
+        1536 << 20,
+    )?;
+    if let Some(plan) = &flash_plan {
+        ironmlx_runtime::core::scheduler_resolution::limit_scheduler_b_max(
+            &mut resolved_scheduler,
+            plan.max_sequences(),
+        );
+    }
     let ResolvedSchedulerRuntime {
         scheduler_runtime_profile,
         scheduler_config,
         ..
     } = resolved_scheduler;
-    startup.enter_stage(LoadStage::ReadingWeights)?;
-    let observer = startup.observer();
-    let flash_plan = flash_load_plan(args, model_dir, architecture, scheduler_config, 1536 << 20)?;
     // open_multimodal so Qwen VL checkpoints retain vision_tower.* keys.
     let mut loader = if let Some(plan) = &flash_plan {
         plan.open_loader(model_dir)?
@@ -2008,6 +2020,12 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             0
         },
     )?;
+    if let Some(plan) = &flash_plan {
+        ironmlx_runtime::core::scheduler_resolution::limit_scheduler_b_max(
+            &mut resolved_scheduler,
+            plan.max_sequences(),
+        );
+    }
     // open_multimodal so Qwen VL checkpoints retain vision_tower.* keys.
     let loader = if let Some(plan) = &flash_plan {
         plan.open_loader(&model_dir)?

@@ -111,10 +111,25 @@ impl FlashPlan {
     }
 
     pub fn peak_bytes(&self) -> u64 {
+        self.residency().peak_bytes
+    }
+
+    fn residency(&self) -> &ironmlx_lm::core::residency::ResidencyPlan {
         match self {
-            Self::FlashNext(plan) => plan.residency.peak_bytes,
-            Self::Qwen4(plan) => plan.residency.peak_bytes,
+            Self::FlashNext(plan) => &plan.residency,
+            Self::Qwen4(plan) => &plan.residency,
         }
+    }
+
+    /// Concurrent sequences this plan reserves for: the requested count, or
+    /// fewer when that keeps the experts resident.
+    pub fn max_sequences(&self) -> usize {
+        self.residency().sequences
+    }
+
+    /// Set when the plan lowered the requested concurrency.
+    pub fn sequence_limit(&self) -> Option<ironmlx_lm::core::residency::SequenceLimitReport> {
+        self.residency().sequence_limit()
     }
 
     pub fn vision_weight_bytes(&self) -> u64 {
@@ -160,21 +175,12 @@ pub(crate) fn available_bytes(minimum_occupied: usize, limit: Option<usize>) -> 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BudgetCeiling {
     HardWatermark,
-    /// The target the governor admits the load's reservation against.
-    /// Qwen4 MoE sizes its M5 projections and MTP tables from the plan's
-    /// headroom: a plan between this target and the hard watermark keeps
-    /// them, then fails admission instead of leaving them out.
+    /// The target the governor admits the load's reservation against, which
+    /// every Flash plan is measured up to. Plans fill their headroom with
+    /// resident experts, concurrency and optional weights: a plan between
+    /// this target and the hard watermark would keep them, then fail
+    /// admission instead of choosing what fits.
     ReservationTarget,
-}
-
-impl BudgetCeiling {
-    fn for_model(path: &Path) -> Result<Self> {
-        Ok(if read_model_type(path)? == "qwen4_moe" {
-            Self::ReservationTarget
-        } else {
-            Self::HardWatermark
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,9 +394,11 @@ pub(crate) struct FlashAdmission<'a> {
 
 impl FlashAdmission<'_> {
     pub(crate) fn poll(&mut self) -> AdmissionStep {
-        let budgets = match BudgetCeiling::for_model(self.request.path).and_then(|ceiling| {
-            admission_budgets(self.request.minimum_occupied, self.request.limit, ceiling)
-        }) {
+        let budgets = match admission_budgets(
+            self.request.minimum_occupied,
+            self.request.limit,
+            BudgetCeiling::ReservationTarget,
+        ) {
             Ok(budgets) => budgets,
             Err(error) => return AdmissionStep::Done(Box::new(Err(error))),
         };
@@ -520,7 +528,7 @@ pub fn plan_with_active_occupied(
     ngram_table: Option<NgramTableMode>,
 ) -> Result<FlashPlan> {
     let available =
-        admission_budgets(minimum_occupied, limit, BudgetCeiling::for_model(path)?)?.now;
+        admission_budgets(minimum_occupied, limit, BudgetCeiling::ReservationTarget)?.now;
     let active_pages = active
         .enabled
         .then(|| ActivePagesConfig::for_memory(active.root.join("flash"), available as u64));

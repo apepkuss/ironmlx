@@ -733,16 +733,24 @@ impl ModelLoadWarning {
     }
 }
 
-/// `warning` of a finished load, or else the notice that `model_id`'s
-/// resident n-gram table did not fit and is streamed.
-fn with_ngram_table_warning(
+/// `warning` of a finished load, or else the notice that `model_id`'s load
+/// runs fewer concurrent requests than set, or that its resident n-gram
+/// table did not fit and is streamed.
+fn with_load_plan_warning(
     warning: Option<ModelLoadWarning>,
     loaded: &[crate::core::engine_pool::EngineLoadedModelInfo],
     model_id: &str,
 ) -> Option<ModelLoadWarning> {
     warning.or_else(|| {
-        let report = loaded.iter().find(|m| m.id == model_id)?.ngram_table?;
-        let warning = crate::core::engine_pool::ngram_table_fallback_warning(&report)?;
+        let model = loaded.iter().find(|m| m.id == model_id)?;
+        if let Some(report) = &model.sequence_limit {
+            let warning = crate::core::engine_pool::sequence_limit_warning(report);
+            return Some(ModelLoadWarning::new(
+                crate::core::engine_pool::SEQUENCE_LIMIT_WARNING_CODE,
+                warning.message,
+            ));
+        }
+        let warning = crate::core::engine_pool::ngram_table_fallback_warning(&model.ngram_table?)?;
         Some(ModelLoadWarning::new(
             crate::core::engine_pool::NGRAM_TABLE_STREAMED_WARNING_CODE,
             warning.message,
@@ -893,8 +901,7 @@ impl ModelManagement {
             .await
             .map_err(ModelManagementError::Load)?;
         let loaded_models = self.pool.loaded_model_infos().await;
-        let warning =
-            with_ngram_table_warning(load.warning, &loaded_models, &parsed.model_reference);
+        let warning = with_load_plan_warning(load.warning, &loaded_models, &parsed.model_reference);
         Ok(ModelManagementOutcome::new(
             ModelManagementStatus::Loaded,
             Some(parsed.model_reference),
@@ -986,8 +993,7 @@ impl ModelManagement {
             .await
             .map_err(ModelManagementError::Load)?;
         let loaded_models = self.pool.loaded_model_infos().await;
-        let warning =
-            with_ngram_table_warning(load.warning, &loaded_models, &reload.model_reference);
+        let warning = with_load_plan_warning(load.warning, &loaded_models, &reload.model_reference);
         Ok(ModelManagementOutcome::new(
             ModelManagementStatus::Reloaded,
             Some(reload.model_reference),

@@ -194,6 +194,15 @@ pub(crate) fn adaptive_mtp_physical_b_max(
         _ => None,
     }
 }
+/// Holds the resolved scheduler to at most `max_sequences` concurrent
+/// sequences, the most a load's memory plan reserves for.
+pub fn limit_scheduler_b_max(resolved: &mut ResolvedSchedulerRuntime, max_sequences: usize) {
+    resolved.scheduler_config.b_max = resolved.scheduler_config.b_max.min(max_sequences);
+    resolved
+        .scheduler_runtime_profile
+        .limit_b_max(max_sequences);
+}
+
 pub fn apply_adaptive_mtp_scheduler_defaults(
     args: &SchedulerResolutionOptions,
     architecture: ironmlx_lm::models::ModelArchitecture,

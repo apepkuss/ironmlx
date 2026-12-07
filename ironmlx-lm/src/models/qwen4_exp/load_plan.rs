@@ -257,14 +257,10 @@ impl FlashLoadPlan {
             ensure!(disk <= config.disk_bytes, "Flash active-state disk quota cannot fit configured context/concurrency: required={disk}, quota={}", config.disk_bytes);
         }
         let (per_token, fixed_per_sequence) = flash_cache_cost(request.active_pages.is_some());
-        let cache_bytes = (request.max_sequences as u64)
-            .checked_mul(
-                (request.max_cache_cap as u64)
-                    .checked_mul(per_token)
-                    .and_then(|n| n.checked_add(fixed_per_sequence))
-                    .context("Flash cache envelope overflow")?,
-            )
-            .context("Flash batch memory overflow")?;
+        let sequence_bytes = (request.max_cache_cap as u64)
+            .checked_mul(per_token)
+            .and_then(|n| n.checked_add(fixed_per_sequence))
+            .context("Flash cache envelope overflow")?;
         let temporary = scratch
             .checked_add(4 * GIB + 32 * MIB)
             .context("Flash temporary bytes overflow")?;
@@ -281,7 +277,8 @@ impl FlashLoadPlan {
             expert_cache_limit_bytes: Some(request.expert_cache_limit_bytes),
             ple_cache_bytes: ple_cache * cfg.ple_layer_ids.len() as u64,
             draft_bytes: request.draft_bytes,
-            kv_and_recurrent_bytes: cache_bytes,
+            sequences: request.max_sequences,
+            sequence_bytes,
             temporary_bytes: temporary,
         };
         let residency=budget.plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
@@ -359,7 +356,8 @@ impl FlashLoadPlan {
             .and_then(|n| n.checked_add(self.qsa_scratch_bytes))
             .and_then(|n| n.checked_add((4 * GIB + 32 * MIB) as usize))
             .context("Flash runtime reservation overflow")?;
-        tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,usable_bytes=self.residency.usable_bytes,"Flash memory plan admitted");
+        tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,usable_bytes=self.residency.usable_bytes,max_sequences=self.residency.sequences,"Flash memory plan admitted");
+        self.residency.warn_sequence_limit();
         Ok(model)
     }
 }

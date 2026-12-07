@@ -36,7 +36,10 @@ pub struct ResidencyRequest {
     pub expert_cache_limit_bytes: Option<u64>,
     pub ple_cache_bytes: u64,
     pub draft_bytes: u64,
-    pub kv_and_recurrent_bytes: u64,
+    /// Concurrent sequences the user asked for.
+    pub sequences: usize,
+    /// KV, recurrent and other request state each sequence reserves.
+    pub sequence_bytes: u64,
     /// Includes prefill activations, packed-layout padding, staging buffers,
     /// simultaneous GPU/ANE buffers and in-flight loads retained by execution.
     pub temporary_bytes: u64,
@@ -49,63 +52,129 @@ pub struct ResidencyPlan {
     pub resident_expert_bytes: u64,
     pub peak_bytes: u64,
     pub usable_bytes: u64,
+    /// Concurrent sequences the plan reserves for: the requested count, or
+    /// fewer when that is what keeps the experts resident.
+    pub sequences: usize,
+    pub requested_sequences: usize,
+}
+
+/// A load that runs fewer concurrent sequences than asked so its experts stay
+/// resident instead of moving to SSD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct SequenceLimitReport {
+    pub requested: usize,
+    pub effective: usize,
+}
+
+impl ResidencyPlan {
+    /// Logs a lowered concurrency once, when the model is built from this plan.
+    pub fn warn_sequence_limit(&self) {
+        if let Some(limit) = self.sequence_limit() {
+            tracing::warn!(
+                requested = limit.requested,
+                effective = limit.effective,
+                "Concurrent requests lowered so the experts stay in memory instead of on SSD"
+            );
+        }
+    }
+
+    /// The report when this plan lowered the requested concurrency.
+    pub fn sequence_limit(&self) -> Option<SequenceLimitReport> {
+        (self.sequences < self.requested_sequences).then_some(SequenceLimitReport {
+            requested: self.requested_sequences,
+            effective: self.sequences,
+        })
+    }
 }
 
 impl ResidencyRequest {
+    /// Plans expert residency. Full residency keeps every expert in memory; when
+    /// the requested concurrency's request state would push the experts out,
+    /// it lowers concurrency to the most sequences that still fit beside them.
+    /// SSD paging serves the requested concurrency, and Auto takes it only when
+    /// even one sequence cannot run beside resident experts.
     pub fn plan(&self) -> Result<ResidencyPlan> {
-        let non_expert = [
+        ensure!(
+            self.sequences > 0,
+            "residency plan needs at least one sequence"
+        );
+        let shared = [
             self.fixed_weight_bytes,
             self.ple_cache_bytes,
             self.draft_bytes,
-            self.kv_and_recurrent_bytes,
             self.temporary_bytes,
         ]
         .into_iter()
         .try_fold(0u64, |n, bytes| n.checked_add(bytes))
         .ok_or_else(|| anyhow!("non-expert memory budget overflow"))?;
+        let non_expert_for = |sequences: usize| {
+            (sequences as u64)
+                .checked_mul(self.sequence_bytes)
+                .and_then(|state| shared.checked_add(state))
+                .ok_or_else(|| anyhow!("non-expert memory budget overflow"))
+        };
+        let non_expert = non_expert_for(self.sequences)?;
+        let room = self
+            .usable_bytes
+            .checked_sub(shared.saturating_add(self.expert_weight_bytes));
+        let full_sequences = match (self.mode, room) {
+            (ExpertResidency::Ssd, _) | (_, None) => 0,
+            (_, Some(_)) if self.sequence_bytes == 0 => self.sequences,
+            (_, Some(room)) => usize::try_from(room / self.sequence_bytes)
+                .unwrap_or(usize::MAX)
+                .min(self.sequences),
+        };
+        if full_sequences > 0 {
+            let non_expert = non_expert_for(full_sequences)?;
+            return Ok(ResidencyPlan {
+                mode: ExpertResidency::Full,
+                non_expert_bytes: non_expert,
+                resident_expert_bytes: self.expert_weight_bytes,
+                peak_bytes: non_expert + self.expert_weight_bytes,
+                usable_bytes: self.usable_bytes,
+                sequences: full_sequences,
+                requested_sequences: self.sequences,
+            });
+        }
+        if self.mode == ExpertResidency::Full {
+            let available = self.usable_bytes.saturating_sub(non_expert_for(1)?);
+            return Err(anyhow!(
+                "full expert residency requires {} bytes, remaining budget with one sequence is {available}",
+                self.expert_weight_bytes
+            ));
+        }
         ensure!(
             non_expert <= self.usable_bytes,
             "non-expert working set requires {non_expert} bytes, usable budget is {}",
             self.usable_bytes
         );
         let available = self.usable_bytes - non_expert;
-        let full_fits = self.expert_weight_bytes <= available;
-        let (mode, resident_expert_bytes) = match self.mode {
-            ExpertResidency::Full | ExpertResidency::Auto if full_fits => {
-                (ExpertResidency::Full, self.expert_weight_bytes)
-            }
-            ExpertResidency::Full => {
-                return Err(anyhow!(
-                    "full expert residency requires {} bytes, remaining budget is {available}",
-                    self.expert_weight_bytes
-                ))
-            }
-            _ => {
-                ensure!(self.expert_weight_bytes > 0 && self.minimum_expert_bytes > 0,
-                    "SSD expert residency requires an adapted MoE model and a known minimum working set");
-                ensure!(
-                    self.minimum_expert_bytes <= self.expert_weight_bytes,
-                    "minimum expert working set exceeds all expert weights"
-                );
-                let cache = self
-                    .expert_cache_limit_bytes
-                    .unwrap_or(available)
-                    .min(available)
-                    .min(self.expert_weight_bytes);
-                ensure!(
-                    cache >= self.minimum_expert_bytes,
-                    "expert cache budget {cache} is below the minimum working set {}",
-                    self.minimum_expert_bytes
-                );
-                (ExpertResidency::Ssd, cache)
-            }
-        };
+        ensure!(
+            self.expert_weight_bytes > 0 && self.minimum_expert_bytes > 0,
+            "SSD expert residency requires an adapted MoE model and a known minimum working set"
+        );
+        ensure!(
+            self.minimum_expert_bytes <= self.expert_weight_bytes,
+            "minimum expert working set exceeds all expert weights"
+        );
+        let cache = self
+            .expert_cache_limit_bytes
+            .unwrap_or(available)
+            .min(available)
+            .min(self.expert_weight_bytes);
+        ensure!(
+            cache >= self.minimum_expert_bytes,
+            "expert cache budget {cache} is below the minimum working set {}",
+            self.minimum_expert_bytes
+        );
         Ok(ResidencyPlan {
-            mode,
+            mode: ExpertResidency::Ssd,
             non_expert_bytes: non_expert,
-            resident_expert_bytes,
-            peak_bytes: non_expert + resident_expert_bytes,
+            resident_expert_bytes: cache,
+            peak_bytes: non_expert + cache,
             usable_bytes: self.usable_bytes,
+            sequences: self.sequences,
+            requested_sequences: self.sequences,
         })
     }
 }
@@ -280,9 +349,47 @@ mod tests {
             expert_cache_limit_bytes: Some(24 * GIB),
             ple_cache_bytes: GIB,
             draft_bytes: 2 * GIB,
-            kv_and_recurrent_bytes: 8 * GIB,
+            sequences: 4,
+            sequence_bytes: 2 * GIB,
             temporary_bytes: 3 * GIB,
         }
+    }
+    #[test]
+    fn full_residency_lowers_concurrency_before_auto_moves_experts_to_ssd() {
+        // 10 GiB shared and 70 GiB of experts leave 5 GiB: two 2 GiB sequences.
+        let mut r = request();
+        r.usable_bytes = 85 * GIB;
+        let p = r.plan().unwrap();
+        assert_eq!(p.mode, ExpertResidency::Full);
+        assert_eq!((p.sequences, p.requested_sequences), (2, 4));
+        assert_eq!(p.peak_bytes, 84 * GIB);
+        assert_eq!(
+            p.sequence_limit(),
+            Some(SequenceLimitReport {
+                requested: 4,
+                effective: 2
+            })
+        );
+        r.mode = ExpertResidency::Full;
+        assert_eq!(r.plan().unwrap().sequences, 2);
+        // SSD paging keeps the requested concurrency.
+        r.mode = ExpertResidency::Ssd;
+        let p = r.plan().unwrap();
+        assert_eq!(
+            (p.mode, p.sequences, p.sequence_limit()),
+            (ExpertResidency::Ssd, 4, None)
+        );
+        // Not even one sequence beside resident experts: Auto pages them.
+        r.mode = ExpertResidency::Auto;
+        r.usable_bytes = 81 * GIB;
+        let p = r.plan().unwrap();
+        assert_eq!((p.mode, p.sequences), (ExpertResidency::Ssd, 4));
+        r.mode = ExpertResidency::Full;
+        assert!(r.plan().is_err());
+        // Room for all of them reports no limit.
+        r.mode = ExpertResidency::Auto;
+        r.usable_bytes = 100 * GIB;
+        assert_eq!(r.plan().unwrap().sequence_limit(), None);
     }
     #[test]
     fn auto_uses_a_bounded_expert_cache_when_all_weights_do_not_fit() {

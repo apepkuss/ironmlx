@@ -7314,6 +7314,7 @@
       ngram_table_now_resident: "Loaded now: kept in memory",
       ngram_table_now_stream: "Loaded now: read from disk",
       ngram_table_now_fallback: "Loaded now: read from disk. Keeping it in memory needs {required} GB, but only {available} GB was left",
+      warn_max_sequences_lowered: "This load runs {effective} requests at a time instead of the {requested} set in “Concurrent requests”: that is the most that fits beside the model's experts in memory, which keeps it fast. Your setting is unchanged.",
       warn_ngram_table_streamed: "The n-gram table needs {required} GB to stay in memory, but only {available} GB was left beside the rest of the model. This load reads it from disk; your setting is unchanged.",
       err_benchmark_oom: "Insufficient GPU memory for {batch_size}x batch (pp{pp}). Estimated need: {need_mb}MB, available: {avail_mb}MB. Try reducing batch size or prompt length.",
       err_benchmark_active_requests: "Benchmark cannot start while requests are running or queued. Active: {active_requests}, queued: {queued_requests}.",
@@ -8206,6 +8207,7 @@
       ngram_table_now_resident: "当前加载：常驻内存",
       ngram_table_now_stream: "当前加载：从磁盘读取",
       ngram_table_now_fallback: "当前加载：从磁盘读取。常驻需要 {required} GB，但只剩 {available} GB",
+      warn_max_sequences_lowered: "本次加载同时运行 {effective} 个请求，而不是「并发请求数」设置的 {requested} 个：这是专家权重常驻内存时最多能容纳的数量，可以保持速度。你的设置保持不变。",
       warn_ngram_table_streamed: "n-gram 表常驻需要 {required} GB，但模型其余部分之外只剩 {available} GB。本次加载改为从磁盘读取，你的设置保持不变。",
       err_benchmark_oom: "GPU 显存不足以跑 {batch_size}x batch (pp{pp})。预估需要 {need_mb}MB，可用 {avail_mb}MB。请减小批大小或 prompt 长度。",
       err_benchmark_active_requests: "当前仍有推理请求正在执行或排队，无法启动基准测试。活跃：{active_requests}，排队：{queued_requests}。",
@@ -9106,6 +9108,7 @@
       ngram_table_now_resident: "目前載入：常駐記憶體",
       ngram_table_now_stream: "目前載入：從磁碟讀取",
       ngram_table_now_fallback: "目前載入：從磁碟讀取。常駐需要 {required} GB，但只剩 {available} GB",
+      warn_max_sequences_lowered: "本次載入同時執行 {effective} 個請求，而不是「並行請求數」設定的 {requested} 個：這是專家權重常駐記憶體時最多能容納的數量，可以保持速度。你的設定保持不變。",
       warn_ngram_table_streamed: "n-gram 表常駐需要 {required} GB，但模型其餘部分之外只剩 {available} GB。本次載入改為從磁碟讀取，你的設定保持不變。",
       err_benchmark_oom: "GPU 記憶體不足以執行 {batch_size}x batch (pp{pp})。預估需要 {need_mb}MB，可用 {avail_mb}MB。請減少批次大小或 prompt 長度。",
       bench_server_unavailable: "伺服器不可用，可能正在重新啟動，請稍後再試。",
@@ -10001,6 +10004,7 @@
       ngram_table_now_resident: "現在の読み込み：メモリに常駐",
       ngram_table_now_stream: "現在の読み込み：ディスクから読み込み",
       ngram_table_now_fallback: "現在の読み込み：ディスクから読み込み。常駐には {required} GB 必要ですが、残りは {available} GB でした",
+      warn_max_sequences_lowered: "今回の読み込みでは「同時リクエスト数」の設定 {requested} 件ではなく、{effective} 件ずつ実行します。エキスパートをメモリに常駐させたまま収まる最大数で、速度を保てます。設定は変更されません。",
       warn_ngram_table_streamed: "n-gram テーブルの常駐には {required} GB 必要ですが、モデルの他の部分を除くと {available} GB しか残っていません。今回の読み込みではディスクから読み込みます。設定は変更されません。",
       err_benchmark_oom: "{batch_size}x batch (pp{pp}) を実行するための GPU メモリが不足しています。必要：約 {need_mb}MB、利用可能：{avail_mb}MB。バッチサイズまたは prompt 長を減らしてください。",
       bench_server_unavailable: "サーバーが利用できません。再起動中の可能性があります。しばらくしてから再試行してください。",
@@ -10896,6 +10900,7 @@
       ngram_table_now_resident: "현재 로드: 메모리에 상주",
       ngram_table_now_stream: "현재 로드: 디스크에서 읽기",
       ngram_table_now_fallback: "현재 로드: 디스크에서 읽기. 상주하려면 {required} GB가 필요하지만 {available} GB만 남아 있었습니다",
+      warn_max_sequences_lowered: "이번 로드는 「동시 요청 수」 설정의 {requested}개 대신 {effective}개씩 실행합니다. 전문가 가중치를 메모리에 상주시킨 채 들어가는 최대 수로, 속도를 유지합니다. 설정은 바뀌지 않습니다.",
       warn_ngram_table_streamed: "n-gram 테이블을 메모리에 상주시키려면 {required} GB가 필요하지만 모델의 나머지 부분 외에 {available} GB만 남아 있습니다. 이번 로드에서는 디스크에서 읽으며 설정은 바뀌지 않습니다.",
       err_benchmark_oom: "{batch_size}x batch (pp{pp})를 실행하기에 GPU 메모리가 부족합니다. 예상: {need_mb}MB, 가용: {avail_mb}MB. 배치 크기 또는 prompt 길이를 줄여 주세요.",
       bench_server_unavailable: "서버를 사용할 수 없습니다. 재시작 중일 수 있습니다. 잠시 후 다시 시도하세요.",
@@ -12271,6 +12276,10 @@
 
   // Figures a warning carries only in its English message.
   function warningFields(result) {
+    if (result.warning_code === 'max_sequences_lowered') {
+      const match = String(result.warning || '').match(/run (\d+) at a time instead of (\d+)/);
+      return match ? { effective: match[1], requested: match[2] } : { effective: '--', requested: '--' };
+    }
     if (result.warning_code === 'ngram_table_streamed') {
       const match = String(result.warning || '').match(/needs ([\d.]+) GB .* only ([\d.]+) GB/);
       return match ? { required: match[1], available: match[2] } : { required: '--', available: '--' };

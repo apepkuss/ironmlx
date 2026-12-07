@@ -1230,6 +1230,10 @@ struct LoadedModelInfo {
     /// does, and the memory it lacked when a resident table did not fit.
     #[serde(skip_serializing_if = "Option::is_none")]
     ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    /// Concurrent requests set and served, when the load serves fewer so
+    /// its experts stay in memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence_limit: Option<ironmlx_lm::core::residency::SequenceLimitReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1279,6 +1283,7 @@ impl From<EngineLoadedModelInfo> for LoadedModelInfo {
             reasoning: ReasoningCapabilityInfo::from_dialect(info.native_output_dialect),
             scheduler_profile: info.scheduler_profile,
             ngram_table: info.ngram_table,
+            sequence_limit: info.sequence_limit,
         }
     }
 }
@@ -2217,6 +2222,7 @@ mod tests {
             native_output_dialect: None,
             scheduler_profile,
             ngram_table: None,
+            sequence_limit: None,
         };
         let json = |kind| serde_json::to_value(LoadedModelInfo::from(info(kind))).unwrap();
         assert_eq!(
@@ -2268,6 +2274,7 @@ mod tests {
             native_output_dialect: dialect,
             scheduler_profile: None,
             ngram_table: None,
+            sequence_limit: None,
         };
         let json = |dialect| {
             serde_json::to_value(LoadedModelInfo::from(info(dialect))).expect("serialize")
@@ -2324,6 +2331,7 @@ mod tests {
             native_output_dialect: None,
             scheduler_profile: None,
             ngram_table: None,
+            sequence_limit: None,
         };
 
         let enabled = serde_json::to_value(LoadedModelInfo::from(info.clone()))

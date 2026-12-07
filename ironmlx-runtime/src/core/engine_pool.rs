@@ -176,6 +176,9 @@ pub struct EngineLoadedModelInfo {
     pub scheduler_profile: Option<crate::core::scheduler_resolution::SchedulerProfileKind>,
     /// How the loaded model holds its n-gram table, for a model that has one.
     pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    /// Set when the engine serves fewer concurrent sequences than configured
+    /// so its experts stay in memory.
+    pub sequence_limit: Option<ironmlx_lm::core::residency::SequenceLimitReport>,
 }
 
 struct EnginePoolInner {
@@ -248,6 +251,8 @@ struct EngineSlot {
     metrics_attached: AtomicBool,
     /// What the current load decided for the model's n-gram table.
     ngram_table: std::sync::Mutex<Option<ironmlx_lm::core::residency::NgramTableReport>>,
+    /// Set when the loaded engine serves fewer sequences than configured.
+    sequence_limit: std::sync::Mutex<Option<ironmlx_lm::core::residency::SequenceLimitReport>>,
 }
 
 /// How the caller of a load is identified in the load registry.
@@ -1968,6 +1973,10 @@ impl EnginePoolState {
                     .ngram_table
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
+                sequence_limit: *slot
+                    .sequence_limit
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
             });
         }
         models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -2631,6 +2640,7 @@ impl EngineSlot {
             metrics,
             metrics_attached: AtomicBool::new(true),
             ngram_table: std::sync::Mutex::new(None),
+            sequence_limit: std::sync::Mutex::new(None),
         }
     }
 
@@ -3036,6 +3046,12 @@ impl EngineSlot {
             load_attempts
         };
 
+        let sequence_limit = flash_plan
+            .as_ref()
+            .and_then(super::flash_load::FlashPlan::sequence_limit);
+        if let Some(report) = &sequence_limit {
+            tracker.add_warning(sequence_limit_warning(report));
+        }
         let ngram_table = flash_plan
             .as_ref()
             .and_then(super::flash_load::FlashPlan::ngram_table);
@@ -3099,6 +3115,10 @@ impl EngineSlot {
             .ngram_table
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ngram_table;
+        *self
+            .sequence_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sequence_limit;
         global_process_memory_governor().sample_process();
         let now = unix_time_ms();
         let engine = Arc::new(engine);
@@ -3331,6 +3351,22 @@ pub const NGRAM_TABLE_STREAMED_WARNING_CODE: &str = "ngram_table_streamed";
 
 /// The load's notice when the user asked for a resident n-gram table that did
 /// not fit, so this load streams it.
+pub const SEQUENCE_LIMIT_WARNING_CODE: &str = "max_sequences_lowered";
+
+/// The notice of a load that serves fewer concurrent requests than set.
+pub fn sequence_limit_warning(
+    report: &ironmlx_lm::core::residency::SequenceLimitReport,
+) -> LoadWarning {
+    LoadWarning {
+        code: SEQUENCE_LIMIT_WARNING_CODE.to_owned(),
+        message: format!(
+            "Concurrent requests run {} at a time instead of {}: that is the most that fits \
+             beside the model's experts in memory. Your setting is unchanged.",
+            report.effective, report.requested
+        ),
+    }
+}
+
 pub fn ngram_table_fallback_warning(
     report: &ironmlx_lm::core::residency::NgramTableReport,
 ) -> Option<LoadWarning> {
@@ -4038,6 +4074,19 @@ async fn load_engine_variant(
     flash_plan: Option<super::flash_load::FlashPlan>,
 ) -> Result<EngineVariant> {
     tracker.enter_stage(LoadStage::ReadingWeights);
+    // The scheduler serves no more sequences than the memory plan reserves.
+    let limited;
+    let model = match flash_plan.as_ref() {
+        Some(plan) if plan.sequence_limit().is_some() => {
+            let mut config = model.clone();
+            if let Some(profile) = config.scheduler_runtime_profile.as_mut() {
+                profile.limit_b_max(plan.max_sequences());
+            }
+            limited = config;
+            &limited
+        }
+        _ => model,
+    };
     #[cfg(test)]
     run_load_section(|| tests::hold_load(&model.path));
     if model.capabilities.runtime_kind == "diarization" {
@@ -6300,6 +6349,7 @@ mod tests {
             metrics: pool.metrics_hub(),
             metrics_attached: std::sync::atomic::AtomicBool::new(true),
             ngram_table: std::sync::Mutex::new(None),
+            sequence_limit: std::sync::Mutex::new(None),
         });
 
         let error = slot
