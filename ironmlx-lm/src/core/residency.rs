@@ -139,14 +139,25 @@ impl std::str::FromStr for ResidentWeightsMode {
 /// How a model holds its n-gram embedding table: in memory, or read from the
 /// checkpoint on demand. The user chooses; a resident request that does not
 /// fit falls back to streaming for that load and says why.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NgramTableMode {
     Resident,
     Stream,
 }
 
+/// The id under which a model reports its n-gram table as a
+/// [`ResidentComponentOption`].
+pub const NGRAM_TABLE_COMPONENT_ID: &str = "ngram_table";
+
 impl NgramTableMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resident => "resident",
+            Self::Stream => "stream",
+        }
+    }
+
     /// The choice offered before the user picks one: resident when the table
     /// is at most a fifth of the machine's memory. 0 RAM means unknown.
     pub fn default_for(table_bytes: u64, physical_ram_bytes: u64) -> Self {

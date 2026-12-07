@@ -26,6 +26,8 @@ pub struct SchedulerProfileContextOptions<'a> {
     pub logical_kv_cap_tokens: usize,
     pub memory_limit_total_bytes: Option<usize>,
     pub memory_limit_model_bytes: Option<usize>,
+    /// The n-gram table mode asked for; `None` follows the model's default.
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
 }
 
 pub fn build_scheduler_runtime_context(
@@ -46,6 +48,10 @@ pub fn build_scheduler_runtime_context(
         options.ssd_prefix_cache_max_bytes = None;
     }
     let model_revision_fingerprint = model_fingerprint(model_dir, &config_bytes)?;
+    let ngram_table = crate::core::flash_load::resident_component_options(model_dir)?
+        .into_iter()
+        .find(|option| option.id == ironmlx_lm::core::residency::NGRAM_TABLE_COMPONENT_ID)
+        .map(|option| options.ngram_table.unwrap_or(option.default));
     let weight_quantization = weight_quantization_context(model_dir, &config)?;
 
     let speculative = match (options.mtp_model_dir, options.prompt_lookup) {
@@ -183,6 +189,7 @@ pub fn build_scheduler_runtime_context(
         logical_kv_cap_tokens: options.logical_kv_cap_tokens,
         memory_limit_total_bytes: options.memory_limit_total_bytes,
         memory_limit_model_bytes: options.memory_limit_model_bytes,
+        ngram_table,
     })
 }
 
@@ -334,6 +341,7 @@ mod tests {
                 logical_kv_cap_tokens: 65_536,
                 memory_limit_total_bytes: Some(96 * 1024 * 1024 * 1024),
                 memory_limit_model_bytes: Some(64 * 1024 * 1024 * 1024),
+                ngram_table: None,
             },
         )
         .expect("build runtime context");
@@ -376,6 +384,7 @@ mod tests {
                 logical_kv_cap_tokens: 65_536,
                 memory_limit_total_bytes: Some(96 * 1024 * 1024 * 1024),
                 memory_limit_model_bytes: Some(64 * 1024 * 1024 * 1024),
+                ngram_table: None,
             },
         )
         .expect("rebuild runtime context");
@@ -397,6 +406,7 @@ mod tests {
                 logical_kv_cap_tokens: 32_768,
                 memory_limit_total_bytes: None,
                 memory_limit_model_bytes: None,
+                ngram_table: None,
             },
         )
         .expect("build prefix-disabled context");
@@ -448,6 +458,7 @@ mod tests {
                     logical_kv_cap_tokens: 32768,
                     memory_limit_total_bytes: None,
                     memory_limit_model_bytes: None,
+                    ngram_table: None,
                 },
             )
             .expect("build prompt lookup context")
@@ -526,6 +537,7 @@ mod tests {
                     logical_kv_cap_tokens: 32768,
                     memory_limit_total_bytes: None,
                     memory_limit_model_bytes: None,
+                    ngram_table: None,
                 },
             )
             .expect("build speculative context")

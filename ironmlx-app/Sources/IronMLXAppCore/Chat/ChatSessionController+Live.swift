@@ -23,6 +23,7 @@ struct ConfiguredBackendModelManager: BackendModelManaging {
         maxCacheCap: Int?,
         pinned: Bool,
         promptLookup: BackendPromptLookupConfig?,
+        ngramTable: String?,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse {
@@ -33,7 +34,7 @@ struct ConfiguredBackendModelManager: BackendModelManaging {
         }
         return try await manager.loadModel(
             model: model, modelDir: modelDir, setDefault: setDefault, maxCacheCap: maxCacheCap,
-            pinned: pinned, promptLookup: promptLookup, audio: audio, decision: decision
+            pinned: pinned, promptLookup: promptLookup, ngramTable: ngramTable, audio: audio, decision: decision
         )
     }
 

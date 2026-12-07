@@ -1240,6 +1240,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                     client: client,
                     targetModel: target.model,
                     targetModelPath: target.path,
+                    targetNgramTable: self.parameterStore.parameters(for: target.model)?.ngramTableValue,
                     validateModelPath: self.benchmarkModelPathValidator(config: config),
                     audioResources: { [scanner = self.scanner, parameterStore = self.parameterStore] model in
                         try scanner.audioResources(
@@ -3852,7 +3853,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             promptLookup: ModelLoadParameters.promptLookupConfig(
                 saved: parameterStore.parameters(for: model),
                 supportsPromptLookup: scanner.model(for: model)?.capabilities?.supportsPromptLookup != false
-            )
+            ),
+            ngramTable: parameterStore.parameters(for: model)?.ngramTableValue
         )
     }
 

@@ -145,7 +145,7 @@ private actor FakeModelManager: BackendModelManaging {
     func fetchHealthz() async throws -> HealthzSnapshot { throw FakeManagerError() }
     func loadModel(
         model: String, modelDir: String, setDefault: Bool, maxCacheCap _: Int?, pinned: Bool,
-        promptLookup _: BackendPromptLookupConfig?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
+        promptLookup _: BackendPromptLookupConfig?, ngramTable _: String?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse {
         log.append("load:\(model):\(modelDir):\(setDefault)")
         if failingLoads.contains(model) {
@@ -218,7 +218,7 @@ private final class FakeLoader: ChatModelLoading, @unchecked Sendable {
         lock.withLock { requests.append((model, setDefault)) }
         return try await manager.loadModel(
             model: model.id, modelDir: model.modelDir ?? model.id, setDefault: setDefault,
-            maxCacheCap: model.maxCacheCap, pinned: model.pinned, promptLookup: model.promptLookup,
+            maxCacheCap: model.maxCacheCap, pinned: model.pinned, promptLookup: model.promptLookup, ngramTable: model.ngramTable,
             audio: model.audio, decision: model.decision
         )
     }

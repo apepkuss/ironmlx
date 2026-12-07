@@ -67,7 +67,7 @@ private actor AcceptingManager: BackendModelManaging {
     func fetchHealthz() async throws -> HealthzSnapshot { throw CancellationError() }
     func loadModel(
         model: String, modelDir _: String, setDefault _: Bool, maxCacheCap _: Int?, pinned _: Bool,
-        promptLookup _: BackendPromptLookupConfig?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
+        promptLookup _: BackendPromptLookupConfig?, ngramTable _: String?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse { ok(model) }
     func unloadModel(model: String, modelDir _: String?) async throws -> BackendModelAdminResponse { ok(model) }
     func setDefaultModel(_ model: String) async throws -> BackendModelAdminResponse { ok(model) }

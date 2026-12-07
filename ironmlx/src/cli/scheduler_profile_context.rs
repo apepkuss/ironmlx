@@ -42,6 +42,11 @@ pub(crate) struct SchedulerProfileRuntimeArgs {
     #[arg(long = "prompt-lookup-max-index-entries")]
     pub(crate) prompt_lookup_max_index_entries: Option<usize>,
 
+    /// How a model with an n-gram table holds it during calibration:
+    /// `resident` or `stream`. The model's default is used when omitted.
+    #[arg(long = "ngram-table")]
+    pub(crate) ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
+
     /// KV cache quantization used by the calibrated server.
     #[arg(long = "kv-quant", value_enum, default_value = "none")]
     pub(crate) kv_quant: KvQuantArg,
@@ -95,6 +100,7 @@ impl Default for SchedulerProfileRuntimeArgs {
             prompt_lookup_max_draft_tokens: None,
             prompt_lookup_history_window_tokens: None,
             prompt_lookup_max_index_entries: None,
+            ngram_table: None,
             kv_quant: KvQuantArg::None,
             paged_prefix_cache_dir: None,
             paged_prefix_cache_block_size: DEFAULT_PAGED_PREFIX_CACHE_BLOCK_SIZE,
@@ -182,6 +188,7 @@ impl SchedulerProfileRuntimeArgs {
                 logical_kv_cap_tokens: self.max_cache_cap,
                 memory_limit_total_bytes: gib_to_bytes(self.memory_limit_total_gb)?,
                 memory_limit_model_bytes: gib_to_bytes(self.memory_limit_model_gb)?,
+                ngram_table: self.ngram_table,
             },
         )
     }

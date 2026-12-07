@@ -478,6 +478,12 @@ pub struct SchedulerAutotuneRuntimeContext {
     pub logical_kv_cap_tokens: usize,
     pub memory_limit_total_bytes: Option<usize>,
     pub memory_limit_model_bytes: Option<usize>,
+    /// How a model with an n-gram table holds it, resolved against the
+    /// machine's default: a profile tuned with the table in memory does not
+    /// describe a load that reads it from disk. Absent for other models, so
+    /// their contexts keep the fingerprint they had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
 }
 
 impl SchedulerAutotuneRuntimeContext {
@@ -510,6 +516,7 @@ impl SchedulerAutotuneRuntimeContext {
             logical_kv_cap_tokens,
             memory_limit_total_bytes: None,
             memory_limit_model_bytes: None,
+            ngram_table: None,
         }
     }
 

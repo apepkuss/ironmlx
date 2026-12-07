@@ -34,6 +34,9 @@ public struct SchedulerProfileGenerationRequest: Codable, Equatable, Sendable {
     public var maxCacheCap: Int
     /// PromptLookup the model loads with; part of the profile's runtime context.
     public var promptLookup: BackendPromptLookupConfig?
+    /// The n-gram table mode the model loads with (`resident` or `stream`);
+    /// nil follows the model's default. Part of the profile's runtime context.
+    public var ngramTable: String?
 
     public init(
         model: String,
@@ -50,7 +53,8 @@ public struct SchedulerProfileGenerationRequest: Codable, Equatable, Sendable {
         memoryLimitTotalGB: Int? = nil,
         memoryLimitModelGB: Int? = nil,
         maxCacheCap: Int = 32768,
-        promptLookup: BackendPromptLookupConfig? = nil
+        promptLookup: BackendPromptLookupConfig? = nil,
+        ngramTable: String? = nil
     ) {
         self.model = model
         self.modelPath = modelPath
@@ -67,6 +71,7 @@ public struct SchedulerProfileGenerationRequest: Codable, Equatable, Sendable {
         self.memoryLimitModelGB = memoryLimitModelGB
         self.maxCacheCap = max(maxCacheCap, 1)
         self.promptLookup = promptLookup
+        self.ngramTable = ngramTable
     }
 
     private static func normalizedSelectionProfile(_ value: String) -> String {
@@ -306,6 +311,9 @@ public struct SchedulerProfileGenerationPlan: Equatable, Sendable {
         }
         if let mtpDraftTokens = request.mtpDraftTokens {
             arguments += ["--mtp-draft-tokens", String(mtpDraftTokens)]
+        }
+        if let ngramTable = request.ngramTable {
+            arguments += ["--ngram-table", ngramTable]
         }
         if let promptLookup = request.promptLookup {
             arguments.append("--prompt-lookup")

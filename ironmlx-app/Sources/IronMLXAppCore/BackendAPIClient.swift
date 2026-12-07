@@ -9,6 +9,7 @@ public protocol BackendModelManaging: Sendable {
         maxCacheCap: Int?,
         pinned: Bool,
         promptLookup: BackendPromptLookupConfig?,
+        ngramTable: String?,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse
@@ -29,6 +30,7 @@ public extension BackendModelManaging {
             maxCacheCap: nil,
             pinned: false,
             promptLookup: nil,
+            ngramTable: nil,
             audio: nil,
             decision: nil
         )
@@ -176,6 +178,7 @@ public struct BackendAPIClient: Sendable {
         maxCacheCap: Int? = nil,
         pinned: Bool = false,
         promptLookup: BackendPromptLookupConfig? = nil,
+        ngramTable: String? = nil,
         audio: BackendAudioResources? = nil,
         decision: BackendDecisionSettings? = nil
     ) async throws -> BackendModelAdminResponse {
@@ -186,6 +189,7 @@ public struct BackendAPIClient: Sendable {
             maxCacheCap: maxCacheCap,
             pinned: pinned,
             promptLookup: promptLookup,
+            ngramTable: ngramTable,
             reloadWhenIdle: false,
             samplingDefaults: .empty,
             audio: audio,

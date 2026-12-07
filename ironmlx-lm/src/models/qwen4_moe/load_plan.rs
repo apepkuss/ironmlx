@@ -169,7 +169,7 @@ pub fn resident_component_options(
 ) -> Result<Vec<ResidentComponentOption>> {
     Ok(resident_ngram_table_bytes(path)?
         .map(|bytes| ResidentComponentOption {
-            id: "ngram_table",
+            id: crate::core::residency::NGRAM_TABLE_COMPONENT_ID,
             bytes,
             default: NgramTableMode::default_for(bytes, physical_ram_bytes),
         })

@@ -945,6 +945,7 @@ pub(crate) fn resolve_scheduler_for_model_with_speculative(
         mtp_model_dir,
         mtp_draft_tokens,
         prompt_lookup,
+        args.ngram_table,
         max_cache_cap_override,
     )
 }

@@ -498,6 +498,7 @@ pub fn build_engine_model_config(
             mtp.as_ref().map(|settings| settings.model_dir.as_path()),
             mtp.as_ref().and_then(|settings| settings.draft_tokens),
             prompt_lookup,
+            ngram_table,
             max_cache_cap_override,
         )?,
         max_cache_cap_override,
@@ -1350,6 +1351,7 @@ pub fn build_engine_model_config_for_pool(
             mtp_model_dir: mtp.as_ref().map(|settings| settings.model_dir.as_path()),
             mtp_draft_tokens: mtp.as_ref().and_then(|settings| settings.draft_tokens),
             prompt_lookup,
+            ngram_table: model.ngram_table,
             max_cache_cap_override: None,
         },
     )?;

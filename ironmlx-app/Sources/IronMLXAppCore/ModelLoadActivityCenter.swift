@@ -1238,6 +1238,7 @@ struct LoadTrackingModelManager: BackendModelManaging {
         maxCacheCap: Int?,
         pinned: Bool,
         promptLookup: BackendPromptLookupConfig?,
+        ngramTable: String?,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse {
@@ -1249,6 +1250,7 @@ struct LoadTrackingModelManager: BackendModelManaging {
                 maxCacheCap: maxCacheCap,
                 pinned: pinned,
                 promptLookup: promptLookup,
+                ngramTable: ngramTable,
                 reloadWhenIdle: false,
                 audio: audio,
                 decision: decision

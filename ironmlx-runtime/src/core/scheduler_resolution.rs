@@ -381,6 +381,7 @@ pub fn scheduler_runtime_context_for_model(
     mtp_model_dir: Option<&Path>,
     mtp_draft_tokens: Option<usize>,
     prompt_lookup: Option<crate::core::prompt_lookup::PromptLookupConfig>,
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
     logical_kv_cap_tokens: Option<usize>,
 ) -> Result<SchedulerAutotuneRuntimeContext> {
     let logical_kv_cap_tokens = logical_kv_cap_tokens
@@ -410,6 +411,7 @@ pub fn scheduler_runtime_context_for_model(
                 args.memory_limit_model_gb,
                 "--memory-limit-model-gb",
             )?,
+            ngram_table,
         },
     )
 }
@@ -499,6 +501,7 @@ pub fn resolve_scheduler_for_model_with_speculative(
     mtp_model_dir: Option<&Path>,
     mtp_draft_tokens: Option<usize>,
     prompt_lookup: Option<crate::core::prompt_lookup::PromptLookupConfig>,
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
     max_cache_cap_override: Option<usize>,
 ) -> Result<ResolvedSchedulerRuntime> {
     let scheduler_profile_store = if args.scheduler_profile.is_some() {
@@ -528,6 +531,7 @@ pub fn resolve_scheduler_for_model_with_speculative(
             mtp_model_dir,
             mtp_draft_tokens,
             prompt_lookup,
+            ngram_table,
             max_cache_cap_override,
         },
     )
@@ -684,6 +688,7 @@ pub struct SchedulerProfileRequest<'a> {
     pub mtp_model_dir: Option<&'a Path>,
     pub mtp_draft_tokens: Option<usize>,
     pub prompt_lookup: Option<crate::core::prompt_lookup::PromptLookupConfig>,
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
     pub max_cache_cap_override: Option<usize>,
 }
 
@@ -699,6 +704,7 @@ pub fn resolve_scheduler_for_model_with_store(
         mtp_model_dir,
         mtp_draft_tokens,
         prompt_lookup,
+        ngram_table,
         max_cache_cap_override,
     } = request;
     let runtime_context = scheduler_runtime_context_for_model(
@@ -707,6 +713,7 @@ pub fn resolve_scheduler_for_model_with_store(
         mtp_model_dir,
         mtp_draft_tokens,
         prompt_lookup,
+        ngram_table,
         max_cache_cap_override,
     )?;
     let explicit_profile = manifest_profile.or(args.scheduler_profile.as_deref());
@@ -834,6 +841,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("runtime context");
             SchedulerAutotuneRuntimeProfile {
@@ -867,6 +875,7 @@ mod tests {
                     mtp_model_dir: None,
                     mtp_draft_tokens: None,
                     prompt_lookup: None,
+                    ngram_table: None,
                     max_cache_cap_override: None,
                 },
             )
@@ -1041,6 +1050,7 @@ mod tests {
         let resolved = resolve_scheduler_for_model_with_speculative(
             &setup.args,
             &setup.model_dir,
+            None,
             None,
             None,
             None,
