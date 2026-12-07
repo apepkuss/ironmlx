@@ -6623,6 +6623,18 @@
           <button class="btn-cancel prompt-lookup-clear" type="button" onclick="clearSharedPromptLookup()" data-i18n="prompt_lookup_clear">Clear Reuse History</button>
         </div>
       </div>
+      <div id="modal-ngram-table-section" style="display:none;margin-top:14px;border-top:0.5px solid var(--border);padding-top:14px;">
+        <div class="modal-row">
+          <div class="modal-field">
+            <div class="field-label-with-help"><label for="modal-ngram-table"><span data-i18n="ngram_table_mode">N-GRAM TABLE</span> <span id="modal-ngram-table-size"></span></label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About the n-gram table" data-i18n-aria-label="ngram_table_help_label" aria-describedby="ngram-table-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="ngram-table-help" role="tooltip" data-i18n="ngram_table_help">This model looks up an n-gram table for every token. Keeping it in memory processes prompts faster; reading it from disk saves that memory. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.</span></span></div>
+            <select id="modal-ngram-table">
+              <option value="resident" data-i18n="ngram_table_resident">Keep in memory</option>
+              <option value="stream" data-i18n="ngram_table_stream">Read from disk</option>
+            </select>
+            <div class="model-params-scheduler-profile" id="modal-ngram-table-status" hidden></div>
+          </div>
+        </div>
+      </div>
     </div>
     <div class="modal-footer">
       <span class="modal-footer-hint" id="modal-params-unsaved-hint" role="status" data-i18n="params_unsaved_changes" hidden>You have unsaved changes. Save them, or choose Cancel to discard them.</span>
@@ -7294,6 +7306,15 @@
       warn_scheduler_profile_hardware_mismatch: "This model's scheduler profile was generated on different hardware, so the default scheduler configuration is used this time. Tune it again on this Mac to get scheduling suited to this machine.",
       warn_scheduler_profile_unusable: "This model's scheduler profile can't be used (the file is damaged or no longer valid), so the default scheduler configuration is used this time. Tune it again in Models → Tuning.",
       warn_model_reload_deferred: "The model is processing requests. New parameters will be applied automatically after the model becomes idle.",
+      ngram_table_mode: "N-GRAM TABLE",
+      ngram_table_help_label: "About the n-gram table",
+      ngram_table_help: "This model looks up an n-gram table for every token. Keeping it in memory processes prompts faster; reading it from disk saves that memory. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.",
+      ngram_table_resident: "Keep in memory",
+      ngram_table_stream: "Read from disk",
+      ngram_table_now_resident: "Loaded now: kept in memory",
+      ngram_table_now_stream: "Loaded now: read from disk",
+      ngram_table_now_fallback: "Loaded now: read from disk. Keeping it in memory needs {required} GB, but only {available} GB was left",
+      warn_ngram_table_streamed: "The n-gram table needs {required} GB to stay in memory, but only {available} GB was left beside the rest of the model. This load reads it from disk; your setting is unchanged.",
       err_benchmark_oom: "Insufficient GPU memory for {batch_size}x batch (pp{pp}). Estimated need: {need_mb}MB, available: {avail_mb}MB. Try reducing batch size or prompt length.",
       err_benchmark_active_requests: "Benchmark cannot start while requests are running or queued. Active: {active_requests}, queued: {queued_requests}.",
       err_benchmark_already_running: "A benchmark session is already running.",
@@ -8177,6 +8198,15 @@
       warn_scheduler_profile_hardware_mismatch: "该模型的 scheduler profile 是在其他硬件上生成的，本次使用默认调度配置。在本机重新调优即可获得适合本机的调度。",
       warn_scheduler_profile_unusable: "该模型的 scheduler profile 无法使用（文件损坏或已失效），本次使用默认调度配置。请在「模型 → 性能调优」中重新调优。",
       warn_model_reload_deferred: "模型正在处理请求，新参数将在该模型空闲后自动重新加载。",
+      ngram_table_mode: "N-GRAM 表",
+      ngram_table_help_label: "了解 n-gram 表",
+      ngram_table_help: "该模型每个 token 都要查 n-gram 表。常驻内存时提示词处理更快；从磁盘读取可省下这部分内存。若加载时内存放不下，本次加载会改为从磁盘读取并提示你。",
+      ngram_table_resident: "常驻内存",
+      ngram_table_stream: "从磁盘读取",
+      ngram_table_now_resident: "当前加载：常驻内存",
+      ngram_table_now_stream: "当前加载：从磁盘读取",
+      ngram_table_now_fallback: "当前加载：从磁盘读取。常驻需要 {required} GB，但只剩 {available} GB",
+      warn_ngram_table_streamed: "n-gram 表常驻需要 {required} GB，但模型其余部分之外只剩 {available} GB。本次加载改为从磁盘读取，你的设置保持不变。",
       err_benchmark_oom: "GPU 显存不足以跑 {batch_size}x batch (pp{pp})。预估需要 {need_mb}MB，可用 {avail_mb}MB。请减小批大小或 prompt 长度。",
       err_benchmark_active_requests: "当前仍有推理请求正在执行或排队，无法启动基准测试。活跃：{active_requests}，排队：{queued_requests}。",
       err_benchmark_already_running: "已有一个基准测试会话正在运行。",
@@ -9068,6 +9098,15 @@
       warn_scheduler_profile_hardware_mismatch: "此模型的 scheduler profile 是在其他硬體上產生的，本次使用預設調度設定。在本機重新調校即可取得適合本機的調度。",
       warn_scheduler_profile_unusable: "此模型的 scheduler profile 無法使用（檔案損壞或已失效），本次使用預設調度設定。請在「模型 → 效能調校」中重新調校。",
       warn_model_reload_deferred: "模型正在處理請求，新參數將在該模型閒置後自動重新載入。",
+      ngram_table_mode: "N-GRAM 表",
+      ngram_table_help_label: "瞭解 n-gram 表",
+      ngram_table_help: "此模型每個 token 都要查 n-gram 表。常駐記憶體時提示詞處理更快；從磁碟讀取可省下這部分記憶體。若載入時記憶體放不下，本次載入會改為從磁碟讀取並提示你。",
+      ngram_table_resident: "常駐記憶體",
+      ngram_table_stream: "從磁碟讀取",
+      ngram_table_now_resident: "目前載入：常駐記憶體",
+      ngram_table_now_stream: "目前載入：從磁碟讀取",
+      ngram_table_now_fallback: "目前載入：從磁碟讀取。常駐需要 {required} GB，但只剩 {available} GB",
+      warn_ngram_table_streamed: "n-gram 表常駐需要 {required} GB，但模型其餘部分之外只剩 {available} GB。本次載入改為從磁碟讀取，你的設定保持不變。",
       err_benchmark_oom: "GPU 記憶體不足以執行 {batch_size}x batch (pp{pp})。預估需要 {need_mb}MB，可用 {avail_mb}MB。請減少批次大小或 prompt 長度。",
       bench_server_unavailable: "伺服器不可用，可能正在重新啟動，請稍後再試。",
       model_deleted: "模型已成功刪除。",
@@ -9954,6 +9993,15 @@
       warn_scheduler_profile_hardware_mismatch: "このモデルの scheduler profile は別のハードウェアで生成されたため、今回はデフォルトのスケジューラ設定を使用します。この Mac で再度チューニングすると、このマシンに合ったスケジューリングになります。",
       warn_scheduler_profile_unusable: "このモデルの scheduler profile は使用できません（ファイルが破損しているか、無効になっています）。今回はデフォルトのスケジューラ設定を使用します。「モデル → 性能チューニング」で再度チューニングしてください。",
       warn_model_reload_deferred: "モデルはリクエストを処理中です。新しいパラメータはモデルがアイドル状態になった後に自動で適用されます。",
+      ngram_table_mode: "N-GRAM テーブル",
+      ngram_table_help_label: "n-gram テーブルについて",
+      ngram_table_help: "このモデルはトークンごとに n-gram テーブルを参照します。メモリに常駐させるとプロンプト処理が速くなり、ディスクから読み込むとその分のメモリを節約できます。読み込み時にメモリに収まらない場合は、その読み込みではディスクから読み込み、お知らせします。",
+      ngram_table_resident: "メモリに常駐",
+      ngram_table_stream: "ディスクから読み込む",
+      ngram_table_now_resident: "現在の読み込み：メモリに常駐",
+      ngram_table_now_stream: "現在の読み込み：ディスクから読み込み",
+      ngram_table_now_fallback: "現在の読み込み：ディスクから読み込み。常駐には {required} GB 必要ですが、残りは {available} GB でした",
+      warn_ngram_table_streamed: "n-gram テーブルの常駐には {required} GB 必要ですが、モデルの他の部分を除くと {available} GB しか残っていません。今回の読み込みではディスクから読み込みます。設定は変更されません。",
       err_benchmark_oom: "{batch_size}x batch (pp{pp}) を実行するための GPU メモリが不足しています。必要：約 {need_mb}MB、利用可能：{avail_mb}MB。バッチサイズまたは prompt 長を減らしてください。",
       bench_server_unavailable: "サーバーが利用できません。再起動中の可能性があります。しばらくしてから再試行してください。",
       model_deleted: "モデルが正常に削除されました。",
@@ -10840,6 +10888,15 @@
       warn_scheduler_profile_hardware_mismatch: "이 모델의 scheduler profile은 다른 하드웨어에서 생성되어 이번에는 기본 스케줄러 설정을 사용합니다. 이 Mac에서 다시 튜닝하면 이 기기에 맞는 스케줄링을 사용할 수 있습니다.",
       warn_scheduler_profile_unusable: "이 모델의 scheduler profile을 사용할 수 없어(파일 손상 또는 만료) 이번에는 기본 스케줄러 설정을 사용합니다. '모델 → 성능 튜닝'에서 다시 튜닝하세요.",
       warn_model_reload_deferred: "모델이 요청을 처리 중입니다. 새 파라미터는 모델이 유휴 상태가 된 뒤 자동으로 적용됩니다.",
+      ngram_table_mode: "N-GRAM 테이블",
+      ngram_table_help_label: "n-gram 테이블 정보",
+      ngram_table_help: "이 모델은 토큰마다 n-gram 테이블을 조회합니다. 메모리에 상주시키면 프롬프트 처리가 빨라지고, 디스크에서 읽으면 그만큼 메모리를 절약합니다. 로드할 때 메모리에 들어가지 않으면 그 로드에서는 디스크에서 읽고 알려 드립니다.",
+      ngram_table_resident: "메모리에 상주",
+      ngram_table_stream: "디스크에서 읽기",
+      ngram_table_now_resident: "현재 로드: 메모리에 상주",
+      ngram_table_now_stream: "현재 로드: 디스크에서 읽기",
+      ngram_table_now_fallback: "현재 로드: 디스크에서 읽기. 상주하려면 {required} GB가 필요하지만 {available} GB만 남아 있었습니다",
+      warn_ngram_table_streamed: "n-gram 테이블을 메모리에 상주시키려면 {required} GB가 필요하지만 모델의 나머지 부분 외에 {available} GB만 남아 있습니다. 이번 로드에서는 디스크에서 읽으며 설정은 바뀌지 않습니다.",
       err_benchmark_oom: "{batch_size}x batch (pp{pp})를 실행하기에 GPU 메모리가 부족합니다. 예상: {need_mb}MB, 가용: {avail_mb}MB. 배치 크기 또는 prompt 길이를 줄여 주세요.",
       bench_server_unavailable: "서버를 사용할 수 없습니다. 재시작 중일 수 있습니다. 잠시 후 다시 시도하세요.",
       model_deleted: "모델이 성공적으로 삭제되었습니다.",
@@ -12204,11 +12261,21 @@
     if (result.warning_code) {
       const key = 'warn_' + result.warning_code;
       if (dict[key]) {
-        return dict[key].replace(/\{(\w+)\}/g, (m, k) => (k in result) ? result[k] : m);
+        const fields = Object.assign({}, warningFields(result), result);
+        return dict[key].replace(/\{(\w+)\}/g, (m, k) => (k in fields) ? fields[k] : m);
       }
     }
     if (result.warning) console.warn('IronMLX operation completed with warnings:', result.warning);
     return dict.warning_operation_completed || 'The operation completed with warnings.';
+  }
+
+  // Figures a warning carries only in its English message.
+  function warningFields(result) {
+    if (result.warning_code === 'ngram_table_streamed') {
+      const match = String(result.warning || '').match(/needs ([\d.]+) GB .* only ([\d.]+) GB/);
+      return match ? { required: match[1], available: match[2] } : { required: '--', available: '--' };
+    }
+    return {};
   }
 
   function localizeBackendErrorMessage(message, fallbackKey) {
@@ -13286,6 +13353,7 @@
     renderDFlash2Params(local, saved);
     renderPromptLookupParams(saved);
     renderParamsSchedulerProfile(name);
+    resetNgramTableParams(name);
     document.getElementById('modal-params-unsaved-hint').hidden = true;
     document.getElementById('model-params-modal').classList.add('open');
     document.querySelector('#model-params-modal .model-params-modal').scrollTop = 0;
@@ -13314,7 +13382,67 @@
     const modal = document.getElementById('model-params-modal');
     if (modal && modal.classList.contains('open')) {
       renderParamsSchedulerProfile(window.__CURRENT_PARAM_MODEL__);
+      renderNgramTableStatus(window.__CURRENT_PARAM_MODEL__);
     }
+  }
+
+  // The n-gram table option appears only when the backend reports the model
+  // has a table it can hold in memory or read from disk.
+  function resetNgramTableParams(modelId) {
+    document.getElementById('modal-ngram-table-section').style.display = 'none';
+    window.__NGRAM_TABLE_OPTION__ = null;
+    apiPost('/admin/api/models/options', { model: modelId });
+  }
+
+  function formatNgramTableGB(bytes) {
+    return (Number(bytes || 0) / 1e9).toFixed(1);
+  }
+
+  function onModelOptionsResult(result) {
+    const modal = document.getElementById('model-params-modal');
+    const modelId = window.__CURRENT_PARAM_MODEL__;
+    if (!result || !result.success || result.model !== modelId
+        || !modal.classList.contains('open')) return;
+    const components = Array.isArray(result.options?.resident_components)
+      ? result.options.resident_components : [];
+    const option = components.find(item => item && item.id === 'ngram_table');
+    if (!option) return;
+    // Filling the field is not an edit: keep the dialog unchanged when it was.
+    const untouched = paramsModalFormState() === window.__PARAMS_MODAL_OPENED_STATE__;
+    window.__NGRAM_TABLE_OPTION__ = option;
+    const saved = (window.__MODEL_PARAMS__ || {})[modelId] || {};
+    const select = document.getElementById('modal-ngram-table');
+    select.value = ['resident', 'stream'].includes(saved.ngram_table)
+      ? saved.ngram_table : option.default;
+    document.getElementById('modal-ngram-table-size').textContent =
+      '(' + formatNgramTableGB(option.bytes) + ' GB)';
+    document.getElementById('modal-ngram-table-section').style.display = '';
+    renderNgramTableStatus(modelId);
+    if (untouched) window.__PARAMS_MODAL_OPENED_STATE__ = paramsModalFormState();
+  }
+
+  // How the loaded model holds its table now, including a resident request
+  // this load had to read from disk.
+  function renderNgramTableStatus(modelId) {
+    const line = document.getElementById('modal-ngram-table-status');
+    if (!line) return;
+    const dict = I18N[currentLang] || I18N.en;
+    const runtime = (window.__RUNTIME_MODELS__ || [])
+      .find(item => item && (item.id || item.model) === modelId);
+    const report = runtime?.ngram_table;
+    if (!window.__NGRAM_TABLE_OPTION__ || !report) {
+      line.hidden = true;
+      line.textContent = '';
+      return;
+    }
+    const fellBack = report.requested === 'resident' && report.mode === 'stream';
+    const text = fellBack
+      ? dict.ngram_table_now_fallback
+        .replace('{required}', formatNgramTableGB(report.table_bytes))
+        .replace('{available}', formatNgramTableGB(report.available_bytes))
+      : (report.mode === 'resident' ? dict.ngram_table_now_resident : dict.ngram_table_now_stream);
+    line.hidden = false;
+    line.textContent = text;
   }
 
   function renderDFlash2Params(local, saved) {
@@ -13603,7 +13731,8 @@
       prompt_lookup_enabled: capabilities.supports_prompt_lookup !== false
         && document.getElementById('modal-prompt-lookup-enabled').checked,
       prompt_lookup_cross_request: capabilities.supports_prompt_lookup !== false
-        && document.getElementById('modal-prompt-lookup-cross-request').checked
+        && document.getElementById('modal-prompt-lookup-cross-request').checked,
+      ngram_table: ngramTableParam(modelId)
     };
     // Persist first. Swift sends the authoritative model parameter map back only
     // after the versioned configuration transaction commits successfully.
@@ -13611,6 +13740,16 @@
       window.webkit.messageHandlers.saveModelParams.postMessage(JSON.stringify(params));
     }
     closeParamsModal();
+  }
+
+  // The model's default is not stored, so the model keeps following it;
+  // without the backend's answer yet the saved choice is kept.
+  function ngramTableParam(modelId) {
+    const option = window.__NGRAM_TABLE_OPTION__;
+    const saved = ((window.__MODEL_PARAMS__ || {})[modelId] || {}).ngram_table || '';
+    if (!option) return saved;
+    const value = document.getElementById('modal-ngram-table').value;
+    return value === option.default ? '' : value;
   }
 
   function onModelParamsSaved(jsonStr) {
@@ -21455,6 +21594,8 @@
       } else if (path === '/admin/api/models/download/cancel'
           || path === '/admin/api/models/download/reminders/dismiss') {
         refreshDownloadQueue();
+      } else if (path === '/admin/api/models/options') {
+        onModelOptionsResult(JSON.parse(jsonStr || 'null'));
       } else if (path === '/admin/api/prompt-lookup/clear') {
         const result = JSON.parse(jsonStr || '{}');
         if (result.success) {

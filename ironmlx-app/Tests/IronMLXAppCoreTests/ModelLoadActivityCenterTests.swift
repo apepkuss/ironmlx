@@ -796,7 +796,7 @@ private actor SlowModelRegistrar: BackendModelLoading {
         pinned: Bool?,
         mtpModelDir: String?,
         mtpDraftTokens: Int?,
-        promptLookup: BackendPromptLookupConfig?,
+        promptLookup: BackendPromptLookupConfig?, ngramTable: String?,
         samplingDefaults: BackendSamplingDefaults,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
@@ -818,7 +818,7 @@ private actor SlowModelRegistrar: BackendModelLoading {
         pinned: Bool,
         mtpModelDir: String?,
         mtpDraftTokens: Int?,
-        promptLookup: BackendPromptLookupConfig?,
+        promptLookup: BackendPromptLookupConfig?, ngramTable: String?,
         reloadWhenIdle: Bool,
         samplingDefaults: BackendSamplingDefaults,
         audio: BackendAudioResources?,

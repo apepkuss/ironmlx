@@ -385,6 +385,9 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
             confirmed?.dflash2TensorBatchMaxWidth =
                 capturedByID[model.id]?.dflash2TensorBatchMaxWidth
             confirmed?.promptLookup = model.promptLookup
+            if let requested = model.ngramTable?.requested {
+                confirmed?.ngramTable = requested
+            }
             return confirmed!
         }
         confirmedSnapshot = BackendRecoverySnapshot(config: config, models: confirmedModels)

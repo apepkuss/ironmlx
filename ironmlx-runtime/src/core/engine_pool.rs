@@ -174,6 +174,8 @@ pub struct EngineLoadedModelInfo {
     pub native_output_dialect: Option<ironmlx_lm::core::native_output::NativeOutputDialect>,
     /// Scheduler configuration in effect; `None` without a causal scheduler.
     pub scheduler_profile: Option<crate::core::scheduler_resolution::SchedulerProfileKind>,
+    /// How the loaded model holds its n-gram table, for a model that has one.
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
 }
 
 struct EnginePoolInner {
@@ -244,6 +246,8 @@ struct EngineSlot {
     /// through tasks holding it, but must not overwrite the current slot's
     /// entry in the metrics hub.
     metrics_attached: AtomicBool,
+    /// What the current load decided for the model's n-gram table.
+    ngram_table: std::sync::Mutex<Option<ironmlx_lm::core::residency::NgramTableReport>>,
 }
 
 /// How the caller of a load is identified in the load registry.
@@ -1388,6 +1392,7 @@ impl EnginePoolState {
         let draft_bytes = flash_mtp_bytes(model)?;
         let limit = self.inner.runtime.memory_limits.model_memory_limit_bytes;
         let active = self.inner.runtime.active_kv_offload.clone();
+        let ngram_table = model.ngram_table;
         tokio::task::spawn_blocking(move || {
             super::flash_load::plan_with_active_occupied(
                 &path,
@@ -1398,6 +1403,7 @@ impl EnginePoolState {
                 limit,
                 occupied,
                 &active,
+                ngram_table,
             )
             .map(Some)
         })
@@ -1958,6 +1964,10 @@ impl EnginePoolState {
                 prompt_lookup: slot.model.prompt_lookup,
                 native_output_dialect: engine.native_output_dialect(),
                 scheduler_profile: slot.model.scheduler_profile_kind,
+                ngram_table: *slot
+                    .ngram_table
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
             });
         }
         models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -2256,13 +2266,14 @@ impl EnginePoolInner {
                 limit: self.runtime.memory_limits.model_memory_limit_bytes,
                 minimum_occupied: planned_occupied,
                 active: &self.runtime.active_kv_offload,
+                ngram_table: model.ngram_table,
             };
             let mut admission = request.admission();
             // The load shows as preparing memory while host memory recovers;
             // a cancel ends the wait.
             Some(loop {
                 match admission.poll() {
-                    super::flash_load::AdmissionStep::Done(plan) => break plan?,
+                    super::flash_load::AdmissionStep::Done(plan) => break (*plan)?,
                     super::flash_load::AdmissionStep::Wait(delay) => {
                         tracker.checkpoint()?;
                         tokio::time::sleep(delay).await;
@@ -2619,6 +2630,7 @@ impl EngineSlot {
             pending_load: std::sync::Mutex::new(None),
             metrics,
             metrics_attached: AtomicBool::new(true),
+            ngram_table: std::sync::Mutex::new(None),
         }
     }
 
@@ -3024,6 +3036,12 @@ impl EngineSlot {
             load_attempts
         };
 
+        let ngram_table = flash_plan
+            .as_ref()
+            .and_then(super::flash_load::FlashPlan::ngram_table);
+        if let Some(warning) = ngram_table.as_ref().and_then(ngram_table_fallback_warning) {
+            tracker.add_warning(warning);
+        }
         let snapshot_use_lease = match ModelSnapshotUseLease::acquire(&self.model.path) {
             Ok(lease) => lease.map(Arc::new),
             Err(error) => {
@@ -3077,6 +3095,10 @@ impl EngineSlot {
         if let Some(reservation) = load_reservation {
             reservation.commit();
         }
+        *self
+            .ngram_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ngram_table;
         global_process_memory_governor().sample_process();
         let now = unix_time_ms();
         let engine = Arc::new(engine);
@@ -3305,6 +3327,25 @@ impl EngineSlot {
 /// Flash models keep their text weights resident with a lease of their own
 /// instead of the generic pins: record what was decided beside the pins, so
 /// it shows in health and later decisions count it.
+pub const NGRAM_TABLE_STREAMED_WARNING_CODE: &str = "ngram_table_streamed";
+
+/// The load's notice when the user asked for a resident n-gram table that did
+/// not fit, so this load streams it.
+pub fn ngram_table_fallback_warning(
+    report: &ironmlx_lm::core::residency::NgramTableReport,
+) -> Option<LoadWarning> {
+    const GB: f64 = 1e9;
+    report.fell_back().then(|| LoadWarning {
+        code: NGRAM_TABLE_STREAMED_WARNING_CODE.to_owned(),
+        message: format!(
+            "The n-gram table needs {:.1} GB to stay resident but only {:.1} GB is left \
+             beside the rest of the model; it is read from disk for this load.",
+            report.table_bytes as f64 / GB,
+            report.available_bytes.unwrap_or(0) as f64 / GB
+        ),
+    })
+}
+
 fn record_flash_residency(
     model_id: &str,
     runtime: &EngineRuntimeOptions,
@@ -5176,6 +5217,7 @@ mod tests {
             mtp_model_dir: None,
             mtp_draft_tokens: None,
             prompt_lookup: None,
+            ngram_table: None,
         }
     }
 
@@ -5233,6 +5275,7 @@ mod tests {
             scheduler_profile_kind: None,
             mtp: None,
             prompt_lookup: None,
+            ngram_table: None,
             sampling_defaults: SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities: EngineModelCapabilities::for_architecture(
@@ -6256,6 +6299,7 @@ mod tests {
             pending_load: std::sync::Mutex::new(None),
             metrics: pool.metrics_hub(),
             metrics_attached: std::sync::atomic::AtomicBool::new(true),
+            ngram_table: std::sync::Mutex::new(None),
         });
 
         let error = slot

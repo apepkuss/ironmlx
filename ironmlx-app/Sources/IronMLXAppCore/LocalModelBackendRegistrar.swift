@@ -486,6 +486,7 @@ public enum LocalModelBackendRegistrar {
             promptLookup: capabilities?.supportsPromptLookup != false
                 ? parameters?.promptLookupConfig
                 : nil,
+            ngramTable: parameters?.ngramTableValue,
             samplingDefaults: (parameters?.samplingDefaults ?? .empty)
                 .filtered(for: capabilities),
             // `audioResources` is nil for every type but TTS; the caller's
@@ -514,6 +515,7 @@ public enum LocalModelBackendRegistrar {
             mtpModelDir: registration.mtpModelDir,
             mtpDraftTokens: registration.mtpDraftTokens,
             promptLookup: registration.promptLookup,
+            ngramTable: registration.ngramTable,
             samplingDefaults: registration.samplingDefaults,
             audio: registration.audio,
             decision: registration.decision

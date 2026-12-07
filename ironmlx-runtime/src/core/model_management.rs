@@ -22,6 +22,7 @@ use super::scheduler_resolution::{
 use crate::Result;
 use anyhow::bail;
 use anyhow::Context;
+use ironmlx_lm::core::residency::NgramTableMode;
 use ironmlx_lm::models::ModelArchitecture;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -195,6 +196,7 @@ struct PendingModelReload {
     sampling_defaults_override: SamplingDefaults,
     mtp: Option<crate::core::engine_pool::EngineMtpSettings>,
     prompt_lookup: Option<PromptLookupConfig>,
+    ngram_table: Option<NgramTableMode>,
     pinned: bool,
     set_default: bool,
     defer_when_busy: bool,
@@ -219,6 +221,7 @@ pub struct ModelLoadRequest {
     pub sampling_defaults: SamplingDefaults,
     pub mtp: Option<crate::core::engine_pool::EngineMtpSettings>,
     pub prompt_lookup: Option<PromptLookupConfig>,
+    pub ngram_table: Option<NgramTableMode>,
     pub pinned: bool,
     pub set_default: bool,
     pub reload_when_idle: bool,
@@ -240,6 +243,7 @@ impl ModelLoadRequest {
             sampling_defaults_override: self.sampling_defaults,
             mtp: self.mtp.clone(),
             prompt_lookup: self.prompt_lookup,
+            ngram_table: self.ngram_table,
             pinned: self.pinned,
         }
     }
@@ -256,6 +260,7 @@ pub struct EngineModelBuildRequest<'a> {
     pub sampling_defaults_override: SamplingDefaults,
     pub mtp: Option<crate::core::engine_pool::EngineMtpSettings>,
     pub prompt_lookup: Option<PromptLookupConfig>,
+    pub ngram_table: Option<NgramTableMode>,
     pub pinned: bool,
 }
 
@@ -274,6 +279,7 @@ pub fn build_engine_model_config(
         sampling_defaults_override,
         mtp,
         prompt_lookup,
+        ngram_table,
         pinned,
     } = request;
     // The model's own concurrency resolves exactly as `--max-sequences`
@@ -412,6 +418,7 @@ pub fn build_engine_model_config(
                 scheduler_profile_kind: None,
                 mtp: None,
                 prompt_lookup: None,
+                ngram_table: None,
                 sampling_defaults: SamplingDefaults::default(),
                 default_max_output_tokens: None,
                 capabilities: EngineModelCapabilities::audio(),
@@ -443,6 +450,7 @@ pub fn build_engine_model_config(
                 scheduler_profile_kind: None,
                 mtp: None,
                 prompt_lookup: None,
+                ngram_table: None,
                 sampling_defaults: SamplingDefaults::default(),
                 default_max_output_tokens: None,
                 capabilities: EngineModelCapabilities::image_generation(),
@@ -475,6 +483,7 @@ pub fn build_engine_model_config(
                 scheduler_profile_kind: None,
                 mtp: None,
                 prompt_lookup: None,
+                ngram_table: None,
                 sampling_defaults: sampling_defaults_override,
                 default_max_output_tokens,
                 capabilities,
@@ -529,6 +538,7 @@ pub fn build_engine_model_config(
             scheduler_runtime_profile: Some(resolved.scheduler_runtime_profile),
             mtp,
             prompt_lookup,
+            ngram_table,
             sampling_defaults,
             default_max_output_tokens,
             capabilities,
@@ -722,6 +732,23 @@ impl ModelLoadWarning {
     }
 }
 
+/// `warning` of a finished load, or else the notice that `model_id`'s
+/// resident n-gram table did not fit and is streamed.
+fn with_ngram_table_warning(
+    warning: Option<ModelLoadWarning>,
+    loaded: &[crate::core::engine_pool::EngineLoadedModelInfo],
+    model_id: &str,
+) -> Option<ModelLoadWarning> {
+    warning.or_else(|| {
+        let report = loaded.iter().find(|m| m.id == model_id)?.ngram_table?;
+        let warning = crate::core::engine_pool::ngram_table_fallback_warning(&report)?;
+        Some(ModelLoadWarning::new(
+            crate::core::engine_pool::NGRAM_TABLE_STREAMED_WARNING_CODE,
+            warning.message,
+        ))
+    })
+}
+
 fn ensure_gpu_memory_headroom() -> std::result::Result<(), ModelManagementError> {
     let memory = mlx::memory::snapshot();
     if let Some(max_recommended) = memory.max_recommended_bytes {
@@ -806,6 +833,7 @@ impl ModelManagement {
             sampling_defaults_override: parsed.sampling_defaults,
             mtp: parsed.mtp.clone(),
             prompt_lookup: parsed.prompt_lookup,
+            ngram_table: parsed.ngram_table,
             pinned: parsed.pinned,
             set_default: parsed.set_default,
             defer_when_busy: parsed.defer_when_busy,
@@ -864,11 +892,13 @@ impl ModelManagement {
             .await
             .map_err(ModelManagementError::Load)?;
         let loaded_models = self.pool.loaded_model_infos().await;
+        let warning =
+            with_ngram_table_warning(load.warning, &loaded_models, &parsed.model_reference);
         Ok(ModelManagementOutcome::new(
             ModelManagementStatus::Loaded,
             Some(parsed.model_reference),
             loaded_models,
-            load.warning,
+            warning,
         )
         .with_load_id(parsed.load_id))
     }
@@ -937,6 +967,7 @@ impl ModelManagement {
                 sampling_defaults_override: reload.sampling_defaults_override,
                 mtp: reload.mtp.clone(),
                 prompt_lookup: reload.prompt_lookup,
+                ngram_table: reload.ngram_table,
                 pinned: reload.pinned,
             },
         )
@@ -954,11 +985,13 @@ impl ModelManagement {
             .await
             .map_err(ModelManagementError::Load)?;
         let loaded_models = self.pool.loaded_model_infos().await;
+        let warning =
+            with_ngram_table_warning(load.warning, &loaded_models, &reload.model_reference);
         Ok(ModelManagementOutcome::new(
             ModelManagementStatus::Reloaded,
             Some(reload.model_reference),
             loaded_models,
-            load.warning,
+            warning,
         )
         .with_load_id(reload.load_id))
     }
@@ -1015,6 +1048,7 @@ impl ModelManagement {
                         sampling_defaults_override: reload.sampling_defaults_override,
                         mtp: reload.mtp.clone(),
                         prompt_lookup: reload.prompt_lookup,
+                        ngram_table: reload.ngram_table,
                         pinned: reload.pinned,
                     },
                 );
@@ -1065,6 +1099,7 @@ fn decision_model_config(id: String, path: PathBuf, pinned: bool) -> EngineModel
         scheduler_profile_kind: None,
         mtp: None,
         prompt_lookup: None,
+        ngram_table: None,
         sampling_defaults: SamplingDefaults::default(),
         default_max_output_tokens: None,
         capabilities: EngineModelCapabilities::decision(),
@@ -1183,6 +1218,7 @@ pub fn build_engine_model_config_for_pool(
             scheduler_profile_kind: None,
             mtp: None,
             prompt_lookup: None,
+            ngram_table: None,
             sampling_defaults: SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities: EngineModelCapabilities::audio(),
@@ -1215,6 +1251,7 @@ pub fn build_engine_model_config_for_pool(
             scheduler_profile_kind: Some(SchedulerProfileKind::Default),
             mtp,
             prompt_lookup,
+            ngram_table: model.ngram_table,
             sampling_defaults: crate::core::runtime_config::SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities: crate::core::engine_pool::EngineModelCapabilities::for_architecture(
@@ -1256,6 +1293,7 @@ pub fn build_engine_model_config_for_pool(
             scheduler_profile_kind: None,
             mtp: None,
             prompt_lookup: None,
+            ngram_table: None,
             sampling_defaults: crate::core::runtime_config::SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities: crate::core::engine_pool::EngineModelCapabilities::image_generation(),
@@ -1296,6 +1334,7 @@ pub fn build_engine_model_config_for_pool(
             scheduler_profile_kind: None,
             mtp: None,
             prompt_lookup: None,
+            ngram_table: None,
             sampling_defaults: crate::core::runtime_config::SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities,
@@ -1334,6 +1373,7 @@ pub fn build_engine_model_config_for_pool(
         scheduler_runtime_profile: Some(resolved.scheduler_runtime_profile),
         mtp,
         prompt_lookup,
+        ngram_table: model.ngram_table,
         // Like a model the App loads: requests that leave sampling out follow
         // the checkpoint's generation_config.json.
         sampling_defaults,

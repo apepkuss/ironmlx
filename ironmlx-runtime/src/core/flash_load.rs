@@ -2,6 +2,7 @@
 use anyhow::Result;
 use ironmlx_lm::core::active_pages::ActivePagesConfig;
 use ironmlx_lm::core::loader::Loader;
+use ironmlx_lm::core::residency::NgramTableMode;
 use ironmlx_lm::models::{qwen4_exp, qwen4_moe};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -19,6 +20,21 @@ pub fn is_flash(path: &Path) -> Result<bool> {
     ))
 }
 
+/// The weights of the model at `path` its user may hold resident or stream,
+/// from its config and checkpoint headers only.
+pub fn resident_component_options(
+    path: &Path,
+) -> Result<Vec<ironmlx_lm::core::residency::ResidentComponentOption>> {
+    if !path.join("config.json").is_file() {
+        return Ok(Vec::new());
+    }
+    let physical = super::memory_budget::system_total_ram_bytes() as u64;
+    Ok(match read_model_type(path)?.as_str() {
+        "qwen4_moe" => qwen4_moe::load_plan::resident_component_options(path, physical)?,
+        _ => Vec::new(),
+    })
+}
+
 /// The admitted load plan of a model built on the shared Flash graph
 /// components. Each model keeps its own planner; the runtime only needs the
 /// weight-loading and admission figures they have in common.
@@ -30,6 +46,7 @@ pub enum FlashPlan {
 }
 
 impl FlashPlan {
+    #[allow(clippy::too_many_arguments)]
     fn inspect(
         path: &Path,
         available: usize,
@@ -38,6 +55,7 @@ impl FlashPlan {
         chunk: usize,
         draft_bytes: u64,
         active_pages: Option<ActivePagesConfig>,
+        ngram_table: Option<NgramTableMode>,
     ) -> Result<Self> {
         let available = available as u64;
         Ok(match read_model_type(path)?.as_str() {
@@ -50,6 +68,8 @@ impl FlashPlan {
                     draft_bytes,
                 );
                 request.active_pages = active_pages;
+                request.ngram_table = ngram_table;
+                request.physical_ram_bytes = super::memory_budget::system_total_ram_bytes() as u64;
                 Self::Qwen4(qwen4_moe::load_plan::Qwen4LoadPlan::inspect(
                     path,
                     &request.with_environment()?,
@@ -101,6 +121,14 @@ impl FlashPlan {
         match self {
             Self::FlashNext(plan) => plan.vision_weight_bytes,
             Self::Qwen4(plan) => plan.vision_weight_bytes,
+        }
+    }
+
+    /// What this plan decided for the model's n-gram table, if it has one.
+    pub fn ngram_table(&self) -> Option<ironmlx_lm::core::residency::NgramTableReport> {
+        match self {
+            Self::FlashNext(_) => None,
+            Self::Qwen4(plan) => plan.ngram_table,
         }
     }
 
@@ -219,6 +247,7 @@ pub(crate) struct FlashPlanRequest<'a> {
     pub limit: Option<usize>,
     pub minimum_occupied: usize,
     pub active: &'a super::cache::ActiveKvOffloadConfig,
+    pub ngram_table: Option<NgramTableMode>,
 }
 
 impl FlashPlanRequest<'_> {
@@ -234,6 +263,7 @@ impl FlashPlanRequest<'_> {
             self.chunk,
             self.draft_bytes,
             active_pages,
+            self.ngram_table,
         )
     }
 
@@ -342,7 +372,7 @@ fn classify_attempt<P>(
 }
 
 pub(crate) enum AdmissionStep {
-    Done(Result<FlashPlan>),
+    Done(Box<Result<FlashPlan>>),
     /// Temporarily short of host memory; poll again after this delay.
     Wait(Duration),
 }
@@ -362,7 +392,7 @@ impl FlashAdmission<'_> {
             admission_budgets(self.request.minimum_occupied, self.request.limit, ceiling)
         }) {
             Ok(budgets) => budgets,
-            Err(error) => return AdmissionStep::Done(Err(error)),
+            Err(error) => return AdmissionStep::Done(Box::new(Err(error))),
         };
         let attempt = classify_attempt(
             budgets,
@@ -379,9 +409,9 @@ impl FlashAdmission<'_> {
                         "Flash admission recovered with host memory"
                     );
                 }
-                AdmissionStep::Done(Ok(plan))
+                AdmissionStep::Done(Box::new(Ok(plan)))
             }
-            AdmissionAttempt::Rejected(error) => AdmissionStep::Done(Err(error)),
+            AdmissionAttempt::Rejected(error) => AdmissionStep::Done(Box::new(Err(error))),
             AdmissionAttempt::HostShort { error, degraded } => {
                 let now = Instant::now();
                 let patience = if degraded.is_some() {
@@ -409,12 +439,14 @@ impl FlashAdmission<'_> {
                             budget_after_recovery = budgets.host_recovered,
                             "Flash host memory did not recover; using the plan that fits now"
                         );
-                        AdmissionStep::Done(Ok(plan))
+                        AdmissionStep::Done(Box::new(Ok(plan)))
                     }
-                    (None, Some(error)) => AdmissionStep::Done(Err(error.context(format!(
+                    (None, Some(error)) => {
+                        AdmissionStep::Done(Box::new(Err(error.context(format!(
                         "host memory did not recover within {waited_ms} ms (budget {} -> {} bytes)",
                         wait.first_budget, budgets.now
-                    )))),
+                    )))))
+                    }
                     (None, None) => unreachable!("host-short attempts keep a plan or an error"),
                 }
             }
@@ -430,6 +462,7 @@ pub fn plan_waiting_for_host_recovery(
     chunk: usize,
     draft_bytes: u64,
     active: &super::cache::ActiveKvOffloadConfig,
+    ngram_table: Option<NgramTableMode>,
 ) -> Result<FlashPlan> {
     let request = FlashPlanRequest {
         path,
@@ -440,11 +473,12 @@ pub fn plan_waiting_for_host_recovery(
         limit: None,
         minimum_occupied: 0,
         active,
+        ngram_table,
     };
     let mut admission = request.admission();
     loop {
         match admission.poll() {
-            AdmissionStep::Done(result) => return result,
+            AdmissionStep::Done(result) => return *result,
             AdmissionStep::Wait(delay) => std::thread::sleep(delay),
         }
     }
@@ -469,6 +503,7 @@ pub(crate) fn plan_with_occupied(
         limit,
         minimum_occupied,
         &super::cache::ActiveKvOffloadConfig::disabled(),
+        None,
     )
 }
 
@@ -482,6 +517,7 @@ pub fn plan_with_active_occupied(
     limit: Option<usize>,
     minimum_occupied: usize,
     active: &super::cache::ActiveKvOffloadConfig,
+    ngram_table: Option<NgramTableMode>,
 ) -> Result<FlashPlan> {
     let available =
         admission_budgets(minimum_occupied, limit, BudgetCeiling::for_model(path)?)?.now;
@@ -496,6 +532,7 @@ pub fn plan_with_active_occupied(
         chunk,
         draft_bytes,
         active_pages,
+        ngram_table,
     )
 }
 

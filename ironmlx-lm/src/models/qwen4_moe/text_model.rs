@@ -139,10 +139,6 @@ pub struct Qwen4TextModel {
 
 impl Qwen4TextModel {
     pub(super) fn load_resident_ple(&mut self, bytes: u64) -> Result<()> {
-        ensure!(
-            self.qwen4_m5.is_enabled(),
-            "resident PLE requires a Qwen4 M5 profile"
-        );
         for layer in &self.layers {
             if let Some(ple) = &layer.ple {
                 ple.load_resident()?;

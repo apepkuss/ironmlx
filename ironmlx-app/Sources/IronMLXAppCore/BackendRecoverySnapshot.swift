@@ -16,6 +16,7 @@ public struct BackendRecoveryModel: Codable, Equatable, Sendable {
     public var dflash2DraftBits: Int?
     public var dflash2TensorBatchMaxWidth: Int?
     public var promptLookup: BackendPromptLookupConfig?
+    public var ngramTable: String?
     public var samplingDefaults: BackendSamplingDefaults
     public var capabilities: BackendModelCapabilities?
 
@@ -33,6 +34,7 @@ public struct BackendRecoveryModel: Codable, Equatable, Sendable {
         dflash2DraftBits: Int? = nil,
         dflash2TensorBatchMaxWidth: Int? = nil,
         promptLookup: BackendPromptLookupConfig?,
+        ngramTable: String? = nil,
         samplingDefaults: BackendSamplingDefaults,
         capabilities: BackendModelCapabilities? = nil,
         audio: BackendAudioResources? = nil,
@@ -51,6 +53,7 @@ public struct BackendRecoveryModel: Codable, Equatable, Sendable {
         self.dflash2DraftBits = dflash2DraftBits
         self.dflash2TensorBatchMaxWidth = dflash2TensorBatchMaxWidth
         self.promptLookup = promptLookup
+        self.ngramTable = ngramTable
         self.samplingDefaults = samplingDefaults
         self.capabilities = capabilities
         self.audio = audio
@@ -137,6 +140,7 @@ extension BackendRecoveryModel {
             dflash2DraftBits: dflash2Runtime?.draftBits,
             dflash2TensorBatchMaxWidth: dflash2Runtime?.tensorBatchMaxWidth,
             promptLookup: supportsPromptLookup ? parameters?.promptLookupConfig : nil,
+            ngramTable: parameters?.ngramTableValue,
             samplingDefaults: (parameters?.samplingDefaults ?? .empty)
                 .filtered(for: capabilities),
             capabilities: capabilities,
@@ -165,6 +169,7 @@ extension BackendRecoveryModel {
             mtpModelDir: loaded.mtpModelDir,
             mtpDraftTokens: loaded.mtpDraftTokens,
             promptLookup: loaded.promptLookup,
+            ngramTable: configured?.ngramTable ?? loaded.ngramTable?.requested,
             samplingDefaults: configured?.samplingDefaults ?? .empty,
             capabilities: loaded.capabilities,
             audio: configured?.audio,
@@ -201,6 +206,7 @@ extension BackendRecoveryModel {
                 mtpModelDir: mtpModelDir,
                 mtpDraftTokens: mtpDraftTokens,
                 promptLookup: promptLookup,
+                ngramTable: ngramTable,
                 reloadWhenIdle: false,
                 samplingDefaults: samplingDefaults,
                 audio: try scanner.audioResources(
@@ -231,6 +237,7 @@ extension BackendRecoveryModel {
                 mtpModelDir: model.mtpModelDir,
                 mtpDraftTokens: model.mtpDraftTokens,
                 promptLookup: model.promptLookup,
+                ngramTable: model.ngramTable,
                 reloadWhenIdle: false,
                 samplingDefaults: model.samplingDefaults,
                 audio: try scanner.audioResources(

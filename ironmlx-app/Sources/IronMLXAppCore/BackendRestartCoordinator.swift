@@ -13,6 +13,7 @@ public protocol BackendModelLoading: Sendable {
         mtpModelDir: String?,
         mtpDraftTokens: Int?,
         promptLookup: BackendPromptLookupConfig?,
+        ngramTable: String?,
         samplingDefaults: BackendSamplingDefaults,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
@@ -27,6 +28,7 @@ public protocol BackendModelLoading: Sendable {
         mtpModelDir: String?,
         mtpDraftTokens: Int?,
         promptLookup: BackendPromptLookupConfig?,
+        ngramTable: String?,
         reloadWhenIdle: Bool,
         samplingDefaults: BackendSamplingDefaults,
         audio: BackendAudioResources?,

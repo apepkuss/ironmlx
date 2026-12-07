@@ -28,6 +28,9 @@ public struct ModelParameters: Codable, Equatable, Sendable {
     public var dflash2TensorBatchMaxWidth: String?
     public var promptLookupEnabled: Bool?
     public var promptLookupCrossRequest: Bool?
+    /// `resident` or `stream`, for a model whose backend reports an n-gram
+    /// table; nil follows the model's own default.
+    public var ngramTable: String?
 
     public init(
         modelID: String,
@@ -53,7 +56,8 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         dflash2DraftBits: String? = nil,
         dflash2TensorBatchMaxWidth: String? = nil,
         promptLookupEnabled: Bool? = nil,
-        promptLookupCrossRequest: Bool? = nil
+        promptLookupCrossRequest: Bool? = nil,
+        ngramTable: String? = nil
     ) {
         self.modelID = modelID
         self.asr = asr
@@ -79,6 +83,7 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         self.dflash2TensorBatchMaxWidth = dflash2TensorBatchMaxWidth
         self.promptLookupEnabled = promptLookupEnabled
         self.promptLookupCrossRequest = promptLookupCrossRequest
+        self.ngramTable = ngramTable
     }
 
     // Dashboard and legacy configurations use blank strings for no selection.
@@ -145,6 +150,14 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         positiveInt(dflash2TensorBatchMaxWidth)
     }
 
+    /// The n-gram table mode a load sends; nil keeps the model's default.
+    public var ngramTableValue: String? {
+        let value = ngramTable?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.flatMap { Self.ngramTableModes.contains($0) ? $0 : nil }
+    }
+
+    static let ngramTableModes: Set<String> = ["resident", "stream"]
+
     public var promptLookupConfig: BackendPromptLookupConfig? {
         guard promptLookupEnabled == true else {
             return nil
@@ -179,6 +192,7 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         case dflash2TensorBatchMaxWidth = "dflash2_tensor_batch_max_width"
         case promptLookupEnabled = "prompt_lookup_enabled"
         case promptLookupCrossRequest = "prompt_lookup_cross_request"
+        case ngramTable = "ngram_table"
     }
 
     private func positiveInt(_ value: String?) -> Int? {
@@ -608,6 +622,10 @@ public final class ModelParameterStore: @unchecked Sendable {
            dflash2ModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw ConfigurationPersistenceError.invalidValue("dflash2_model_id")
         }
+        if let value = nonEmpty(parameters.ngramTable),
+           !ModelParameters.ngramTableModes.contains(value) {
+            throw ConfigurationPersistenceError.invalidValue("ngram_table")
+        }
         if parameters.dflash2Enabled == true,
            parameters.mtpEnabled == true || parameters.promptLookupEnabled == true {
             throw ConfigurationPersistenceError.invalidValue("dflash2_acceleration_conflict")
@@ -725,7 +743,7 @@ public final class ModelParameterStore: @unchecked Sendable {
         "top_p", "top_k", "repeat_penalty", "mtp_enabled", "mtp_model_id",
         "mtp_draft_tokens", "dflash2_enabled", "dflash2_model_id", "dflash2_block_size",
         "dflash2_draft_bits", "dflash2_tensor_batch_max_width", "prompt_lookup_enabled",
-        "prompt_lookup_cross_request",
+        "prompt_lookup_cross_request", "ngram_table",
     ]
 
     public static func defaultURL() -> URL {

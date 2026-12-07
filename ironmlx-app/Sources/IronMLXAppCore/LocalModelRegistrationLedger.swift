@@ -12,6 +12,7 @@ struct LocalModelRegistration: Equatable, Sendable {
     var mtpModelDir: String?
     var mtpDraftTokens: Int?
     var promptLookup: BackendPromptLookupConfig?
+    var ngramTable: String? = nil
     var samplingDefaults: BackendSamplingDefaults
     var audio: BackendAudioResources?
     var decision: BackendDecisionSettings?

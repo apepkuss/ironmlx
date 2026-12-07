@@ -789,6 +789,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             }
         case "/admin/api/prompt-lookup/clear":
             clearSharedPromptLookup(path: payload.path)
+        case "/admin/api/models/options":
+            sendModelOptions(path: payload.path, model: payload.body["model"]?.stringValue)
         case "/v1/models/pin":
             setBackendPinnedModel(payload: payload, pinned: true)
         case "/v1/models/unpin":
@@ -1140,6 +1142,29 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         let capacity = ColdCacheCapacityPolicy.capacity(forDirectoryPath: directory)
         let json = (try? Self.jsonString(capacity)) ?? "{\"min_gb\":1,\"max_gb\":100,\"default_gb\":10,\"reserve_gb\":10}"
         sendFetchResult(path: payload.path, jsonString: json)
+    }
+
+    /// The load options the backend reports for `model` before it is loaded,
+    /// with the model id, so the page can match them to its open dialog.
+    private func sendModelOptions(path: String, model: String?) {
+        guard let model, let modelDir = scanner.resolveModelPath(for: model) else {
+            sendFetchResult(path: path, jsonString: #"{"success":false,"code":"model_path_not_found"}"#)
+            return
+        }
+        let config = configStore.load()
+        Task {
+            let result: String
+            do {
+                let client = BackendAPIClient(host: config.host, port: config.port)
+                let options = try await client.fetchModelOptions(modelDir: modelDir)
+                result = #"{"success":true,"model":\#(Self.jsStringLiteral(model)),"options":\#(options)}"#
+            } catch {
+                result = self.backendErrorJSON(error)
+            }
+            await MainActor.run {
+                self.sendFetchResult(path: path, jsonString: result)
+            }
+        }
     }
 
     private func clearSharedPromptLookup(path: String) {
@@ -1654,6 +1679,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                                 mtpModelDir: loaded.mtpModelDir,
                                 mtpDraftTokens: loaded.mtpDraftTokens,
                                 promptLookup: loaded.promptLookup,
+                                ngramTable: parameters?.ngramTableValue,
                                 reloadWhenIdle: true,
                                 deferWhenBusy: false,
                                 samplingDefaults: (parameters?.samplingDefaults ?? .empty).filtered(for: scanner.model(for: repoID)?.capabilities),
@@ -1937,6 +1963,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         mtpModelDir: loadMtpRuntime?.modelDir,
                         mtpDraftTokens: loadMtpRuntime?.draftTokens,
                         promptLookup: promptLookup,
+                        ngramTable: self.parameterStore.parameters(for: model)?.ngramTableValue,
                         reloadWhenIdle: false,
                         samplingDefaults: (
                             self.parameterStore.parameters(for: model)?.samplingDefaults ?? .empty
@@ -2845,6 +2872,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         mtpModelDir: mtpRuntime?.modelDir,
                         mtpDraftTokens: mtpRuntime?.draftTokens,
                         promptLookup: self.parameterStore.parameters(for: model)?.promptLookupConfig,
+                        ngramTable: self.parameterStore.parameters(for: model)?.ngramTableValue,
                         samplingDefaults: (self.parameterStore.parameters(for: model)?.samplingDefaults ?? .empty).filtered(for: self.scanner.model(for: model)?.capabilities),
                         audio: try self.scanner.audioResources(
                             for: model,
@@ -3072,6 +3100,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         mtpModelDir: mtpRuntime?.modelDir,
                         mtpDraftTokens: mtpRuntime?.draftTokens,
                         promptLookup: parameters.promptLookupConfig,
+                        ngramTable: parameters.ngramTableValue,
                         reloadWhenIdle: true,
                         samplingDefaults: parameters.samplingDefaults.filtered(for: scanner.model(for: model)?.capabilities),
                         audio: try scanner.audioResources(

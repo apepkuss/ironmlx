@@ -203,6 +203,7 @@ public struct BackendAPIClient: Sendable {
         mtpModelDir: String? = nil,
         mtpDraftTokens: Int? = nil,
         promptLookup: BackendPromptLookupConfig? = nil,
+        ngramTable: String? = nil,
         reloadWhenIdle: Bool,
         samplingDefaults: BackendSamplingDefaults,
         audio: BackendAudioResources? = nil,
@@ -218,6 +219,7 @@ public struct BackendAPIClient: Sendable {
             mtpModelDir: mtpModelDir,
             mtpDraftTokens: mtpDraftTokens,
             promptLookup: promptLookup,
+            ngramTable: ngramTable,
             reloadWhenIdle: reloadWhenIdle,
             deferWhenBusy: nil,
             samplingDefaults: samplingDefaults,
@@ -272,6 +274,7 @@ public struct BackendAPIClient: Sendable {
         mtpModelDir: String? = nil,
         mtpDraftTokens: Int? = nil,
         promptLookup: BackendPromptLookupConfig? = nil,
+        ngramTable: String? = nil,
         reloadWhenIdle: Bool,
         deferWhenBusy: Bool? = nil,
         samplingDefaults: BackendSamplingDefaults,
@@ -289,6 +292,7 @@ public struct BackendAPIClient: Sendable {
             mtpModelDir: mtpModelDir,
             mtpDraftTokens: mtpDraftTokens,
             promptLookup: promptLookup,
+            ngramTable: ngramTable,
             reloadWhenIdle: reloadWhenIdle,
             deferWhenBusy: deferWhenBusy,
             samplingDefaults: samplingDefaults,
@@ -394,6 +398,7 @@ public struct BackendAPIClient: Sendable {
         mtpModelDir: String? = nil,
         mtpDraftTokens: Int? = nil,
         promptLookup: BackendPromptLookupConfig? = nil,
+        ngramTable: String? = nil,
         samplingDefaults: BackendSamplingDefaults = .empty,
         audio: BackendAudioResources? = nil,
         decision: BackendDecisionSettings? = nil
@@ -408,6 +413,7 @@ public struct BackendAPIClient: Sendable {
             mtpModelDir: mtpModelDir,
             mtpDraftTokens: mtpDraftTokens,
             promptLookup: promptLookup,
+            ngramTable: ngramTable,
             samplingDefaults: samplingDefaults,
             audio: audio,
             decision: decision
@@ -449,6 +455,17 @@ public struct BackendAPIClient: Sendable {
             body: BackendSetDefaultModelRequest(model: model)
         )
         return try JSONDecoder().decode(BackendModelAdminResponse.self, from: data)
+    }
+
+    /// `POST /admin/api/models/options`: the load options the model in
+    /// `modelDir` offers before it is loaded, as the backend's JSON.
+    public func fetchModelOptions(modelDir: String) async throws -> String {
+        struct Request: Encodable {
+            var modelDir: String
+            enum CodingKeys: String, CodingKey { case modelDir = "model_dir" }
+        }
+        let data = try await postJSON(path: "/admin/api/models/options", body: Request(modelDir: modelDir))
+        return String(decoding: data, as: UTF8.self)
     }
 
     public func fetchLoadedModels() async throws -> [BackendLoadedModelInfo] {
@@ -513,6 +530,8 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
     public var mtpModelDir: String?
     public var mtpDraftTokens: Int?
     public var promptLookup: BackendPromptLookupConfig?
+    /// `resident` or `stream`; absent keeps the model's default.
+    public var ngramTable: String?
     public var reloadWhenIdle: Bool?
     public var deferWhenBusy: Bool?
     public var temperature: Double?
@@ -537,6 +556,7 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
         case mtpModelDir = "mtp_model_dir"
         case mtpDraftTokens = "mtp_draft_tokens"
         case promptLookup = "prompt_lookup"
+        case ngramTable = "ngram_table"
         case reloadWhenIdle = "reload_when_idle"
         case deferWhenBusy = "defer_when_busy"
         case temperature
@@ -557,6 +577,7 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
         mtpModelDir: String? = nil,
         mtpDraftTokens: Int? = nil,
         promptLookup: BackendPromptLookupConfig? = nil,
+        ngramTable: String? = nil,
         reloadWhenIdle: Bool? = nil,
         deferWhenBusy: Bool? = nil,
         samplingDefaults: BackendSamplingDefaults = .empty,
@@ -575,12 +596,37 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
         self.mtpModelDir = audio == nil && decision == nil ? mtpModelDir : nil
         self.mtpDraftTokens = audio == nil && decision == nil ? mtpDraftTokens : nil
         self.promptLookup = audio == nil && decision == nil ? promptLookup : nil
+        self.ngramTable = audio == nil && decision == nil ? ngramTable : nil
         self.reloadWhenIdle = reloadWhenIdle
         self.deferWhenBusy = deferWhenBusy
         self.temperature = audio == nil && decision == nil ? samplingDefaults.temperature : nil
         self.topP = audio == nil && decision == nil ? samplingDefaults.topP : nil
         self.topK = audio == nil && decision == nil ? samplingDefaults.topK : nil
         self.repetitionPenalty = audio == nil && decision == nil ? samplingDefaults.repetitionPenalty : nil
+    }
+}
+
+/// What a load decided for a model's n-gram table: the mode asked for, the
+/// mode in use, the table size and, when a resident table did not fit, the
+/// memory that was left for it.
+public struct BackendNgramTableReport: Codable, Equatable, Sendable {
+    public var requested: String
+    public var mode: String
+    public var tableBytes: UInt64
+    public var availableBytes: UInt64?
+
+    public init(requested: String, mode: String, tableBytes: UInt64, availableBytes: UInt64? = nil) {
+        self.requested = requested
+        self.mode = mode
+        self.tableBytes = tableBytes
+        self.availableBytes = availableBytes
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case requested
+        case mode
+        case tableBytes = "table_bytes"
+        case availableBytes = "available_bytes"
     }
 }
 
@@ -996,6 +1042,8 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
     /// `default` or `profile`: the scheduler configuration in effect. Absent
     /// from older backends and for runtimes without a causal scheduler.
     public var schedulerProfile: String?
+    /// How the model holds its n-gram table, for a model that has one.
+    public var ngramTable: BackendNgramTableReport? = nil
 
     public init(
         id: String,
@@ -1105,6 +1153,7 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
         case activeKvOffload = "active_kv_offload"
         case reasoning
         case schedulerProfile = "scheduler_profile"
+        case ngramTable = "ngram_table"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1171,6 +1220,7 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
         )
         self.reasoning = try container.decodeIfPresent(BackendModelReasoning.self, forKey: .reasoning)
         self.schedulerProfile = try container.decodeIfPresent(String.self, forKey: .schedulerProfile)
+        self.ngramTable = try container.decodeIfPresent(BackendNgramTableReport.self, forKey: .ngramTable)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1217,5 +1267,6 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
         try container.encodeIfPresent(activeKvOffload, forKey: .activeKvOffload)
         try container.encodeIfPresent(reasoning, forKey: .reasoning)
         try container.encodeIfPresent(schedulerProfile, forKey: .schedulerProfile)
+        try container.encodeIfPresent(ngramTable, forKey: .ngramTable)
     }
 }

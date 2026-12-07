@@ -136,6 +136,71 @@ impl std::str::FromStr for ResidentWeightsMode {
     }
 }
 
+/// How a model holds its n-gram embedding table: in memory, or read from the
+/// checkpoint on demand. The user chooses; a resident request that does not
+/// fit falls back to streaming for that load and says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NgramTableMode {
+    Resident,
+    Stream,
+}
+
+impl NgramTableMode {
+    /// The choice offered before the user picks one: resident when the table
+    /// is at most a fifth of the machine's memory. 0 RAM means unknown.
+    pub fn default_for(table_bytes: u64, physical_ram_bytes: u64) -> Self {
+        if table_bytes.saturating_mul(5) <= physical_ram_bytes {
+            Self::Resident
+        } else {
+            Self::Stream
+        }
+    }
+}
+
+impl std::str::FromStr for NgramTableMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "resident" => Ok(Self::Resident),
+            "stream" => Ok(Self::Stream),
+            other => Err(format!(
+                "invalid value {other:?}: expected resident or stream"
+            )),
+        }
+    }
+}
+
+/// A part of a model's weights the user may keep in memory or read on
+/// demand, as the model reports it before a load: `id` names the load
+/// option (`ngram_table`), `bytes` its size and `default` the mode a load
+/// uses when the user has not chosen one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ResidentComponentOption {
+    pub id: &'static str,
+    pub bytes: u64,
+    pub default: NgramTableMode,
+}
+
+/// What one load decided for the n-gram table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NgramTableReport {
+    pub requested: NgramTableMode,
+    pub mode: NgramTableMode,
+    pub table_bytes: u64,
+    /// Set when a resident request did not fit: the memory left for the
+    /// table after everything this load keeps ahead of it.
+    pub available_bytes: Option<u64>,
+}
+
+impl NgramTableReport {
+    /// A resident request this load had to stream instead.
+    pub fn fell_back(&self) -> bool {
+        self.requested == NgramTableMode::Resident && self.mode == NgramTableMode::Stream
+    }
+}
+
 /// What was decided for one model's weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

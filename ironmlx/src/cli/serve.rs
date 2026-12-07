@@ -363,6 +363,14 @@ pub struct ServeArgs {
     /// expert is in memory and everything resident fits the working set.
     #[arg(long = "resident-weights", default_value = "auto")]
     pub resident_weights: ironmlx_runtime::core::resident_weights::ResidentWeightsMode,
+
+    /// How a model with an n-gram embedding table holds it: `resident` keeps
+    /// it in memory, `stream` reads its rows from the checkpoint on demand.
+    /// Defaults to resident when the table is at most a fifth of the
+    /// machine's memory. A resident table that does not fit beside the rest
+    /// of the model is streamed for that load, with a warning.
+    #[arg(long = "ngram-table")]
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
 }
 
 impl ServeArgs {
@@ -1326,6 +1334,7 @@ fn flash_load_plan(
             scheduler_config.prefill_chunk_size,
             extra_bytes,
             &resolve_active_kv_offload_config(args)?,
+            args.ngram_table,
         )?,
     ))
 }
@@ -1873,6 +1882,7 @@ fn run_audio_server(args: ServeArgs, model_dir: PathBuf, indextts: bool) -> Resu
         mtp_model_dir: None,
         mtp_draft_tokens: None,
         prompt_lookup: None,
+        ngram_table: None,
     };
     let model = build_engine_model_config_for_pool(&args, manifest, None, "")?;
     let config = EnginePoolConfig {
@@ -2532,6 +2542,7 @@ mod scheduler_profile_tests {
             active_kv_offload: false,
             active_kv_offload_dir: None,
             resident_weights: Default::default(),
+            ngram_table: None,
         }
     }
 
@@ -2885,6 +2896,7 @@ mod scheduler_profile_tests {
             mtp_model_dir: None,
             mtp_draft_tokens: None,
             prompt_lookup: None,
+            ngram_table: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")
@@ -2928,6 +2940,7 @@ mod scheduler_profile_tests {
             mtp_model_dir: Some(mtp_dir),
             mtp_draft_tokens: Some(2),
             prompt_lookup: None,
+            ngram_table: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")
@@ -2974,6 +2987,7 @@ mod scheduler_profile_tests {
             mtp_model_dir: None,
             mtp_draft_tokens: None,
             prompt_lookup: Some(prompt_lookup),
+            ngram_table: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")
@@ -3020,6 +3034,7 @@ mod scheduler_profile_tests {
             mtp_model_dir: Some(mtp_dir),
             mtp_draft_tokens: Some(2),
             prompt_lookup: Some(prompt_lookup),
+            ngram_table: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")

@@ -66,6 +66,8 @@ pub struct EngineModelManifest {
     pub mtp_draft_tokens: Option<usize>,
     #[serde(default)]
     pub prompt_lookup: Option<PromptLookupConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +418,9 @@ pub struct EngineModelConfig {
     pub scheduler_profile_kind: Option<SchedulerProfileKind>,
     pub mtp: Option<EngineMtpSettings>,
     pub prompt_lookup: Option<PromptLookupConfig>,
+    /// How to hold the model's n-gram embedding table, for a model that has
+    /// one; None uses the model's own default.
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
     pub sampling_defaults: SamplingDefaults,
     /// Used by Chat Completions and Responses requests that omit their output budget.
     pub default_max_output_tokens: Option<usize>,
@@ -563,6 +568,7 @@ impl EngineModelConfig {
             mtp_model_dir: self.mtp.as_ref().map(|mtp| mtp.model_dir.clone()),
             mtp_draft_tokens: self.mtp.as_ref().and_then(|mtp| mtp.draft_tokens),
             prompt_lookup: self.prompt_lookup,
+            ngram_table: self.ngram_table,
         }
     }
 }

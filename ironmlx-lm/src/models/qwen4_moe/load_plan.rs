@@ -1,11 +1,15 @@
-//! Metadata-only admission. The 30 GiB PLE table is always read on demand;
-//! routed experts are either resident or served by a separately bounded cache.
+//! Metadata-only admission. The n-gram (PLE) table is held in memory or read
+//! on demand, as the request chooses and memory allows; routed experts are
+//! either resident or served by a separately bounded cache.
 use super::{
     config::FlashTextConfig,
     text_model::{ExpertPagingOptions, Qwen4ExecutionOptions, Qwen4TextModel},
 };
 use crate::core::{
-    residency::{ExpertResidency, ResidencyPlan, ResidencyRequest},
+    residency::{
+        ExpertResidency, NgramTableMode, NgramTableReport, ResidencyPlan, ResidencyRequest,
+        ResidentComponentOption,
+    },
     tensor_file::ModelTensorFiles,
     Loader,
 };
@@ -22,6 +26,10 @@ pub struct Qwen4LoadRequest {
     pub prefill_chunk_size: usize,
     pub draft_bytes: u64,
     pub active_pages: Option<crate::core::active_pages::ActivePagesConfig>,
+    /// The user's n-gram table choice; `None` takes [`NgramTableMode::default_for`].
+    pub ngram_table: Option<NgramTableMode>,
+    /// Installed memory, for the default n-gram table choice; 0 if unknown.
+    pub physical_ram_bytes: u64,
     pub expert_residency: ExpertResidency,
     pub expert_cache_limit_bytes: u64,
     pub execution: Qwen4ExecutionOptions,
@@ -41,6 +49,8 @@ impl Qwen4LoadRequest {
             prefill_chunk_size,
             draft_bytes,
             active_pages: None,
+            ngram_table: None,
+            physical_ram_bytes: 0,
             expert_residency: ExpertResidency::Auto,
             expert_cache_limit_bytes: if usable_bytes <= 24 * GIB {
                 4 * GIB
@@ -106,6 +116,8 @@ pub struct Qwen4LoadPlan {
     pub residency: ResidencyPlan,
     pub fixed_weight_bytes: u64,
     pub resident_ple_bytes: u64,
+    /// `None` when the checkpoint's n-gram table cannot be held resident.
+    pub ngram_table: Option<NgramTableReport>,
     m5_projection_bytes: u64,
     #[serde(skip)]
     m5: super::qwen4_m5::Qwen4M5Profile,
@@ -123,6 +135,48 @@ pub struct Qwen4LoadPlan {
     #[serde(skip)]
     pub execution: Qwen4ExecutionOptions,
 }
+/// Whether this checkpoint's n-gram table has the layout the resident
+/// lookup kernels read.
+fn ngram_table_resident_capable(cfg: &FlashTextConfig, table_bytes: u64) -> Result<bool> {
+    Ok(table_bytes > 0
+        && !cfg.ple_layer_ids.is_empty()
+        && cfg.ple_embed_dim == 2048
+        && cfg.ple_index(0)?.heads() == 16)
+}
+
+/// Size of the n-gram table a load could hold resident, from `config.json`
+/// and the checkpoint headers only; `None` if it cannot be resident.
+pub fn resident_ngram_table_bytes(path: &Path) -> Result<Option<u64>> {
+    let root: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
+    let cfg = super::config::from_root(&root)?;
+    let files = ModelTensorFiles::open(path)?;
+    let mut table = 0u64;
+    for (name, info) in files.tensors() {
+        if name.contains(".ngram_embedding.") {
+            table = table
+                .checked_add(info.bytes())
+                .context("PLE table size overflow")?;
+        }
+    }
+    Ok(ngram_table_resident_capable(&cfg, table)?.then_some(table))
+}
+
+/// The weights a user of this checkpoint may hold resident or stream.
+pub fn resident_component_options(
+    path: &Path,
+    physical_ram_bytes: u64,
+) -> Result<Vec<ResidentComponentOption>> {
+    Ok(resident_ngram_table_bytes(path)?
+        .map(|bytes| ResidentComponentOption {
+            id: "ngram_table",
+            bytes,
+            default: NgramTableMode::default_for(bytes, physical_ram_bytes),
+        })
+        .into_iter()
+        .collect())
+}
+
 /// Validate the checkpoint geometry before admitting weight downloads or loads.
 pub(crate) fn validate_checkpoint(root: &serde_json::Value, cfg: &FlashTextConfig) -> Result<()> {
     let (width, layers, heads, value_heads, experts, selected, intermediate, group) =
@@ -288,7 +342,7 @@ impl Qwen4LoadPlan {
         let temporary = scratch
             .checked_add(4 * GIB + 32 * MIB)
             .context("Flash temporary bytes overflow")?;
-        let budget = ResidencyRequest {
+        let mut budget = ResidencyRequest {
             mode: request.expert_residency,
             usable_bytes: request.usable_bytes,
             fixed_weight_bytes: fixed
@@ -308,7 +362,6 @@ impl Qwen4LoadPlan {
         let mut m5 =
             super::qwen4_m5::Qwen4M5Profile::for_model(residency.mode == ExpertResidency::Full)?;
         let mut m5_projection_bytes = 0u64;
-        let mut resident_ple_bytes = 0u64;
         let mut m5_headroom_bytes = 0u64;
         let mut m5_required_bytes = 0u64;
         if m5.is_enabled() {
@@ -365,27 +418,58 @@ impl Qwen4LoadPlan {
                 m5_projection_bytes = projections;
             }
             if headroom >= m5_projection_bytes {
-                if cfg.ple_embed_dim == 2048
-                    && cfg.ple_index(0)?.heads() == 16
-                    && ple_tables <= headroom - m5_projection_bytes
-                {
-                    resident_ple_bytes = ple_tables;
-                }
-                let mut full = budget;
-                full.fixed_weight_bytes = full
+                budget.fixed_weight_bytes = budget
                     .fixed_weight_bytes
                     .checked_add(m5_projection_bytes)
                     .context("Qwen4 dedicated weight budget overflow")?;
-                full.ple_cache_bytes = full
-                    .ple_cache_bytes
-                    .checked_add(resident_ple_bytes)
-                    .context("resident PLE budget overflow")?;
-                residency = full.plan()?;
+                residency = budget.plan()?;
             } else {
                 m5 = super::qwen4_m5::Qwen4M5Profile::disabled_for_memory();
                 m5_projection_bytes = 0;
             }
         }
+        // The table takes only what experts, the M5 weights and the MTP
+        // tables leave: it never shrinks the expert cache or drops them.
+        let ngram_table = if ngram_table_resident_capable(&cfg, ple_tables)? {
+            let requested = request.ngram_table.unwrap_or_else(|| {
+                NgramTableMode::default_for(ple_tables, request.physical_ram_bytes)
+            });
+            let available = residency.usable_bytes.saturating_sub(residency.peak_bytes);
+            let fits = requested == NgramTableMode::Resident && ple_tables <= available && {
+                let mut with_table = budget.clone();
+                with_table.ple_cache_bytes = with_table
+                    .ple_cache_bytes
+                    .checked_add(ple_tables)
+                    .context("resident PLE budget overflow")?;
+                match with_table.plan() {
+                    Ok(plan)
+                        if plan.mode == residency.mode
+                            && plan.resident_expert_bytes == residency.resident_expert_bytes =>
+                    {
+                        residency = plan;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            Some(NgramTableReport {
+                requested,
+                mode: if fits {
+                    NgramTableMode::Resident
+                } else {
+                    NgramTableMode::Stream
+                },
+                table_bytes: ple_tables,
+                available_bytes: (requested == NgramTableMode::Resident && !fits)
+                    .then_some(available),
+            })
+        } else {
+            None
+        };
+        let resident_ple_bytes = match ngram_table {
+            Some(report) if report.mode == NgramTableMode::Resident => report.table_bytes,
+            _ => 0,
+        };
         let paging = (residency.mode == ExpertResidency::Ssd).then_some(ExpertPagingOptions {
             cache_bytes: usize::try_from(residency.resident_expert_bytes)?,
             staging_bytes: 16 * MIB as usize,
@@ -399,6 +483,7 @@ impl Qwen4LoadPlan {
             residency,
             fixed_weight_bytes: fixed,
             resident_ple_bytes,
+            ngram_table,
             m5_projection_bytes,
             m5,
             m5_headroom_bytes,
@@ -426,6 +511,19 @@ impl Qwen4LoadPlan {
 
     fn report_execution_profile(&self) {
         use super::qwen4_m5::Qwen4M5Status;
+        if let Some(NgramTableReport {
+            table_bytes,
+            available_bytes: Some(available_bytes),
+            ..
+        }) = self.ngram_table
+        {
+            tracing::warn!(
+                required_bytes = table_bytes,
+                available_bytes,
+                "Qwen4 n-gram table does not fit resident beside the rest of the model; \
+                 streaming it for this load"
+            );
+        }
         match self.m5.status() {
             Qwen4M5Status::NotApplicable => return,
             Qwen4M5Status::EnabledWithoutMtpTables => tracing::warn!(
