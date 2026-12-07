@@ -92,6 +92,7 @@ struct Layer {
     decode: Option<mlx::compile::CompiledFn>,
     sparse_decode: Option<super::ordinary_decode::SparseBlock>,
     linear_block: Option<super::qwen4_m5::LinearBlock>,
+    batch_linear_block: Option<super::qwen4_m5::BatchLinearBlock>,
     attention: Attention,
     ple: Option<PleLayer>,
     attn_hc: HyperConnection,
@@ -334,6 +335,7 @@ impl Qwen4TextModel {
                 decode: None,
                 sparse_decode: None,
                 linear_block: None,
+                batch_linear_block: None,
                 attention,
                 ple,
                 attn_hc: HyperConnection::from_weights(
@@ -376,6 +378,12 @@ impl Qwen4TextModel {
                 (&layer.attention, &layer.mlp)
             {
                 layer.linear_block = Some(super::qwen4_m5::LinearBlock::new(
+                    &layer.attn_hc,
+                    delta,
+                    &layer.mlp_hc,
+                    experts,
+                )?);
+                layer.batch_linear_block = Some(super::qwen4_m5::BatchLinearBlock::new(
                     &layer.attn_hc,
                     delta,
                     &layer.mlp_hc,
@@ -1198,6 +1206,124 @@ impl Qwen4TextModel {
             });
         }
         Ok((outputs, prefixes))
+    }
+
+    /// Largest request count [`Self::forward_decode_rows_on`] takes at once.
+    pub(crate) const DECODE_ROWS: usize = super::qwen4_m5::BatchLinearBlock::MAX_ROWS;
+
+    /// Whether one decode token from each of several requests can run as one
+    /// batch: resident M5 experts and scheduler hidden states mixed down.
+    pub(crate) fn batched_decode_ready(&self, target: StreamOrDevice) -> bool {
+        matches!(target, StreamOrDevice::Default)
+            && self.qwen4_m5.is_enabled()
+            && self.experts.is_none()
+            && self.active_pages.is_none()
+            && !self.use_mtp_hidden()
+            && self
+                .layers
+                .iter()
+                .all(|layer| matches!(layer.mlp, Moe::Qwen4M5(_)))
+    }
+
+    /// One decode token for each of 2 to [`Self::DECODE_ROWS`] requests.
+    /// Mixers and experts run the rows as one position-stable width; GDN,
+    /// PLE and sparse attention run per row on that row's state. Each row's
+    /// hidden state equals its own single-token forward.
+    pub(crate) fn forward_decode_rows_on(
+        &self,
+        tokens: &[u32],
+        rows: &mut [&mut FlashCache],
+        positions: &[Option<Array>],
+        target: StreamOrDevice,
+    ) -> Result<Vec<Array>> {
+        let count = rows.len();
+        ensure!(
+            (2..=Self::DECODE_ROWS).contains(&count)
+                && tokens.len() == count
+                && positions.len() == count
+                && self.batched_decode_ready(target),
+            "invalid Qwen4 batched decode"
+        );
+        self.bind_weight_residency(target);
+        for (row, token) in rows.iter().zip(tokens) {
+            self.validate_request(std::slice::from_ref(token), row, &[])?;
+            ensure!(row.position > 0, "Qwen4 batched decode needs a prefix");
+        }
+        let width = self.config.hc_count * self.config.hidden_size;
+        let ids = Array::try_from((tokens, [1, count as i32]))?;
+        let embedding = self.embedding.forward_on(&ids, target)?;
+        let streams = vec![&embedding; self.config.hc_count as usize];
+        let mut hyper = mlx::ops::shape::concatenate_on(&streams, -1, target)?;
+        let mut submitted = SubmittedGroup(None);
+        for (index, layer) in self.layers.iter().enumerate() {
+            let fused = layer.batch_linear_block.as_ref().filter(|_| {
+                rows.iter()
+                    .all(|row| matches!(row.layers[index], LayerState::Linear { ple: None, .. }))
+            });
+            hyper = if let Some(block) = fused {
+                let mut caches = Vec::with_capacity(count);
+                for row in rows.iter_mut() {
+                    let position = row.position;
+                    let LayerState::Linear { gdn, .. } = &mut row.layers[index] else {
+                        unreachable!()
+                    };
+                    ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
+                    caches.push(&mut **gdn);
+                }
+                block.forward(&hyper, &mut caches)?
+            } else {
+                let Moe::Qwen4M5(moe) = &layer.mlp else {
+                    anyhow::bail!("Qwen4 batched decode needs M5 experts")
+                };
+                let mut branches = Vec::with_capacity(count);
+                for (r, row) in rows.iter_mut().enumerate() {
+                    let input =
+                        hyper.slice(&[0, r as i32, 0][..], &[1, r as i32 + 1, width][..])?;
+                    let position = row.position;
+                    branches.push(self.forward_attention_branch_on(
+                        index,
+                        &tokens[r..r + 1],
+                        &mut row.layers[index],
+                        position,
+                        &input,
+                        positions[r].as_ref(),
+                        target,
+                    )?);
+                }
+                let join = |field: fn(&super::hyper::HyperBranch) -> &Array| {
+                    mlx::ops::shape::concatenate_on(
+                        &branches.iter().map(field).collect::<Vec<_>>(),
+                        1,
+                        target,
+                    )
+                };
+                let branch = super::hyper::HyperBranch {
+                    input: join(|b| &b.input)?,
+                    residual: join(|b| &b.residual)?,
+                    injection: join(|b| &b.injection)?,
+                };
+                let _m5 = crate::nn::moe_fast_path::scope();
+                moe.forward_branch_on(&branch, target, index as i32)?
+            };
+            if index % 4 == 3 {
+                mlx::transforms::async_eval(&[&hyper])?;
+                submitted.0 = Some(hyper.clone());
+            }
+        }
+        let mixed = {
+            let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+            self.mixer.final_mix_on(&hyper, target)?
+        };
+        let hidden_width = self.config.hidden_size;
+        let hidden = (0..count as i32)
+            .map(|r| mixed.slice(&[0, r, 0][..], &[1, r + 1, hidden_width][..]))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        mlx::transforms::eval(&hidden.iter().collect::<Vec<_>>())?;
+        submitted.0 = None;
+        for row in rows.iter_mut() {
+            row.position += 1;
+        }
+        Ok(hidden)
     }
 
     fn forward_inner(

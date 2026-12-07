@@ -3,8 +3,11 @@ constexpr int D = 128;
 constexpr int KEEP = KS - 1;
 const uint lane = thread_index_in_simdgroup;
 const int hd = int(threadgroup_position_in_grid.y) * HEADS + simdgroup_index_in_threadgroup;
-const int b = 0;
-const device bfloat *pr = proj;
+// One threadgroup row per request; each row's arithmetic is that of B=1.
+const int b = int(threadgroup_position_in_grid.z);
+const device bfloat *pr = proj + (int64_t)b * S * NP;
+state += (int64_t)b * KEEP * C;
+conv_input += (int64_t)b * (KEEP + S) * C;
 const uint c0 = hd * 128 + lane * 4;
 bfloat4 taps[4];
 for (int i = 0; i < 4; ++i)
@@ -30,7 +33,8 @@ for (int s = 0; s < S; ++s) {
   history[2] = x4;
   if (hd < 2 * HK) {
     const bool is_q = hd < HK;
-    device bfloat *out = (is_q ? q : k) + ((s * HK + (is_q ? hd : hd - HK)) * 128 + lane * 4);
+    device bfloat *out =
+        (is_q ? q : k) + (((int64_t)(b * S + s) * HK + (is_q ? hd : hd - HK)) * 128 + lane * 4);
     // Match MLX row_reduce_simple on 128 BF16 elements: four products and
     // additions per lane followed by a BF16 SIMD sum.
     bfloat partial = 0;

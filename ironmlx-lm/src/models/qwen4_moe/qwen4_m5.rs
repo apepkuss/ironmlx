@@ -346,6 +346,45 @@ impl Delta {
         }
         Ok(outputs)
     }
+    /// One token for each of 2 to 4 requests, `x` `[B, 1, H]`, with the
+    /// requests' states stacked on axis 0. Every row's arithmetic is its own
+    /// width-1 [`Self::trace`]. Returns `[y, conv, recurrent]`.
+    fn trace_rows(
+        gdn: &GatedDeltaNet,
+        x: &Array,
+        conv: &Array,
+        recurrent: &Array,
+    ) -> Result<[Array; 3]> {
+        let config = gdn.config();
+        let rows = x.shape().as_slice()[0];
+        let mut cache = GatedDeltaCache::new_with_cap(
+            rows,
+            config.conv_kernel_size,
+            config.conv_dim(),
+            config.num_v_heads,
+            config.head_v_dim,
+            config.head_k_dim,
+            x.dtype(),
+            9,
+        )?;
+        cache.update_conv(conv.clone());
+        cache.update_recurrent(recurrent.clone());
+        cache.advance(&vec![1; rows as usize])?;
+        let y = gdn.forward_with_prefixes_on(
+            x,
+            None,
+            None,
+            Some(&mut cache),
+            StreamOrDevice::Default,
+            0,
+            None,
+        )?;
+        Ok([
+            y,
+            cache.conv_state().clone(),
+            cache.recurrent_state().clone(),
+        ])
+    }
     pub(super) fn plain_weights(&self) -> Option<Arc<Mutex<GatedDeltaNet>>> {
         match &self.weights {
             DeltaWeights::Plain(w) => Some(w.clone()),
@@ -1071,6 +1110,132 @@ impl LinearBlock {
     }
 }
 
+/// One decode token from each of 2 to 4 requests through a linear-attention
+/// layer. The mixers and experts take the rows as one position-stable width
+/// and the GDN takes them as a batch, each row on its own state, so every
+/// row's arithmetic is that of [`LinearBlock`] on its own token.
+pub(super) struct BatchLinearBlock {
+    /// Indexed by row count minus two.
+    graphs: Vec<CompiledFn>,
+}
+
+impl BatchLinearBlock {
+    pub(super) const MAX_ROWS: usize = 4;
+
+    pub(super) fn new(
+        attn: &super::hyper::HyperConnection,
+        delta: &Delta,
+        mlp: &super::hyper::HyperConnection,
+        experts: &Experts,
+    ) -> Result<Self> {
+        let DeltaWeights::M5(delta) = &delta.weights else {
+            bail!("expected Qwen4 M5 GDN")
+        };
+        let attn = attn
+            .compiled_weights()
+            .context("missing M5 attention mixer")?;
+        let mlp = mlp.compiled_weights().context("missing M5 expert mixer")?;
+        let mut graphs = Vec::new();
+        for rows in 2..=Self::MAX_ROWS {
+            let (delta, experts, attn, mlp) = (
+                Arc::clone(&delta.weights),
+                Arc::clone(&experts.0.weights),
+                Arc::clone(&attn),
+                Arc::clone(&mlp),
+            );
+            graphs.push(compile(
+                move |inputs| {
+                    let execute = || -> Result<Vec<Array>> {
+                        let target = StreamOrDevice::Default;
+                        let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+                        let _linear = crate::nn::position_stable_linear::scope();
+                        let _experts = moe_fast_path::scope();
+                        let branch = attn
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("attention mixer poisoned"))?
+                            .branch_on(inputs[0], target)?;
+                        let (n, width) = (rows as i32, branch.input.shape().as_slice()[2]);
+                        let stack = |offset: usize| {
+                            mlx::ops::shape::concatenate_on(
+                                &(0..rows)
+                                    .map(|r| inputs[offset + 2 * r])
+                                    .collect::<Vec<_>>(),
+                                0,
+                                target,
+                            )
+                        };
+                        let [y, conv, recurrent] = Delta::trace_rows(
+                            &*delta.lock().map_err(|_| anyhow::anyhow!("GDN poisoned"))?,
+                            &branch.input.reshape_on([n, 1, width], target)?,
+                            &stack(1)?,
+                            &stack(2)?,
+                        )?;
+                        let y = y.reshape_on([1, n, y.shape().as_slice()[2]], target)?;
+                        let split = |a: &Array| -> Result<Vec<Array>> {
+                            let dims = a.shape().as_slice().to_vec();
+                            (0..n)
+                                .map(|r| {
+                                    let (mut lo, mut hi) = (vec![0; dims.len()], dims.clone());
+                                    (lo[0], hi[0]) = (r, r + 1);
+                                    Ok(a.slice(&lo[..], &hi[..])?)
+                                })
+                                .collect()
+                        };
+                        let states: Vec<Array> = split(&conv)?
+                            .into_iter()
+                            .zip(split(&recurrent)?)
+                            .flat_map(|(c, s)| [c, s])
+                            .collect();
+                        let branch = mlp
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("expert mixer poisoned"))?
+                            .after_branch_on(&branch, &y, target)?;
+                        let y = experts
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("experts poisoned"))?
+                            .forward_qwen4_branch_on(&branch, target, 0)?;
+                        Ok(std::iter::once(y).chain(states).collect())
+                    };
+                    execute().map_err(|e| mlx::Error::Mlx(e.to_string()))
+                },
+                ShapeMode::Fixed,
+            )?);
+        }
+        Ok(Self { graphs })
+    }
+
+    /// `input` holds one token per row, `[1, rows, hc * hidden]`; each cache
+    /// advances by that row's token.
+    pub(super) fn forward(
+        &self,
+        input: &Array,
+        caches: &mut [&mut GatedDeltaCache],
+    ) -> Result<Array> {
+        let rows = caches.len();
+        anyhow::ensure!(
+            (2..=Self::MAX_ROWS).contains(&rows) && input.shape().as_slice()[1] == rows as i32,
+            "invalid Qwen4 batched linear block rows"
+        );
+        let mut inputs = vec![input];
+        for cache in caches.iter() {
+            inputs.extend([cache.conv_state(), cache.recurrent_state()]);
+        }
+        let outputs = self.graphs[rows - 2].invoke_metal_block(&inputs)?;
+        anyhow::ensure!(
+            outputs.len() == rows * 2 + 1,
+            "invalid Qwen4 batched linear block outputs"
+        );
+        let mut outputs = outputs.into_iter();
+        let y = outputs.next().unwrap();
+        for cache in caches.iter_mut() {
+            cache.advance(&[1])?;
+            cache.update_conv(outputs.next().unwrap());
+            cache.update_recurrent(outputs.next().unwrap());
+        }
+        Ok(y)
+    }
+}
+
 /// Parallelize the long hidden dimension of HC's skinny projection, then
 /// combine lane partials in the single-token order.
 pub(super) fn hc_projection_on(
@@ -1187,13 +1352,16 @@ pub(crate) fn gdn_prep_on(
     use mlx::{Dtype, MetalKernel, Shape};
     use std::sync::OnceLock;
     let shape = proj.shape();
-    let &[1, seq @ 1..=4, 12352] = shape.as_slice() else {
-        return Ok(None);
+    // Up to four positions of one request, or one position of up to four.
+    let (batch, seq) = match *shape.as_slice() {
+        [1, seq @ 1..=4, 12352] => (1, seq),
+        [batch @ 2..=4, 1, 12352] => (batch, 1),
+        _ => return Ok(None),
     };
     if [proj, state, weight, a_log, dt_bias]
         .iter()
         .any(|p| p.dtype() != Dtype::Bfloat16)
-        || state.shape().as_slice() != [1, 3, 8192]
+        || state.shape().as_slice() != [batch, 3, 8192]
         || weight.shape().as_slice() != [8192, 4, 1]
         || a_log.size() != 32
         || dt_bias.size() != 32
@@ -1223,12 +1391,12 @@ pub(crate) fn gdn_prep_on(
             &activation_table(ActivationTable::Bf16Silu, target)?,
         ])
         .output_shapes(&[
-            Shape::from([1, 3 + seq, 8192]),
-            Shape::from([1, seq, 16, 128]),
-            Shape::from([1, seq, 16, 128]),
-            Shape::from([1, seq, 32, 128]),
-            Shape::from([1, seq, 32]),
-            Shape::from([1, seq, 32]),
+            Shape::from([batch, 3 + seq, 8192]),
+            Shape::from([batch, seq, 16, 128]),
+            Shape::from([batch, seq, 16, 128]),
+            Shape::from([batch, seq, 32, 128]),
+            Shape::from([batch, seq, 32]),
+            Shape::from([batch, seq, 32]),
         ])
         .output_dtypes(&[
             Dtype::Bfloat16,
@@ -1247,7 +1415,7 @@ pub(crate) fn gdn_prep_on(
         .template_int("A_OFF", 12320)
         .template_int("S", seq)
         .template_int("HEADS", 2)
-        .grid(64, 32, 1)
+        .grid(64, 32, batch)
         .threadgroup(64, 1, 1)
         .stream(target)
         .dispatch()?;

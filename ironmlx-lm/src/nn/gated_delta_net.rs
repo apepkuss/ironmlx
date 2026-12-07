@@ -624,8 +624,7 @@ impl GatedDeltaNet {
             (Some(output), Some(c))
                 if self.flash_math
                     && super::product_stable_qmm::q1_batch_armed()
-                    && batch == 1
-                    && seq <= 4
+                    && (batch == 1 && seq <= 4 || seq == 1 && batch <= 4)
                     && mask.is_none()
                     && tree.is_none()
                     && self.conv1d.bias().is_none()
