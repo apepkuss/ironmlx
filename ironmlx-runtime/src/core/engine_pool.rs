@@ -5164,7 +5164,7 @@ mod tests {
         let paging = PagingTelemetry::new(false);
         assert_eq!(
             super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging), flash),
-            20usize << 30
+            (4usize << 30) + 2 * (32768 * 71_040 + (2usize << 30))
         );
         paging.attach_active_state(std::sync::Arc::new(ActivePagesStats::default()));
         assert_eq!(
@@ -5173,7 +5173,7 @@ mod tests {
         );
         assert_eq!(
             super::flash_reserved_peak(4usize << 30, 2, 32768, None, flash),
-            20usize << 30
+            (4usize << 30) + 2 * (32768 * 71_040 + (2usize << 30))
         );
         // Qwen4 charges its own attention-history cost.
         assert_eq!(

@@ -363,9 +363,18 @@ impl FlashLoadPlan {
         Ok(model)
     }
 }
-// Deliberately conservative vs measured persistent cost (28,416 B/token,
-// about 116 MB recurrent state). Covers KV copy-on-write and Q8 snapshots.
-pub const FLASH_CACHE_BYTES_PER_TOKEN: u64 = 196_608;
+/// Persistent attention history Flash-Next keeps per token, beside about
+/// 116 MB of recurrent state per sequence.
+pub const FLASH_PERSISTENT_BYTES_PER_TOKEN: u64 = 28_416;
+/// Request reservation per token: the persistent history plus one and a half
+/// copies of it for the copy-on-write appends and snapshots that coexist with
+/// it. On M5 Max one request's peak grows about 70.5 KB per context token
+/// (15.5K to 31.5K); the fixed per-sequence and temporary envelopes cover the
+/// rest. Hot prefix snapshots are not charged here: the prefix cache has its
+/// own limit and the memory governor reclaims it under pressure, so charging
+/// it to every sequence at full context sent four 32K requests' experts to
+/// SSD on 128 GB.
+pub const FLASH_CACHE_BYTES_PER_TOKEN: u64 = FLASH_PERSISTENT_BYTES_PER_TOKEN * 5 / 2;
 // Indexer history, pooled summaries, metadata and transactional copies remain
 // proportional to logical context. Selected KV gathers are separately bounded.
 pub const FLASH_TIERED_CACHE_BYTES_PER_TOKEN: u64 = 16_384;
@@ -438,8 +447,8 @@ mod tests {
             FlashLoadRequest::new(100 * GIB, 4, 32768, 2048, 0).expert_cache_limit_bytes,
             16 * GIB
         );
-        assert_eq!(FLASH_CACHE_BYTES_PER_TOKEN, 196_608);
-        assert_eq!(flash_cache_cost(false).0, 196_608);
+        assert_eq!(FLASH_CACHE_BYTES_PER_TOKEN, 71_040);
+        assert_eq!(flash_cache_cost(false).0, 71_040);
         assert_eq!(flash_cache_cost(true).0, 16_384);
     }
 
