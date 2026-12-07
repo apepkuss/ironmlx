@@ -4,7 +4,7 @@ use crate::core::active_pages::{prefetch, ActivePage, ActivePageFile, ActivePage
 use anyhow::{ensure, Context, Result};
 use mlx::ops::shape::{concatenate_on, contiguous_on, stack_on, transpose_axes_on};
 use mlx::{Array, Dtype, StreamOrDevice};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct PagedQsa {
@@ -297,9 +297,12 @@ fn plan(
         "invalid active QSA selection layout"
     );
     let mut tiles = Vec::new();
+    // Page ids never exceed the last query's partial block; a flat membership
+    // table keeps the per-row union check linear in the row's picks.
+    let mut member = vec![false; (start + seq) / ratio + 1];
     let mut first = 0;
     while first < seq {
-        let mut union = BTreeSet::new();
+        let mut union = Vec::new();
         let mut last = first;
         while last < seq {
             let end = start + last + 1;
@@ -315,18 +318,29 @@ fn plan(
             if !end.is_multiple_of(ratio) {
                 pages.push(complete);
             }
-            let added: BTreeSet<_> = pages.into_iter().filter(|p| !union.contains(p)).collect();
-            if union.len() + added.len() > max_pages {
+            let added = union.len();
+            for page in pages {
+                if !std::mem::replace(&mut member[page], true) {
+                    union.push(page);
+                }
+            }
+            if union.len() > max_pages {
+                for page in union.drain(added..) {
+                    member[page] = false;
+                }
                 ensure!(
                     last > first,
                     "active QSA gather budget cannot fit one query"
                 );
                 break;
             }
-            union.extend(added);
             last += 1;
         }
-        let pages: Vec<_> = union.into_iter().collect();
+        for &page in &union {
+            member[page] = false;
+        }
+        let mut pages = union;
+        pages.sort_unstable();
         ensure!(!pages.is_empty(), "active QSA selected no history");
         let output_picks = if picks == 0 {
             (start + last).div_ceil(ratio).max(1)
