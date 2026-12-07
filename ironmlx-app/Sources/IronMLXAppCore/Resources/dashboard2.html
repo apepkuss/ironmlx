@@ -6037,8 +6037,8 @@
         <div class="settings-row-right"><div class="slider-row"><input type="range" min="1" max="10" value="10" id="cfg-cold-cache"><span class="slider-value">10GB</span></div></div>
       </div>
       <div class="settings-row ds-sub-row" id="prefix-save-mode-row">
-        <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="prefix_save_mode">Flash prefix saving</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="prefix_save_help">Adaptive copies a budgeted snapshot and saves it in the background; it may skip saving. Sync waits until the save is durable. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache. Sync stays the default until more hardware is validated.</div><div class="settings-row-desc" id="prefix-persistence-status" aria-live="polite"></div></div>
-        <div class="settings-row-right"><select id="cfg-prefix-save-mode" style="min-width:160px;"><option value="sync" data-i18n="prefix_save_sync">Sync (fallback)</option><option value="auto" data-i18n="prefix_save_auto">Adaptive</option></select></div>
+        <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="prefix_save_mode">Flash prefix saving</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="prefix_save_help">Adaptive (default) writes to disk in the background, so replies do not wait for the save; under memory pressure it may skip one. Sync waits until each save is on disk. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache.</div><div class="settings-row-desc" id="prefix-persistence-status" aria-live="polite"></div></div>
+        <div class="settings-row-right"><select id="cfg-prefix-save-mode" style="min-width:160px;"><option value="auto" data-i18n="prefix_save_auto">Adaptive</option><option value="sync" data-i18n="prefix_save_sync">Sync (fallback)</option></select></div>
       </div>
       <div class="settings-row">
         <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="kv_quant">KV cache compression</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="kv_quant_desc">Use TurboQuant to reduce runtime KV Cache memory usage for long contexts. K3V3 saves more memory, K4V4 is more conservative, and K3V4 is the recommended balanced option. Compression is lossy, so output for the same prompt can differ from running without it. DFlash2 mode does not use this compression.</div></div>
@@ -7397,7 +7397,7 @@
       hot_cache: "Memory cache limit", hot_cache_desc: "In-memory prefix cache for frequent requests.", hot_cache_help_title: "How the memory cache works", hot_cache_help_body: "Keeps frequently used prompt prefixes in memory. Auto sizes the limit from system unified memory, up to 8GB; turn Auto off to set your own limit.",
       cold_cache: "SSD cache limit", cold_cache_desc: "Limits SSD Prefix Cache disk usage.", cold_cache_help_title: "How SSD cache works", cold_cache_help_body: "Keeps prefix cache data on local SSD so repeated long prompts skip prefill. The default and the maximum follow the free disk space.",
       prefix_save_mode: "Flash prefix saving",
-      prefix_save_help: "Adaptive copies a budgeted snapshot and saves it in the background; it may skip saving. Sync waits until the save is durable. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache. Sync stays the default until more hardware is validated.",
+      prefix_save_help: "Adaptive (default) writes to disk in the background, so replies do not wait for the save; under memory pressure it may skip one. Sync waits until each save is on disk. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache.",
       prefix_save_sync: "Sync (fallback)",
       prefix_save_auto: "Adaptive",
       prefix_save_status: "Process: {status} · pending {pending} · committed {committed} · peak reserved {reserved}/{budget} · RAM / pending / SSD hits: {hits}",
@@ -8290,7 +8290,7 @@
       hot_cache: "内存缓存上限", hot_cache_desc: "用于频繁访问的前缀缓存。", hot_cache_help_title: "内存缓存的作用", hot_cache_help_body: "把常用的提示词前缀保存在内存中。自动模式按系统统一内存估算，上限为 8GB；关闭【自动】可自行设定。",
       cold_cache: "SSD 缓存上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁盘占用。", cold_cache_help_title: "SSD 缓存的作用", cold_cache_help_body: "把前缀缓存数据保存到本地 SSD，重复的长提示词可省去预填充。默认值和最大值随磁盘可用空间调整。",
       prefix_save_mode: "Flash 前缀保存",
-      prefix_save_help: "自适应模式按预算复制快照并在后台写入，条件不足时跳过保存；同步模式等待持久化完成。适用于 Flash 普通和 DFlash2 路径，受“前缀缓存”开关控制。更多机型验证完成前默认保持同步。",
+      prefix_save_help: "自适应（默认）在后台写盘，回复不必等待保存完成；内存紧张时可能跳过个别保存。同步模式等每次保存写入磁盘后再继续。适用于 Flash 普通和 DFlash2 路径，受“前缀缓存”开关控制。",
       prefix_save_sync: "同步（回退）",
       prefix_save_auto: "自适应",
       prefix_save_status: "进程：{status} · 待完成 {pending} · 已提交 {committed} · 峰值预留 {reserved}/{budget} · 内存／待写快照／SSD 命中：{hits}",
@@ -9186,7 +9186,7 @@
       hot_cache: "記憶體快取上限", hot_cache_desc: "用於頻繁存取的前綴快取。", hot_cache_help_title: "記憶體快取的作用", hot_cache_help_body: "把常用的提示詞前綴保存在記憶體中。自動模式依系統統一記憶體估算，上限為 8GB；關閉「自動」可自行設定。",
       cold_cache: "SSD 快取上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁碟占用。", cold_cache_help_title: "SSD 快取的作用", cold_cache_help_body: "把前綴快取資料保存到本機 SSD，重複的長提示詞可省去預填充。預設值和最大值隨磁碟可用空間調整。",
       prefix_save_mode: "Flash 前綴儲存",
-      prefix_save_help: "自適應模式按預算複製快照並於背景寫入，條件不足時略過儲存；同步模式等待持久化完成。適用於 Flash 一般與 DFlash2 路徑，受「前綴快取」開關控制。更多機型驗證完成前預設保持同步。",
+      prefix_save_help: "自適應（預設）於背景寫入磁碟，回覆不必等待儲存完成；記憶體吃緊時可能略過個別儲存。同步模式等每次儲存寫入磁碟後再繼續。適用於 Flash 一般與 DFlash2 路徑，受「前綴快取」開關控制。",
       prefix_save_sync: "同步（回退）",
       prefix_save_auto: "自適應",
       prefix_save_status: "程序：{status} · 待完成 {pending} · 已提交 {committed} · 峰值預留 {reserved}/{budget} · 記憶體／待寫快照／SSD 命中：{hits}",
@@ -10082,7 +10082,7 @@
       hot_cache: "メモリキャッシュ上限", hot_cache_desc: "頻繁に利用されるプレフィックスキャッシュです。", hot_cache_help_title: "メモリキャッシュの役割", hot_cache_help_body: "よく使うプロンプトの先頭部分をメモリに保持します。自動ではシステム統合メモリから上限を見積もり、最大 8GB です。「自動」をオフにすると自分で設定できます。",
       cold_cache: "SSDキャッシュ上限", cold_cache_desc: "SSD Prefix Cache の最大ディスク使用量です。", cold_cache_help_title: "SSD キャッシュの役割", cold_cache_help_body: "プレフィックスキャッシュのデータをローカル SSD に保存し、繰り返される長いプロンプトのプレフィルを省きます。既定値と最大値はディスクの空き容量に応じて調整されます。",
       prefix_save_mode: "Flash プレフィックス保存",
-      prefix_save_help: "自動調整は予算内でコピーして背景保存し、条件次第で保存を見送ります。同期は永続化の完了を待ちます。Flash の通常／DFlash2 経路に適用し、「プレフィックスキャッシュ」の設定に従います。他機種の検証までは同期が既定です。",
+      prefix_save_help: "自動調整（既定）はバックグラウンドでディスクに保存するため、応答は保存の完了を待ちません。メモリが逼迫しているときは保存を見送ることがあります。同期は保存がディスクに書き込まれるまで待ちます。Flash の通常／DFlash2 経路に適用し、「プレフィックスキャッシュ」の設定に従います。",
       prefix_save_sync: "同期（フォールバック）",
       prefix_save_auto: "自動調整",
       prefix_save_status: "プロセス: {status} · 保留 {pending} · 確定 {committed} · 最大予約 {reserved}/{budget} · RAM / 保留 / SSD ヒット: {hits}",
@@ -10978,7 +10978,7 @@
       hot_cache: "메모리 캐시 한도", hot_cache_desc: "자주 사용하는 프리픽스 캐시입니다.", hot_cache_help_title: "메모리 캐시 역할", hot_cache_help_body: "자주 쓰는 프롬프트 앞부분을 메모리에 보관합니다. 자동은 시스템 통합 메모리를 기준으로 한도를 정하며 최대 8GB입니다. '자동'을 끄면 직접 설정할 수 있습니다.",
       cold_cache: "SSD 캐시 한도", cold_cache_desc: "SSD Prefix Cache의 최대 디스크 사용량입니다.", cold_cache_help_title: "SSD 캐시 역할", cold_cache_help_body: "프리픽스 캐시 데이터를 로컬 SSD에 저장해 반복되는 긴 프롬프트의 프리필을 줄입니다. 기본값과 최대값은 디스크 여유 공간에 맞춰 조정됩니다.",
       prefix_save_mode: "Flash 프리픽스 저장",
-      prefix_save_help: "적응형은 예산 내에서 복사하고 백그라운드에서 저장하며 조건이 부족하면 건너뜁니다. 동기는 영구 저장 완료를 기다립니다. Flash 일반 및 DFlash2 경로에 적용되며 '프리픽스 캐시' 설정을 따릅니다. 추가 실기 검증 전까지 기본값은 동기입니다.",
+      prefix_save_help: "적응형(기본값)은 백그라운드에서 디스크에 저장하므로 응답이 저장 완료를 기다리지 않습니다. 메모리가 부족하면 일부 저장을 건너뛸 수 있습니다. 동기는 저장이 디스크에 기록될 때까지 기다립니다. Flash 일반 및 DFlash2 경로에 적용되며 '프리픽스 캐시' 설정을 따릅니다.",
       prefix_save_sync: "동기 (대체)",
       prefix_save_auto: "적응형",
       prefix_save_status: "프로세스: {status} · 대기 {pending} · 완료 {committed} · 최대 예약 {reserved}/{budget} · RAM / 대기 / SSD 적중: {hits}",
@@ -18245,7 +18245,7 @@
     const coldCacheDefault = coldCacheCapacity().default_gb;
     setNumberInput('cfg-cold-cache', clampColdCacheLimit(appConfig.cold_cache && appConfig.cold_cache > 0 ? appConfig.cold_cache : coldCacheDefault), coldCacheDefault);
     setCheckboxInput('cfg-cache-enable', appConfig.cache_enable, true);
-    setSelectInput('cfg-prefix-save-mode', appConfig.prefix_save_mode, 'sync');
+    setSelectInput('cfg-prefix-save-mode', appConfig.prefix_save_mode, 'auto');
     setTextInput('cfg-cache-dir', appConfig.cache_dir, window.__IRONMLX_DEFAULT_CACHE_DIR__ || '~/.ironmlx/cache/paged_prefix_cache');
     setCheckboxInput('cfg-active-kv-offload', appConfig.active_kv_offload, false);
     setCheckboxInput('cfg-m5-dflash2-profile', appConfig.m5_dflash2_profile, true);
@@ -18407,7 +18407,7 @@
       mem_model: manualNumberInputValue('cfg-mem-model', 0),
       hot_cache: checkedInputValue('cfg-hot-cache-auto', true) ? 0 : numberInputValue('cfg-hot-cache', 0),
       cold_cache: coldCacheChosen ? coldCache : undefined,
-      prefix_save_mode: (document.getElementById('cfg-prefix-save-mode') || {}).value === 'auto' ? 'auto' : 'sync',
+      prefix_save_mode: (document.getElementById('cfg-prefix-save-mode') || {}).value === 'sync' ? 'sync' : 'auto',
       cache_enable: checkedInputValue('cfg-cache-enable', true),
       cache_dir: document.getElementById('cfg-cache-dir').value,
       active_kv_offload: checkedInputValue('cfg-active-kv-offload', false),

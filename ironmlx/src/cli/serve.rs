@@ -324,9 +324,10 @@ pub struct ServeArgs {
     #[arg(long = "ssd-prefix-cache-max-gb")]
     pub ssd_prefix_cache_max_gb: Option<usize>,
 
-    /// Flash prefix persistence: auto uses a bounded hardware-adaptive background
-    /// writer; sync waits for durable commit. Cache enable settings still apply.
-    #[arg(long = "prefix-save-mode", default_value = "sync")]
+    /// Flash prefix persistence: auto (default) writes in the background with a
+    /// hardware-adaptive memory budget, so replies do not wait for the disk;
+    /// sync waits for the durable commit. Cache enable settings still apply.
+    #[arg(long = "prefix-save-mode", default_value = "auto")]
     pub prefix_save_mode: ironmlx_runtime::core::cache::prefix_save::PrefixSaveMode,
 
     /// Maximum bytes for the in-process cross-request prefix LRU cache. Disabled

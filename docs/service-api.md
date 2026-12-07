@@ -172,12 +172,15 @@ Both routes exist only on the loopback listener, even with a valid LAN key. App 
 ### Flash prefix persistence mode
 
 `--prefix-save-mode sync|auto` selects completed Flash-Next prefix saving for
-ordinary and qualified DFlash2 serving. Default: `sync`. It requires an enabled
+ordinary and qualified DFlash2 serving. Default: `auto`. It requires an enabled
 SSD prefix-cache directory; the App's cache master switch still applies.
-`sync` waits for the atomic durable commit. `auto` copies an immutable CPU
-snapshot under memory admission and queues one background writer; it may skip
-saving to protect requests. A returned answer does not imply that a queued
-snapshot has committed. Hot prefix retention remains independent.
+`auto` hands the saved prefix to a background writer that reads it in place,
+within a memory budget set by the machine's RAM, so a request does not wait for
+the disk; it may skip saving to protect requests. On unload and on SIGTERM or
+Ctrl-C the server finishes queued writes first, for a bounded time. A returned
+answer does not imply that a queued save has committed. `sync` waits for the
+atomic durable commit before continuing. Hot prefix retention remains
+independent.
 
 `/healthz.prefix_persistence` is a process-wide snapshot, including profile,
 `last_mode`, `last_model`, status/reason, pending jobs, reserved peak/frozen bytes,

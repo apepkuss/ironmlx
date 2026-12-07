@@ -27,8 +27,8 @@ const GIB: usize = 1 << 30;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrefixSaveMode {
-    Auto,
     #[default]
+    Auto,
     Sync,
 }
 impl FromStr for PrefixSaveMode {
@@ -759,8 +759,15 @@ pub fn save(
     let governor = global_process_memory_governor();
     let memory = governor.refresh_process();
     let disk = available_disk(store.root());
+    // Like Sync's `save_if_absent`: an entry already on disk (one restored
+    // from the store after a restart, say) is not written again.
+    let persisted = store.contains_persisted(spec).unwrap_or(false);
     let mut s = c.state.lock().expect("prefix state");
     s.stats.last_mode = "auto".into();
+    if persisted {
+        remember(&mut s, store.root(), Arc::new(spec.clone()));
+        return Ok(Some(key));
+    }
     // A boundary the save does not prefer (a prefill checkpoint before the
     // prompt's reusable end) is written only by an idle writer.
     if !preferred && s.stats.pending_jobs > 0 {
@@ -855,17 +862,20 @@ pub fn save(
                 )
             })
     };
+    // Seconds the writer needs for what it holds, at least the oldest wait.
+    let drain = |s: &State, held: usize, age: f64| {
+        s.stats
+            .effective_write_bytes_per_second
+            .map_or(0., |rate| held as f64 / rate.max(1.))
+            .max(age)
+    };
     let blocked = |s: &State, (jobs, held, age): (usize, usize, f64)| {
         // Captures in progress count as jobs but are not pending yet.
         let jobs = jobs + s.captures.len();
         if !c.profile.admits(size, held, jobs == 0) {
             return Some("memory_budget");
         }
-        let drain = s
-            .stats
-            .effective_write_bytes_per_second
-            .map_or(0., |rate| held as f64 / rate.max(1.))
-            .max(age);
+        let drain = drain(s, held, age);
         let jobs_limit = if drain > 2. || s.stats.throttled {
             1
         } else {
@@ -878,6 +888,21 @@ pub fn save(
     if let Some(reason) = blocked(&s, load(&s, false)) {
         if preferred && blocked(&s, load(&s, true)).is_none() {
             yield_checkpoints = true;
+        } else if preferred
+            && !s.jobs.iter().any(|job| job.preferred)
+            && legacy.pending_jobs == 0
+            && {
+                let (_, held, age) = load(&s, false);
+                drain(&s, held, age) <= 5.
+            }
+        {
+            // The boundary a later turn restores waits behind the writes in
+            // progress rather than being dropped: a long prompt's last
+            // checkpoint can still be writing when its boundary is saved,
+            // and two of them need not fit the budget together. At most one
+            // preferred save waits, and not behind a stalled writer; its
+            // snapshot shares the hot cache's buffers, and memory pressure
+            // was ruled out above.
         } else {
             skip(&mut s, reason, &spec.model_id);
             return Ok(None);
@@ -1041,7 +1066,7 @@ mod tests {
             "auto".parse::<PrefixSaveMode>().unwrap(),
             PrefixSaveMode::Auto
         );
-        assert_eq!(PrefixSaveMode::default(), PrefixSaveMode::Sync);
+        assert_eq!(PrefixSaveMode::default(), PrefixSaveMode::Auto);
         assert!("async".parse::<PrefixSaveMode>().is_err());
     }
     #[test]
@@ -1164,19 +1189,11 @@ mod tests {
         let mut queued_spec = spec.clone();
         queued_spec.model_id.push_str("-queued");
         let queued = save(&store, &queued_spec, &entry, PrefixSaveMode::Auto, true).unwrap();
-        if actual.max_jobs == 1 {
-            assert!(
-                queued.is_none(),
-                "single-job tier must reject a second snapshot"
-            );
-            assert_eq!(snapshot().stats.last_reason, "writer_backpressure");
-            assert_eq!(snapshot().stats.pending_jobs, 1);
-            assert_eq!(cancel_model(&queued_spec.model_id), 0);
-        } else {
-            queued.expect("two-job tier admits a second snapshot");
-            assert_eq!(snapshot().stats.pending_jobs, 2);
-            cancel_model(&queued_spec.model_id);
-        }
+        // A two-job tier admits a second snapshot; a single-job tier lets one
+        // preferred snapshot wait behind the write in progress.
+        queued.expect("a second preferred snapshot is admitted or waits");
+        assert_eq!(snapshot().stats.pending_jobs, 2);
+        cancel_model(&queued_spec.model_id);
         assert_eq!(
             snapshot().stats.pending_jobs,
             1,
@@ -1279,6 +1296,39 @@ mod tests {
             actual.max_jobs > 1,
             "a single-slot writer drops the checkpoint for the boundary"
         );
+
+        // An entry already on disk is not written again.
+        let queued = snapshot().stats.queued_total;
+        save(&store, &boundary, &entry, PrefixSaveMode::Auto, true)
+            .unwrap()
+            .expect("a persisted boundary keeps its key");
+        assert_eq!(snapshot().stats.queued_total, queued);
+
+        // One preferred boundary waits behind a write in progress; a second
+        // one waiting is not queued.
+        let lock = stall();
+        let writing = renamed("writing");
+        save(&store, &writing, &entry, PrefixSaveMode::Auto, true)
+            .unwrap()
+            .expect("idle writer takes a boundary");
+        let started = Instant::now();
+        while !controller().state.lock().unwrap().jobs.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waiting = renamed("waiting");
+        save(&store, &waiting, &entry, PrefixSaveMode::Auto, true)
+            .unwrap()
+            .expect("a boundary waits behind the write in progress");
+        let third = renamed("third");
+        assert!(save(&store, &third, &entry, PrefixSaveMode::Auto, true)
+            .unwrap()
+            .is_none());
+        drop(lock);
+        assert!(wait_idle(Duration::from_secs(5)));
+        assert!(store.contains_persisted(&writing).unwrap());
+        assert!(store.contains_persisted(&waiting).unwrap());
+        assert!(!store.contains_persisted(&third).unwrap());
 
         // Unloading lets queued writes finish; a timeout cancels the rest.
         let lock = stall();
