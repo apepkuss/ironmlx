@@ -3962,7 +3962,7 @@
         "name": "serde_json",
         "repository": "https://github.com/serde-rs/json",
         "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "version": "1.0.151"
+        "version": "1.0.157"
       },
       {
         "license_expression": "MIT OR Apache-2.0",

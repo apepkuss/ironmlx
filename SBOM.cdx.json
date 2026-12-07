@@ -2,7 +2,7 @@
   "$schema": "https://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:2d2a3087-0890-5b1f-899a-16d21c0f453c",
+  "serialNumber": "urn:uuid:ca5dd76a-f9ea-564d-af65-ff56b02c01df",
   "version": 1,
   "metadata": {
     "component": {
@@ -10626,10 +10626,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:serde_json@1.0.151",
+      "bom-ref": "cargo:serde_json@1.0.157",
       "group": "crates.io",
       "name": "serde_json",
-      "version": "1.0.151",
+      "version": "1.0.157",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -10645,7 +10645,7 @@
           "value": "rust-license-23f18e03dc49df91.txt"
         }
       ],
-      "purl": "pkg:cargo/serde_json@1.0.151",
+      "purl": "pkg:cargo/serde_json@1.0.157",
       "externalReferences": [
         {
           "type": "vcs",
