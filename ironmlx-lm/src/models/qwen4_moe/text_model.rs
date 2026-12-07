@@ -555,7 +555,7 @@ impl Qwen4TextModel {
     /// False with fully resident experts, with batching off, and with `auto`
     /// on a GPU that does not qualify.
     pub fn native_paged_batching_enabled(&self) -> bool {
-        self.expert_paging_enabled() && self.native_paged_batching && !self.use_mtp_hidden()
+        self.expert_paging_enabled() && self.native_paged_batching
     }
 
     pub fn new_cache(&self, cap: i32) -> Result<FlashCache> {

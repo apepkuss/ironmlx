@@ -920,7 +920,9 @@ impl Model for Qwen4TextModel {
         // one batch, MTP serves a single row and retires when a second joins.
         self.use_mtp_hidden()
             && (batch_width == 1
-                || (batch_width > 1 && !self.batched_decode_ready(StreamOrDevice::Default)))
+                || (batch_width > 1
+                    && !self.batched_decode_ready(StreamOrDevice::Default)
+                    && !self.native_paged_batching_enabled()))
             && (1..=4).contains(&verify_width)
             && context_tokens <= self.config.max_position_embeddings as usize
     }
