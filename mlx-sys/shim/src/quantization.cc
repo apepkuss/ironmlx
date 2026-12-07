@@ -70,6 +70,15 @@ mlx::core::array isolated_qmm(
       (!product_stable || x.shape(-2) == 1)) {
     return ordinary(x, w, scales, biases);
   }
+  // One-row batches against a shared 2D weight: a broadcast weight view keeps
+  // the product batched (M=1 per batch), so MLX runs the same single-row qmv
+  // arithmetic for every batch in one dispatch instead of one call per row.
+  if (batches > 1 && x.shape(-2) == 1 && w.ndim() == 2 && scales.ndim() == 2 &&
+      (!biases || biases->ndim() == 2)) {
+    auto lift = [&](const mx::array& a) { return mx::expand_dims(a, 0, s); };
+    return ordinary(x, lift(w), lift(scales),
+                    biases ? std::optional<mx::array>(lift(*biases)) : std::nullopt);
+  }
   auto expand = [&](const mx::array& a) {
     auto shape = batch;
     shape.push_back(a.shape(-2));

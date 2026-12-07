@@ -14,6 +14,13 @@ use anyhow::{ensure, Result};
 use mlx::{Array, Dtype, StreamOrDevice};
 use std::sync::Arc;
 
+/// Sizes of the fewest groups of at most `max` that split `count` items
+/// as evenly as possible.
+fn balanced_groups(count: usize, max: usize) -> impl Iterator<Item = usize> {
+    let groups = count.div_ceil(max);
+    (0..groups).map(move |g| count / groups + usize::from(g < count % groups))
+}
+
 fn pad_time(array: &Array, length: i32, target: StreamOrDevice) -> Result<Array> {
     let shape = array.shape();
     let dims = shape.as_slice();
@@ -106,6 +113,72 @@ impl FlashTextModel {
             }
         }
         Ok(())
+    }
+
+    /// Decode one token for each row with a nonzero length, in balanced
+    /// groups of at most [`FlashTextModel::DECODE_ROWS`].
+    fn decode_rows(
+        &self,
+        tokens: &[u32],
+        lengths: &[i32],
+        rows: &mut [FlashCache],
+        position_ids: Option<&Array>,
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        let batch = rows.len();
+        let width = self.scheduler_hidden_width();
+        let mut hidden = (0..batch)
+            .map(|_| Array::zeros([1, 1, width], Dtype::Bfloat16))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut active: Vec<(usize, &mut FlashCache)> = rows
+            .iter_mut()
+            .enumerate()
+            .filter(|(r, _)| lengths[*r] > 0)
+            .collect();
+        let sizes: Vec<usize> = balanced_groups(active.len(), Self::DECODE_ROWS).collect();
+        let mut rest = &mut active[..];
+        for size in sizes {
+            let (group, tail) = std::mem::take(&mut rest).split_at_mut(size);
+            rest = tail;
+            let owners: Vec<usize> = group.iter().map(|(r, _)| *r).collect();
+            let positions = owners
+                .iter()
+                .map(|&r| {
+                    position_ids
+                        .map(|p| p.slice(&[0, r as i32, 0][..], &[3, r as i32 + 1, 1][..]))
+                        .transpose()
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let group_tokens: Vec<u32> = owners.iter().map(|&r| tokens[r]).collect();
+            let outputs = if let [(_, row)] = group {
+                vec![
+                    self.forward_inputs_on(
+                        &group_tokens,
+                        row,
+                        &[],
+                        positions[0].as_ref(),
+                        None,
+                        target,
+                    )?
+                    .hidden,
+                ]
+            } else {
+                let mut caches: Vec<&mut FlashCache> =
+                    group.iter_mut().map(|(_, row)| &mut **row).collect();
+                self.forward_decode_rows_on(&group_tokens, &mut caches, &positions, target)?
+            };
+            for (r, output) in owners.into_iter().zip(outputs) {
+                hidden[r] = output;
+            }
+        }
+        let hidden =
+            mlx::ops::shape::concatenate_on(&hidden.iter().collect::<Vec<_>>(), 0, target)?;
+        let context_hidden = Array::zeros([batch as i32, 1, 0], Dtype::Bfloat16)?;
+        mlx::transforms::eval(&[&hidden, &context_hidden])?;
+        Ok(DFlash2TargetOutput {
+            hidden,
+            context_hidden,
+        })
     }
 
     pub(crate) fn last_logits_on(
@@ -276,6 +349,44 @@ impl FlashTextModel {
             for (row, state) in std::mem::take(&mut layer.rows).into_iter().enumerate() {
                 rows[row].layers.push(state);
             }
+        }
+        // One decode token per request with resident experts runs as
+        // batched groups. A failure rolls each row back to its own point;
+        // a full snapshot here would make every QSA append copy its history.
+        if seq == 1
+            && !mode.is_verify()
+            && capture_layers.is_empty()
+            && embeddings.is_none()
+            && self.batched_decode_ready(target)
+            && lengths.iter().filter(|&&n| n > 0).count() > 1
+            && rows
+                .iter()
+                .zip(&lengths)
+                .all(|(row, &n)| n == 0 || row.position > 0)
+        {
+            let points: Vec<_> = rows.iter().map(FlashCache::rollback_point).collect();
+            let result = self.decode_rows(&tokens, &lengths, &mut rows, position_ids, target);
+            if result.is_err() {
+                for (row, point) in rows.iter_mut().zip(&points) {
+                    row.roll_back(point)?;
+                }
+            }
+            for row in rows {
+                for (index, state) in row.layers.into_iter().enumerate() {
+                    let LayerCache::Flash(layer) = &mut cache[index] else {
+                        unreachable!()
+                    };
+                    layer.rows.push(state);
+                }
+            }
+            for layer in cache.iter_mut() {
+                let LayerCache::Flash(layer) = layer else {
+                    unreachable!()
+                };
+                layer.refresh_offsets();
+                layer.prefixes.clear();
+            }
+            return result;
         }
         let bases: Vec<_> = rows.iter().map(FlashCache::snapshot).collect();
         let mut prefixes: Vec<Vec<Vec<LayerSnapshot>>> = (0..cache.len())

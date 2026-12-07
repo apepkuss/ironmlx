@@ -882,6 +882,176 @@ impl FlashTextModel {
         Ok((outputs, prefixes))
     }
 
+    /// Largest request count [`Self::forward_decode_rows_on`] takes at once.
+    pub(crate) const DECODE_ROWS: usize = 4;
+
+    /// Whether one decode token from each of several requests can run as one
+    /// batch: every expert resident and no paged KV.
+    /// Row batching is qualified bitwise on M5 only; chips whose single-row
+    /// projections take a dedicated kernel keep per-row decode.
+    pub(crate) fn batched_decode_ready(&self, target: StreamOrDevice) -> bool {
+        matches!(target, StreamOrDevice::Default)
+            && crate::nn::m5_affine4::tensor_unit_available()
+            && self.experts.is_none()
+            && self.active_pages.is_none()
+            && self
+                .layers
+                .iter()
+                .all(|layer| matches!(layer.mlp, Moe::Resident(_)))
+    }
+
+    /// One decode token for each of 2 to [`Self::DECODE_ROWS`] requests, as
+    /// a batch of rows. Mixers, the GDN and experts take the rows on the batch
+    /// axis, each on its own state; PLE and sparse attention run per row.
+    /// Each row's hidden state equals its own single-token forward.
+    pub(crate) fn forward_decode_rows_on(
+        &self,
+        tokens: &[u32],
+        rows: &mut [&mut FlashCache],
+        positions: &[Option<Array>],
+        target: StreamOrDevice,
+    ) -> Result<Vec<Array>> {
+        // Every [B,1,K] projection keeps the single-row QMV product per row.
+        let _rows = crate::nn::batch_stable_qmm::linear_scope();
+        let count = rows.len();
+        ensure!(
+            (2..=Self::DECODE_ROWS).contains(&count)
+                && tokens.len() == count
+                && positions.len() == count
+                && self.batched_decode_ready(target),
+            "invalid Flash batched decode"
+        );
+        self.bind_weight_residency(target);
+        for (row, token) in rows.iter().zip(tokens) {
+            self.validate_request(std::slice::from_ref(token), row, &[])?;
+            ensure!(row.position > 0, "Flash batched decode needs a prefix");
+        }
+        let n = count as i32;
+        let row_of = |a: &Array, r: usize| -> Result<Array> {
+            let dims = a.shape().as_slice().to_vec();
+            let (mut lo, mut hi) = (vec![0; dims.len()], dims);
+            (lo[0], hi[0]) = (r as i32, r as i32 + 1);
+            Ok(a.slice(&lo[..], &hi[..])?)
+        };
+        let stack = |parts: &[Array]| {
+            mlx::ops::shape::concatenate_on(&parts.iter().collect::<Vec<_>>(), 0, target)
+        };
+        let ids = Array::try_from((tokens, [n, 1]))?;
+        let embedding = self.embedding.forward_on(&ids, target)?;
+        let streams = vec![&embedding; self.config.hc_count as usize];
+        let mut hyper = mlx::ops::shape::concatenate_on(&streams, -1, target)?;
+        let mut submitted = SubmittedGroup(None);
+        for (index, layer) in self.layers.iter().enumerate() {
+            if let Some(ple) = &layer.ple {
+                let mut deltas = Vec::with_capacity(count);
+                for (r, row) in rows.iter_mut().enumerate() {
+                    let LayerState::Linear {
+                        ple: Some(state), ..
+                    } = &mut row.layers[index]
+                    else {
+                        anyhow::bail!("missing Flash PLE state")
+                    };
+                    deltas.push(ple.forward_on(
+                        &row_of(&hyper, r)?,
+                        &tokens[r..r + 1],
+                        state,
+                        target,
+                    )?);
+                }
+                hyper = mlx::ops::binary::add_on(&hyper, &stack(&deltas)?, target)?;
+            }
+            let branch = layer.attn_hc.branch_on(&hyper, target)?;
+            let output = match &layer.attention {
+                Attention::Linear(gdn) => {
+                    let mut convs = Vec::with_capacity(count);
+                    let mut states = Vec::with_capacity(count);
+                    for row in rows.iter() {
+                        let LayerState::Linear { gdn: state, .. } = &row.layers[index] else {
+                            anyhow::bail!("Flash layer state mismatch")
+                        };
+                        ensure!(
+                            state.offsets() == [row.position],
+                            "Flash GDN position mismatch"
+                        );
+                        convs.push(state.conv_state().clone());
+                        states.push(state.recurrent_state().clone());
+                    }
+                    let config = gdn.config();
+                    let mut cache = crate::core::cache::GatedDeltaCache::new_with_cap(
+                        n,
+                        config.conv_kernel_size,
+                        config.conv_dim(),
+                        config.num_v_heads,
+                        config.head_v_dim,
+                        config.head_k_dim,
+                        branch.input.dtype(),
+                        9,
+                    )?;
+                    cache.update_conv(stack(&convs)?);
+                    cache.update_recurrent(stack(&states)?);
+                    cache.advance(&vec![1; count])?;
+                    let y = gdn.forward_on(
+                        &branch.input,
+                        None,
+                        None,
+                        Some(&mut cache),
+                        target,
+                        index as i32,
+                    )?;
+                    for (r, row) in rows.iter_mut().enumerate() {
+                        let LayerState::Linear { gdn: state, .. } = &mut row.layers[index] else {
+                            unreachable!()
+                        };
+                        state.advance(&[1])?;
+                        state.update_conv(row_of(cache.conv_state(), r)?);
+                        state.update_recurrent(row_of(cache.recurrent_state(), r)?);
+                    }
+                    y
+                }
+                Attention::Sparse(attention) => {
+                    let mut outputs = Vec::with_capacity(count);
+                    for (r, row) in rows.iter_mut().enumerate() {
+                        let position = row.position;
+                        let LayerState::Sparse(state) = &mut row.layers[index] else {
+                            anyhow::bail!("Flash layer state mismatch")
+                        };
+                        ensure!(state.offset == position, "Flash QSA position mismatch");
+                        outputs.push(attention.forward_positions_on(
+                            &row_of(&branch.input, r)?,
+                            state,
+                            positions[r].as_ref(),
+                            target,
+                        )?);
+                    }
+                    stack(&outputs)?
+                }
+            };
+            let branch = layer.mlp_hc.after_branch_on(&branch, &output, target)?;
+            let Moe::Resident(moe) = &layer.mlp else {
+                anyhow::bail!("Flash batched decode needs resident experts")
+            };
+            let routed = moe
+                .lock()
+                .map_err(|_| anyhow::anyhow!("experts poisoned"))?
+                .forward_on(&branch.input, target, index as i32)?;
+            hyper = branch.combine_on(&routed, target)?;
+            if index % 4 == 3 {
+                mlx::transforms::async_eval(&[&hyper])?;
+                submitted.0 = Some(hyper.clone());
+            }
+        }
+        let mixed = self.scheduler_hidden_on(&hyper, target)?;
+        let hidden = (0..count)
+            .map(|r| row_of(&mixed, r))
+            .collect::<Result<Vec<_>>>()?;
+        mlx::transforms::eval(&hidden.iter().collect::<Vec<_>>())?;
+        submitted.0 = None;
+        for row in rows.iter_mut() {
+            row.position += 1;
+        }
+        Ok(hidden)
+    }
+
     fn forward_inner(
         &self,
         tokens: &[u32],

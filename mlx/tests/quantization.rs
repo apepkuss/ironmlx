@@ -220,6 +220,78 @@ fn batch_isolated_quantized_matmul_matches_rowwise_calls_exactly() {
 }
 
 #[test]
+fn batch_isolated_single_row_batches_match_rowwise_calls_exactly() {
+    for (batch, out_dim, in_dim, group, bits) in [
+        (4_i32, 4096_i32, 2560_i32, 32_i32, 4_i32),
+        (3, 2560, 4096, 64, 8),
+        (2, 512, 128, 32, 4),
+    ] {
+        let weight_data = (0..out_dim * in_dim)
+            .map(|idx| ((idx % 43) as f32 - 21.0) * 0.011)
+            .collect::<Vec<_>>();
+        let input_data = (0..batch * in_dim)
+            .map(|idx| ((idx % 39) as f32 - 19.0) * 0.017)
+            .collect::<Vec<_>>();
+        let weight = Array::try_from((weight_data.as_slice(), &[out_dim, in_dim][..]))
+            .expect("weight")
+            .astype(mlx::Dtype::Bfloat16)
+            .expect("bf16 weight");
+        let input = Array::try_from((input_data.as_slice(), &[batch, 1, in_dim][..]))
+            .expect("input")
+            .astype(mlx::Dtype::Bfloat16)
+            .expect("bf16 input");
+        let q = quantize(&weight, Some(group), Some(bits), "affine", None).expect("quantize");
+        let actual = quantized_matmul_batch_isolated(
+            &input,
+            &q[0],
+            &q[1],
+            Some(&q[2]),
+            true,
+            Some(group),
+            Some(bits),
+            "affine",
+        )
+        .expect("batch-isolated qmm");
+        let expected_rows = (0..batch)
+            .map(|row| {
+                let input_row = mlx::ops::indexing::slice_strided(
+                    &input,
+                    &[row, 0_i32, 0],
+                    &[row + 1, 1, in_dim],
+                    &[1_i32, 1, 1],
+                )
+                .expect("slice input row");
+                quantized_matmul(
+                    &input_row,
+                    &q[0],
+                    &q[1],
+                    Some(&q[2]),
+                    true,
+                    Some(group),
+                    Some(bits),
+                    "affine",
+                )
+                .expect("rowwise qmm")
+            })
+            .collect::<Vec<_>>();
+        let refs = expected_rows.iter().collect::<Vec<_>>();
+        let expected = mlx::ops::shape::concatenate(&refs, 0).expect("concatenate rows");
+        assert_eq!(actual.shape().as_slice(), &[batch, 1, out_dim]);
+        let values = |a: Array| {
+            a.astype(mlx::Dtype::Float32)
+                .expect("cast to f32")
+                .to_vec::<f32>()
+                .expect("values")
+        };
+        assert_eq!(
+            values(actual),
+            values(expected),
+            "batch {batch} N {out_dim} K {in_dim}"
+        );
+    }
+}
+
+#[test]
 fn product_stable_quantized_matmul_matches_rowwise_calls_exactly() {
     let (rows, out_dim, in_dim) = (8_i32, 128_i32, 512_i32);
     let weight_data = (0..out_dim * in_dim)
