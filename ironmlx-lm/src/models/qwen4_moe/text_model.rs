@@ -124,7 +124,8 @@ pub struct Qwen4TextModel {
     pub(crate) quant: Option<crate::core::weights::QuantMeta>,
     experts: Option<Arc<Mutex<PagedExperts>>>,
     pub(super) qwen4_m5: Qwen4M5Profile,
-    resident_ple: bool,
+    /// Bytes of the resident n-gram table; 0 while its rows are streamed.
+    resident_ple_bytes: std::sync::atomic::AtomicU64,
     pub(crate) layer_major_verify: bool,
     pub(crate) native_paged_batching: bool,
     pub(crate) native_batch_unqualified: bool,
@@ -145,12 +146,33 @@ impl Qwen4TextModel {
                 ple.load_resident()?;
             }
         }
-        self.resident_ple = true;
+        self.resident_ple_bytes
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
         self.resident_bytes = self
             .resident_bytes
             .checked_add(usize::try_from(bytes)?)
             .context("PLE residency overflow")?;
         Ok(())
+    }
+    /// Return the resident n-gram table to checkpoint reads, which give the
+    /// same rows. Runs between forwards, on the thread that drives them.
+    pub(super) fn release_resident_ple(&self) -> Result<usize> {
+        let bytes = self
+            .resident_ple_bytes
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        if bytes == 0 {
+            return Ok(0);
+        }
+        for layer in &self.layers {
+            if let Some(ple) = &layer.ple {
+                ple.release_resident()?;
+            }
+        }
+        tracing::warn!(
+            released_bytes = bytes,
+            "Qwen4 n-gram table released under memory pressure; its rows are now read from the checkpoint"
+        );
+        Ok(usize::try_from(bytes)?)
     }
     /// What was decided for the text-weight lease; `None` while experts are
     /// paged, which keeps no lease.
@@ -488,7 +510,7 @@ impl Qwen4TextModel {
                 .context("Flash model residency overflow")?,
             experts,
             qwen4_m5,
-            resident_ple: false,
+            resident_ple_bytes: std::sync::atomic::AtomicU64::new(0),
             active_pages: None,
             paging_telemetry: telemetry,
             layer_major_verify,
@@ -773,7 +795,11 @@ impl Qwen4TextModel {
                 if let Some(ids) = device_ids.filter(|_| {
                     host_tokens.is_empty()
                         && ((!linear_ready && !sparse_ready)
-                            || (layer.ple.is_some() && !self.resident_ple))
+                            || (layer.ple.is_some()
+                                && self
+                                    .resident_ple_bytes
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                    == 0))
                 }) {
                     let values = ids.to_vec::<u32>()?;
                     ensure!(

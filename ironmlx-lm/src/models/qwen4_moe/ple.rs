@@ -83,6 +83,13 @@ impl PleLayer {
             .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?
             .load_resident()
     }
+    pub(super) fn release_resident(&self) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?
+            .release_resident())
+    }
     pub fn new_state(&self) -> Result<PleState> {
         let history = self
             .rows

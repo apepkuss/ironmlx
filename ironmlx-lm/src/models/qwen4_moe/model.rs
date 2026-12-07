@@ -744,6 +744,9 @@ impl Model for Qwen4TextModel {
     fn paging_telemetry(&self) -> Option<Arc<crate::core::paging_stats::PagingTelemetry>> {
         Some(Arc::clone(&self.paging_telemetry))
     }
+    fn release_optional_residency(&self) -> Result<usize> {
+        self.release_resident_ple()
+    }
     fn requires_split_batched_prefill_for_token_parity(&self) -> bool {
         !self.native_paged_batching_enabled()
     }

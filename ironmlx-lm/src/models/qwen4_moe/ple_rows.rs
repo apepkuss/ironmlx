@@ -134,6 +134,12 @@ impl PleRows {
         Ok(())
     }
 
+    /// Drop the resident rows; later lookups read the checkpoint. Graphs
+    /// already submitted keep their own references to the slabs.
+    pub(super) fn release_resident(&mut self) -> bool {
+        self.resident.take().is_some()
+    }
+
     pub(super) fn resident(&self) -> Option<&super::qwen4_m5_ple::ResidentPle> {
         self.resident.as_ref()
     }

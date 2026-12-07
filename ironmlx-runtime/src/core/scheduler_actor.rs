@@ -3722,7 +3722,9 @@ fn driver_loop<M, A>(
                                 tracing::warn!(%error, "idle immutable block SSD retry failed");
                             }
                         }
-                        Ok(_) => {}
+                        Ok(reclaim) => {
+                            release_optional_residency(&model, reclaim.level);
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "idle scheduler memory-pressure reclaim failed");
                         }
@@ -3934,16 +3936,19 @@ fn driver_loop<M, A>(
                 b_active.store(sched.active_count() as u64, Ordering::Relaxed);
                 b_queued.store(admission_queue.len() as u64, Ordering::Relaxed);
                 match sched.apply_process_memory_pressure() {
-                    Ok(reclaim) if reclaim.should_park_request && in_flight_mid_admit.is_none() => {
-                        let _ = try_park_one_active_kv_request(
-                            &mut sched,
-                            &model,
-                            &mut parked_active_kv,
-                            &active_kv_stats,
-                        );
-                        b_active.store(sched.active_count() as u64, Ordering::Relaxed);
+                    Ok(reclaim) => {
+                        let released = release_optional_residency(&model, reclaim.level);
+                        if reclaim.should_park_request && !released && in_flight_mid_admit.is_none()
+                        {
+                            let _ = try_park_one_active_kv_request(
+                                &mut sched,
+                                &model,
+                                &mut parked_active_kv,
+                                &active_kv_stats,
+                            );
+                            b_active.store(sched.active_count() as u64, Ordering::Relaxed);
+                        }
                     }
-                    Ok(_) => {}
                     Err(error) => {
                         tracing::warn!(%error, "scheduler memory-pressure reclaim failed");
                     }
@@ -5468,6 +5473,24 @@ where
         let _ = sched.gc_finished_rows(event_txs)?;
     }
     Ok(())
+}
+
+/// Under hard process pressure, return the weights the model keeps in memory
+/// only for speed before a request is parked. Whether any were released.
+fn release_optional_residency<M: Model>(
+    model: &Arc<Mutex<M>>,
+    level: crate::core::process_memory::PressureLevel,
+) -> bool {
+    if level.rank() < crate::core::process_memory::PressureLevel::Hard.rank() {
+        return false;
+    }
+    match model.blocking_lock().release_optional_residency() {
+        Ok(bytes) => bytes > 0,
+        Err(error) => {
+            tracing::warn!(%error, "optional weight residency release failed");
+            false
+        }
+    }
 }
 
 fn try_park_one_active_kv_request<M>(

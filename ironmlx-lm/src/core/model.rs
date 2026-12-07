@@ -90,6 +90,12 @@ pub trait Model {
     fn execution_cache_fingerprint(&self) -> Option<String> {
         None
     }
+    /// Drop weights held in memory only for speed, whose values the model
+    /// can still read from its checkpoint, when the process is short of
+    /// memory. Called between forwards; returns the bytes released.
+    fn release_optional_residency(&self) -> Result<usize> {
+        Ok(0)
+    }
     /// Lazy, model-owned accelerator workspace reserved before first use.
     fn auxiliary_memory_bytes(&self) -> usize {
         0
