@@ -506,7 +506,94 @@ impl QsaAttention {
             dims.len() == 3 && dims[0] == 1 && dims[1] > 0 && dims[2] == self.cfg.hidden_size,
             "initial text QSA qualification path requires B1 [1,S,hidden]"
         );
-        let seq = dims[1];
+        let projected = self.project_on(input, target)?;
+        let gated = self.attend_on(projected, cache, position_ids, verify, target)?;
+        self.out.forward_on(&gated, target)
+    }
+
+    /// One decode token for each of several requests, `input` `[1, B, hidden]`.
+    /// The projections take the rows as one position-stable width; attention
+    /// runs per row on that row's state. Each row's output is that of
+    /// [`Self::forward_positions_on`] on its own token.
+    pub(super) fn forward_rows_on(
+        &self,
+        input: &Array,
+        caches: &mut [&mut QsaState],
+        position_ids: &[Option<Array>],
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        let rows = caches.len() as i32;
+        ensure!(
+            input.shape().as_slice() == [1, rows, self.cfg.hidden_size]
+                && (2..=4).contains(&rows)
+                && position_ids.len() == caches.len(),
+            "invalid Qwen4 QSA decode rows"
+        );
+        let projected = position_stable(|| self.project_on(input, target))?;
+        let mut gated = Vec::with_capacity(caches.len());
+        for (r, cache) in caches.iter_mut().enumerate() {
+            let r = r as i32;
+            let row = projected
+                .iter()
+                .map(|a| {
+                    let width = a.shape().as_slice()[2];
+                    a.slice(&[0, r, 0][..], &[1, r + 1, width][..])
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Qwen4 QSA projection arity"))?;
+            gated.push(self.attend_on(
+                row,
+                cache,
+                position_ids[r as usize].as_ref(),
+                false,
+                target,
+            )?);
+        }
+        let gated = concatenate_on(&gated.iter().collect::<Vec<_>>(), 1, target)?;
+        position_stable(|| self.out.forward_on(&gated, target))
+    }
+
+    /// Query (with gate), key, value and index projections of `[1, S, hidden]`.
+    fn project_on(&self, input: &Array, target: StreamOrDevice) -> Result<[Array; 4]> {
+        let seq = input.shape().as_slice()[1];
+        let cfg = &self.cfg;
+        let (heads, kv, hd) = (
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+        );
+        if let Some(combined) = self.joint_projection.as_ref().filter(|_| seq <= 4) {
+            let q_end = heads * hd * 2;
+            let k_end = q_end + kv * hd;
+            let v_end = k_end + kv * hd;
+            let projected = combined.forward_on(input, target)?;
+            mlx::ops::shape::split_at_on(&projected, &[q_end, k_end, v_end], -1, target)?
+                .try_into()
+                .map_err(|_| {
+                    anyhow::anyhow!("Qwen4 joint attention projection requires four outputs")
+                })
+        } else {
+            Ok([
+                self.q.forward_on(input, target)?,
+                self.k.forward_on(input, target)?,
+                self.v.forward_on(input, target)?,
+                self.index.forward_on(input, target)?,
+            ])
+        }
+    }
+
+    /// Attention of one window from its projections; returns the gated
+    /// output before the output projection and commits the window to `cache`.
+    fn attend_on(
+        &self,
+        [query, key, value, index]: [Array; 4],
+        cache: &mut QsaState,
+        position_ids: Option<&Array>,
+        verify: bool,
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        let seq = query.shape().as_slice()[1];
         ensure!(
             cache
                 .offset
@@ -537,25 +624,6 @@ impl QsaAttention {
         let heads = cfg.num_attention_heads;
         let kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        let [query, key, value, index] =
-            if let Some(combined) = self.joint_projection.as_ref().filter(|_| seq <= 4) {
-                let q_end = heads * hd * 2;
-                let k_end = q_end + kv * hd;
-                let v_end = k_end + kv * hd;
-                let projected = combined.forward_on(input, target)?;
-                mlx::ops::shape::split_at_on(&projected, &[q_end, k_end, v_end], -1, target)?
-                    .try_into()
-                    .map_err(|_| {
-                        anyhow::anyhow!("Qwen4 joint attention projection requires four outputs")
-                    })?
-            } else {
-                [
-                    self.q.forward_on(input, target)?,
-                    self.k.forward_on(input, target)?,
-                    self.v.forward_on(input, target)?,
-                    self.index.forward_on(input, target)?,
-                ]
-            };
 
         let q_gate = query.reshape_on([1, seq, heads, 2 * hd], target)?;
         let q = q_gate.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
@@ -719,10 +787,9 @@ impl QsaAttention {
             #[cfg(not(unix))]
             let resident: Option<Array> = None;
             if let Some(gated) = resident {
-                let output = self.out.forward_on(&gated, target)?;
                 state.offset += seq;
                 *cache = state;
-                return Ok(output);
+                return Ok(gated);
             }
             let (k, v) = if state.resident_prefix.is_some() && !ordinary_indexed {
                 state.resident_kv_on(target)?
@@ -868,11 +935,18 @@ impl QsaAttention {
         } else {
             multiply_on(&attended, &gate.sigmoid_on(target)?, target)?
         };
-        let output = self.out.forward_on(&gated, target)?;
         state.offset += seq;
         *cache = state;
-        Ok(output)
+        Ok(gated)
     }
+}
+
+/// Run `f` with the position-stable product scopes of Qwen4's verifier: each
+/// row of a width of at most four reduces as a lone token would.
+pub(super) fn position_stable<T>(f: impl FnOnce() -> T) -> T {
+    let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+    let _stable = crate::nn::product_stable_qmm::scope();
+    f()
 }
 
 #[cfg(test)]

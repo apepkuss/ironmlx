@@ -1256,11 +1256,46 @@ impl Qwen4TextModel {
         let mut hyper = mlx::ops::shape::concatenate_on(&streams, -1, target)?;
         let mut submitted = SubmittedGroup(None);
         for (index, layer) in self.layers.iter().enumerate() {
-            let fused = layer.batch_linear_block.as_ref().filter(|_| {
-                rows.iter()
-                    .all(|row| matches!(row.layers[index], LayerState::Linear { ple: None, .. }))
+            let linear = layer.batch_linear_block.as_ref().filter(|_| {
+                rows.iter().all(|row| match &row.layers[index] {
+                    LayerState::Linear { ple, .. } => ple.is_some() == layer.ple.is_some(),
+                    LayerState::Sparse(_) => false,
+                })
             });
-            hyper = if let Some(block) = fused {
+            let sparse = match (&layer.attention, &layer.mlp) {
+                (Attention::Sparse(attention), Moe::Qwen4M5(moe))
+                    if rows
+                        .iter()
+                        .all(|row| matches!(row.layers[index], LayerState::Sparse(_))) =>
+                {
+                    Some((attention, moe))
+                }
+                _ => None,
+            };
+            hyper = if let Some(block) = linear {
+                // A PLE layer adds each row's own PLE input before the block.
+                let input = if let Some(ple) = &layer.ple {
+                    let mut deltas = Vec::with_capacity(count);
+                    for (r, row) in rows.iter_mut().enumerate() {
+                        let LayerState::Linear {
+                            ple: Some(state), ..
+                        } = &mut row.layers[index]
+                        else {
+                            unreachable!()
+                        };
+                        let x =
+                            hyper.slice(&[0, r as i32, 0][..], &[1, r as i32 + 1, width][..])?;
+                        deltas.push(ple.forward_on(&x, &tokens[r..r + 1], state, target)?);
+                    }
+                    &hyper
+                        + &mlx::ops::shape::concatenate_on(
+                            &deltas.iter().collect::<Vec<_>>(),
+                            1,
+                            target,
+                        )?
+                } else {
+                    hyper.clone()
+                };
                 let mut caches = Vec::with_capacity(count);
                 for row in rows.iter_mut() {
                     let position = row.position;
@@ -1270,7 +1305,23 @@ impl Qwen4TextModel {
                     ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
                     caches.push(&mut **gdn);
                 }
-                block.forward(&hyper, &mut caches)?
+                block.forward(&input, &mut caches)?
+            } else if let Some((attention, moe)) = sparse {
+                use super::attention::position_stable as stable;
+                let branch = stable(|| layer.attn_hc.branch_on(&hyper, target))?;
+                let mut states = Vec::with_capacity(count);
+                for row in rows.iter_mut() {
+                    let position = row.position;
+                    let LayerState::Sparse(state) = &mut row.layers[index] else {
+                        unreachable!()
+                    };
+                    ensure!(state.offset == position, "Qwen4 QSA position mismatch");
+                    states.push(state);
+                }
+                let y = attention.forward_rows_on(&branch.input, &mut states, positions, target)?;
+                let branch = stable(|| layer.mlp_hc.after_branch_on(&branch, &y, target))?;
+                let _m5 = crate::nn::moe_fast_path::scope();
+                moe.forward_branch_on(&branch, target, index as i32)?
             } else {
                 let Moe::Qwen4M5(moe) = &layer.mlp else {
                     anyhow::bail!("Qwen4 batched decode needs M5 experts")
