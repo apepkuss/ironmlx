@@ -388,7 +388,9 @@ impl MtpSpeculativeModel for Qwen4TextModel {
             .map(|(h, t, p)| (h, t, p))
             .unwrap_or((hidden, tokens, positions));
         let seq = seq - i32::from(first);
-        if mtp.target_head.is_some() && seq >= 8 {
+        // Prompt and accepted tokens both join the draft candidates, so words
+        // first produced during generation can be drafted afterwards.
+        if mtp.target_head.is_some() {
             rows[0].draft_context().vocabulary.record(tokens)?;
         }
         if mtp.target_head.is_some()
@@ -476,6 +478,11 @@ impl MtpSpeculativeModel for Qwen4TextModel {
             self.mtp_forward_hidden_on(mtp, hidden, token, positions, None, Some(cache), target)?;
         let mixed = mtp.mixer.final_mix_on(&states, target)?;
         let row = &mut cache.qsa_rows_mut()?[0];
+        // The committed token arrives from the host; a token drafted in this
+        // window is still on the device and is not read back.
+        if token.is_available() {
+            row.draft_context().vocabulary.record(token)?;
+        }
         let next = match row
             .draft_context()
             .vocabulary

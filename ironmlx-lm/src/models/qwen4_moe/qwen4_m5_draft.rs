@@ -25,18 +25,27 @@ impl ContextVocabulary {
         }
     }
     pub(super) fn record(&mut self, tokens: &Array) -> Result<()> {
-        let ids = tokens
-            .astype(Dtype::Uint32)?
-            .reshape([-1])?
-            .to_vec::<u32>()?;
+        // Host token ids are read in place; casting would queue GPU work.
+        let ids = if tokens.dtype() == Dtype::Uint32 {
+            tokens.to_vec::<u32>()?
+        } else {
+            tokens.astype(Dtype::Uint32)?.to_vec::<u32>()?
+        };
+        // Only a new id changes the candidate rows, so accepted tokens can be
+        // recorded every step without regathering the projection.
+        let fresh: Vec<u32> = ids
+            .into_iter()
+            .filter(|id| (4096..VOCAB as u32).contains(id) && !self.prompt.contains(id))
+            .collect();
+        if fresh.is_empty() || self.prompt.len() >= 16_384 {
+            return Ok(());
+        }
         let known = std::sync::Arc::make_mut(&mut self.prompt);
-        for id in ids {
+        for id in fresh {
             if known.len() >= 16_384 {
                 break;
             }
-            if (4096..VOCAB as u32).contains(&id) {
-                known.insert(id);
-            }
+            known.insert(id);
         }
         self.projected = None;
         Ok(())
