@@ -389,13 +389,23 @@ impl QsaState {
     /// them, so their lengths are enough, and a handle kept across the
     /// forward would force every append to copy the whole history. A state
     /// that can move its history to pages keeps a full copy of the handles.
+    #[cfg(test)]
     pub(crate) fn rollback_point(&self) -> QsaRollback {
+        self.rollback_point_for(false)
+    }
+
+    /// The rollback point of one forward, as described above. A forward the
+    /// caller knows `appends_only` neither freezes the raw index nor moves
+    /// keys and values into a resident prefix, so retained pooled blocks
+    /// then need no history handle: a long prefill does not keep every
+    /// layer's previous history alive until the forward ends.
+    pub(crate) fn rollback_point_for(&self, appends_only: bool) -> QsaRollback {
         #[cfg(unix)]
         if self.active.is_some()
             || self.paged.is_some()
             || self.raw_prefix.is_some()
             || self.resident_prefix.is_some()
-            || self.retained_block_ratio.is_some()
+            || (!appends_only && self.retained_block_ratio.is_some())
         {
             return QsaRollback {
                 rest: self.clone(),

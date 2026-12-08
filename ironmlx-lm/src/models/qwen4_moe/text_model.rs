@@ -637,7 +637,7 @@ impl Qwen4TextModel {
         capture_layers: &[usize],
         target: StreamOrDevice,
     ) -> Result<FlashOutput> {
-        let base = cache.rollback_point();
+        let base = cache.rollback_point_for(super::attention::forward_appends_only(tokens.len()));
         let result = self
             .forward_hidden_tokens_on(tokens, cache, capture_layers, target)
             .and_then(|output| {
@@ -692,7 +692,7 @@ impl Qwen4TextModel {
                 "Flash embeddings must be [1,S,H]"
             );
         }
-        let base = cache.rollback_point();
+        let base = cache.rollback_point_for(super::attention::forward_appends_only(tokens.len()));
         let result =
             self.forward_inner(tokens, cache, capture_layers, positions, embeddings, target);
         if result.is_err() {

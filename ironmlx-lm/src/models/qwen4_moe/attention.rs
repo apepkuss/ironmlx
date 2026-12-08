@@ -61,6 +61,18 @@ pub struct QsaAttention {
     m5: super::qwen4_m5::Qwen4M5Profile,
 }
 
+/// Widest window outside verification that may restructure a QSA history:
+/// freeze the raw index or move keys and values into a resident prefix.
+/// Those happen only on M5 windows this wide or on a single decode token.
+const RESTRUCTURE_MAX_WIDTH: i32 = 4;
+
+/// Whether a forward of `width` tokens outside verification only appends to
+/// every QSA history, so its rollback point needs no history handle (see
+/// [`QsaState::rollback_point_for`]).
+pub(super) fn forward_appends_only(width: usize) -> bool {
+    width > RESTRUCTURE_MAX_WIDTH as usize
+}
+
 fn positions(start: i32, length: i32, stride: i32) -> Result<Array> {
     let one: Vec<i32> = (0..length).map(|i| start + i * stride).collect();
     let mut all = Vec::with_capacity(one.len() * 3);
@@ -258,7 +270,9 @@ impl QsaAttention {
         let raw = projected
             .slice(&[0, 0, heads, 0][..], &[1, seq, heads + 1, hd][..])?
             .reshape_on([1, seq, hd], target)?;
-        if ((self.m5.is_enabled() && seq <= 4) || seq == 1) && state.allows_resident_prefix() {
+        if ((self.m5.is_enabled() && seq <= RESTRUCTURE_MAX_WIDTH) || seq == 1)
+            && state.allows_resident_prefix()
+        {
             state.freeze_raw_on(cfg.indexer_compress_ratio, target)?;
         }
         let frozen = state
@@ -618,7 +632,7 @@ impl QsaAttention {
         let mut state = cache.clone();
         state.append_positions_on(
             &chunk_positions,
-            ((self.m5.is_enabled() && seq <= 4) || seq == 1)
+            ((self.m5.is_enabled() && seq <= RESTRUCTURE_MAX_WIDTH) || seq == 1)
                 && state.allows_resident_prefix()
                 && state.block_keys.is_some(),
             self.cfg.indexer_compress_ratio,
@@ -1157,6 +1171,44 @@ mod tests {
         let point = state.rollback_point();
         assert!(point.lengths.is_some());
         assert!(point.rest.histories().into_iter().all(Option::is_none));
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn prefill_rollback_point_with_retained_blocks_holds_no_history_buffer() {
+        let target = StreamOrDevice::default();
+        let mut state = two_positions();
+        state.retained_block_ratio = Some(4);
+        // A window that may freeze the raw index keeps every handle.
+        assert!(state
+            .rollback_point_for(forward_appends_only(RESTRUCTURE_MAX_WIDTH as usize))
+            .lengths
+            .is_none());
+        let point = state.rollback_point_for(forward_appends_only(8));
+        assert!(point.lengths.is_some());
+        assert!(point.rest.histories().into_iter().all(Option::is_none));
+        for (history, axis, width) in [
+            (&mut state.keys, 2, [1, 2, 8, 4]),
+            (&mut state.values, 2, [1, 2, 8, 4]),
+        ] {
+            history::append_on(history, &filled(7.0, &width), axis, 4096, target).unwrap();
+        }
+        history::append_on(
+            &mut state.raw_index_keys,
+            &filled(9.0, &[1, 8, 4]),
+            1,
+            4096,
+            target,
+        )
+        .unwrap();
+        for history in state.histories() {
+            history.as_ref().unwrap().buffer().eval().unwrap();
+        }
+        state.positions = Some(filled(6.0, &[3, 1, 10]));
+        state.offset = 10;
+        state.roll_back(&point).unwrap();
+        assert_two_positions(&state);
+        assert_eq!(state.retained_block_ratio, Some(4));
     }
 
     /// The host loop the GPU mask replaced, for one decode row.

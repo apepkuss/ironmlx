@@ -111,6 +111,11 @@ enum LayerRollback {
 
 impl FlashCache {
     pub(crate) fn rollback_point(&self) -> FlashRollback {
+        self.rollback_point_for(false)
+    }
+
+    /// See [`QsaState::rollback_point_for`].
+    pub(crate) fn rollback_point_for(&self, appends_only: bool) -> FlashRollback {
         FlashRollback {
             position: self.position,
             layers: self
@@ -120,7 +125,9 @@ impl FlashCache {
                     LayerState::Linear { gdn, ple } => {
                         LayerRollback::Linear(gdn.snapshot(), ple.clone())
                     }
-                    LayerState::Sparse(state) => LayerRollback::Sparse(state.rollback_point()),
+                    LayerState::Sparse(state) => {
+                        LayerRollback::Sparse(state.rollback_point_for(appends_only))
+                    }
                 })
                 .collect(),
         }
