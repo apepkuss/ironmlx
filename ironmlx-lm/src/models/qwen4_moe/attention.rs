@@ -1211,6 +1211,58 @@ mod tests {
         assert_eq!(state.retained_block_ratio, Some(4));
     }
 
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn prefill_after_decode_rolls_back_a_frozen_raw_index_by_length() {
+        let target = StreamOrDevice::default();
+        let mut state = QsaState::new(4096).unwrap();
+        state.keys = Some(History::exact(filled(1.0, &[1, 2, 2050, 1]), 2).unwrap());
+        state.values = Some(History::exact(filled(2.0, &[1, 2, 2050, 1]), 2).unwrap());
+        state.raw_index_keys = Some(History::exact(filled(3.0, &[1, 2050, 1]), 1).unwrap());
+        state.block_keys = Some(filled(4.0, &[1, 1, 512, 1]));
+        state.retained_block_ratio = Some(4);
+        state.offset = 2050;
+        state.freeze_raw_on(4, target).unwrap();
+        assert!(state.raw_prefix.is_some());
+        // A window that may move keys into a resident prefix keeps every handle.
+        assert!(state
+            .rollback_point_for(forward_appends_only(RESTRUCTURE_MAX_WIDTH as usize))
+            .lengths
+            .is_none());
+        let point = state.rollback_point_for(forward_appends_only(8));
+        assert!(point.lengths.is_some());
+        assert!(point.rest.histories().into_iter().all(Option::is_none));
+        for (history, value) in [(&mut state.keys, 7.0), (&mut state.values, 8.0)] {
+            history::append_on(history, &filled(value, &[1, 2, 8, 1]), 2, 4096, target).unwrap();
+        }
+        history::append_on(
+            &mut state.raw_index_keys,
+            &filled(9.0, &[1, 8, 1]),
+            1,
+            4096 - 2048,
+            target,
+        )
+        .unwrap();
+        state.block_tail = Some(filled(5.0, &[1, 1, 2, 1]));
+        state.offset = 2058;
+        state.roll_back(&point).unwrap();
+        assert_eq!(state.offset, 2050);
+        assert!(state.block_tail.is_none());
+        let (k, v) = state.resident_kv_on(target).unwrap();
+        assert_eq!(k.shape().as_slice(), [1, 2, 2050, 1]);
+        assert!(k.to_vec::<f32>().unwrap().iter().all(|&x| x == 1.0));
+        assert!(v.to_vec::<f32>().unwrap().iter().all(|&x| x == 2.0));
+        let raw = state.raw_keys_on(target).unwrap();
+        assert_eq!(raw.shape().as_slice(), [1, 2050, 1]);
+        assert!(raw.to_vec::<f32>().unwrap().iter().all(|&x| x == 3.0));
+        // A resident prefix may be moved back into the histories by any forward.
+        state.resident_prefix = Some(state.resident_kv_on(target).unwrap());
+        assert!(state
+            .rollback_point_for(forward_appends_only(8))
+            .lengths
+            .is_none());
+    }
+
     /// The host loop the GPU mask replaced, for one decode row.
     fn host_decode_mask(selected: &[i32], total: i32, ratio: i32) -> Vec<bool> {
         let complete = total / ratio;

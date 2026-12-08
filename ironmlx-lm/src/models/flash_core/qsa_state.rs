@@ -396,16 +396,18 @@ impl QsaState {
 
     /// The rollback point of one forward, as described above. A forward the
     /// caller knows `appends_only` neither freezes the raw index nor moves
-    /// keys and values into a resident prefix, so retained pooled blocks
-    /// then need no history handle: a long prefill does not keep every
-    /// layer's previous history alive until the forward ends.
+    /// keys and values into a resident prefix. Retained pooled blocks and an
+    /// already frozen raw index then need no history handle, so a long
+    /// prefill, including one that follows decoding, does not keep every
+    /// layer's previous history alive until the forward ends. A resident
+    /// prefix still keeps every handle: a forward may move it back into the
+    /// histories.
     pub(crate) fn rollback_point_for(&self, appends_only: bool) -> QsaRollback {
         #[cfg(unix)]
         if self.active.is_some()
             || self.paged.is_some()
-            || self.raw_prefix.is_some()
             || self.resident_prefix.is_some()
-            || (!appends_only && self.retained_block_ratio.is_some())
+            || (!appends_only && (self.raw_prefix.is_some() || self.retained_block_ratio.is_some()))
         {
             return QsaRollback {
                 rest: self.clone(),
