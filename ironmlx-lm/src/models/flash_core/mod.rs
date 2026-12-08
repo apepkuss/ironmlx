@@ -20,4 +20,6 @@ pub mod ple_index;
 #[cfg(unix)]
 pub(crate) mod prefix;
 pub(crate) mod qsa_kernel;
+#[cfg(unix)]
+pub(crate) mod qsa_partial;
 pub mod qsa_state;

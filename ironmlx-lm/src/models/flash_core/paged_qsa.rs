@@ -185,6 +185,46 @@ impl PagedQsa {
         };
         Ok((cut(&k)?, cut(&v)?))
     }
+    /// Multi-row sparse attention that reads the history once, in contiguous
+    /// spans each within the gather budget, folding every span into all rows.
+    fn attention_by_span(
+        &self,
+        q: &Array,
+        selected: &Array,
+        start: i32,
+        scale: f32,
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        let dims = q.shape();
+        let (heads, rows) = (dims.as_slice()[1], dims.as_slice()[2]);
+        let pages = self.tokens.div_ceil(self.ratio);
+        let spans = pages.div_ceil(self.pool.config.pack_bytes / self.page_bytes());
+        let width = pages.div_ceil(spans);
+        let selected =
+            mlx::ops::sort::sort_on(&selected.astype_on(Dtype::Int32, target)?, -1, target)?;
+        let ends: Vec<i32> = (1..=rows).map(|row| start + row).collect();
+        let ends = Array::try_from((ends.as_slice(), [1, rows]))?;
+        let mut state = super::qsa_partial::SpanState::new(heads, rows, self.dim)?;
+        for lo in (0..pages).step_by(width) {
+            let hi = (lo + width).min(pages);
+            let (k, v) = self.arrays(&(lo..hi).collect::<Vec<_>>(), target)?;
+            state = super::qsa_partial::fold_span_on(
+                state,
+                q,
+                &k,
+                &v,
+                &selected,
+                &ends,
+                (i32::try_from(lo)?, i32::try_from(hi)?),
+                scale,
+                self.ratio as i32,
+                target,
+            )?;
+            // Release this span's pages before the next one is read.
+            mlx::transforms::eval(&state.arrays())?;
+        }
+        state.finish_on(heads, rows, q.dtype(), target)
+    }
     pub fn attention(
         &self,
         q: &Array,
@@ -210,6 +250,11 @@ impl PagedQsa {
             self.ratio,
             self.pool.config.pack_bytes / self.page_bytes(),
         )?;
+        if let (Some(selected), true) = (selected, seq > 1 && tiles.len() > 1) {
+            // The rows' selections together cover nearly the whole history,
+            // so splitting rows would read most of it again for every tile.
+            return self.attention_by_span(q, selected, start, scale, target);
+        }
         let mut outputs = Vec::new();
         for tile in tiles {
             let (k, v) = self.arrays(&tile.pages, target)?;
@@ -446,6 +491,117 @@ fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn assert_close(expected: &Array, actual: &Array) {
+        let expected = expected
+            .astype(Dtype::Float32)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        let actual = actual
+            .astype(Dtype::Float32)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_eq!(expected.len(), actual.len());
+        let worst = expected
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+            .fold(0f32, f32::max);
+        // At most one BF16 rounding step (2^-7 relative).
+        assert!(worst <= 1. / 128., "span attention drifted by {worst}");
+    }
+    #[test]
+    #[ignore = "requires actual Apple GPU; history spans against one pass"]
+    fn span_attention_matches_one_pass_over_history() {
+        let root = std::env::temp_dir().join(format!("qsa-span-{}", uuid::Uuid::new_v4()));
+        let pool = ActivePagesPool::new(crate::core::active_pages::ActivePagesConfig {
+            root: root.clone(),
+            cache_bytes: 1 << 20,
+            pack_bytes: 4 << 20,
+            disk_bytes: 32 << 20,
+            min_free_bytes: 0,
+        })
+        .unwrap();
+        let (seq, rows, picks) = (6147i32, 16i32, 128usize);
+        let start = seq - rows;
+        let data =
+            mlx::ops::constructors::arange(0., (2 * seq * 256) as f64, 1., Dtype::Float32).unwrap();
+        let wave = |a: &Array| {
+            a.reshape([1, 2, seq, 256])
+                .unwrap()
+                .astype(Dtype::Bfloat16)
+                .unwrap()
+        };
+        let k = wave(&mlx::ops::unary::sin(&data).unwrap());
+        let v = wave(
+            &mlx::ops::unary::cos(
+                &mlx::ops::binary::multiply(
+                    &data,
+                    &Array::try_from((&[0.37f32][..], [1])).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut history = PagedQsa::new(pool.clone(), 2, 256, 4).unwrap();
+        history.append(&k, &v, ().into()).unwrap();
+        // Unsorted picks with leading sentinels, distinct per row and causal.
+        let mut seed = 0x9e37_79b9u32;
+        let mut selection = Vec::new();
+        for row in 0..rows {
+            let complete = (start + row + 1) / 4;
+            let mut chosen = std::collections::BTreeSet::new();
+            while chosen.len() < picks - 8 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                chosen.insert((seed >> 8) as i32 % complete);
+            }
+            let mut row_picks: Vec<i32> = chosen.into_iter().rev().collect();
+            row_picks.extend(std::iter::repeat_n(-1, 8));
+            row_picks.rotate_left(row as usize % picks);
+            selection.extend(row_picks);
+        }
+        let selected = Array::try_from((selection.as_slice(), [1, rows, picks as i32])).unwrap();
+        assert!(
+            plan(&selection, picks, rows as usize, start as usize, 4, 512)
+                .unwrap()
+                .len()
+                > 1
+        );
+        let q = wave(
+            &mlx::ops::unary::sin(
+                &mlx::ops::binary::multiply(&data, &Array::try_from((&[1.7f32][..], [1])).unwrap())
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .reshape([1, 2 * seq, 1, 256])
+        .unwrap()
+        .slice([0, 0, 0, 0], [1, 16 * rows, 1, 256])
+        .unwrap()
+        .reshape([1, 16, rows, 256])
+        .unwrap();
+        let ends: Vec<i32> = (1..=rows).map(|r| start + r).collect();
+        let ends = Array::try_from((ends.as_slice(), [1, rows])).unwrap();
+        let expected = super::super::qsa_kernel::prefill_on(
+            &q,
+            &k,
+            &v,
+            &selected,
+            &ends,
+            1. / 16.,
+            4,
+            ().into(),
+        )
+        .unwrap();
+        let actual = history
+            .attention(&q, Some(&selected), start, 1. / 16., ().into())
+            .unwrap();
+        assert_close(&expected, &actual);
+        drop(history);
+        drop(pool);
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     #[ignore = "requires actual Apple GPU; bounded multi-batch writes and Q1 prefill tiles"]
     fn large_append_q1_tiles_and_partial_write_failure_are_transactional() {
@@ -497,13 +653,12 @@ mod tests {
             ().into(),
         )
         .unwrap();
+        // Two row tiles would each read most of the history: the rows are
+        // folded over history spans instead, matching one pass over it.
         let actual = history
             .attention(&q, Some(&selected), 6145, 1. / 16., ().into())
             .unwrap();
-        assert_eq!(
-            expected.to_vec::<half::bf16>().unwrap(),
-            actual.to_vec::<half::bf16>().unwrap()
-        );
+        assert_close(&expected, &actual);
         history.trim(4093).unwrap();
         let (a, b) = history.materialize(().into()).unwrap();
         let cut = |x: &Array, end| x.slice([0, 0, 0, 0], [1, 2, end, 256]).unwrap();
