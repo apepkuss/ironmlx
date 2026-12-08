@@ -369,10 +369,14 @@ mod tests {
     /// softmax weights to fp16, so it is compared within that rounding of the
     /// vector route, including odd query counts, including queries
     /// that see fewer than 512 complete pages, sentinel pages and
-    /// the open page after the selection.
+    /// the open page after the selection. Both routes are Qwen4's M5 path,
+    /// so the comparison needs the tensor units that path is enabled on.
     #[test]
     #[serial_test::serial(mlx_metal)]
     fn pair_prefill_matches_vector_prefill() -> Result<()> {
+        if !(crate::nn::m5_affine4::tensor_unit_available() && mlx::metal::nax_available()?) {
+            return Ok(());
+        }
         let target = StreamOrDevice::default();
         for (len, seq) in [(1300, 96), (1301, 95), (6000, 64)] {
             let offset = len - seq;
