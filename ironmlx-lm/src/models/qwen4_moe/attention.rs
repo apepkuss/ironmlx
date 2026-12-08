@@ -1264,6 +1264,61 @@ mod tests {
             .is_none());
     }
 
+    /// At exactly 2048 positions no pooled blocks are retained yet, so a
+    /// decode step takes a length rollback point, while the same step on M5
+    /// freezes the raw index and moves keys and values into a resident
+    /// prefix. A failed step must still roll back to the same rows.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn decode_rollback_at_the_budget_restores_histories_moved_into_prefixes() {
+        let target = StreamOrDevice::default();
+        let mut state = QsaState::new(4096).unwrap();
+        state.keys = Some(History::exact(filled(1.0, &[1, 2, 2048, 1]), 2).unwrap());
+        state.values = Some(History::exact(filled(2.0, &[1, 2, 2048, 1]), 2).unwrap());
+        state.raw_index_keys = Some(History::exact(filled(3.0, &[1, 2048, 1]), 1).unwrap());
+        state.block_keys = Some(filled(4.0, &[1, 1, 512, 1]));
+        state.offset = 2048;
+        let point = state.rollback_point_for(forward_appends_only(1));
+        assert!(point.lengths.is_some());
+        state.freeze_raw_on(4, target).unwrap();
+        assert!(state.raw_prefix.is_some());
+        state.resident_prefix = Some(state.resident_kv_on(target).unwrap());
+        state.keys = None;
+        state.values = None;
+        for (history, value) in [(&mut state.keys, 7.0), (&mut state.values, 8.0)] {
+            history::append_on(history, &filled(value, &[1, 2, 1, 1]), 2, 4096, target).unwrap();
+        }
+        history::append_on(
+            &mut state.raw_index_keys,
+            &filled(9.0, &[1, 1, 1]),
+            1,
+            4096 - 2048,
+            target,
+        )
+        .unwrap();
+        state.offset = 2049;
+        state.roll_back(&point).unwrap();
+        assert_eq!(state.offset, 2048);
+        let (k, v) = state.resident_kv_on(target).unwrap();
+        assert_eq!(k.shape().as_slice(), [1, 2, 2048, 1]);
+        assert!(k.to_vec::<f32>().unwrap().iter().all(|&x| x == 1.0));
+        assert!(v.to_vec::<f32>().unwrap().iter().all(|&x| x == 2.0));
+        let raw = state.raw_keys_on(target).unwrap();
+        assert_eq!(raw.shape().as_slice(), [1, 2048, 1]);
+        assert!(raw.to_vec::<f32>().unwrap().iter().all(|&x| x == 3.0));
+        // The retried step appends after the same rows.
+        history::append_on(
+            &mut state.keys,
+            &filled(7.0, &[1, 2, 1, 1]),
+            2,
+            4096,
+            target,
+        )
+        .unwrap();
+        let (k, _) = state.resident_kv_on(target).unwrap();
+        assert_eq!(k.shape().as_slice(), [1, 2, 2049, 1]);
+    }
+
     /// The host loop the GPU mask replaced, for one decode row.
     fn host_decode_mask(selected: &[i32], total: i32, ratio: i32) -> Vec<bool> {
         let complete = total / ratio;

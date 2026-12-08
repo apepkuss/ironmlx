@@ -426,39 +426,67 @@ impl QsaState {
     }
 
     /// Restores the state `point` was taken from. Only valid for a point of
-    /// this state, with at most one forward in between.
+    /// this state, with at most one forward in between. A forward that split
+    /// a history into a frozen prefix and a tail, which a length point does
+    /// not expect at the first position where it can happen, keeps that
+    /// prefix: the restored state holds the same rows, and the retried
+    /// forward would split them the same way.
     pub(crate) fn roll_back(&mut self, point: &QsaRollback) -> Result<()> {
         let Some(lengths) = point.lengths else {
             *self = point.rest.clone();
             return Ok(());
         };
-        ensure!(
-            self.histories()
-                .into_iter()
-                .zip(lengths)
-                .all(|(history, len)| history.is_some() || len.is_none()),
-            "QSA history vanished during a forward"
-        );
+        let resident = match (&self.resident_prefix, &point.rest.resident_prefix) {
+            (Some(prefix), None) => Some(prefix.clone()),
+            _ => None,
+        };
+        let raw = match (&self.raw_prefix, &point.rest.raw_prefix) {
+            (Some(prefix), None) => Some(prefix.clone()),
+            _ => None,
+        };
+        let kv_split = resident
+            .as_ref()
+            .map_or(0, |(k, _)| k.shape().as_slice()[2]);
+        let raw_split = raw.as_ref().map_or(0, |a| a.shape().as_slice()[1]);
         let current = [
             self.keys.take(),
             self.values.take(),
             self.raw_index_keys.take(),
         ];
         let mut restored = Vec::with_capacity(3);
-        for (history, len) in current.into_iter().zip(lengths) {
+        for ((history, len), split) in current
+            .into_iter()
+            .zip(lengths)
+            .zip([kv_split, kv_split, raw_split])
+        {
             restored.push(match (history, len) {
                 (_, None) => None,
-                (Some(mut history), Some(len)) => {
-                    history.undo_append(len)?;
-                    Some(history)
+                (history, Some(len)) => {
+                    let keep = len - split;
+                    ensure!(keep >= 0, "QSA prefix outgrew its rollback point");
+                    match history {
+                        Some(mut history) => {
+                            history.undo_append(keep)?;
+                            Some(history)
+                        }
+                        None => {
+                            ensure!(keep == 0, "QSA history vanished during a forward");
+                            None
+                        }
+                    }
                 }
-                (None, Some(_)) => unreachable!("checked above"),
             });
         }
         *self = point.rest.clone();
         self.raw_index_keys = restored.pop().unwrap();
         self.values = restored.pop().unwrap();
         self.keys = restored.pop().unwrap();
+        if resident.is_some() {
+            self.resident_prefix = resident;
+        }
+        if raw.is_some() {
+            self.raw_prefix = raw;
+        }
         Ok(())
     }
 }
