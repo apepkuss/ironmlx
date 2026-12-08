@@ -911,6 +911,7 @@ impl QsaAttention {
                         pages,
                         &ends,
                         cfg.indexer_compress_ratio,
+                        self.m5.is_enabled(),
                         target,
                     )?
                 } else {

@@ -162,8 +162,19 @@ pub(super) fn resident_on(
     Ok(Some(out.take_at(0)?))
 }
 
+/// Whether tensor-unit prefill attends adjacent query pairs over the union of
+/// their selected pages. `IRONMLX_QWEN4_QSA_PREFILL=vector` keeps the vector
+/// route. The choice is fixed for the process, so every request takes the
+/// same route.
+fn pair_prefill() -> bool {
+    static MODE: OnceLock<bool> = OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("IRONMLX_QWEN4_QSA_PREFILL").map_or(true, |m| m != "vector"))
+}
+
 /// For the checkpoint's four-token pages, four GQA heads reuse the same
-/// K/V vector. Each head retains the pinned prefill partial order.
+/// K/V vector. Each head retains the pinned prefill partial order. With
+/// `tensor_units`, query pairs run on the GPU tensor units instead.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prefill_on(
     q: &Array,
     k: &Array,
@@ -171,6 +182,7 @@ pub(super) fn prefill_on(
     selected: &Array,
     ends: &Array,
     ratio: i32,
+    tensor_units: bool,
     target: StreamOrDevice,
 ) -> Result<Option<Array>> {
     let shape = q.shape();
@@ -192,6 +204,28 @@ pub(super) fn prefill_on(
     {
         return Ok(None);
     }
+    let pages = if len / ratio <= super::index_scores::RADIX_BLOCK_LIMIT {
+        selected.clone()
+    } else {
+        mlx::ops::sort::sort_on(&selected.astype_on(Dtype::Int32, target)?, -1, target)?
+    };
+    let ends = ends.astype_on(Dtype::Int32, target)?;
+    let dispatch = if tensor_units && pair_prefill() {
+        prefill_pair_on
+    } else {
+        prefill_vector_on
+    };
+    dispatch(q, k, v, &pages, &ends, target).map(Some)
+}
+
+fn prefill_vector_on(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    pages: &Array,
+    ends: &Array,
+    target: StreamOrDevice,
+) -> Result<Array> {
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     if SLOT.get().is_none() {
         let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill")
@@ -203,19 +237,15 @@ pub(super) fn prefill_on(
             .build()?;
         let _ = SLOT.set(kernel);
     }
-    let pages = if len / ratio <= super::index_scores::RADIX_BLOCK_LIMIT {
-        selected.clone()
-    } else {
-        mlx::ops::sort::sort_on(&selected.astype_on(Dtype::Int32, target)?, -1, target)?
-    };
-    let ends = ends.astype_on(Dtype::Int32, target)?;
+    let shape = q.shape();
+    let seq = shape.as_slice()[2];
     let scale = Array::try_from((&[1.0f32 / 16.0][..], [1]))?;
-    let size = Array::try_from((&[len][..], [1]))?;
+    let size = Array::try_from((&[k.shape().as_slice()[2]][..], [1]))?;
     let mut out = SLOT
         .get()
         .unwrap()
         .dispatch_builder()
-        .inputs(&[q, k, v, &pages, &ends, &scale, &size])
+        .inputs(&[q, k, v, pages, ends, &scale, &size])
         .output_shapes(&[shape])
         .output_dtypes(&[q.dtype()])
         .template_int("Q_LEN", seq)
@@ -224,5 +254,168 @@ pub(super) fn prefill_on(
         .threadgroup(1024, 1, 1)
         .stream(target)
         .dispatch()?;
-    Ok(Some(out.take_at(0)?))
+    Ok(out.take_at(0)?)
+}
+
+/// Two adjacent queries and the eight query heads of one KV head form the
+/// 16 rows of each tensor-unit product, over the union of the two queries'
+/// page selections.
+fn prefill_pair_on(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    pages: &Array,
+    ends: &Array,
+    target: StreamOrDevice,
+) -> Result<Array> {
+    const MPP: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
+                       using namespace mpp::tensor_ops;\n";
+    static UNION: OnceLock<MetalKernel> = OnceLock::new();
+    static ATTEND: OnceLock<MetalKernel> = OnceLock::new();
+    if UNION.get().is_none() {
+        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_union")
+            .inputs(&["pages"])
+            .outputs(&["out", "counts"])
+            .source(include_str!("qwen4_m5_prefill_union.metal"))
+            .build()?;
+        let _ = UNION.set(kernel);
+    }
+    if ATTEND.get().is_none() {
+        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_pair")
+            .inputs(&[
+                "queries", "keys", "values", "pages", "counts", "ends", "scale", "ksize",
+            ])
+            .outputs(&["out"])
+            .header(MPP)
+            .source(include_str!("qwen4_m5_prefill_pair.metal"))
+            .build()?;
+        let _ = ATTEND.set(kernel);
+    }
+    let shape = q.shape();
+    let seq = shape.as_slice()[2];
+    let pairs = (seq + 1) / 2;
+    let mut union = UNION
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[pages])
+        .output_shapes(&[Shape::from([pairs, 1024]), Shape::from([pairs])])
+        .output_dtypes(&[Dtype::Int32, Dtype::Int32])
+        .template_int("Q_LEN", seq)
+        .grid(512, pairs, 1)
+        .threadgroup(512, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    let counts = union.take_at(1)?;
+    let union_pages = union.take_at(0)?;
+    // [pair][kv][query of the pair][head][d], so each product's 16 rows are
+    // contiguous.
+    let padded = if seq % 2 == 1 {
+        let zeros = Array::zeros_on([1, 16, 1, 256], q.dtype(), target)?;
+        mlx::ops::shape::concatenate_on(&[q, &zeros], 2, target)?
+    } else {
+        q.clone()
+    };
+    let grouped = mlx::ops::shape::transpose_axes_on(
+        &padded.reshape_on([2, 8, pairs, 2, 256], target)?,
+        [2, 0, 3, 1, 4],
+        target,
+    )?;
+    let grouped = mlx::ops::shape::contiguous_on(&grouped, false, target)?;
+    let scale = Array::try_from((&[1.0f32 / 16.0][..], [1]))?;
+    let size = Array::try_from((&[k.shape().as_slice()[2]][..], [1]))?;
+    let mut out = ATTEND
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[&grouped, k, v, &union_pages, &counts, ends, &scale, &size])
+        .output_shapes(&[shape])
+        .output_dtypes(&[q.dtype()])
+        .template_int("Q_LEN", seq)
+        .template_int("PAIRS", pairs)
+        .grid(32, 2 * pairs, 1)
+        .threadgroup(32, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(out.take_at(0)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(count: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+            })
+            .collect()
+    }
+
+    fn bf16(values: Vec<f32>, shape: &[i32]) -> Array {
+        Array::try_from((values.as_slice(), shape))
+            .unwrap()
+            .astype(Dtype::Bfloat16)
+            .unwrap()
+    }
+
+    /// The pair route reorders the dot-product and softmax sums and rounds
+    /// softmax weights to fp16, so it is compared within that rounding of the
+    /// vector route, including odd query counts, including queries
+    /// that see fewer than 512 complete pages, sentinel pages and
+    /// the open page after the selection.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn pair_prefill_matches_vector_prefill() -> Result<()> {
+        let target = StreamOrDevice::default();
+        for (len, seq) in [(1300, 96), (1301, 95), (6000, 64)] {
+            let offset = len - seq;
+            let q = bf16(noise(16 * seq as usize * 256, 1), &[1, 16, seq, 256]);
+            let k = bf16(noise(2 * len as usize * 256, 2), &[1, 2, len, 256]);
+            let v = bf16(noise(2 * len as usize * 256, 3), &[1, 2, len, 256]);
+            let mut pages = Vec::with_capacity(seq as usize * 512);
+            let mut ends = Vec::with_capacity(seq as usize);
+            for t in 0..seq {
+                let end = offset + t + 1;
+                ends.push(end);
+                let complete = end / 4;
+                let step = (complete as f32 / 512.0).max(1.0);
+                let mut row: Vec<i32> = (0..512)
+                    .map(|i| (i as f32 * step) as i32)
+                    .filter(|&p| p < complete)
+                    .collect();
+                row.dedup();
+                row.resize(512, -1);
+                row.sort_unstable();
+                pages.extend(row);
+            }
+            let pages = Array::try_from((pages.as_slice(), [1, seq, 512]))?;
+            let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
+            let vector = prefill_vector_on(&q, &k, &v, &pages, &ends, target)?
+                .astype(Dtype::Float32)?
+                .to_vec::<f32>()?;
+            let pair = prefill_pair_on(&q, &k, &v, &pages, &ends, target)?
+                .astype(Dtype::Float32)?
+                .to_vec::<f32>()?;
+            assert!(vector.iter().all(|x| x.is_finite()));
+            let (mut worst, mut total) = (0f32, 0f64);
+            for (a, b) in vector.iter().zip(&pair) {
+                let d = (a - b).abs();
+                worst = worst.max(d);
+                total += f64::from(d);
+            }
+            let mean = total / vector.len() as f64;
+            assert!(
+                worst <= 4e-3 && mean <= 5e-5,
+                "len {len}: max {worst}, mean {mean}"
+            );
+        }
+        Ok(())
+    }
 }
