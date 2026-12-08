@@ -341,8 +341,9 @@ pub struct ServeArgs {
     /// still be parked to SSD when the scheduler is full; paged full-attention
     /// KV caches also use transparent hot/cold page residency so older decode
     /// pages can be offloaded and streamed back in chunks during attention.
-    /// Flash-Next uses selected sparse KV history paging during ordinary and
-    /// DFlash2 inference; indexer and recurrent state remain in RAM. Disposable
+    /// Flash-Next and Qwen4 MoE page selected sparse KV history only when
+    /// holding it in memory would move experts to SSD, leave the M5 path or
+    /// lower concurrency; indexer and recurrent state remain in RAM. Disposable
     /// active pages do not resume a request after a process crash.
     #[arg(long = "active-kv-offload", default_value_t = false)]
     pub active_kv_offload: bool,

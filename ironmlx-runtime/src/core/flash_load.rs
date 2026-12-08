@@ -153,6 +153,41 @@ impl FlashPlan {
             Self::Qwen4(plan) => plan.capability_rank(),
         }
     }
+
+    /// Whether this plan pages request KV to SSD.
+    pub fn pages_request_kv(&self) -> bool {
+        match self {
+            Self::FlashNext(plan) => plan.active_pages.is_some(),
+            Self::Qwen4(plan) => plan.active_pages.is_some(),
+        }
+    }
+
+    /// What a plan keeps: its capability first, then its concurrency.
+    fn strength(&self) -> (u8, usize) {
+        (self.capability_rank(), self.max_sequences())
+    }
+}
+
+/// KV offload is on demand. With offload enabled, a plan pages request KV to
+/// SSD only when holding it in memory would cost the plan capability or
+/// concurrency; otherwise prefill would read history pages back from disk
+/// with nothing gained.
+fn inspect_offload_on_demand<P>(
+    enabled: bool,
+    offload: impl FnOnce() -> ActivePagesConfig,
+    inspect: impl Fn(Option<ActivePagesConfig>) -> Result<P>,
+    strength: impl Fn(&P) -> (u8, usize),
+) -> Result<P> {
+    let resident = inspect(None);
+    if !enabled {
+        return resident;
+    }
+    match (resident, inspect(Some(offload()))) {
+        (Ok(resident), Ok(paged)) if strength(&resident) >= strength(&paged) => Ok(resident),
+        (_, Ok(paged)) => Ok(paged),
+        (Ok(resident), Err(_)) => Ok(resident),
+        (Err(_), Err(error)) => Err(error),
+    }
 }
 pub fn plan(
     path: &Path,
@@ -258,18 +293,22 @@ pub(crate) struct FlashPlanRequest<'a> {
 
 impl FlashPlanRequest<'_> {
     fn inspect(&self, available: usize) -> Result<FlashPlan> {
-        let active_pages = self.active.enabled.then(|| {
-            ActivePagesConfig::for_memory(self.active.root.join("flash"), available as u64)
-        });
-        FlashPlan::inspect(
-            self.path,
-            available,
-            self.batch,
-            self.cap,
-            self.chunk,
-            self.draft_bytes,
-            active_pages,
-            self.ngram_table,
+        inspect_offload_on_demand(
+            self.active.enabled,
+            || ActivePagesConfig::for_memory(self.active.root.join("flash"), available as u64),
+            |active_pages| {
+                FlashPlan::inspect(
+                    self.path,
+                    available,
+                    self.batch,
+                    self.cap,
+                    self.chunk,
+                    self.draft_bytes,
+                    active_pages,
+                    self.ngram_table,
+                )
+            },
+            FlashPlan::strength,
         )
     }
 
@@ -394,6 +433,21 @@ pub(crate) struct FlashAdmission<'a> {
 
 impl FlashAdmission<'_> {
     pub(crate) fn poll(&mut self) -> AdmissionStep {
+        let step = self.poll_plan();
+        if let AdmissionStep::Done(result) = &step {
+            if let Ok(plan) = result.as_ref() {
+                if self.request.active.enabled {
+                    tracing::info!(
+                        pages_request_kv = plan.pages_request_kv(),
+                        "KV offload enabled; paging request KV only when memory cannot hold it"
+                    );
+                }
+            }
+        }
+        step
+    }
+
+    fn poll_plan(&mut self) -> AdmissionStep {
         let budgets = match admission_budgets(
             self.request.minimum_occupied,
             self.request.limit,
@@ -529,24 +583,75 @@ pub fn plan_with_active_occupied(
 ) -> Result<FlashPlan> {
     let available =
         admission_budgets(minimum_occupied, limit, BudgetCeiling::ReservationTarget)?.now;
-    let active_pages = active
-        .enabled
-        .then(|| ActivePagesConfig::for_memory(active.root.join("flash"), available as u64));
-    FlashPlan::inspect(
-        path,
-        available,
-        batch,
-        cap,
-        chunk,
-        draft_bytes,
-        active_pages,
-        ngram_table,
+    inspect_offload_on_demand(
+        active.enabled,
+        || ActivePagesConfig::for_memory(active.root.join("flash"), available as u64),
+        |active_pages| {
+            FlashPlan::inspect(
+                path,
+                available,
+                batch,
+                cap,
+                chunk,
+                draft_bytes,
+                active_pages,
+                ngram_table,
+            )
+        },
+        FlashPlan::strength,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plan stands in as (paged, capability, sequences); it fits when its
+    /// budget covers it.
+    fn on_demand(
+        enabled: bool,
+        resident: Option<(u8, usize)>,
+        paged: Option<(u8, usize)>,
+    ) -> Result<(bool, u8, usize)> {
+        inspect_offload_on_demand(
+            enabled,
+            || ActivePagesConfig::for_memory("unused".into(), 64 << 30),
+            |active| {
+                let fit = if active.is_some() { paged } else { resident };
+                let (rank, sequences) = fit.ok_or_else(|| anyhow::anyhow!("does not fit"))?;
+                Ok((active.is_some(), rank, sequences))
+            },
+            |&(_, rank, sequences)| (rank, sequences),
+        )
+    }
+
+    #[test]
+    fn kv_offload_pages_only_when_memory_cannot_hold_the_kv() {
+        // Fits in memory as well as paged: no offload.
+        assert_eq!(
+            on_demand(true, Some((8, 4)), Some((8, 4))).unwrap(),
+            (false, 8, 4)
+        );
+        // Holding KV would move experts to SSD or lower concurrency.
+        assert_eq!(
+            on_demand(true, Some((0, 4)), Some((8, 4))).unwrap(),
+            (true, 8, 4)
+        );
+        assert_eq!(
+            on_demand(true, Some((8, 2)), Some((8, 4))).unwrap(),
+            (true, 8, 4)
+        );
+        // Only one of them fits.
+        assert_eq!(on_demand(true, None, Some((8, 4))).unwrap(), (true, 8, 4));
+        assert_eq!(on_demand(true, Some((8, 4)), None).unwrap(), (false, 8, 4));
+        assert!(on_demand(true, None, None).is_err());
+        // Offload disabled never pages.
+        assert_eq!(
+            on_demand(false, Some((0, 1)), Some((8, 4))).unwrap(),
+            (false, 0, 1)
+        );
+        assert!(on_demand(false, None, Some((8, 4))).is_err());
+    }
 
     fn budgets(now: usize, host_recovered: usize) -> AdmissionBudgets {
         AdmissionBudgets {
