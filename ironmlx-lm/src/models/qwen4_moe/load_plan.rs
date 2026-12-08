@@ -643,17 +643,19 @@ pub(crate) fn validate_active_config(
 /// and block-pooled index keys on each QSA layer plus the embedded MTP layer
 /// (11 x 2,368 B). Measured growth on M5 Max is about 24.4 KB per token.
 pub const QWEN4_PERSISTENT_BYTES_PER_TOKEN: u64 = 26_048;
-/// Request reservation per token: the persistent history plus one and a
-/// quarter copies of it for the copy-on-write appends and verification
-/// snapshots that coexist with it. Measured peak footprint grows about
-/// 55 KB per context token from 262K to 512K (68.1 GB peak at 512K, 13 GB
-/// under this reservation); the fixed per-sequence and temporary envelopes
-/// cover the rest, and 2.5 copies would keep a 1M context off 128 GB.
-pub const QWEN4_CACHE_BYTES_PER_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN * 9 / 4;
+/// Request reservation per token: the persistent history plus five eighths
+/// of it. Prefill appends no longer keep a second history copy, so with MTP
+/// on M5 Max the peak footprint grows about 40.5 KB per context token
+/// during prefill (136K to 502K: 41.2 to 55.1 GiB, which includes the
+/// indexer scores the shared scratch also covers) and 26.3 KB during MTP
+/// decoding; MLX's own peak grows 37.1 KB per token from 128K to 1M. This
+/// covers a whole prefill per sequence without the scratch.
+pub const QWEN4_CACHE_BYTES_PER_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN * 13 / 8;
 /// Prefill-chunk transient per token of context beyond what the process
-/// footprint already shows. During prefill the footprint itself holds about
-/// two copies of the history (66.4 GB at 787K context); one 128-512 token
-/// chunk adds 4.8-6.4 GB over it at 880K, mostly the fixed envelope.
+/// footprint already shows, on top of the QSA scratch sized for the largest
+/// chunk and context. At 1M context a 2048-token chunk adds 13.7 GiB over
+/// the footprint, under the 17.4 GiB this, the scratch and the fixed
+/// envelope estimate.
 pub const QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN / 8;
 
 pub(crate) fn qwen4_persistent_bytes_per_token(cfg: &FlashTextConfig) -> u64 {
@@ -727,7 +729,7 @@ mod tests {
         assert_eq!(qwen4_persistent_bytes_per_token(&cfg), 26_048);
         assert_eq!(
             model_cache_cost(false),
-            (58_608, FLASH_FIXED_BYTES_PER_SEQUENCE)
+            (42_328, FLASH_FIXED_BYTES_PER_SEQUENCE)
         );
         assert_eq!(model_cache_cost(true).0, 16_384);
 

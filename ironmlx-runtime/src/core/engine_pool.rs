@@ -5233,7 +5233,7 @@ mod tests {
         // Qwen4 charges its own attention-history cost.
         assert_eq!(
             super::flash_reserved_peak(4usize << 30, 1, 32768, None, qwen4),
-            (4usize << 30) + 32768 * 58_608 + (2usize << 30)
+            (4usize << 30) + 32768 * 42_328 + (2usize << 30)
         );
     }
 
