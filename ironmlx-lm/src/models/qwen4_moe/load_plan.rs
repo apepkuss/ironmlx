@@ -3,7 +3,7 @@
 //! either resident or served by a separately bounded cache.
 use super::{
     config::FlashTextConfig,
-    text_model::{ExpertPagingOptions, Qwen4ExecutionOptions, Qwen4TextModel},
+    text_model::{ExpertPagingOptions, FlashVerifyOrder, Qwen4ExecutionOptions, Qwen4TextModel},
 };
 use crate::core::{
     residency::{
@@ -350,7 +350,13 @@ impl Qwen4LoadPlan {
                 + cfg.num_experts_per_tok as u64 * 2048,
             expert_cache_limit_bytes: Some(request.expert_cache_limit_bytes),
             ple_cache_bytes: ple_cache * cfg.ple_layer_ids.len() as u64,
-            draft_bytes: request.draft_bytes,
+            // MTP loads only beside the M5 layer-major verifier; without it
+            // the draft weights and their M5 tables are never built.
+            draft_bytes: if request.execution.verify_order == FlashVerifyOrder::Layer {
+                request.draft_bytes
+            } else {
+                0
+            },
             sequences: request.max_sequences,
             sequence_bytes,
             temporary_bytes: temporary,
@@ -379,7 +385,7 @@ impl Qwen4LoadPlan {
                     )
                     .context("Qwen4 projection budget overflow")?;
             }
-            let mtp_tables = if request.draft_bytes != 0 {
+            let mtp_tables = if budget.draft_bytes != 0 {
                 // The four-bit verifier head with its exact bounds, and
                 // request-local prompt examples and gathered output rows.
                 let vocab = u64::from(cfg.vocab_size);
@@ -416,6 +422,11 @@ impl Qwen4LoadPlan {
                 m5 = super::qwen4_m5::Qwen4M5Profile::disabled_for_memory();
                 m5_projection_bytes = 0;
             }
+        }
+        // Off the M5 path there is no parallel verifier, so MTP is not loaded.
+        if budget.draft_bytes != 0 && !m5.is_enabled() {
+            budget.draft_bytes = 0;
+            residency = budget.plan()?;
         }
         // The table takes only what experts, the M5 weights and the MTP
         // tables leave: it never shrinks the expert cache or drops them.
