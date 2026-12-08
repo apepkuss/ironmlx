@@ -186,7 +186,9 @@ impl PagedQsa {
         Ok((cut(&k)?, cut(&v)?))
     }
     /// Multi-row sparse attention that reads the history once, in contiguous
-    /// spans each within the gather budget, folding every span into all rows.
+    /// spans, folding every span into all rows. The next span is read while
+    /// the GPU folds the current one, so two spans are alive at a time and
+    /// each takes half the gather budget.
     fn attention_by_span(
         &self,
         q: &Array,
@@ -198,16 +200,21 @@ impl PagedQsa {
         let dims = q.shape();
         let (heads, rows) = (dims.as_slice()[1], dims.as_slice()[2]);
         let pages = self.tokens.div_ceil(self.ratio);
-        let spans = pages.div_ceil(self.pool.config.pack_bytes / self.page_bytes());
-        let width = pages.div_ceil(spans);
+        let half = (self.pool.config.pack_bytes / self.page_bytes() / 2).max(1);
+        let width = pages.div_ceil(pages.div_ceil(half));
+        let spans: Vec<_> = (0..pages)
+            .step_by(width)
+            .map(|lo| (lo, (lo + width).min(pages)))
+            .collect();
+        let read = |&(lo, hi): &(usize, usize)| self.arrays(&(lo..hi).collect::<Vec<_>>(), target);
         let selected =
             mlx::ops::sort::sort_on(&selected.astype_on(Dtype::Int32, target)?, -1, target)?;
         let ends: Vec<i32> = (1..=rows).map(|row| start + row).collect();
         let ends = Array::try_from((ends.as_slice(), [1, rows]))?;
         let mut state = super::qsa_partial::SpanState::new(heads, rows, self.dim)?;
-        for lo in (0..pages).step_by(width) {
-            let hi = (lo + width).min(pages);
-            let (k, v) = self.arrays(&(lo..hi).collect::<Vec<_>>(), target)?;
+        let mut next = Some(read(&spans[0])?);
+        for (index, &(lo, hi)) in spans.iter().enumerate() {
+            let (k, v) = next.take().context("active QSA span was not read")?;
             state = super::qsa_partial::fold_span_on(
                 state,
                 q,
@@ -220,7 +227,11 @@ impl PagedQsa {
                 self.ratio as i32,
                 target,
             )?;
-            // Release this span's pages before the next one is read.
+            mlx::transforms::async_eval(&state.arrays())?;
+            if let Some(span) = spans.get(index + 1) {
+                next = Some(read(span)?);
+            }
+            // This span's pages are released only after its fold is done.
             mlx::transforms::eval(&state.arrays())?;
         }
         state.finish_on(heads, rows, q.dtype(), target)
