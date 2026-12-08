@@ -1902,6 +1902,7 @@ dependencies = [
  "approx",
  "base64 0.22.1",
  "clap",
+ "crc32c",
  "ctor",
  "dirs",
  "half",

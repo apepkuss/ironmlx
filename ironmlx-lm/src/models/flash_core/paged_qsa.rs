@@ -1,6 +1,6 @@
 //! Sparse QSA history with immutable SSD pages and bounded selected-page
 //! gathers. Indexer summaries and recurrent/PLE state remain in RAM.
-use crate::core::active_pages::{prefetch, ActivePage, ActivePageFile, ActivePagesPool};
+use crate::core::active_pages::{gather_into, ActivePage, ActivePageFile, ActivePagesPool};
 use anyhow::{ensure, Context, Result};
 use mlx::ops::shape::{concatenate_on, contiguous_on, stack_on, transpose_axes_on};
 use mlx::{Array, Dtype, StreamOrDevice};
@@ -120,28 +120,42 @@ impl PagedQsa {
             pages.iter().all(|&p| p < self.tokens.div_ceil(self.ratio)),
             "active QSA page out of range"
         );
-        let disk: Vec<_> = pages
+        // Selections are sorted, so stored pages come first and the partial
+        // tail, if selected, is the single last page.
+        let stored = pages.partition_point(|&p| p < self.pages.len());
+        ensure!(
+            pages.len() - stored <= 1 && pages[..stored].is_sorted(),
+            "active QSA gather is not ordered"
+        );
+        let disk: Vec<_> = pages[..stored]
             .iter()
-            .filter_map(|&p| self.pages.get(p).cloned())
+            .map(|&p| Arc::clone(&self.pages[p]))
             .collect();
-        let loaded = prefetch(&disk)?;
-        let mut loaded = loaded.into_iter();
-        let mut bytes = Vec::with_capacity(pages.len() * self.page_bytes());
-        for &p in pages {
-            if p < self.pages.len() {
-                bytes.extend_from_slice(
-                    &loaded
-                        .next()
-                        .context("active QSA missing prefetched page")?,
-                );
-            } else {
-                bytes.extend_from_slice(&self.tail);
-                bytes.resize(bytes.len() + self.page_bytes() - self.tail.len(), 0);
+        let size = self.page_bytes();
+        let staging = Arc::new(Staging::new(pages.len() * size)?);
+        {
+            // SAFETY: no array wraps the staging memory yet, and this is the
+            // only view of it.
+            let bytes = unsafe { staging.bytes_mut(pages.len() * size) };
+            let (head, tail) = bytes.split_at_mut(stored * size);
+            gather_into(&disk, head)?;
+            if !tail.is_empty() {
+                tail[..self.tail.len()].copy_from_slice(&self.tail);
+                tail[self.tail.len()..].fill(0);
             }
         }
         let tokens = i32::try_from(pages.len() * self.ratio)?;
-        let packed =
-            Array::from_bytes(&bytes, &[tokens, 2, self.heads, self.dim], Dtype::Bfloat16)?;
+        // SAFETY: the staging memory is page aligned, filled above and never
+        // written again; the owner keeps it alive through the GPU's last use.
+        let packed = unsafe {
+            mlx::fast::array_from_external_buffer_owned(
+                staging.address(),
+                staging.len(),
+                &[tokens, 2, self.heads, self.dim],
+                Dtype::Bfloat16,
+                staging.clone(),
+            )?
+        };
         let get = |which| -> Result<Array> {
             let array = mlx::ops::indexing::slice_strided_on(
                 &packed,
@@ -273,6 +287,50 @@ impl PagedQsa {
             2,
             target,
         )?)
+    }
+}
+
+/// Page-aligned host memory that a gathered history is read into and the
+/// GPU then uses in place, without another copy.
+struct Staging {
+    address: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+// SAFETY: the memory is plain bytes; it is written only before any array
+// wraps it and only read afterwards.
+unsafe impl Send for Staging {}
+unsafe impl Sync for Staging {}
+impl Staging {
+    /// Metal wraps external memory in whole 16 KiB pages.
+    const PAGE: usize = 16 << 10;
+    fn new(bytes: usize) -> Result<Self> {
+        let layout = std::alloc::Layout::from_size_align(
+            bytes.max(1).next_multiple_of(Self::PAGE),
+            Self::PAGE,
+        )?;
+        // SAFETY: the layout has a non-zero size.
+        let address = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
+            .context("active QSA staging allocation failed")?;
+        Ok(Self { address, layout })
+    }
+    fn address(&self) -> usize {
+        self.address.as_ptr() as usize
+    }
+    fn len(&self) -> usize {
+        self.layout.size()
+    }
+    /// # Safety
+    /// No other reference to the memory may be alive.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn bytes_mut(&self, bytes: usize) -> &mut [u8] {
+        debug_assert!(bytes <= self.len());
+        std::slice::from_raw_parts_mut(self.address.as_ptr(), bytes)
+    }
+}
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with this layout.
+        unsafe { std::alloc::dealloc(self.address.as_ptr(), self.layout) };
     }
 }
 

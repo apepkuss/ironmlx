@@ -1,8 +1,7 @@
 //! Private, disposable active-state pages. Immutable page leases survive forks
 //! and rollback; only unreferenced slots may be reused. This is not a recovery
 //! journal. Model/prefix files are never opened for writing.
-use anyhow::{ensure, Context, Result};
-use sha2::{Digest, Sha256};
+use anyhow::{ensure, Result};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
@@ -14,13 +13,12 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 const OWNER: &[u8] = b"ironmlx-flash-active-v1";
-const HEADER: usize = 40;
 const ENTRY_CHARGE: usize = 128;
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -331,7 +329,12 @@ pub struct ActivePage {
     file: Arc<ActivePageFile>,
     slot: u64,
     id: u64,
-    digest: [u8; 32],
+    checksum: u32,
+}
+/// Each page is checked against its in-memory identity and checksum, so the
+/// file holds payloads only and every slot stays page aligned for direct I/O.
+fn checksum(id: u64, payload: &[u8]) -> u32 {
+    crc32c::crc32c_append(crc32c::crc32c(&id.to_le_bytes()), payload)
 }
 impl ActivePageFile {
     fn cache(&self, id: u64, data: Arc<Vec<u8>>) {
@@ -388,8 +391,7 @@ impl ActivePageFile {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let new = payloads.len().saturating_sub(a.free.len());
-                self.pool
-                    .reserve((new * (self.page_bytes + HEADER)) as u64)?;
+                self.pool.reserve((new * self.page_bytes) as u64)?;
                 (0..payloads.len())
                     .map(|_| {
                         if let Some(slot) = a.free.pop() {
@@ -402,42 +404,35 @@ impl ActivePageFile {
                     })
                     .collect()
             };
-            let mut records = Vec::with_capacity(payloads.len());
-            let mut pages = Vec::with_capacity(payloads.len());
-            for (&slot, payload) in slots.iter().zip(payloads) {
-                let id = self.next_id.fetch_add(1, Relaxed);
-                let mut hash = Sha256::new();
-                hash.update(id.to_le_bytes());
-                hash.update(payload);
-                let digest: [u8; 32] = hash.finalize().into();
-                self.pool.stats.live_pages.fetch_add(1, Relaxed);
-                let page = Arc::new(ActivePage {
-                    file: Arc::clone(self),
-                    slot,
-                    id,
-                    digest,
-                });
-                let mut record = Vec::with_capacity(HEADER + payload.len());
-                record.extend_from_slice(&id.to_le_bytes());
-                record.extend_from_slice(&digest);
-                record.extend_from_slice(payload);
-                records.push((slot, record));
-                pages.push(page);
-            }
-            records.sort_unstable_by_key(|(slot, _)| *slot);
-            let stride = (self.page_bytes + HEADER) as u64;
+            let pages: Vec<_> = slots
+                .iter()
+                .zip(payloads)
+                .map(|(&slot, payload)| {
+                    let id = self.next_id.fetch_add(1, Relaxed);
+                    self.pool.stats.live_pages.fetch_add(1, Relaxed);
+                    Arc::new(ActivePage {
+                        file: Arc::clone(self),
+                        slot,
+                        id,
+                        checksum: checksum(id, payload),
+                    })
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..payloads.len()).collect();
+            order.sort_unstable_by_key(|&i| slots[i]);
             let mut index = 0;
-            while index < records.len() {
-                let first = index;
+            while index < order.len() {
+                let first = slots[order[index]];
                 let mut buffer = Vec::new();
                 loop {
-                    buffer.extend_from_slice(&records[index].1);
+                    buffer.extend_from_slice(payloads[order[index]]);
                     index += 1;
-                    if index == records.len() || records[index].0 != records[index - 1].0 + 1 {
+                    if index == order.len() || slots[order[index]] != slots[order[index - 1]] + 1 {
                         break;
                     }
                 }
-                self.file.write_all_at(&buffer, records[first].0 * stride)?;
+                self.file
+                    .write_all_at(&buffer, first * self.page_bytes as u64)?;
                 self.pool
                     .stats
                     .written_bytes
@@ -464,89 +459,69 @@ impl ActivePageFile {
 }
 impl ActivePage {
     fn cached(&self) -> Option<Arc<Vec<u8>>> {
-        {
-            let mut cache = self
-                .file
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.clock += 1;
-            let clock = cache.clock;
-            let cache = &mut *cache;
-            if let Some((bytes, age)) = cache.entries.get_mut(&self.id) {
-                cache.order.remove(age);
-                cache.order.insert(clock, self.id);
-                *age = clock;
-                self.file.pool.stats.hits.fetch_add(1, Relaxed);
-                return Some(Arc::clone(bytes));
-            }
-        }
-        None
+        let mut cache = self
+            .file
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.clock += 1;
+        let clock = cache.clock;
+        let cache = &mut *cache;
+        let (bytes, age) = cache.entries.get_mut(&self.id)?;
+        cache.order.remove(age);
+        cache.order.insert(clock, self.id);
+        *age = clock;
+        self.file.pool.stats.hits.fetch_add(1, Relaxed);
+        Some(Arc::clone(bytes))
     }
     pub fn read(&self) -> Result<Arc<Vec<u8>>> {
         if let Some(bytes) = self.cached() {
             return Ok(bytes);
         }
-        Ok(read_run(&[self])?.remove(0))
+        let mut data = vec![0; self.file.page_bytes];
+        let start = Instant::now();
+        let result = read_run(&[self], &mut data);
+        record_reads(&self.file, 1, start, result.is_ok());
+        result?;
+        let data = Arc::new(data);
+        self.file.cache(self.id, Arc::clone(&data));
+        Ok(data)
     }
 }
 
-/// Read pages that occupy consecutive slots of one file with a single read.
-/// The file bypasses the OS cache, so each read is a device round trip: one
-/// per run instead of one per 8 KiB page. Every page keeps its own identity
-/// and checksum check.
-fn read_run(pages: &[&ActivePage]) -> Result<Vec<Arc<Vec<u8>>>> {
-    let first = &pages[0];
-    let file = &first.file;
+/// Read pages that occupy consecutive slots of one file into `out` with one
+/// read, then check each page in place.
+fn read_run(pages: &[&ActivePage], out: &mut [u8]) -> Result<()> {
+    let file = &pages[0].file;
+    let size = file.page_bytes;
+    debug_assert!(out.len() == size * pages.len());
     debug_assert!(pages
         .iter()
         .enumerate()
-        .all(|(i, p)| { Arc::ptr_eq(&p.file, file) && p.slot == first.slot + i as u64 }));
-    file.pool
-        .stats
-        .misses
-        .fetch_add(pages.len() as u64, Relaxed);
-    let start = Instant::now();
-    let result = (|| {
-        let stride = HEADER + file.page_bytes;
-        let mut records = vec![0; stride * pages.len()];
-        file.file
-            .read_exact_at(&mut records, first.slot * stride as u64)?;
-        let mut loaded = Vec::with_capacity(pages.len());
-        for (page, record) in pages.iter().zip(records.chunks_exact(stride)) {
-            ensure!(
-                record[..8] == page.id.to_le_bytes() && record[8..HEADER] == page.digest,
-                "active-state page identity mismatch"
-            );
-            let mut hash = Sha256::new();
-            hash.update(page.id.to_le_bytes());
-            hash.update(&record[HEADER..]);
-            ensure!(
-                <[u8; 32]>::from(hash.finalize()) == page.digest,
-                "active-state page checksum mismatch"
-            );
-            let data = Arc::new(record[HEADER..].to_vec());
-            file.cache(page.id, Arc::clone(&data));
-            loaded.push(data);
-        }
-        file.pool
-            .stats
-            .read_bytes
-            .fetch_add(records.len() as u64, Relaxed);
-        file.pool
-            .stats
-            .read_pages
-            .fetch_add(pages.len() as u64, Relaxed);
-        Ok(loaded)
-    })();
-    file.pool
-        .stats
+        .all(|(i, p)| { Arc::ptr_eq(&p.file, file) && p.slot == pages[0].slot + i as u64 }));
+    file.file.read_exact_at(out, pages[0].slot * size as u64)?;
+    for (page, payload) in pages.iter().zip(out.chunks_exact(size)) {
+        ensure!(
+            checksum(page.id, payload) == page.checksum,
+            "active-state page checksum mismatch"
+        );
+    }
+    Ok(())
+}
+fn record_reads(file: &ActivePageFile, pages: usize, start: Instant, ok: bool) {
+    let stats = &file.pool.stats;
+    stats.misses.fetch_add(pages as u64, Relaxed);
+    stats
         .read_us
         .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
-    if result.is_err() {
-        file.pool.stats.failures.fetch_add(1, Relaxed);
+    if ok {
+        stats.read_pages.fetch_add(pages as u64, Relaxed);
+        stats
+            .read_bytes
+            .fetch_add((pages * file.page_bytes) as u64, Relaxed);
+    } else {
+        stats.failures.fetch_add(1, Relaxed);
     }
-    result
 }
 impl Drop for ActivePage {
     fn drop(&mut self) {
@@ -566,7 +541,7 @@ impl Drop for ActivePageFile {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .slots
-            * (self.page_bytes + HEADER) as u64;
+            * self.page_bytes as u64;
         let cached = self
             .cache
             .get_mut()
@@ -584,85 +559,192 @@ impl Drop for ActivePageFile {
     }
 }
 
-/// Schedule only the pages selected by the next attention tile. The existing
-/// bounded reader pool supplies look-ahead and parallel I/O without MLX arrays
-/// crossing threads or keeping a store lock held while waiting for disk.
-/// Pages at consecutive slots of one file, each with its request index.
-type Run = Vec<(usize, Arc<ActivePage>)>;
+/// Parallel direct reads for gathers; separate from the expert readers so a
+/// history scan never queues behind weight paging.
+const READERS: usize = 8;
+/// One read never exceeds this, so a long contiguous history still spreads
+/// over every reader.
+const MAX_READ_BYTES: usize = 8 << 20;
+/// Below this many missing bytes per reader, extra readers cost more than the
+/// latency they hide.
+const MIN_TASK_BYTES: usize = 256 << 10;
 
-pub fn prefetch(pages: &[Arc<ActivePage>]) -> Result<Vec<Arc<Vec<u8>>>> {
-    // Pin the entire batch's existing hits before misses start populating the
-    // LRU. A gather larger than cache capacity must not evict all of its own
-    // upcoming hits and degenerate into a zero-hit sequential scan.
-    let mut result: Vec<_> = pages.iter().map(|p| p.cached()).collect();
-    let misses: Vec<_> = pages
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| result[*i].is_none())
-        .map(|(i, p)| (i, Arc::clone(p)))
-        .collect();
-    // Consecutive slots of one file are read together. A job carries at most
-    // 32 pages, whether as one run or several short ones, so a large gather
-    // still spreads over the reader pool.
-    let mut misses = misses;
-    misses.sort_by_key(|(_, p)| (Arc::as_ptr(&p.file), p.slot));
-    let mut batches: Vec<Vec<Run>> = Vec::new();
-    let mut held = 0;
-    for (i, page) in misses {
-        let joins = batches
-            .last()
-            .and_then(|runs| runs.last())
-            .is_some_and(|run| {
-                let (_, last) = run.last().unwrap();
-                Arc::ptr_eq(&last.file, &page.file) && last.slot + 1 == page.slot
-            });
-        if held == 32 || batches.is_empty() {
-            batches.push(vec![vec![(i, page)]]);
-            held = 1;
+type ReadJob = Box<dyn FnOnce() + Send>;
+fn readers() -> Result<&'static mpsc::Sender<ReadJob>> {
+    static POOL: OnceLock<std::result::Result<mpsc::Sender<ReadJob>, String>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<ReadJob>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..READERS {
+            let receiver = Arc::clone(&receiver);
+            std::thread::Builder::new()
+                .name(format!("active-page-reader-{index}"))
+                .spawn(move || loop {
+                    let job = receiver
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                    match job {
+                        Ok(job) => job(),
+                        Err(_) => break,
+                    }
+                })
+                .map_err(|e| format!("start active-state reader: {e}"))?;
+        }
+        Ok(sender)
+    })
+    .as_ref()
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Destination of a read job: raw so a pool thread can fill its disjoint
+/// part of the caller's buffer while the caller waits.
+#[derive(Clone, Copy)]
+struct Target(*mut u8);
+// SAFETY: every job writes a disjoint range, and `gather_into` does not
+// return until each job it queued has finished.
+unsafe impl Send for Target {}
+impl Target {
+    /// # Safety
+    /// `offset..offset + len` must lie in the caller's buffer and belong to
+    /// this job alone.
+    unsafe fn slice<'a>(self, offset: usize, len: usize) -> &'a mut [u8] {
+        std::slice::from_raw_parts_mut(self.0.add(offset), len)
+    }
+}
+
+/// Copy `pages` (all of one file), in order, into `out`. Cached pages are
+/// copied from RAM; the rest are read straight into `out`, one read per run
+/// of pages that are adjacent both on disk and in `out`, spread over the
+/// active-state readers. Every page is checked in place. Only a gather that
+/// fits the read cache populates it, so a history scan cannot flush the
+/// recent pages that decoding reuses.
+pub fn gather_into(pages: &[Arc<ActivePage>], out: &mut [u8]) -> Result<()> {
+    let Some(first) = pages.first() else {
+        return Ok(());
+    };
+    let file = Arc::clone(&first.file);
+    let size = file.page_bytes;
+    ensure!(
+        out.len() == pages.len() * size && pages.iter().all(|p| Arc::ptr_eq(&p.file, &file)),
+        "active-state gather layout mismatch"
+    );
+    // Take every hit before any miss is read: a gather larger than the cache
+    // must not evict its own upcoming hits.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, page) in pages.iter().enumerate() {
+        if let Some(data) = page.cached() {
+            out[i * size..(i + 1) * size].copy_from_slice(&data);
             continue;
         }
-        let runs = batches.last_mut().unwrap();
-        if joins {
-            runs.last_mut().unwrap().push((i, page));
-        } else {
-            runs.push(vec![(i, page)]);
+        match runs.last_mut() {
+            Some((start, len))
+                if *start + *len == i
+                    && pages[*start].slot + *len as u64 == page.slot
+                    && (*len + 1) * size <= MAX_READ_BYTES =>
+            {
+                *len += 1
+            }
+            _ => runs.push((i, 1)),
         }
-        held += 1;
     }
-    let jobs: Vec<_> = batches
-        .into_iter()
-        .map(|runs| {
-            super::tensor_file::io_task(move || {
-                let mut loaded = Vec::new();
-                for run in runs {
-                    let pages: Vec<&ActivePage> = run.iter().map(|(_, p)| p.as_ref()).collect();
-                    let data = read_run(&pages)?;
-                    loaded.extend(run.into_iter().map(|(i, _)| i).zip(data));
-                }
-                Ok(loaded)
-            })
+    let missing: usize = runs.iter().map(|(_, len)| len).sum();
+    if missing == 0 {
+        return Ok(());
+    }
+    let tasks = READERS
+        .min(runs.len())
+        .min((missing * size).div_ceil(MIN_TASK_BYTES));
+    let start = Instant::now();
+    let result = if tasks <= 1 {
+        runs.iter().try_for_each(|&(at, len)| {
+            let run: Vec<&ActivePage> = pages[at..at + len].iter().map(|p| p.as_ref()).collect();
+            read_run(&run, &mut out[at * size..(at + len) * size])
         })
-        .collect();
-    for job in jobs {
-        for (index, data) in job.recv().context("active-state reader stopped")?? {
-            result[index] = Some(data);
+    } else {
+        let base = Target(out.as_mut_ptr());
+        let per_task = missing.div_ceil(tasks);
+        let (done, results) = mpsc::channel::<Result<()>>();
+        let mut queued = 0;
+        let mut queue_error = None;
+        let mut index = 0;
+        while index < runs.len() {
+            let mut held = 0;
+            let mut job = Vec::new();
+            while index < runs.len() && (held == 0 || held + runs[index].1 <= per_task) {
+                let (at, len) = runs[index];
+                job.push((at, pages[at..at + len].to_vec()));
+                held += len;
+                index += 1;
+            }
+            let done = done.clone();
+            let work: ReadJob = Box::new(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job.iter().try_for_each(|(at, run)| {
+                        let size = run[0].file.page_bytes;
+                        // SAFETY: `[at, at + len)` pages of the caller's
+                        // buffer belong to this job alone; see `Target`.
+                        let out = unsafe { base.slice(at * size, run.len() * size) };
+                        let run: Vec<&ActivePage> = run.iter().map(|p| p.as_ref()).collect();
+                        read_run(&run, out)
+                    })
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("active-state reader panicked")));
+                let _ = done.send(outcome);
+            });
+            match readers().and_then(|pool| {
+                pool.send(work)
+                    .map_err(|_| anyhow::anyhow!("active-state readers stopped"))
+            }) {
+                Ok(()) => queued += 1,
+                Err(error) => {
+                    queue_error = Some(error);
+                    break;
+                }
+            }
+        }
+        drop(done);
+        // Wait for every queued job before `out` can be released.
+        let mut outcome = queue_error.map_or(Ok(()), Err);
+        for _ in 0..queued {
+            let finished = results
+                .recv()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("active-state reader stopped")));
+            if outcome.is_ok() {
+                outcome = finished;
+            }
+        }
+        outcome
+    };
+    record_reads(&file, missing, start, result.is_ok());
+    result?;
+    if pages.len() * (size + ENTRY_CHARGE) <= file.pool.config.cache_bytes {
+        for &(at, len) in &runs {
+            for i in at..at + len {
+                file.cache(
+                    pages[i].id,
+                    Arc::new(out[i * size..(i + 1) * size].to_vec()),
+                );
+            }
         }
     }
-    result
-        .into_iter()
-        .map(|data| data.context("active-state prefetch returned incomplete batch"))
-        .collect()
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn gather(pages: &[Arc<ActivePage>]) -> Vec<Vec<u8>> {
+        let mut out = vec![0; pages.len() * 8192];
+        gather_into(pages, &mut out).unwrap();
+        out.chunks_exact(8192).map(<[u8]>::to_vec).collect()
+    }
     fn config() -> ActivePagesConfig {
         ActivePagesConfig {
             root: std::env::temp_dir().join(unique()),
             cache_bytes: 8192,
             pack_bytes: 4 << 20,
-            disk_bytes: 2 * (8192 + HEADER) as u64,
+            disk_bytes: 2 * 8192,
             min_free_bytes: 0,
         }
     }
@@ -694,7 +776,7 @@ mod tests {
         let c = file.write(&vec![3; 8192]).unwrap();
         assert_eq!(c.read().unwrap().as_slice(), vec![3; 8192]);
         assert_eq!(b.read().unwrap().as_slice(), vec![2; 8192]);
-        assert_eq!(pool.stats.snapshot().disk_bytes, 2 * (8192 + HEADER) as u64);
+        assert_eq!(pool.stats.snapshot().disk_bytes, 2 * 8192);
         drop(file);
         assert_eq!(pool.stats.snapshot().live_files, 1);
         drop(b);
@@ -713,7 +795,7 @@ mod tests {
         let pool = ActivePagesPool::new(cfg).unwrap();
         let file = pool.file(8192).unwrap();
         let a = file.write(&vec![7; 8192]).unwrap();
-        file.file.write_all_at(&[8], HEADER as u64).unwrap();
+        file.file.write_all_at(&[8], 0).unwrap();
         assert!(a.read().unwrap_err().to_string().contains("checksum"));
         file.file.set_len(4).unwrap();
         assert!(a.read().is_err());
@@ -724,7 +806,7 @@ mod tests {
         std::fs::remove_dir(root).unwrap();
     }
     #[test]
-    fn bounded_prefetch_preserves_order_and_cleanup() {
+    fn parallel_gather_preserves_order_and_cleanup() {
         let mut cfg = config();
         cfg.disk_bytes = 2 << 20;
         let root = cfg.root.clone();
@@ -733,7 +815,7 @@ mod tests {
         let pages: Vec<_> = (0..65)
             .map(|n| file.write(&vec![n; 8192]).unwrap())
             .collect();
-        let result = prefetch(&pages).unwrap();
+        let result = gather(&pages);
         for (n, bytes) in result.iter().enumerate() {
             assert!(bytes.iter().all(|&v| v == n as u8));
         }
@@ -741,9 +823,19 @@ mod tests {
         // Out-of-order requests with gaps come back in request order.
         let picks = [40, 3, 64, 4, 5, 39, 0, 17];
         let scattered: Vec<_> = picks.iter().map(|&n| Arc::clone(&pages[n])).collect();
-        for (bytes, &n) in prefetch(&scattered).unwrap().iter().zip(&picks) {
+        for (bytes, &n) in gather(&scattered).iter().zip(&picks) {
             assert!(bytes.iter().all(|&v| v == n as u8));
         }
+        // Many separate runs spread over several readers.
+        let evens: Vec<_> = (0..65).step_by(2).map(|n| Arc::clone(&pages[n])).collect();
+        for (bytes, n) in gather(&evens).iter().zip((0..65).step_by(2)) {
+            assert!(bytes.iter().all(|&v| v == n as u8));
+        }
+        file.file.write_all_at(&[0xff], 64 * 8192).unwrap();
+        let mut out = vec![0; evens.len() * 8192];
+        let error = gather_into(&evens, &mut out).unwrap_err();
+        assert!(error.to_string().contains("checksum"));
+        drop(evens);
         drop(scattered);
         drop(pages);
         drop(file);
@@ -761,7 +853,7 @@ mod tests {
         let pages: Vec<_> = (0..20)
             .map(|n| file.write(&vec![n; 8192]).unwrap())
             .collect();
-        let result = prefetch(&pages).unwrap();
+        let result = gather(&pages);
         assert_eq!(pool.stats.snapshot().hits, 3);
         for (n, data) in result.iter().enumerate() {
             assert!(data.iter().all(|&b| b == n as u8));

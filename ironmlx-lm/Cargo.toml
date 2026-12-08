@@ -26,6 +26,7 @@ tracing = "0.1"
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 llguidance = { version = "=1.7.6", default-features = false, features = ["ahash", "lark", "referencing"] }
 sha2 = "0.10"
+crc32c = "0.6"
 base64 = "0.22"
 tiktoken-rs = "0.12"
 regex = "1"
