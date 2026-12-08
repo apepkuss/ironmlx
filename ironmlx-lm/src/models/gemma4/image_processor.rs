@@ -204,6 +204,43 @@ fn unified_pixel_values(
         .map_err(|e| anyhow!("Gemma4 unified image pixel_values array construction: {e}"))
 }
 
+/// Image input of a Gemma4-family checkpoint: this processor, with
+/// `<|image>` + soft tokens + `<image|>` placeholders.
+pub struct Gemma4ImageInput {
+    pub vision_config: Gemma4VisionConfig,
+    /// The checkpoint's `image_token_id`, used when the tokenizer lacks
+    /// `<|image|>`.
+    pub image_token_id: Option<i32>,
+}
+
+impl crate::core::vision_input::ImageInputProcessor for Gemma4ImageInput {
+    fn spatial_merge_size(&self) -> i32 {
+        self.vision_config.pooling_kernel_size
+    }
+
+    fn image_token_id(&self, tokenizer: &crate::core::tokenizer::Tokenizer) -> i32 {
+        tokenizer
+            .token_to_id("<|image|>")
+            .map(|id| id as i32)
+            .or(self.image_token_id)
+            .unwrap_or(258_880)
+    }
+
+    fn preprocess(&self, bytes: &[u8]) -> Result<crate::core::vision_input::PreprocessedImage> {
+        let processed = preprocess(bytes, &self.vision_config)?;
+        Ok(crate::core::vision_input::PreprocessedImage {
+            pixel_values: vec![processed.pixel_values],
+            grid_thw: vec![(1, processed.grid_h, processed.grid_w)],
+            placeholder: crate::core::vision_input::wrapped_placeholder(
+                "<|image>",
+                "<|image|>",
+                processed.soft_tokens,
+                "<image|>",
+            ),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

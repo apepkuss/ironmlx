@@ -86,6 +86,33 @@ impl ModelArchitecture {
         }
     }
 
+    /// The architecture's image input, built by its own model module.
+    /// `max_image_pixels` is the server's image size cap (`None`: the
+    /// model's default).
+    pub fn vision_input_config(
+        self,
+        loader: &crate::core::Loader,
+        max_image_pixels: Option<i32>,
+    ) -> Result<crate::core::vision_input::VisionInputConfig> {
+        use super::{gemma4, inkling2, minicpmv4_6, qwen3_5, qwen4_exp, qwen4_moe};
+        match self {
+            Self::Qwen35Dense | Self::Qwen35Moe => {
+                qwen3_5::vision_input_config(loader, max_image_pixels)
+            }
+            Self::Qwen38FlashNext => qwen4_exp::vision_input_config(loader, max_image_pixels),
+            Self::Qwen4Moe => qwen4_moe::vision_input_config(loader, max_image_pixels),
+            Self::Inkling2 => inkling2::vision_input_config(loader, max_image_pixels),
+            Self::Gemma4 => gemma4::vision_input_config(loader),
+            Self::MiniCpmV46 => minicpmv4_6::vision_input_config(loader),
+            Self::Glm4MoeLite | Self::Llama => {
+                Ok(crate::core::vision_input::VisionInputConfig::TextOnly)
+            }
+            Self::DiffusionGemma => Err(anyhow!(
+                "diffusion vision configuration requires its dedicated loader"
+            )),
+        }
+    }
+
     pub fn uses_flash_graph(self) -> bool {
         matches!(self, Self::Qwen38FlashNext | Self::Qwen4Moe)
     }

@@ -31,4 +31,18 @@ mod weight_residency;
 #[cfg(unix)]
 pub mod load_plan;
 
+/// Flash-Next's image input: the Qwen3-VL processor with the pinned MLX-VLM
+/// NumPy rescaling arithmetic (text-only without a `vision_config`).
+pub fn vision_input_config(
+    loader: &crate::core::Loader,
+    max_image_pixels: Option<i32>,
+) -> crate::Result<crate::core::vision_input::VisionInputConfig> {
+    super::qwen3_5::image_processor::QwenImageInput::config_from_loader(
+        loader,
+        max_image_pixels,
+        super::qwen3_5::image_processor::Rescale::NumpyReference,
+        false,
+    )
+}
+
 use super::flash_core::qsa_kernel;

@@ -102,6 +102,21 @@ pub fn approx_weight_bytes(cfg: &VisionConfig) -> usize {
 pub struct VisionSlot {
     tower: std::sync::OnceLock<VisionTower>,
     deferred: Option<(std::path::PathBuf, VisionConfig)>,
+    numerics: VisionNumerics,
+}
+
+/// Arithmetic a model asks its vision tower to use. The tower holds no
+/// knowledge of which model owns it; each model chooses its numerics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionNumerics {
+    /// The tower's own kernels: padded fused attention, fused rotary and
+    /// fast GELU where the device allows them.
+    Default,
+    /// The pinned reference arithmetic: D72 -> D80 fused attention geometry,
+    /// reference GELU, linspace position interpolation and the reference
+    /// patch convolution. For models whose language graph amplifies small
+    /// BF16 image perturbations.
+    PinnedReference,
 }
 
 impl VisionSlot {
@@ -110,39 +125,44 @@ impl VisionSlot {
         Self {
             tower: std::sync::OnceLock::new(),
             deferred: None,
+            numerics: VisionNumerics::Default,
         }
     }
 
     /// The tower of a checkpoint with `cfg` (`None` for text-only models):
     /// built now when `loader` retained its tensors, deferred otherwise.
-    pub fn from_loader(loader: &crate::core::Loader, cfg: Option<&VisionConfig>) -> Result<Self> {
+    /// `numerics` is the owning model's choice of tower arithmetic.
+    pub fn from_loader(
+        loader: &crate::core::Loader,
+        cfg: Option<&VisionConfig>,
+        numerics: VisionNumerics,
+    ) -> Result<Self> {
         let Some(cfg) = cfg else {
             return Ok(Self::none());
         };
         let tower = std::sync::OnceLock::new();
         if loader.contains("vision_tower.patch_embed.proj.weight") {
-            let _ = tower.set(Self::load_tower(loader, cfg)?);
+            let _ = tower.set(Self::load_tower(loader, cfg, numerics)?);
             return Ok(Self {
                 tower,
                 deferred: None,
+                numerics,
             });
         }
         Ok(Self {
             tower,
             deferred: Some((loader.model_dir().to_path_buf(), cfg.clone())),
+            numerics,
         })
     }
 
-    fn load_tower(loader: &crate::core::Loader, cfg: &VisionConfig) -> Result<VisionTower> {
+    fn load_tower(
+        loader: &crate::core::Loader,
+        cfg: &VisionConfig,
+        numerics: VisionNumerics,
+    ) -> Result<VisionTower> {
         let mut tower = VisionTower::from_loader(loader, cfg)?;
-        // Flash's HC graph amplifies even small BF16 image perturbations.
-        // Keep the pinned reference's D72 -> D80 fused attention geometry;
-        // D96 NAX padding and fused rotary change BF16 accumulation and must
-        // qualify independently before being enabled.
-        if matches!(
-            loader.config_raw_value()["model_type"].as_str(),
-            Some("qwen4_exp" | "qwen4_moe")
-        ) {
+        if numerics == VisionNumerics::PinnedReference {
             for block in &mut tower.blocks {
                 block.preserve_attention_geometry();
             }
@@ -177,7 +197,7 @@ impl VisionSlot {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("model has no vision encoder"))?;
         let loader = crate::core::Loader::open_vision(model_dir)?;
-        let tower = Self::load_tower(&loader, cfg)?;
+        let tower = Self::load_tower(&loader, cfg, self.numerics)?;
         // A concurrent load that won keeps its tower; this one is dropped.
         let loaded = self.tower.set(tower).is_ok();
         if loaded {

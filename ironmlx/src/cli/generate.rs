@@ -32,13 +32,18 @@ use super::KvQuantArg;
 use ironmlx_lm::models::dflash2::DFlash2Target;
 
 use ironmlx_lm::core::prompt_images::{inject_image_placeholders, NamedImage, PreparedImages};
+use ironmlx_lm::core::vision_input::VisionInputConfig;
+
+/// The CLI keeps the Qwen-family processors' default image cap for every
+/// model rather than a server's per-model serving default.
+const CLI_MAX_IMAGE_PIXELS: i32 =
+    ironmlx_lm::models::qwen3_5::image_processor::DEFAULT_MAX_IMAGE_PIXELS;
 
 fn prepare_images(
     args: &GenerateArgs,
-    loader: &Loader,
     tokenizer: &Tokenizer,
-    model_type: &str,
     default_spatial_merge_size: i32,
+    vision_input: impl FnOnce() -> Result<VisionInputConfig>,
 ) -> Result<PreparedImages> {
     let images = args.images.iter().map(|path| {
         std::fs::read(path)
@@ -50,9 +55,8 @@ fn prepare_images(
     });
     ironmlx_lm::core::prompt_images::prepare_images(
         images,
-        loader,
+        vision_input,
         tokenizer,
-        model_type,
         default_spatial_merge_size,
     )
 }
@@ -283,10 +287,12 @@ fn build_generate_request<M: Model>(
 ) -> Result<GenerateRequest> {
     let prepared_images = prepare_images(
         args,
-        loader,
         tokenizer,
-        model_type,
         model.model_meta().spatial_merge_size,
+        || {
+            ironmlx_lm::models::ModelArchitecture::from_model_type(model_type)?
+                .vision_input_config(loader, Some(CLI_MAX_IMAGE_PIXELS))
+        },
     )?;
     let prompt_ids = encode_generate_prompt(tokenizer, args, &prepared_images.placeholders)?;
 
@@ -514,13 +520,9 @@ fn run_diffusion_gemma_generation(
         .as_ref()
         .map(|vc| vc.pooling_kernel_size)
         .unwrap_or(3);
-    let prepared_images = prepare_images(
-        args,
-        loader,
-        tokenizer,
-        "diffusion_gemma",
-        default_spatial_merge_size,
-    )?;
+    let prepared_images = prepare_images(args, tokenizer, default_spatial_merge_size, || {
+        ironmlx_lm::models::diffusion_gemma::vision_input_config(&model.config)
+    })?;
     let prompt_content = inject_image_placeholders(&args.prompt, &prepared_images.placeholders)?;
     let prompt = if args.chat && tokenizer.has_chat_template() {
         let messages = vec![Message {

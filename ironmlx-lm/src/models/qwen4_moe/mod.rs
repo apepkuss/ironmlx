@@ -53,3 +53,18 @@ mod draft_alignment;
 /// 16,777,216. On M5 Max one image costs about 3 s at 4 MP, 10 s at 8 MP and
 /// 33 s at 16 MP; 8 MP keeps a Retina laptop screenshot at full resolution.
 pub const QWEN4_DEFAULT_MAX_IMAGE_PIXELS: i32 = 8_388_608;
+
+/// Qwen4 MoE's image input: the Qwen3-VL processor with the pinned MLX-VLM
+/// NumPy rescaling arithmetic, [`QWEN4_DEFAULT_MAX_IMAGE_PIXELS`] unless a
+/// cap is given, and structured image parts for its chat template.
+pub fn vision_input_config(
+    loader: &crate::core::Loader,
+    max_image_pixels: Option<i32>,
+) -> crate::Result<crate::core::vision_input::VisionInputConfig> {
+    super::qwen3_5::image_processor::QwenImageInput::config_from_loader(
+        loader,
+        max_image_pixels.or(Some(QWEN4_DEFAULT_MAX_IMAGE_PIXELS)),
+        super::qwen3_5::image_processor::Rescale::NumpyReference,
+        true,
+    )
+}

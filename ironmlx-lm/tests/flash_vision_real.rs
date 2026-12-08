@@ -265,7 +265,12 @@ fn flash_non_square_image_preprocessing_and_tower_match_primary() {
     let loader = Loader::open_vision(Path::new(&snapshot)).unwrap();
     let config =
         serde_json::from_value(loader.config_raw_value()["vision_config"].clone()).unwrap();
-    let slot = ironmlx_lm::models::vision::VisionSlot::from_loader(&loader, Some(&config)).unwrap();
+    let slot = ironmlx_lm::models::vision::VisionSlot::from_loader(
+        &loader,
+        Some(&config),
+        ironmlx_lm::models::vision::VisionNumerics::PinnedReference,
+    )
+    .unwrap();
     let flat = &arrays["pixel_values"];
     let n = flat.shape().as_slice()[0];
     let pixels = flat

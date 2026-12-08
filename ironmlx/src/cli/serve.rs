@@ -2403,11 +2403,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         ironmlx_lm::models::ModelArchitecture::DiffusionGemma => {
             let cfg = ironmlx_lm::models::DiffusionGemmaConfig::from_loader(&loader)
                 .context("DiffusionGemmaConfig::from_loader")?;
-            let vision_config = cfg
-                .vision_config
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("DiffusionGemma config has no vision_config"))?;
-            let image_token_id = cfg.image_token_id;
+            let vision_input = ironmlx_lm::models::diffusion_gemma::vision_input_config(&cfg)?;
             let generation_config =
                 ironmlx_lm::models::DiffusionGemmaGenerationConfig::from_loader(&loader)
                     .context("DiffusionGemmaGenerationConfig::from_loader")?;
@@ -2422,10 +2418,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 generation_config,
                 model_weight_bytes,
                 &args,
-                ironmlx_lm::core::vision_input::VisionInputConfig::DiffusionGemma {
-                    vision_config,
-                    image_token_id,
-                },
+                vision_input,
             )
         }
     }

@@ -323,6 +323,96 @@ fn preprocess_impl(
     Ok((pixel_values, gh, gw))
 }
 
+/// How pixels are rescaled before normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rescale {
+    /// [`preprocess`]: the HF fast processor's arithmetic.
+    Float,
+    /// [`preprocess_numpy_rescale`]: the pinned MLX-VLM NumPy arithmetic.
+    NumpyReference,
+}
+
+/// Image input of a checkpoint with this processor. The owning model chooses
+/// the rescaling arithmetic and whether its chat template takes structured
+/// image parts.
+pub struct QwenImageInput {
+    pub spatial_merge_size: i32,
+    /// Pixel range images are resized into: the checkpoint's processor
+    /// range with the serving cap applied.
+    pub pixel_bounds: PixelBounds,
+    pub rescale: Rescale,
+    pub native_image_parts: bool,
+}
+
+impl QwenImageInput {
+    /// The checkpoint's image input, or text-only when it has no
+    /// `vision_config`. `max_image_pixels` caps the processor's range
+    /// (`None`: [`DEFAULT_MAX_IMAGE_PIXELS`]).
+    pub fn config_from_loader(
+        loader: &crate::core::Loader,
+        max_image_pixels: Option<i32>,
+        rescale: Rescale,
+        native_image_parts: bool,
+    ) -> Result<crate::core::vision_input::VisionInputConfig> {
+        use crate::core::vision_input::VisionInputConfig;
+        let Some(value) = loader
+            .config_raw_value()
+            .get("vision_config")
+            .filter(|value| !value.is_null())
+        else {
+            return Ok(VisionInputConfig::TextOnly);
+        };
+        let config: super::VisionConfig = serde_json::from_value(value.clone())?;
+        let pixel_bounds = PixelBounds::for_model(loader.model_dir(), max_image_pixels)?;
+        Ok(VisionInputConfig::image(Self {
+            spatial_merge_size: config.spatial_merge_size,
+            pixel_bounds,
+            rescale,
+            native_image_parts,
+        }))
+    }
+}
+
+impl crate::core::vision_input::ImageInputProcessor for QwenImageInput {
+    fn spatial_merge_size(&self) -> i32 {
+        self.spatial_merge_size
+    }
+
+    fn image_token_id(&self, tokenizer: &crate::core::tokenizer::Tokenizer) -> i32 {
+        tokenizer
+            .token_to_id("<|image_pad|>")
+            .map(|id| id as i32)
+            .unwrap_or(crate::core::model_input::IMAGE_TOKEN_ID)
+    }
+
+    fn preprocess(&self, bytes: &[u8]) -> Result<crate::core::vision_input::PreprocessedImage> {
+        let (pixel_values, gh, gw) = match self.rescale {
+            Rescale::Float => preprocess(bytes, self.pixel_bounds)?,
+            Rescale::NumpyReference => preprocess_numpy_rescale(bytes, self.pixel_bounds)?,
+        };
+        let merge = self.spatial_merge_size;
+        let tokens = ((gh / merge) * (gw / merge)) as usize;
+        Ok(crate::core::vision_input::PreprocessedImage {
+            pixel_values: vec![pixel_values],
+            grid_thw: vec![(1, gh, gw)],
+            placeholder: crate::core::vision_input::wrapped_placeholder(
+                "<|vision_start|>",
+                "<|image_pad|>",
+                tokens,
+                "<|vision_end|>",
+            ),
+        })
+    }
+
+    fn max_image_pixels(&self) -> Option<u64> {
+        u64::try_from(self.pixel_bounds.max_pixels).ok()
+    }
+
+    fn native_image_parts(&self) -> bool {
+        self.native_image_parts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -37,6 +37,22 @@ pub use config::Gemma4VisionRopeParams;
 pub use drafter::{gemma4_shared_kv_from_cache_on, Gemma4DrafterStepOutput};
 pub use text_model::Gemma4TextForwardOutput;
 
+/// Image input of a Gemma4 checkpoint (text-only without a vision encoder).
+pub fn vision_input_config(
+    loader: &crate::core::Loader,
+) -> crate::Result<crate::core::vision_input::VisionInputConfig> {
+    let config = Gemma4Config::from_loader(loader)?;
+    Ok(match config.vision_config {
+        Some(vision_config) => {
+            crate::core::vision_input::VisionInputConfig::image(image_processor::Gemma4ImageInput {
+                vision_config,
+                image_token_id: config.image_token_id,
+            })
+        }
+        None => crate::core::vision_input::VisionInputConfig::TextOnly,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use mlx::Dtype;

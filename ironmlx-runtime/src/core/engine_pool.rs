@@ -4168,11 +4168,7 @@ async fn load_engine_variant(
     if architecture == ModelArchitecture::DiffusionGemma {
         let cfg = DiffusionGemmaConfig::from_loader(&loader)
             .context("DiffusionGemmaConfig::from_loader")?;
-        let vision_config = cfg
-            .vision_config
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("DiffusionGemma config has no vision_config"))?;
-        let image_token_id = cfg.image_token_id;
+        let vision_input = ironmlx_lm::models::diffusion_gemma::vision_input_config(&cfg)?;
         let generation_config = DiffusionGemmaGenerationConfig::from_loader(&loader)
             .context("DiffusionGemmaGenerationConfig::from_loader")?;
         let model_impl = run_load_section(|| DiffusionGemmaModel::from_loader(&loader))
@@ -4184,10 +4180,7 @@ async fn load_engine_variant(
             generation_config,
             model.id.clone(),
             static_memory_estimate.total_cold_bytes(),
-            VisionInputConfig::DiffusionGemma {
-                vision_config,
-                image_token_id,
-            },
+            vision_input,
             model.sampling_defaults.temperature,
         );
         return Ok(EngineVariant::DiffusionGemma(state));

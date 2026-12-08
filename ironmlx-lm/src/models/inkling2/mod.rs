@@ -11,6 +11,27 @@ mod vision;
 pub use config::Inkling2Config;
 pub use model::Inkling2Model;
 
+/// Image input of an Inkling 2 checkpoint (text-only without a vision
+/// tower). `max_image_pixels` limits input images
+/// (`None`: [`image_processor::DEFAULT_MAX_PIXELS`]).
+pub fn vision_input_config(
+    loader: &crate::core::Loader,
+    max_image_pixels: Option<i32>,
+) -> crate::Result<crate::core::vision_input::VisionInputConfig> {
+    Ok(match Inkling2Config::from_loader(loader)?.vision_config {
+        Some(vision_config) => crate::core::vision_input::VisionInputConfig::image(
+            image_processor::Inkling2ImageInput {
+                vision_config,
+                max_pixels: max_image_pixels
+                    .map_or(image_processor::DEFAULT_MAX_PIXELS, |pixels| {
+                        pixels.max(1) as usize
+                    }),
+            },
+        ),
+        None => crate::core::vision_input::VisionInputConfig::TextOnly,
+    })
+}
+
 /// B1 prefill defaults measured on Apple GPUs. Explicit chunk sizes and
 /// calibrated scheduler profiles take precedence at the call sites.
 pub fn b1_prefill_chunk_size(oq: bool) -> Option<usize> {

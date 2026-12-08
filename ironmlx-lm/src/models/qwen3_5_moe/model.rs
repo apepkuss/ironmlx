@@ -9,7 +9,7 @@ use crate::core::cache::layer::LayerCache;
 use crate::core::cache::{GatedDeltaCache, KVCache, MtpCache};
 use crate::core::model::ModelMeta;
 use crate::core::{Loader, Model};
-use crate::models::vision::{VisionConfig, VisionSlot, VisionTower};
+use crate::models::vision::{VisionConfig, VisionNumerics, VisionSlot, VisionTower};
 use crate::nn::{AttnKind, Linear, MtpStepOutput};
 use crate::Result;
 
@@ -125,7 +125,8 @@ impl Qwen35MoeModel {
                     .pointer("/text_config/dtype")
                     .and_then(serde_json::Value::as_str),
             );
-        let vision = VisionSlot::from_loader(loader, cfg.vision_config.as_ref())?;
+        let vision =
+            VisionSlot::from_loader(loader, cfg.vision_config.as_ref(), VisionNumerics::Default)?;
         let dflash2_target_bits =
             crate::models::qwen3_6_moe::qwen36_moe_dflash2_target_bits(loader.config_raw_value())
                 .ok();

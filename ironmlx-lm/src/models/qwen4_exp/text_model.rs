@@ -317,8 +317,15 @@ impl FlashTextModel {
             .filter(|v| !v.is_null())
             .map(|v| serde_json::from_value(v.clone()))
             .transpose()?;
-        let vision =
-            crate::models::vision::VisionSlot::from_loader(loader, vision_config.as_ref())?;
+        // The HC graph amplifies even small BF16 image perturbations: keep
+        // the pinned reference's D72 -> D80 fused attention geometry. D96 NAX
+        // padding and fused rotary change BF16 accumulation and must qualify
+        // independently before being enabled.
+        let vision = crate::models::vision::VisionSlot::from_loader(
+            loader,
+            vision_config.as_ref(),
+            crate::models::vision::VisionNumerics::PinnedReference,
+        )?;
         let (weight_residency, weight_residency_report) =
             super::weight_residency::prepare(loader, paging.is_none(), resident_weights)?;
         Ok(Self {

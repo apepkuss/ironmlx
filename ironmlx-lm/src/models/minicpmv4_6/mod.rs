@@ -25,6 +25,56 @@ pub use model::MiniCpmV46Model;
 use crate::core::Loader;
 use crate::Result;
 
+/// Effective image-token downsample: VitMerger 2×2 × Merger 2×2.
+pub const IMAGE_SPATIAL_MERGE_SIZE: i32 = 4;
+
+/// Image input of MiniCPM-V-4.6: LLaVA-UHD slicing, one placeholder per
+/// source image covering all its slices.
+pub struct MiniCpmV46ImageInput {
+    pub spatial_merge_size: i32,
+    /// Used when the tokenizer lacks `<|image_pad|>`.
+    pub image_token_id: i32,
+}
+
+impl crate::core::vision_input::ImageInputProcessor for MiniCpmV46ImageInput {
+    fn spatial_merge_size(&self) -> i32 {
+        self.spatial_merge_size
+    }
+
+    fn image_token_id(&self, tokenizer: &crate::core::tokenizer::Tokenizer) -> i32 {
+        tokenizer
+            .token_to_id("<|image_pad|>")
+            .map(|id| id as i32)
+            .unwrap_or(self.image_token_id)
+    }
+
+    fn preprocess(&self, bytes: &[u8]) -> Result<crate::core::vision_input::PreprocessedImage> {
+        let parts = preprocess_sliced_to_parts(bytes, self.spatial_merge_size)?;
+        Ok(crate::core::vision_input::PreprocessedImage {
+            pixel_values: parts.pixel_values,
+            grid_thw: parts.grid_thw,
+            placeholder: parts.placeholder,
+        })
+    }
+}
+
+/// MiniCPM-V-4.6's image input.
+pub fn vision_input_config(
+    loader: &Loader,
+) -> Result<crate::core::vision_input::VisionInputConfig> {
+    let image_token_id = loader
+        .config_raw_value()
+        .get("image_token_id")
+        .and_then(serde_json::Value::as_i64)
+        .map_or(248_056, |id| id as i32);
+    Ok(crate::core::vision_input::VisionInputConfig::image(
+        MiniCpmV46ImageInput {
+            spatial_merge_size: IMAGE_SPATIAL_MERGE_SIZE,
+            image_token_id,
+        },
+    ))
+}
+
 /// Build the MiniCPM-V-4.6 image placeholder string:
 /// `<image>` + `<|image_pad|>` × `n` + `</image>`.
 ///

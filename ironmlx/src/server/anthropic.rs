@@ -3649,19 +3649,26 @@ mod parity_tests {
 
     #[tokio::test]
     async fn byte_parity_qwen() {
-        run_parity(VisionInputConfig::Qwen {
-            spatial_merge_size: 2,
-            pixel_bounds:
-                ironmlx_lm::models::qwen3_5::image_processor::PixelBounds::PROCESSOR_DEFAULT,
-        })
+        run_parity(VisionInputConfig::image(
+            ironmlx_lm::models::qwen3_5::image_processor::QwenImageInput {
+                spatial_merge_size: 2,
+                pixel_bounds:
+                    ironmlx_lm::models::qwen3_5::image_processor::PixelBounds::PROCESSOR_DEFAULT,
+                rescale: ironmlx_lm::models::qwen3_5::image_processor::Rescale::Float,
+                native_image_parts: false,
+            },
+        ))
         .await;
     }
 
     #[tokio::test]
     async fn byte_parity_minicpmv46() {
-        run_parity(VisionInputConfig::MiniCpmV46 {
-            spatial_merge_size: 4,
-        })
+        run_parity(VisionInputConfig::image(
+            ironmlx_lm::models::minicpmv4_6::MiniCpmV46ImageInput {
+                spatial_merge_size: 4,
+                image_token_id: 248_056,
+            },
+        ))
         .await;
     }
 
@@ -3673,10 +3680,12 @@ mod parity_tests {
         );
         let loader =
             ironmlx_lm::core::loader::Loader::open_multimodal(&dir).expect("open_multimodal");
-        let vc = ironmlx_lm::models::gemma4::Gemma4Config::from_loader(&loader)
-            .expect("Gemma4Config::from_loader")
-            .vision_config
-            .expect("gemma4 vision_config present");
-        run_parity(VisionInputConfig::Gemma4 { vision_config: vc }).await;
+        let vision = ironmlx_lm::models::gemma4::vision_input_config(&loader)
+            .expect("gemma4::vision_input_config");
+        assert!(
+            vision.validate_image_input().is_ok(),
+            "gemma4 vision_config present"
+        );
+        run_parity(vision).await;
     }
 }

@@ -42,3 +42,42 @@ pub fn preprocess(
         width as i32 / config.native_patch_size,
     ))
 }
+
+/// Most pixels an input image may have unless a server sets another limit.
+pub const DEFAULT_MAX_PIXELS: usize = 4_194_304;
+
+/// Image input of an Inkling 2 checkpoint with a vision tower.
+pub struct Inkling2ImageInput {
+    pub vision_config: VisionConfig,
+    pub max_pixels: usize,
+}
+
+impl crate::core::vision_input::ImageInputProcessor for Inkling2ImageInput {
+    fn spatial_merge_size(&self) -> i32 {
+        self.vision_config.adapter_merge_size
+    }
+
+    fn image_token_id(&self, tokenizer: &crate::core::tokenizer::Tokenizer) -> i32 {
+        tokenizer.token_to_id(IMAGE_TOKEN).unwrap_or(200_054) as i32
+    }
+
+    fn preprocess(&self, bytes: &[u8]) -> Result<crate::core::vision_input::PreprocessedImage> {
+        let (pixels, gh, gw) = preprocess(bytes, &self.vision_config, self.max_pixels)?;
+        let merge = self.vision_config.adapter_merge_size;
+        let tokens = (gh / merge * (gw / merge)) as usize;
+        Ok(crate::core::vision_input::PreprocessedImage {
+            pixel_values: vec![pixels],
+            grid_thw: vec![(1, gh, gw)],
+            placeholder: crate::core::vision_input::wrapped_placeholder(
+                "<|content_image|>",
+                IMAGE_TOKEN,
+                tokens,
+                "<|end_message|>",
+            ),
+        })
+    }
+
+    fn max_image_pixels(&self) -> Option<u64> {
+        u64::try_from(self.max_pixels).ok()
+    }
+}

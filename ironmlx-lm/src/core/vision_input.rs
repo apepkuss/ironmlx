@@ -1,124 +1,77 @@
 //! Model image configuration and preprocessing of decoded message parts.
+//!
+//! This layer is model-agnostic: each model module supplies an
+//! [`ImageInputProcessor`] that owns its preprocessing, placeholder text,
+//! image token and merge geometry, and the shared code below only orders
+//! images, collects tensors and rewrites messages.
+
+use std::sync::Arc;
 
 use mlx::Array;
+
+use crate::core::tokenizer::Tokenizer;
+
+/// One image after a model's preprocessing: the tensors (one per slice for
+/// multi-slice processors), their `(t, h, w)` patch grids, and the prompt
+/// text that stands in for the image.
+pub struct PreprocessedImage {
+    pub pixel_values: Vec<Array>,
+    pub grid_thw: Vec<(i32, i32, i32)>,
+    pub placeholder: String,
+}
+
+/// A model's image input contract, implemented in the model's own module.
+pub trait ImageInputProcessor: Send + Sync {
+    /// Patch-grid downsample from preprocessed grid to image tokens.
+    fn spatial_merge_size(&self) -> i32;
+
+    /// The id of the token each image embedding replaces.
+    fn image_token_id(&self, tokenizer: &Tokenizer) -> i32;
+
+    /// Preprocesses one encoded image.
+    fn preprocess(&self, bytes: &[u8]) -> anyhow::Result<PreprocessedImage>;
+
+    /// Most pixels an input image keeps before the processor scales it down,
+    /// when a server sets that limit (`--max-image-pixels`).
+    fn max_image_pixels(&self) -> Option<u64> {
+        None
+    }
+
+    /// Whether the chat template takes structured image parts (with an
+    /// `image_token_count` each) next to the flattened placeholder text.
+    fn native_image_parts(&self) -> bool {
+        false
+    }
+}
 
 #[derive(Clone)]
 pub enum VisionInputConfig {
     TextOnly,
-    Inkling2 {
-        vision_config: crate::models::inkling2::config::VisionConfig,
-        max_pixels: usize,
-    },
-    Qwen {
-        spatial_merge_size: i32,
-        /// Pixel range images are resized into: the checkpoint's processor
-        /// range with the serving cap applied.
-        pixel_bounds: qwen3_5::image_processor::PixelBounds,
-    },
-    /// Flash follows the pinned MLX-VLM NumPy rescaling arithmetic.
-    Qwen38Flash {
-        spatial_merge_size: i32,
-        pixel_bounds: qwen3_5::image_processor::PixelBounds,
-    },
-    Qwen4 {
-        spatial_merge_size: i32,
-        pixel_bounds: qwen3_5::image_processor::PixelBounds,
-    },
-    Gemma4 {
-        vision_config: crate::models::gemma4::Gemma4VisionConfig,
-    },
-    DiffusionGemma {
-        vision_config: crate::models::gemma4::Gemma4VisionConfig,
-        image_token_id: Option<i32>,
-    },
-    MiniCpmV46 {
-        /// Effective image-token downsample = 4 (VitMerger 2×2 × Merger 2×2).
-        spatial_merge_size: i32,
-    },
+    Image(Arc<dyn ImageInputProcessor>),
 }
 
-use crate::core::tokenizer::Tokenizer;
-use crate::models::{gemma4, qwen3_5};
-
 impl VisionInputConfig {
+    pub fn image(processor: impl ImageInputProcessor + 'static) -> Self {
+        Self::Image(Arc::new(processor))
+    }
+
     /// Resolve the input contract from the same configuration used by the
-    /// loader. `max_image_pixels` caps the image size a Qwen checkpoint's
-    /// processor allows (`None`: the default cap).
+    /// loader. `max_image_pixels` caps the image size the model's processor
+    /// allows (`None`: the model's default cap).
     pub fn from_causal_loader(
         architecture: crate::models::ModelArchitecture,
         loader: &crate::core::Loader,
         max_image_pixels: Option<i32>,
     ) -> anyhow::Result<Self> {
-        use crate::models::ModelArchitecture;
-        Ok(match architecture {
-            ModelArchitecture::Qwen35Dense
-            | ModelArchitecture::Qwen35Moe
-            | ModelArchitecture::Qwen38FlashNext
-            | ModelArchitecture::Qwen4Moe => {
-                match loader
-                    .config_raw_value()
-                    .get("vision_config")
-                    .filter(|value| !value.is_null())
-                {
-                    Some(value) => {
-                        let config: qwen3_5::VisionConfig = serde_json::from_value(value.clone())?;
-                        let max_image_pixels = max_image_pixels.or((architecture
-                            == ModelArchitecture::Qwen4Moe)
-                            .then_some(crate::models::qwen4_moe::QWEN4_DEFAULT_MAX_IMAGE_PIXELS));
-                        let pixel_bounds = qwen3_5::image_processor::PixelBounds::for_model(
-                            loader.model_dir(),
-                            max_image_pixels,
-                        )?;
-                        if architecture == ModelArchitecture::Qwen4Moe {
-                            Self::Qwen4 {
-                                spatial_merge_size: config.spatial_merge_size,
-                                pixel_bounds,
-                            }
-                        } else if architecture == ModelArchitecture::Qwen38FlashNext {
-                            Self::Qwen38Flash {
-                                spatial_merge_size: config.spatial_merge_size,
-                                pixel_bounds,
-                            }
-                        } else {
-                            Self::Qwen {
-                                spatial_merge_size: config.spatial_merge_size,
-                                pixel_bounds,
-                            }
-                        }
-                    }
-                    None => Self::TextOnly,
-                }
-            }
-            ModelArchitecture::Inkling2 => crate::models::Inkling2Config::from_loader(loader)?
-                .vision_config
-                .map(|vision_config| Self::Inkling2 {
-                    vision_config,
-                    max_pixels: max_image_pixels.unwrap_or(4_194_304).max(1) as usize,
-                })
-                .unwrap_or(Self::TextOnly),
-            ModelArchitecture::Gemma4 => crate::models::Gemma4Config::from_loader(loader)?
-                .vision_config
-                .map(|vision_config| Self::Gemma4 { vision_config })
-                .unwrap_or(Self::TextOnly),
-            ModelArchitecture::MiniCpmV46 => Self::MiniCpmV46 {
-                spatial_merge_size: 4,
-            },
-            ModelArchitecture::Glm4MoeLite | ModelArchitecture::Llama => Self::TextOnly,
-            ModelArchitecture::DiffusionGemma => {
-                anyhow::bail!("diffusion vision configuration requires its dedicated loader")
-            }
-        })
+        architecture.vision_input_config(loader, max_image_pixels)
     }
 
     /// Most pixels an input image keeps before the processor scales it down,
     /// for configurations whose limit a server sets (`--max-image-pixels`).
     pub fn max_image_pixels(&self) -> Option<u64> {
         match self {
-            Self::Qwen { pixel_bounds, .. }
-            | Self::Qwen38Flash { pixel_bounds, .. }
-            | Self::Qwen4 { pixel_bounds, .. } => u64::try_from(pixel_bounds.max_pixels).ok(),
-            Self::Inkling2 { max_pixels, .. } => u64::try_from(*max_pixels).ok(),
-            _ => None,
+            Self::TextOnly => None,
+            Self::Image(processor) => processor.max_image_pixels(),
         }
     }
 
@@ -146,23 +99,15 @@ pub struct DecodedMessage {
     pub reasoning_content: Option<String>,
 }
 
-/// Qwen3.5-VL placeholder: `<|vision_start|>` + N × `<|image_pad|>` + `<|vision_end|>`.
-fn qwen_placeholder(n: usize) -> String {
-    let mut s = String::from("<|vision_start|>");
-    for _ in 0..n {
-        s.push_str("<|image_pad|>");
+/// `open` + `count` × `token` + `close`: the placeholder shape every image
+/// processor uses for one image.
+pub fn wrapped_placeholder(open: &str, token: &str, count: usize, close: &str) -> String {
+    let mut s = String::with_capacity(open.len() + count * token.len() + close.len());
+    s.push_str(open);
+    for _ in 0..count {
+        s.push_str(token);
     }
-    s.push_str("<|vision_end|>");
-    s
-}
-
-/// Gemma4 placeholder: `<|image>` + N × `<|image|>` + `<image|>`.
-fn gemma4_placeholder(n: usize) -> String {
-    let mut s = String::from("<|image>");
-    for _ in 0..n {
-        s.push_str("<|image|>");
-    }
-    s.push_str("<image|>");
+    s.push_str(close);
     s
 }
 
@@ -175,51 +120,9 @@ pub fn derive_image_token_and_merge(
 ) -> (i32, i32) {
     match vision_input {
         VisionInputConfig::TextOnly => (-1, 1),
-        VisionInputConfig::Inkling2 { vision_config, .. } => (
-            tokenizer
-                .token_to_id(crate::models::inkling2::image_processor::IMAGE_TOKEN)
-                .unwrap_or(200_054) as i32,
-            vision_config.adapter_merge_size,
-        ),
-        VisionInputConfig::Qwen {
-            spatial_merge_size, ..
-        }
-        | VisionInputConfig::Qwen38Flash {
-            spatial_merge_size, ..
-        }
-        | VisionInputConfig::Qwen4 {
-            spatial_merge_size, ..
-        } => (
-            tokenizer
-                .token_to_id("<|image_pad|>")
-                .map(|id| id as i32)
-                .unwrap_or(crate::core::model_input::IMAGE_TOKEN_ID),
-            *spatial_merge_size,
-        ),
-        VisionInputConfig::Gemma4 { vision_config } => (
-            tokenizer
-                .token_to_id("<|image|>")
-                .map(|id| id as i32)
-                .unwrap_or(258_880),
-            vision_config.pooling_kernel_size,
-        ),
-        VisionInputConfig::DiffusionGemma {
-            vision_config,
-            image_token_id,
-        } => (
-            tokenizer
-                .token_to_id("<|image|>")
-                .map(|id| id as i32)
-                .or(*image_token_id)
-                .unwrap_or(258_880),
-            vision_config.pooling_kernel_size,
-        ),
-        VisionInputConfig::MiniCpmV46 { spatial_merge_size } => (
-            tokenizer
-                .token_to_id("<|image_pad|>")
-                .map(|id| id as i32)
-                .unwrap_or(248_056),
-            *spatial_merge_size,
+        VisionInputConfig::Image(processor) => (
+            processor.image_token_id(tokenizer),
+            processor.spatial_merge_size(),
         ),
     }
 }
@@ -239,37 +142,24 @@ pub type ExpandedVisionInputs = (
     Vec<(i32, i32, i32)>,
 );
 
-/// For each `DecodedPart::Image`, run the `vision_input`-specific preprocess
-/// (Qwen / Gemma4 / MiniCpmV46), collect `pixel_values` + `grid_thw`, and
-/// rewrite every message to plain text with placeholder tokens inserted at the
-/// image positions. Wire- and endpoint-agnostic.
+/// For each `DecodedPart::Image`, run the model's [`ImageInputProcessor`],
+/// collect `pixel_values` + `grid_thw`, and rewrite every message to plain
+/// text with placeholder tokens inserted at the image positions. Wire- and
+/// endpoint-agnostic.
 ///
 /// Returns `(flat_text_messages, pixel_values, image_grid_thw)`:
 /// - `flat_text_messages` feeds `render_and_encode`,
 /// - `pixel_values` is `None` when there are no images (eagerly `eval`'d before
 ///   return so the tensors are safe to cross into `spawn_blocking`),
-/// - `image_grid_thw` has one entry per image (MiniCPM-V multi-slice: one per slice).
+/// - `image_grid_thw` has one entry per preprocessed slice (one per image for
+///   single-slice processors).
 pub fn expand_decoded_messages(
     messages: Vec<DecodedMessage>,
     vision_input: &VisionInputConfig,
 ) -> anyhow::Result<ExpandedVisionInputs> {
     let spatial_merge_size = match vision_input {
         VisionInputConfig::TextOnly => 1,
-        VisionInputConfig::Inkling2 { vision_config, .. } => vision_config.adapter_merge_size,
-        VisionInputConfig::Qwen {
-            spatial_merge_size, ..
-        }
-        | VisionInputConfig::Qwen38Flash {
-            spatial_merge_size, ..
-        }
-        | VisionInputConfig::Qwen4 {
-            spatial_merge_size, ..
-        } => *spatial_merge_size,
-        VisionInputConfig::Gemma4 { vision_config } => vision_config.pooling_kernel_size,
-        VisionInputConfig::DiffusionGemma { vision_config, .. } => {
-            vision_config.pooling_kernel_size
-        }
-        VisionInputConfig::MiniCpmV46 { spatial_merge_size } => *spatial_merge_size,
+        VisionInputConfig::Image(processor) => processor.spatial_merge_size(),
     };
     if spatial_merge_size <= 0 {
         return Err(anyhow::anyhow!(
@@ -286,78 +176,23 @@ pub fn expand_decoded_messages(
         for part in &msg.parts {
             if let DecodedPart::Image(img_bytes) = part {
                 vision_input.validate_image_input()?;
-                match vision_input {
-                    VisionInputConfig::TextOnly => unreachable!("image input validated above"),
-                    VisionInputConfig::Inkling2 {
-                        vision_config,
-                        max_pixels,
-                    } => {
-                        let (pixels, gh, gw) =
-                            crate::models::inkling2::image_processor::preprocess(
-                                img_bytes,
-                                vision_config,
-                                *max_pixels,
-                            )?;
-                        let n = (gh / spatial_merge_size * (gw / spatial_merge_size)) as usize;
-                        placeholders.push(format!(
-                            "<|content_image|>{}<|end_message|>",
-                            crate::models::inkling2::image_processor::IMAGE_TOKEN.repeat(n)
-                        ));
-                        all_pixel_values.push(pixels);
-                        grid_thw.push((1, gh, gw));
-                    }
-                    VisionInputConfig::Qwen { pixel_bounds, .. }
-                    | VisionInputConfig::Qwen38Flash { pixel_bounds, .. }
-                    | VisionInputConfig::Qwen4 { pixel_bounds, .. } => {
-                        let (pv, gh, gw) = if matches!(
-                            vision_input,
-                            VisionInputConfig::Qwen38Flash { .. } | VisionInputConfig::Qwen4 { .. }
-                        ) {
-                            qwen3_5::image_processor::preprocess_numpy_rescale(
-                                img_bytes,
-                                *pixel_bounds,
-                            )?
-                        } else {
-                            qwen3_5::image_processor::preprocess(img_bytes, *pixel_bounds)?
-                        };
-                        let n = ((gh / spatial_merge_size) * (gw / spatial_merge_size)) as usize;
-                        placeholders.push(qwen_placeholder(n));
-                        all_pixel_values.push(pv);
-                        grid_thw.push((1, gh, gw));
-                    }
-                    VisionInputConfig::Gemma4 { vision_config } => {
-                        let processed =
-                            gemma4::image_processor::preprocess(img_bytes, vision_config)?;
-                        placeholders.push(gemma4_placeholder(processed.soft_tokens));
-                        grid_thw.push((1, processed.grid_h, processed.grid_w));
-                        all_pixel_values.push(processed.pixel_values);
-                    }
-                    VisionInputConfig::DiffusionGemma { vision_config, .. } => {
-                        let processed =
-                            gemma4::image_processor::preprocess(img_bytes, vision_config)?;
-                        placeholders.push(gemma4_placeholder(processed.soft_tokens));
-                        grid_thw.push((1, processed.grid_h, processed.grid_w));
-                        all_pixel_values.push(processed.pixel_values);
-                    }
-                    VisionInputConfig::MiniCpmV46 { .. } => {
-                        // Multi-slice (LLaVA-UHD): single source of truth for the
-                        // divisibility guard, token count, and placeholder.
-                        let parts = crate::models::minicpmv4_6::preprocess_sliced_to_parts(
-                            img_bytes,
-                            spatial_merge_size,
-                        )?;
-                        all_pixel_values.extend(parts.pixel_values);
-                        grid_thw.extend(parts.grid_thw);
-                        placeholders.push(parts.placeholder);
-                    }
-                }
+                let VisionInputConfig::Image(processor) = vision_input else {
+                    unreachable!("image input validated above");
+                };
+                let image = processor.preprocess(img_bytes)?;
+                all_pixel_values.extend(image.pixel_values);
+                grid_thw.extend(image.grid_thw);
+                placeholders.push(image.placeholder);
             }
         }
     }
 
     // Second pass: rewrite messages to plain text with placeholders in-order.
     let mut placeholders = placeholders.into_iter();
-    let native_chat = matches!(vision_input, VisionInputConfig::Qwen4 { .. });
+    let native_chat = matches!(
+        vision_input,
+        VisionInputConfig::Image(processor) if processor.native_image_parts()
+    );
     let mut grid_iter = grid_thw.iter();
     let flat_messages: Vec<PreparedTextMessage> = messages
         .into_iter()
@@ -375,7 +210,7 @@ pub fn expand_decoded_messages(
                     DecodedPart::Image(_) => {
                         out.push_str(&placeholders.next().unwrap_or_default());
                         if let Some(parts) = &mut native_parts {
-                            let &(t, h, w) = grid_iter.next().expect("preprocessed Qwen4 image");
+                            let &(t, h, w) = grid_iter.next().expect("preprocessed image grid");
                             let count = t * (h / spatial_merge_size) * (w / spatial_merge_size);
                             parts.push(
                                 serde_json::json!({"type":"image", "image_token_count":count}),
@@ -411,18 +246,27 @@ pub fn expand_decoded_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::qwen3_5;
 
-    #[test]
-    fn placeholder_qwen_wraps_n_pads() {
-        assert_eq!(
-            qwen_placeholder(2),
-            "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>"
-        );
+    fn qwen_input(spatial_merge_size: i32) -> VisionInputConfig {
+        VisionInputConfig::image(qwen3_5::image_processor::QwenImageInput {
+            spatial_merge_size,
+            pixel_bounds: qwen3_5::image_processor::PixelBounds::PROCESSOR_DEFAULT,
+            rescale: qwen3_5::image_processor::Rescale::Float,
+            native_image_parts: false,
+        })
     }
 
     #[test]
-    fn placeholder_gemma4_wraps_n_pads() {
-        assert_eq!(gemma4_placeholder(2), "<|image><|image|><|image|><image|>");
+    fn wrapped_placeholder_wraps_n_tokens() {
+        assert_eq!(
+            wrapped_placeholder("<|vision_start|>", "<|image_pad|>", 2, "<|vision_end|>"),
+            "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>"
+        );
+        assert_eq!(
+            wrapped_placeholder("<|image>", "<|image|>", 2, "<image|>"),
+            "<|image><|image|><|image|><image|>"
+        );
     }
 
     #[test]
@@ -432,14 +276,7 @@ mod tests {
             parts: vec![DecodedPart::Text("hello".to_string())],
             reasoning_content: None,
         }];
-        let (flat, pv, grid) = expand_decoded_messages(
-            msgs,
-            &VisionInputConfig::Qwen {
-                spatial_merge_size: 2,
-                pixel_bounds: qwen3_5::image_processor::PixelBounds::PROCESSOR_DEFAULT,
-            },
-        )
-        .unwrap();
+        let (flat, pv, grid) = expand_decoded_messages(msgs, &qwen_input(2)).unwrap();
         assert_eq!(flat.len(), 1);
         assert_eq!(flat[0].content, "hello");
         assert!(pv.is_none());
@@ -485,22 +322,17 @@ mod tests {
 
         // MiniCpmV46: merge size propagated from config; token id from vocab or fallback.
         let (tok_id, merge) = derive_image_token_and_merge(
-            &VisionInputConfig::MiniCpmV46 {
+            &VisionInputConfig::image(crate::models::minicpmv4_6::MiniCpmV46ImageInput {
                 spatial_merge_size: 4,
-            },
+                image_token_id: 248_056,
+            }),
             &tok,
         );
         assert_eq!(merge, 4, "MiniCpmV46 spatial_merge_size");
         assert_eq!(tok_id, 99_999, "MiniCpmV46 image_pad token id");
 
         // Qwen: merge size propagated; same image_pad token.
-        let (tok_id, merge) = derive_image_token_and_merge(
-            &VisionInputConfig::Qwen {
-                spatial_merge_size: 2,
-                pixel_bounds: qwen3_5::image_processor::PixelBounds::PROCESSOR_DEFAULT,
-            },
-            &tok,
-        );
+        let (tok_id, merge) = derive_image_token_and_merge(&qwen_input(2), &tok);
         assert_eq!(merge, 2, "Qwen spatial_merge_size");
         assert_eq!(tok_id, 99_999, "Qwen image_pad token id");
 
@@ -532,8 +364,13 @@ mod tests {
             model_patch_size: 0,
             output_proj_dims: 0,
         };
-        let (tok_id, merge) =
-            derive_image_token_and_merge(&VisionInputConfig::Gemma4 { vision_config }, &tok);
+        let (tok_id, merge) = derive_image_token_and_merge(
+            &VisionInputConfig::image(crate::models::gemma4::image_processor::Gemma4ImageInput {
+                vision_config,
+                image_token_id: None,
+            }),
+            &tok,
+        );
         assert_eq!(merge, 3, "Gemma4 pooling_kernel_size");
         assert_eq!(tok_id, 88_888, "Gemma4 image token id");
 
@@ -565,10 +402,10 @@ mod tests {
             output_proj_dims: 0,
         };
         let (tok_id, merge) = derive_image_token_and_merge(
-            &VisionInputConfig::DiffusionGemma {
+            &VisionInputConfig::image(crate::models::gemma4::image_processor::Gemma4ImageInput {
                 vision_config,
                 image_token_id: Some(77_777),
-            },
+            }),
             &tok,
         );
         assert_eq!(merge, 5, "DiffusionGemma pooling_kernel_size");
@@ -602,14 +439,7 @@ mod tests {
             reasoning_content: None,
         }];
 
-        let (flat, pv, grid) = expand_decoded_messages(
-            msgs,
-            &VisionInputConfig::Qwen {
-                spatial_merge_size: 2,
-                pixel_bounds: qwen3_5::image_processor::PixelBounds::PROCESSOR_DEFAULT,
-            },
-        )
-        .unwrap();
+        let (flat, pv, grid) = expand_decoded_messages(msgs, &qwen_input(2)).unwrap();
 
         assert_eq!(flat.len(), 1);
         let text = flat[0].content.clone();
