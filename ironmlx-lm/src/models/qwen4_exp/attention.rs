@@ -56,6 +56,14 @@ fn tensor_index_prefill() -> bool {
     })
 }
 
+/// Whether single-token decode reads only the selected pages.
+/// `IRONMLX_FLASH_SPARSE_DECODE=dense` keeps the masked native attention.
+fn sparse_decode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE
+        .get_or_init(|| std::env::var("IRONMLX_FLASH_SPARSE_DECODE").map_or(true, |m| m != "dense"))
+}
+
 /// Whether this GPU runs the grouped prefill kernel. `IRONMLX_FLASH_QSA_PREFILL
 /// =generic` keeps the reference kernel.
 fn grouped_prefill() -> bool {
@@ -171,6 +179,26 @@ impl QsaAttention {
         })
     }
 
+    /// Whether this decode step attends through the sparse decode kernel,
+    /// which reads only the selected pages of a resident history.
+    fn indexed_decode(&self, state: &QsaState, seq: i32, verify: bool, dtype: Dtype) -> bool {
+        let cfg = &self.cfg;
+        seq == 1
+            && !verify
+            && sparse_decode()
+            // Two-pass decode lengths, with the page bitmap within the
+            // threadgroup memory budget.
+            && (4095..512 * 1024).contains(&state.offset)
+            && cfg.indexer_compress_ratio == 4
+            && cfg.head_dim == 256
+            && cfg.num_key_value_heads == 2
+            && dtype == Dtype::Bfloat16
+            && !state.uses_paged_at(state.offset + seq, cfg.num_key_value_heads, cfg.head_dim)
+    }
+
+    /// Block selection of this chunk, and for an indexed decode step the
+    /// page bitmap when the selection produced one.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn sparse_mask_on(
         &self,
         projected: &Array,
@@ -178,8 +206,9 @@ impl QsaAttention {
         seq: i32,
         chunk_positions: &Array,
         verify: bool,
+        indexed: bool,
         target: StreamOrDevice,
-    ) -> Result<(Option<Array>, Option<Array>)> {
+    ) -> Result<(Option<Array>, Option<Array>, Option<Array>)> {
         let cfg = &self.cfg;
         let hd = cfg.indexer_head_dim;
         let heads = cfg.indexer_n_heads;
@@ -206,7 +235,7 @@ impl QsaAttention {
         let picks = cfg.indexer_budget / ratio;
         if blocks <= picks {
             if seq == 1 {
-                return Ok((None, None));
+                return Ok((None, None, None));
             }
             let mut selected = Vec::with_capacity(seq as usize * picks as usize);
             for t in 0..seq {
@@ -217,6 +246,7 @@ impl QsaAttention {
             return Ok((
                 None,
                 Some(Array::try_from((selected.as_slice(), [1, seq, picks]))?),
+                None,
             ));
         }
         // Block scores take `seq * total * 4` bytes. An image keeps its whole
@@ -299,8 +329,15 @@ impl QsaAttention {
             let pooled = state
                 .pooled_keys_on(target)?
                 .context("missing pooled QSA keys")?;
+            // The decode score kernel rounds as MLX's FP32 matmul does.
             let fused = if prefill && tensor_index_prefill() {
                 index_scores::prefill_on(query, &pooled, target)?
+            } else if indexed {
+                let prefix = state
+                    .block_keys
+                    .as_ref()
+                    .context("missing pooled QSA keys")?;
+                index_scores::compute(query, prefix, state.block_tail.as_ref(), target)?
             } else {
                 None
             };
@@ -331,10 +368,8 @@ impl QsaAttention {
                     divide_on(&scores, &scale, target)?
                 }
             };
-            if prefill {
-                let (selected, _) =
-                    index_scores::select_blocks_on(&scores, offset, rows, ratio, picks, target)?;
-                return Ok(selected);
+            if prefill || indexed {
+                return index_scores::select_blocks_on(&scores, offset, rows, ratio, picks, target);
             }
             let mut valid = Vec::with_capacity((rows * blocks) as usize);
             for t in 0..rows {
@@ -354,11 +389,12 @@ impl QsaAttention {
             let counts = Array::try_from((counts.as_slice(), [1, rows, 1]))?;
             let valid = selected.less_on(&counts, target)?;
             let sentinel = Array::try_from((&[-1_i32][..], ()))?;
-            Ok(mlx::ops::indexing::where_on(
-                &valid, &selected, &sentinel, target,
-            )?)
+            Ok((
+                mlx::ops::indexing::where_on(&valid, &selected, &sentinel, target)?,
+                None,
+            ))
         };
-        let selected = if tile_rows >= seq {
+        let (selected, flags) = if tile_rows >= seq {
             select_rows(&query, state.offset, seq)?
         } else {
             // Even tiles keep every tile a multi-row prefill selection, which
@@ -377,20 +413,21 @@ impl QsaAttention {
                     [dims[0], dims[1], start + rows, dims[3]],
                     target,
                 )?;
-                let part = select_rows(&rows_query, state.offset + start, rows)?;
+                let (part, _) = select_rows(&rows_query, state.offset + start, rows)?;
                 mlx::transforms::eval(&[&part])?;
                 parts.push(part);
                 start += rows;
             }
             let parts = parts.iter().collect::<Vec<_>>();
-            mlx::ops::shape::concatenate_on(&parts, 1, target)?
+            (mlx::ops::shape::concatenate_on(&parts, 1, target)?, None)
         };
-        if seq > 1 || state.uses_paged_at(total, cfg.num_key_value_heads, cfg.head_dim) {
-            return Ok((None, Some(selected)));
+        if seq > 1 || indexed || state.uses_paged_at(total, cfg.num_key_value_heads, cfg.head_dim) {
+            return Ok((None, Some(selected), flags));
         }
         Ok((
             Some(decode_mask_on(&selected, total, ratio, target)?),
             Some(selected),
+            None,
         ))
     }
 
@@ -465,8 +502,16 @@ impl QsaAttention {
         let q = q_gate.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
         let gate = q_gate.slice(&[0, 0, 0, hd][..], &[1, seq, heads, 2 * hd][..])?;
         let k = key.reshape_on([1, seq, kv, hd], target)?;
-        let (mask, selected) =
-            self.sparse_mask_on(&index, &mut state, seq, &chunk_positions, verify, target)?;
+        let indexed = self.indexed_decode(&state, seq, verify, q.dtype());
+        let (mask, selected, flags) = self.sparse_mask_on(
+            &index,
+            &mut state,
+            seq,
+            &chunk_positions,
+            verify,
+            indexed,
+            target,
+        )?;
         let (q, k) = {
             let q = transpose_axes_on(
                 &grouped_residual_rms_on(&q, &self.q_norm, target)?,
@@ -557,7 +602,29 @@ impl QsaAttention {
             } else {
                 "causal"
             };
-            let attended = if verify && seq > 1 {
+            let attended = if let (true, Some(selected)) = (indexed, selected.as_ref()) {
+                // Gated in the kernel. The buffer's spare rows lie past the
+                // history, which the kernel never reads.
+                let k = state.keys.as_ref().unwrap().buffer().clone();
+                let v = state.values.as_ref().unwrap().buffer().clone();
+                let gated = crate::models::flash_core::ordinary_sdpa::decode(
+                    &q,
+                    &gate,
+                    &(k.clone(), v.clone()),
+                    (&k, &v),
+                    selected,
+                    flags.as_ref(),
+                    state.offset + 1,
+                    cfg.indexer_compress_ratio,
+                    target,
+                )?;
+                let gated = transpose_axes_on(&gated, [0, 2, 1, 3], target)?
+                    .reshape_on([1, seq, heads * hd], target)?;
+                let output = self.out.forward_on(&gated, target)?;
+                state.offset += seq;
+                *cache = state;
+                return Ok(output);
+            } else if verify && seq > 1 {
                 let selected = selected.as_ref().expect("verify block selection");
                 let picks = selected.shape().as_slice()[2];
                 let total = state.offset + seq;

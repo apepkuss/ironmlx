@@ -14,6 +14,8 @@ pub(crate) mod indexed_sdpa;
 pub mod layer_state;
 pub mod math;
 #[cfg(unix)]
+pub(crate) mod ordinary_sdpa;
+#[cfg(unix)]
 pub(crate) mod paged_moe;
 #[cfg(unix)]
 pub(crate) mod paged_qsa;

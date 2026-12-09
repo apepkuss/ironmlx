@@ -1,11 +1,14 @@
-//! Single-query sparse attention over an immutable KV prefix and its growing tail.
+//! Single-query sparse attention over an immutable KV prefix and its growing
+//! tail, reading only the selected pages and gated by the output gate. Its
+//! arithmetic is MLX's two-pass vector decode under the page mask, so the
+//! result equals the masked native attention bit for bit.
 use crate::models::flash_core::math::ActivationTable;
 use anyhow::Result;
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
 use std::sync::OnceLock;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn decode(
+pub(crate) fn decode(
     q: &Array,
     gate: &Array,
     prefix: &(Array, Array),
@@ -32,10 +35,10 @@ pub(super) fn decode(
         &[k.shape().as_slice()[2], tk.shape().as_slice()[2]][..],
         [2],
     ))?;
-    let scale = Array::try_from((&[1. / 16.0f32][..], [1]))?;
+    let scale = Array::try_from((&[(d as f32).powf(-0.5)][..], [1]))?;
     static FIRST: OnceLock<MetalKernel> = OnceLock::new();
     if FIRST.get().is_none() {
-        let f = MetalKernel::builder("ironmlx_qwen4_sparse_partials")
+        let f = MetalKernel::builder("ironmlx_qsa_sparse_partials")
             .inputs(&[
                 "queries",
                 "keys",
@@ -78,7 +81,7 @@ pub(super) fn decode(
     let maxs = partials.take_at(0)?;
     static REDUCE: OnceLock<MetalKernel> = OnceLock::new();
     if REDUCE.get().is_none() {
-        let f = MetalKernel::builder("ironmlx_qwen4_sparse_reduce_gate")
+        let f = MetalKernel::builder("ironmlx_qsa_sparse_reduce_gate")
             .inputs(&["partials", "sums", "maxs", "gate", "sig"])
             .outputs(&["out"])
             .ensure_row_contiguous(false)
@@ -113,7 +116,7 @@ fn pack_pages(
     let words = (logical - 1) / (blocks * 32) + 1;
     static PACK: OnceLock<MetalKernel> = OnceLock::new();
     if PACK.get().is_none() {
-        let f = MetalKernel::builder("ironmlx_qwen4_page_bits")
+        let f = MetalKernel::builder("ironmlx_qsa_page_bits")
             .inputs(&["ids", "sizes"])
             .outputs(&["bits"])
             .source(include_str!("ordinary_page_bits.metal"))
@@ -143,6 +146,14 @@ mod tests {
     #[test]
     #[ignore = "requires Apple GPU"]
     fn sparse_decode_gate_matches_native_across_a_split_page() -> Result<()> {
+        // Qwen4 MoE (16) and Qwen3.8 Flash-Next (24) query heads.
+        for heads in [16, 24] {
+            sparse_decode_case(heads)?;
+        }
+        Ok(())
+    }
+
+    fn sparse_decode_case(heads: i32) -> Result<()> {
         let t = StreamOrDevice::Default;
         let logical = 8195;
         let boundary = 8179;
@@ -151,8 +162,8 @@ mod tests {
                 .reshape([1, 2, logical, 256])?;
         let k = series.sin()?.astype(Dtype::Bfloat16)?;
         let v = series.cos()?.astype(Dtype::Bfloat16)?;
-        let seq = mlx::ops::constructors::arange(0., 4096., 1., Dtype::Float32)?
-            .reshape([1, 16, 1, 256])?;
+        let seq = mlx::ops::constructors::arange(0., f64::from(heads * 256), 1., Dtype::Float32)?
+            .reshape([1, heads, 1, 256])?;
         let q = seq.cos()?.astype(Dtype::Bfloat16)?;
         let g = seq.sin()?.astype(Dtype::Bfloat16)?;
         let pages: Vec<i32> = (0..logical / 4).filter(|&p| p % 4 == 2).take(512).collect();
@@ -176,7 +187,7 @@ mod tests {
         let ids = Array::try_from((pages.as_slice(), [1, 1, pages.len() as i32]))?;
         let got = decode(
             &q,
-            &g.reshape([1, 1, 16, 256])?,
+            &g.reshape([1, 1, heads, 256])?,
             &(pk, pv),
             (&tk, &tv),
             &ids,
@@ -187,7 +198,8 @@ mod tests {
         )?;
         assert_eq!(
             got.to_vec::<half::bf16>()?,
-            expected.to_vec::<half::bf16>()?
+            expected.to_vec::<half::bf16>()?,
+            "{heads} heads"
         );
         Ok(())
     }

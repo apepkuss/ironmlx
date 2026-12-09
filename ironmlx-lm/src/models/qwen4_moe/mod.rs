@@ -14,7 +14,7 @@ mod model;
 #[cfg(unix)]
 mod ordinary_decode;
 mod ordinary_hc;
-mod ordinary_sdpa;
+use super::flash_core::ordinary_sdpa;
 #[cfg(feature = "test-support")]
 pub use super::flash_core::paged_moe::PagedMoe;
 #[cfg(unix)]
