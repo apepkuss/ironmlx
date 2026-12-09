@@ -424,9 +424,11 @@ impl PagedQsa {
                 .store(picks, std::sync::atomic::Ordering::Relaxed);
             let ends: Vec<i32> = (1..=seq as i32).map(|row| start + row).collect();
             let ends = Array::try_from((ends.as_slice(), [1, seq as i32]))?;
-            if pages <= max_pages && seq * picks >= pages {
-                // The rows can select every page and the history fits one
-                // gather: read it whole and keep the selection on the GPU.
+            if pages <= max_pages {
+                // The history fits one gather: read it whole and keep the
+                // selection on the GPU, so the model's kernel sees what it
+                // sees without paging. Rows that cannot reach every page read
+                // more than they select, but only within that one gather.
                 let (k, v) = self.take_or_read((0, pages), target)?;
                 return match prefill.whole(q, &k, &v, selected, &ends)? {
                     Some(output) => Ok(output),
