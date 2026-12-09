@@ -745,12 +745,19 @@ impl QsaAttention {
                     history
                 };
                 history.append(&k, &v, target)?;
+                // The resident prefill kernels, over the paged history.
+                let prefill = PagedKernels {
+                    m5: self.m5.is_enabled(),
+                    grouped: self.m5.is_enabled() || state.offset + seq > 32 * 1024,
+                    ratio: cfg.indexer_compress_ratio,
+                    target,
+                };
                 let output = history.attention(
                     &q,
                     selected.as_ref(),
                     state.offset,
                     (hd as f32).powf(-0.5),
-                    None,
+                    (!verify).then_some(&prefill as &dyn super::paged_qsa::PagedPrefill),
                     target,
                 )?;
                 state.paged = Some(history);
@@ -1449,5 +1456,59 @@ mod tests {
                 "window ending at {total} differs from Q1 without crossing a listed MLX route edge"
             );
         }
+    }
+}
+
+/// Qwen4 MoE's resident prefill kernels for a paged history: the grouped
+/// kernel the resident route takes, and its pair kernel folded over spans.
+#[cfg(unix)]
+struct PagedKernels {
+    m5: bool,
+    grouped: bool,
+    ratio: i32,
+    target: StreamOrDevice,
+}
+#[cfg(unix)]
+impl super::paged_qsa::PagedPrefill for PagedKernels {
+    fn whole(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        selected: &Array,
+        ends: &Array,
+    ) -> Result<Option<Array>> {
+        if !self.grouped {
+            return Ok(None);
+        }
+        super::qwen4_m5_sdpa::prefill_on(q, k, v, selected, ends, self.ratio, self.m5, self.target)
+    }
+    fn spans<'a>(
+        &'a self,
+        q: &'a Array,
+        selected: &Array,
+        ends: &Array,
+    ) -> Result<Option<Box<dyn super::paged_qsa::SpanFold + 'a>>> {
+        Ok(super::qwen4_m5_sdpa::PairSpans::begin_on(
+            q,
+            selected,
+            ends,
+            self.ratio,
+            self.m5,
+            self.target,
+        )?
+        .map(|spans| Box::new(spans) as Box<dyn super::paged_qsa::SpanFold>))
+    }
+}
+#[cfg(unix)]
+impl super::paged_qsa::SpanFold for super::qwen4_m5_sdpa::PairSpans {
+    fn fold(&mut self, k: &Array, v: &Array, span: (i32, i32)) -> Result<()> {
+        super::qwen4_m5_sdpa::PairSpans::fold(self, k, v, span)
+    }
+    fn state(&self) -> Vec<&Array> {
+        super::qwen4_m5_sdpa::PairSpans::state(self).to_vec()
+    }
+    fn finish(self: Box<Self>) -> Result<Array> {
+        super::qwen4_m5_sdpa::PairSpans::finish(*self)
     }
 }
