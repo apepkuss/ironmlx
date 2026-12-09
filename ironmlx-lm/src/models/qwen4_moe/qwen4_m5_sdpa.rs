@@ -236,6 +236,10 @@ fn prefill_vector_on(
 const MPP: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
                    using namespace mpp::tensor_ops;\n";
 
+/// Prepended to the pair kernels: the chunk length and its query-pair count
+/// arrive as data, so one compiled kernel serves every chunk length.
+const PAIR_DIMS: &str = "const int Q_LEN = dims[0];\nconst int PAIRS = dims[1];\n";
+
 /// The pair kernels' shared inputs: each query pair's sorted page union
 /// with its count, and the queries grouped so each product's 16 rows are
 /// contiguous.
@@ -243,30 +247,31 @@ struct PairInputs {
     grouped: Array,
     union_pages: Array,
     counts: Array,
-    seq: i32,
     pairs: i32,
+    /// `[seq, pairs]`, the `dims` input of every pair kernel.
+    dims: Array,
 }
 fn pair_inputs_on(q: &Array, pages: &Array, target: StreamOrDevice) -> Result<PairInputs> {
     static UNION: OnceLock<MetalKernel> = OnceLock::new();
     if UNION.get().is_none() {
         let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_union")
-            .inputs(&["pages"])
+            .inputs(&["pages", "dims"])
             .outputs(&["out", "counts"])
-            .source(include_str!("qwen4_m5_prefill_union.metal"))
+            .source([PAIR_DIMS, include_str!("qwen4_m5_prefill_union.metal")].concat())
             .build()?;
         let _ = UNION.set(kernel);
     }
     let shape = q.shape();
     let seq = shape.as_slice()[2];
     let pairs = (seq + 1) / 2;
+    let dims = Array::try_from((&[seq, pairs][..], [2]))?;
     let mut union = UNION
         .get()
         .unwrap()
         .dispatch_builder()
-        .inputs(&[pages])
+        .inputs(&[pages, &dims])
         .output_shapes(&[Shape::from([pairs, 1024]), Shape::from([pairs])])
         .output_dtypes(&[Dtype::Int32, Dtype::Int32])
-        .template_int("Q_LEN", seq)
         .grid(512, pairs, 1)
         .threadgroup(512, 1, 1)
         .stream(target)
@@ -291,8 +296,8 @@ fn pair_inputs_on(q: &Array, pages: &Array, target: StreamOrDevice) -> Result<Pa
         grouped,
         union_pages,
         counts,
-        seq,
         pairs,
+        dims,
     })
 }
 
@@ -308,11 +313,11 @@ fn prefill_pair_on(
     if ATTEND.get().is_none() {
         let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_pair")
             .inputs(&[
-                "queries", "keys", "values", "pages", "counts", "ends", "scale", "ksize",
+                "queries", "keys", "values", "pages", "counts", "ends", "scale", "ksize", "dims",
             ])
             .outputs(&["out"])
             .header(MPP)
-            .source(include_str!("qwen4_m5_prefill_pair.metal"))
+            .source([PAIR_DIMS, include_str!("qwen4_m5_prefill_pair.metal")].concat())
             .build()?;
         let _ = ATTEND.set(kernel);
     }
@@ -321,8 +326,9 @@ fn prefill_pair_on(
         grouped,
         union_pages,
         counts,
-        seq,
         pairs,
+        dims,
+        ..
     } = pair_inputs_on(q, pages, target)?;
     let scale = Array::try_from((&[1.0f32 / 16.0][..], [1]))?;
     let size = Array::try_from((&[k.shape().as_slice()[2]][..], [1]))?;
@@ -330,11 +336,19 @@ fn prefill_pair_on(
         .get()
         .unwrap()
         .dispatch_builder()
-        .inputs(&[&grouped, k, v, &union_pages, &counts, ends, &scale, &size])
+        .inputs(&[
+            &grouped,
+            k,
+            v,
+            &union_pages,
+            &counts,
+            ends,
+            &scale,
+            &size,
+            &dims,
+        ])
         .output_shapes(&[shape])
         .output_dtypes(&[q.dtype()])
-        .template_int("Q_LEN", seq)
-        .template_int("PAIRS", pairs)
         .grid(32, 2 * pairs, 1)
         .threadgroup(32, 1, 1)
         .stream(target)
@@ -408,11 +422,11 @@ impl PairSpans {
             let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_pair_span")
                 .inputs(&[
                     "queries", "keys", "values", "pages", "counts", "ends", "scale", "span",
-                    "m_in", "l_in", "o_in",
+                    "m_in", "l_in", "o_in", "dims",
                 ])
                 .outputs(&["m_out", "l_out", "o_out"])
                 .header(MPP)
-                .source(include_str!("qwen4_m5_prefill_pair_span.metal"))
+                .source([PAIR_DIMS, include_str!("qwen4_m5_prefill_pair_span.metal")].concat())
                 .build()?;
             let _ = FOLD.set(kernel);
         }
@@ -429,8 +443,9 @@ impl PairSpans {
             grouped,
             union_pages,
             counts,
-            seq,
             pairs,
+            dims,
+            ..
         } = &self.inputs;
         let [m, l, o] = &self.state;
         let mut out = FOLD
@@ -449,11 +464,10 @@ impl PairSpans {
                 m,
                 l,
                 o,
+                dims,
             ])
             .output_shapes(&[m.shape(), l.shape(), o.shape()])
             .output_dtypes(&[Dtype::Float32, Dtype::Float32, Dtype::Float32])
-            .template_int("Q_LEN", *seq)
-            .template_int("PAIRS", *pairs)
             .grid(32, 2 * pairs, 1)
             .threadgroup(32, 1, 1)
             .stream(self.target)
@@ -468,9 +482,15 @@ impl PairSpans {
         static FINISH: OnceLock<MetalKernel> = OnceLock::new();
         if FINISH.get().is_none() {
             let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_pair_finish")
-                .inputs(&["l_in", "o_in"])
+                .inputs(&["l_in", "o_in", "dims"])
                 .outputs(&["out"])
-                .source(include_str!("qwen4_m5_prefill_pair_finish.metal"))
+                .source(
+                    [
+                        PAIR_DIMS,
+                        include_str!("qwen4_m5_prefill_pair_finish.metal"),
+                    ]
+                    .concat(),
+                )
                 .build()?;
             let _ = FINISH.set(kernel);
         }
@@ -478,11 +498,9 @@ impl PairSpans {
             .get()
             .unwrap()
             .dispatch_builder()
-            .inputs(&[&self.state[1], &self.state[2]])
+            .inputs(&[&self.state[1], &self.state[2], &self.inputs.dims])
             .output_shapes(&[self.shape])
             .output_dtypes(&[self.dtype])
-            .template_int("Q_LEN", self.inputs.seq)
-            .template_int("PAIRS", self.inputs.pairs)
             .grid(32, 2 * self.inputs.pairs, 1)
             .threadgroup(32, 1, 1)
             .stream(self.target)

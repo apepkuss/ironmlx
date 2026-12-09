@@ -46,10 +46,18 @@ pub(crate) fn prefill_on(
     if SLOT.get().is_none() {
         let kernel = MetalKernel::builder("ironmlx_qsa_grouped_prefill")
             .inputs(&[
-                "queries", "keys", "values", "blocks", "ends", "scale", "ksize",
+                "queries", "keys", "values", "blocks", "ends", "scale", "ksize", "qlen",
             ])
             .outputs(&["out"])
-            .source(include_str!("qsa_grouped_prefill.metal"))
+            // The chunk length arrives as data, so one compiled kernel serves
+            // every chunk length.
+            .source(
+                [
+                    "const int Q_LEN = qlen[0];\n",
+                    include_str!("qsa_grouped_prefill.metal"),
+                ]
+                .concat(),
+            )
             .build()?;
         let _ = SLOT.set(kernel);
     }
@@ -57,14 +65,14 @@ pub(crate) fn prefill_on(
     let ends = ends.astype_on(Dtype::Int32, target)?;
     let scale = Array::try_from((&[1.0f32 / 16.0][..], [1]))?;
     let size = Array::try_from((&[len][..], [1]))?;
+    let qlen = Array::try_from((&[seq][..], [1]))?;
     let mut out = SLOT
         .get()
         .unwrap()
         .dispatch_builder()
-        .inputs(&[q, k, v, &pages, &ends, &scale, &size])
+        .inputs(&[q, k, v, &pages, &ends, &scale, &size, &qlen])
         .output_shapes(&[shape])
         .output_dtypes(&[q.dtype()])
-        .template_int("Q_LEN", seq)
         .template_int("HEADS", HEADS)
         .template_int("GROUP", heads / kv)
         .grid(1024, heads / HEADS * seq, 1)
