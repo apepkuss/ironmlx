@@ -10,12 +10,23 @@ use ironmlx_lm::{
 use mlx::{Array, Dtype};
 use std::{collections::HashMap, path::Path};
 
-fn check(a: &Array, b: &Array, exact: bool) {
+fn check(a: &Array, b: &Array, exact: bool, decode: bool) {
     assert_eq!(a.shape(), b.shape());
     let a = a.astype(Dtype::Float32).unwrap().to_vec::<f32>().unwrap();
     let b = b.astype(Dtype::Float32).unwrap().to_vec::<f32>().unwrap();
     if exact {
         assert_eq!(a, b, "prefill arithmetic changed");
+        return;
+    }
+    if !decode {
+        // Past one gather, the paged history folds span by span: the same
+        // softmax summed in a different order, so only rounding may differ.
+        let max = a.iter().zip(&b).fold(0f32, |m, (a, b)| {
+            assert!(a.is_finite() && b.is_finite());
+            m.max((a - b).abs())
+        });
+        eprintln!("QSA span-folded prefill max_abs={max}");
+        assert!(max <= 4e-3, "span-folded prefill beyond rounding: {max}");
         return;
     }
     let mut max = 0f32;
@@ -76,6 +87,7 @@ fn real_qsa_ssd_prefill_decode_rollback_and_forks() {
         disk_bytes: 256 << 20,
         min_free_bytes: 0,
     };
+    let gather_pages = (config.pack_bytes >> 13) as i32;
     let pool = ActivePagesPool::new(config).unwrap();
     {
         let mut ram = QsaState::new(16384).unwrap();
@@ -102,7 +114,9 @@ fn real_qsa_ssd_prefill_decode_rollback_and_forks() {
                 .unwrap();
             let a = attention.forward_on(&input, &mut ram, ().into()).unwrap();
             let b = attention.forward_on(&input, &mut ssd, ().into()).unwrap();
-            check(&a, &b, true);
+            // One gather holds `pack_bytes / 8 KiB` pages of `ratio` tokens.
+            let gathered = position + seq <= gather_pages * cfg.indexer_compress_ratio;
+            check(&a, &b, gathered, false);
             position += seq;
         }
         assert!(ssd.keys.is_none() && ssd.values.is_none());
@@ -120,6 +134,7 @@ fn real_qsa_ssd_prefill_decode_rollback_and_forks() {
                 &attention.forward_on(&input, &mut ram, ().into()).unwrap(),
                 &attention.forward_on(&input, &mut ssd, ().into()).unwrap(),
                 false,
+                true,
             );
         }
         ram.trim_on(position + 3, ().into()).unwrap();
@@ -128,6 +143,7 @@ fn real_qsa_ssd_prefill_decode_rollback_and_forks() {
             &attention.forward_on(&input, &mut ram, ().into()).unwrap(),
             &attention.forward_on(&input, &mut ssd, ().into()).unwrap(),
             false,
+            true,
         );
         for branch in 0..4 {
             let mut a = base_ram.clone();
@@ -145,6 +161,7 @@ fn real_qsa_ssd_prefill_decode_rollback_and_forks() {
                     &attention.forward_on(&input, &mut a, ().into()).unwrap(),
                     &attention.forward_on(&input, &mut b, ().into()).unwrap(),
                     false,
+                    true,
                 );
             }
             assert_eq!(base_ssd.offset, position);
@@ -162,6 +179,7 @@ fn real_qsa_ssd_prefill_decode_rollback_and_forks() {
                     .forward_on(&input, &mut crossing_ssd, ().into())
                     .unwrap(),
                 false,
+                true,
             );
         }
         let stats = pool.stats.snapshot();
