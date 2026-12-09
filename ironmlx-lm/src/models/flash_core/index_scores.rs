@@ -1,7 +1,8 @@
-//! FP32 block scores with the standard Metal 8x8 SIMD-group matrix operations.
+//! Index block scores and page selection of the QSA indexer: four 128-wide
+//! heads over pooled keys, shared by the models that use it.
 use anyhow::Result;
 
-pub(super) fn compute(
+pub(crate) fn compute(
     query: &mlx::Array,
     keys: &mlx::Array,
     tail: Option<&mlx::Array>,
@@ -33,7 +34,7 @@ pub(super) fn compute(
     }
     static KERNEL: OnceLock<mlx::MetalKernel> = OnceLock::new();
     if KERNEL.get().is_none() {
-        let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_index_scores")
+        let kernel = mlx::MetalKernel::builder("ironmlx_qsa_index_scores")
             .inputs(&["query", "keys", "tail", "scale"])
             .outputs(&["scores"])
             .ensure_row_contiguous(false)
@@ -59,19 +60,17 @@ pub(super) fn compute(
 }
 
 /// Whether M5 prefill scores index blocks on the tensor units;
-/// `IRONMLX_QWEN4_INDEX_PREFILL=matmul` keeps MLX's FP32 matmul.
-pub(super) fn tensor_prefill() -> bool {
+/// `IRONMLX_QSA_INDEX_PREFILL=matmul` keeps MLX's FP32 matmul.
+pub(crate) fn tensor_prefill() -> bool {
     static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        std::env::var("IRONMLX_QWEN4_INDEX_PREFILL").map_or(true, |m| m != "matmul")
-    })
+    *MODE.get_or_init(|| std::env::var("IRONMLX_QSA_INDEX_PREFILL").map_or(true, |m| m != "matmul"))
 }
 
 /// Prefill block scores `[1, seq, blocks]` of an index query `[1, 4, seq,
 /// 128]` against pooled keys `[1, 1, blocks, 128]` on the M5 tensor units,
 /// the ReLU and head sum fused. Its dot products round in another order than
 /// MLX's FP32 matmul.
-pub(super) fn prefill_on(
+pub(crate) fn prefill_on(
     query: &mlx::Array,
     keys: &mlx::Array,
     target: mlx::StreamOrDevice,
@@ -91,7 +90,7 @@ pub(super) fn prefill_on(
     }
     static KERNEL: OnceLock<mlx::MetalKernel> = OnceLock::new();
     if KERNEL.get().is_none() {
-        let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_index_scores_prefill")
+        let kernel = mlx::MetalKernel::builder("ironmlx_qsa_index_scores_prefill")
             .inputs(&["query", "keys", "scale", "dims"])
             .outputs(&["scores"])
             .header(
@@ -134,7 +133,7 @@ pub(super) fn prefill_on(
 /// Prefill head reduction of MLX's FP32 index products `[1, 4, seq, blocks]`
 /// in one pass: the same ReLU, head sum and scale division as the unfused
 /// `maximum`, `sum` and `divide`, without their three intermediate arrays.
-pub(super) fn reduce_heads(
+pub(crate) fn reduce_heads(
     products: &mlx::Array,
     head_dim: i32,
     target: mlx::StreamOrDevice,
@@ -149,7 +148,7 @@ pub(super) fn reduce_heads(
     }
     static KERNEL: OnceLock<mlx::MetalKernel> = OnceLock::new();
     if KERNEL.get().is_none() {
-        let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_index_head_sum")
+        let kernel = mlx::MetalKernel::builder("ironmlx_qsa_index_head_sum")
             .inputs(&["products", "scale"])
             .outputs(&["scores"])
             .source(include_str!("index_head_sum.metal"))
@@ -177,9 +176,9 @@ pub(super) fn reduce_heads(
 /// (contexts past 32K) it returned garbage page IDs on M5 Max, so larger
 /// windows use partitioned selection, which also keeps the ordinary 64K
 /// decode from receiving an empty fused bitmap.
-pub(super) const RADIX_BLOCK_LIMIT: i32 = 8192;
+pub(crate) const RADIX_BLOCK_LIMIT: i32 = 8192;
 
-pub(super) fn select_blocks_on(
+pub(crate) fn select_blocks_on(
     scores: &mlx::Array,
     offset: i32,
     seq: i32,
@@ -195,7 +194,7 @@ pub(super) fn select_blocks_on(
     {
         static RADIX: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
         if RADIX.get().is_none() {
-            let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_select_pages")
+            let kernel = mlx::MetalKernel::builder("ironmlx_qsa_select_pages")
                 .inputs(&["scores", "start"])
                 .outputs(&["selected", "flags"])
                 .ensure_row_contiguous(false)
@@ -252,7 +251,7 @@ pub(super) fn select_blocks_on(
     if picks == 512 && blocks > RADIX_BLOCK_LIMIT && seq > 4 && scores.dtype() == Dtype::Float32 {
         static WIDE: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
         if WIDE.get().is_none() {
-            let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_select_pages_wide")
+            let kernel = mlx::MetalKernel::builder("ironmlx_qsa_select_pages_wide")
                 .inputs(&["scores", "start"])
                 .outputs(&["selected"])
                 .ensure_row_contiguous(false)

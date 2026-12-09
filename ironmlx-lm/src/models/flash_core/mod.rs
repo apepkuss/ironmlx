@@ -7,6 +7,7 @@ pub mod cache;
 pub mod config;
 pub(crate) mod gdn_kernel;
 pub mod history;
+pub(crate) mod index_scores;
 #[cfg(unix)]
 pub(crate) mod indexed_sdpa;
 #[cfg(unix)]

@@ -11,6 +11,7 @@ use super::{
     history::{self, History},
     math::{grouped_residual_rms_on, GroupedRms},
 };
+use crate::models::flash_core::index_scores;
 use crate::models::flash_core::qsa_state::append;
 pub use crate::models::flash_core::qsa_state::{QsaRollback, QsaState};
 use crate::{
@@ -42,6 +43,17 @@ pub struct QsaAttention {
     /// Prefill with the grouped kernel, whose 1024-thread groups are
     /// qualified on M5 GPUs only.
     grouped_prefill: bool,
+}
+
+/// Whether prefill scores index blocks on the GPU tensor units, which the
+/// shared scoring kernel needs.
+fn tensor_index_prefill() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        index_scores::tensor_prefill()
+            && crate::nn::m5_affine4::tensor_unit_available()
+            && mlx::metal::nax_available().unwrap_or(false)
+    })
 }
 
 /// Whether this GPU runs the grouped prefill kernel. `IRONMLX_FLASH_QSA_PREFILL
@@ -165,6 +177,7 @@ impl QsaAttention {
         state: &mut QsaState,
         seq: i32,
         chunk_positions: &Array,
+        verify: bool,
         target: StreamOrDevice,
     ) -> Result<(Option<Array>, Option<Array>)> {
         let cfg = &self.cfg;
@@ -276,25 +289,53 @@ impl QsaAttention {
         state.retained_block_ratio = None;
         ensure!(state.block_keys.is_some(), "missing pooled QSA keys");
         // Selects blocks for `rows` query rows whose first row sits at
-        // `offset`; `query` holds exactly those rows on axis 2.
+        // `offset`; `query` holds exactly those rows on axis 2. Prefill rows
+        // score on the shared fused kernels and select with the shared page
+        // selection, which keeps the same pages as the partition below in
+        // logical page order. Decode and verification windows keep the
+        // partition.
         let select_rows = |query: &Array, offset: i32, rows: i32| -> Result<_> {
+            let prefill = !verify && rows > 4;
             let pooled = state
                 .pooled_keys_on(target)?
                 .context("missing pooled QSA keys")?;
-            let keys_t = transpose_axes_on(
-                &pooled.astype_on(Dtype::Float32, target)?,
-                [0, 1, 3, 2],
-                target,
-            )?;
-            let scores = mlx::ops::matmul::matmul_on(
-                &query.astype_on(Dtype::Float32, target)?,
-                &keys_t,
-                target,
-            )?;
-            let zero = Array::try_from((&[0f32][..], ()))?;
-            let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
-            let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
-            let scores = divide_on(&scores, &scale, target)?;
+            let fused = if prefill && tensor_index_prefill() {
+                index_scores::prefill_on(query, &pooled, target)?
+            } else {
+                None
+            };
+            let scores = if let Some(scores) = fused {
+                scores
+            } else {
+                let keys_t = transpose_axes_on(
+                    &pooled.astype_on(Dtype::Float32, target)?,
+                    [0, 1, 3, 2],
+                    target,
+                )?;
+                let scores = mlx::ops::matmul::matmul_on(
+                    &query.astype_on(Dtype::Float32, target)?,
+                    &keys_t,
+                    target,
+                )?;
+                let reduced = if prefill {
+                    index_scores::reduce_heads(&scores, hd, target)?
+                } else {
+                    None
+                };
+                if let Some(scores) = reduced {
+                    scores
+                } else {
+                    let zero = Array::try_from((&[0f32][..], ()))?;
+                    let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
+                    let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
+                    divide_on(&scores, &scale, target)?
+                }
+            };
+            if prefill {
+                let (selected, _) =
+                    index_scores::select_blocks_on(&scores, offset, rows, ratio, picks, target)?;
+                return Ok(selected);
+            }
             let mut valid = Vec::with_capacity((rows * blocks) as usize);
             for t in 0..rows {
                 for block in 0..blocks {
@@ -425,7 +466,7 @@ impl QsaAttention {
         let gate = q_gate.slice(&[0, 0, 0, hd][..], &[1, seq, heads, 2 * hd][..])?;
         let k = key.reshape_on([1, seq, kv, hd], target)?;
         let (mask, selected) =
-            self.sparse_mask_on(&index, &mut state, seq, &chunk_positions, target)?;
+            self.sparse_mask_on(&index, &mut state, seq, &chunk_positions, verify, target)?;
         let (q, k) = {
             let q = transpose_axes_on(
                 &grouped_residual_rms_on(&q, &self.q_norm, target)?,
@@ -496,11 +537,19 @@ impl QsaAttention {
                     .resident_prefix
                     .as_ref()
                     .map_or(0, |(pk, _)| pk.shape().as_slice()[2]);
-            history::append_on(&mut state.keys, &k, 2, tail_cap, target)?;
-            history::append_on(&mut state.values, &v, 2, tail_cap, target)?;
-            // A multi-token append leaves exact arrays for the prefill
-            // kernel. After a single token these may be strided views, which
-            // the single-query attention kernels read in place.
+            // Prefill chunks write into spare rows instead of copying the
+            // whole history at every chunk; the prefill kernels read the
+            // buffer itself. Verification and decode keep their appends.
+            let prefill = !verify && seq > 1;
+            let append = if prefill {
+                history::append_reserving_on
+            } else {
+                history::append_on
+            };
+            append(&mut state.keys, &k, 2, tail_cap, target)?;
+            append(&mut state.values, &v, 2, tail_cap, target)?;
+            // These may be strided views, which the single-query attention
+            // kernels read in place.
             let k = state.keys.as_ref().unwrap().view_on(target)?;
             let v = state.values.as_ref().unwrap().view_on(target)?;
             let mode = if mask.is_some() || seq == 1 {
@@ -543,11 +592,16 @@ impl QsaAttention {
                 let ends: Vec<i32> = (0..seq).map(|t| state.offset + t + 1).collect();
                 let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
                 let pages = selected.as_ref().expect("prefill selection");
+                // Both prefill kernels read only selected positions before
+                // each query's end, so they take the buffer with its spare
+                // rows as it is.
+                let k = state.keys.as_ref().unwrap().buffer();
+                let v = state.values.as_ref().unwrap().buffer();
                 let grouped = if self.grouped_prefill {
                     crate::models::flash_core::qsa_grouped_prefill::prefill_on(
                         &q,
-                        &k,
-                        &v,
+                        k,
+                        v,
                         pages,
                         &ends,
                         cfg.indexer_compress_ratio,
@@ -560,8 +614,8 @@ impl QsaAttention {
                     Some(attended) => attended,
                     None => super::qsa_kernel::prefill_on(
                         &q,
-                        &k,
-                        &v,
+                        k,
+                        v,
                         pages,
                         &ends,
                         (hd as f32).powf(-0.5),

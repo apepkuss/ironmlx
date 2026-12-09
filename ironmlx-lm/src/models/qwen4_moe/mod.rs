@@ -7,7 +7,7 @@ pub use super::flash_core::history;
 #[cfg(unix)]
 pub use super::flash_core::{cache, layer_state};
 pub mod hyper;
-mod index_scores;
+use super::flash_core::index_scores;
 pub mod math;
 #[cfg(unix)]
 mod model;
