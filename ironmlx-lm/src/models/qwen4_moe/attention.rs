@@ -424,6 +424,15 @@ impl QsaAttention {
             } else {
                 None
             };
+            let accelerated = match accelerated {
+                None if self.m5.is_enabled() && super::index_scores::tensor_prefill() => {
+                    let pooled = state
+                        .pooled_keys_on(target)?
+                        .context("missing pooled QSA keys")?;
+                    super::index_scores::prefill_on(query, &pooled, target)?
+                }
+                accelerated => accelerated,
+            };
             let scores = if let Some(scores) = accelerated {
                 scores
             } else {
