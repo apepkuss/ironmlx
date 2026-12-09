@@ -4,7 +4,7 @@
   "usable_bytes": 107374182400,
   "max_cache_cap": 8192,
   "recorded": {
-    "commit": "3c837f55d286c3ffa38351066e58e8ada85aae58",
+    "commit": "00a9094bb18b26c98ee18e16390270a0e6d1dfc8",
     "chip": "Apple M5 Max"
   },
   "cases": {
@@ -52,7 +52,7 @@
       "prompt_tokens": 6304,
       "steps": 16,
       "qsa_mask_steps": 16,
-      "digest": "3e6b32003448d92a611bcd268cf29e7148a8921ff6479e565c01b1ac4dd01542",
+      "digest": "9d819131e7d4324fedcc219ebd0a4ccbba7ce5fbfda9385f775883485635321e",
       "tokens": [
         27775,
         383,
