@@ -23,7 +23,8 @@ SOFTWARE.
 
 */
 // Each SIMD group owns the same interleaved positions as the reference.
-// Heads in a GQA group share each packed K/V load.
+// Heads in a GQA group share each packed K/V load: HEADS consecutive query
+// heads per threadgroup, GROUP query heads per KV head.
 const int lane = thread_index_in_simdgroup;
 const int sg = simdgroup_index_in_threadgroup;
 const int query = threadgroup_position_in_grid.y % Q_LEN;
@@ -47,7 +48,7 @@ for (int slot = sg; slot < 2048 + 32; slot += 32) {
   }
   if (pos < 0 || pos >= end)
     continue;
-  size_t idx = ((head / 8) * ksize[0] + pos) * 256 + lane * E;
+  size_t idx = ((head / GROUP) * ksize[0] + pos) * 256 + lane * E;
   auto key = *reinterpret_cast<const device vec<bfloat, 8> *>(keys + idx);
   auto value = *reinterpret_cast<const device vec<bfloat, 8> *>(values + idx);
   for (int h = 0; h < HEADS; ++h) {

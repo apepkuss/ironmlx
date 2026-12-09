@@ -39,6 +39,20 @@ pub struct QsaAttention {
     cfg: FlashTextConfig,
     /// Dense fallback mask/scores are allowed only inside this reservation.
     scratch_bytes: usize,
+    /// Prefill with the grouped kernel, whose 1024-thread groups are
+    /// qualified on M5 GPUs only.
+    grouped_prefill: bool,
+}
+
+/// Whether this GPU runs the grouped prefill kernel. `IRONMLX_FLASH_QSA_PREFILL
+/// =generic` keeps the reference kernel.
+fn grouped_prefill() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("IRONMLX_FLASH_QSA_PREFILL").map_or(true, |m| m != "generic")
+            && crate::nn::m5_affine4::tensor_unit_available()
+            && mlx::metal::nax_available().unwrap_or(false)
+    })
 }
 
 fn positions(start: i32, length: i32, stride: i32) -> Result<Array> {
@@ -141,6 +155,7 @@ impl QsaAttention {
             )?,
             cfg: cfg.clone(),
             scratch_bytes,
+            grouped_prefill: grouped_prefill(),
         })
     }
 
@@ -453,12 +468,17 @@ impl QsaAttention {
                     history
                 };
                 history.append(&k, &v, target)?;
+                let prefill = GroupedPrefill {
+                    ratio: cfg.indexer_compress_ratio,
+                    target,
+                };
                 let output = history.attention(
                     &q,
                     selected.as_ref(),
                     state.offset,
                     (hd as f32).powf(-0.5),
-                    None,
+                    (self.grouped_prefill && !verify)
+                        .then_some(&prefill as &dyn super::paged_qsa::PagedPrefill),
                     target,
                 )?;
                 state.paged = Some(history);
@@ -523,16 +543,32 @@ impl QsaAttention {
                 let ends: Vec<i32> = (0..seq).map(|t| state.offset + t + 1).collect();
                 let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
                 let pages = selected.as_ref().expect("prefill selection");
-                super::qsa_kernel::prefill_on(
-                    &q,
-                    &k,
-                    &v,
-                    pages,
-                    &ends,
-                    (hd as f32).powf(-0.5),
-                    cfg.indexer_compress_ratio,
-                    target,
-                )?
+                let grouped = if self.grouped_prefill {
+                    crate::models::flash_core::qsa_grouped_prefill::prefill_on(
+                        &q,
+                        &k,
+                        &v,
+                        pages,
+                        &ends,
+                        cfg.indexer_compress_ratio,
+                        target,
+                    )?
+                } else {
+                    None
+                };
+                match grouped {
+                    Some(attended) => attended,
+                    None => super::qsa_kernel::prefill_on(
+                        &q,
+                        &k,
+                        &v,
+                        pages,
+                        &ends,
+                        (hd as f32).powf(-0.5),
+                        cfg.indexer_compress_ratio,
+                        target,
+                    )?,
+                }
             } else {
                 mlx::fast::scaled_dot_product_attention_on(
                     &q,
@@ -555,6 +591,43 @@ impl QsaAttention {
         state.offset += seq;
         *cache = state;
         Ok(output)
+    }
+}
+
+/// The grouped prefill kernel over a paged history that one gather holds;
+/// longer histories keep the span fold.
+#[cfg(unix)]
+struct GroupedPrefill {
+    ratio: i32,
+    target: StreamOrDevice,
+}
+#[cfg(unix)]
+impl super::paged_qsa::PagedPrefill for GroupedPrefill {
+    fn whole(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        selected: &Array,
+        ends: &Array,
+    ) -> Result<Option<Array>> {
+        crate::models::flash_core::qsa_grouped_prefill::prefill_on(
+            q,
+            k,
+            v,
+            selected,
+            ends,
+            self.ratio,
+            self.target,
+        )
+    }
+    fn spans<'a>(
+        &'a self,
+        _q: &'a Array,
+        _selected: &Array,
+        _ends: &Array,
+    ) -> Result<Option<Box<dyn super::paged_qsa::SpanFold + 'a>>> {
+        Ok(None)
     }
 }
 

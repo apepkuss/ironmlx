@@ -226,35 +226,8 @@ fn prefill_vector_on(
     ends: &Array,
     target: StreamOrDevice,
 ) -> Result<Array> {
-    static SLOT: OnceLock<MetalKernel> = OnceLock::new();
-    if SLOT.get().is_none() {
-        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill")
-            .inputs(&[
-                "queries", "keys", "values", "blocks", "ends", "scale", "ksize",
-            ])
-            .outputs(&["out"])
-            .source(include_str!("qwen4_m5_prefill.metal"))
-            .build()?;
-        let _ = SLOT.set(kernel);
-    }
-    let shape = q.shape();
-    let seq = shape.as_slice()[2];
-    let scale = Array::try_from((&[1.0f32 / 16.0][..], [1]))?;
-    let size = Array::try_from((&[k.shape().as_slice()[2]][..], [1]))?;
-    let mut out = SLOT
-        .get()
-        .unwrap()
-        .dispatch_builder()
-        .inputs(&[q, k, v, pages, ends, &scale, &size])
-        .output_shapes(&[shape])
-        .output_dtypes(&[q.dtype()])
-        .template_int("Q_LEN", seq)
-        .template_int("HEADS", 4)
-        .grid(1024, 4 * seq, 1)
-        .threadgroup(1024, 1, 1)
-        .stream(target)
-        .dispatch()?;
-    Ok(out.take_at(0)?)
+    crate::models::flash_core::qsa_grouped_prefill::prefill_on(q, k, v, pages, ends, 4, target)?
+        .ok_or_else(|| anyhow::anyhow!("Qwen4 prefill layout outside the grouped kernel"))
 }
 
 /// Two adjacent queries and the eight query heads of one KV head form the
