@@ -784,11 +784,19 @@ impl QsaAttention {
                     .resident_prefix
                     .as_ref()
                     .map_or(0, |(pk, _)| pk.shape().as_slice()[2]);
-            history::append_on(&mut state.keys, &k, 2, tail_cap, target)?;
-            history::append_on(&mut state.values, &v, 2, tail_cap, target)?;
-            // A multi-token append leaves exact arrays for the prefill
-            // kernel. After a single token these may be strided views, which
-            // the single-query attention kernels read in place.
+            // Prefill chunks write into spare rows instead of copying the
+            // whole history at every chunk; the prefill kernels read the
+            // buffer itself. Verification and decode keep their appends.
+            let prefill = !verify && seq > RESTRUCTURE_MAX_WIDTH;
+            let append = if prefill {
+                history::append_reserving_on
+            } else {
+                history::append_on
+            };
+            append(&mut state.keys, &k, 2, tail_cap, target)?;
+            append(&mut state.values, &v, 2, tail_cap, target)?;
+            // After a single token or a prefill chunk these may be strided
+            // views, which the single-query attention kernels read in place.
             let k = state.keys.as_ref().unwrap().view_on(target)?;
             let v = state.values.as_ref().unwrap().view_on(target)?;
             let mode = if mask.is_some() || seq == 1 {
@@ -923,8 +931,9 @@ impl QsaAttention {
                 let grouped = if self.m5.is_enabled() || state.offset + seq > 32 * 1024 {
                     super::qwen4_m5_sdpa::prefill_on(
                         &q,
-                        &k,
-                        &v,
+                        state.keys.as_ref().unwrap().buffer(),
+                        state.values.as_ref().unwrap().buffer(),
+                        state.offset + seq,
                         pages,
                         &ends,
                         cfg.indexer_compress_ratio,
@@ -1490,7 +1499,18 @@ impl super::paged_qsa::PagedPrefill for PagedKernels {
         if !self.grouped {
             return Ok(None);
         }
-        super::qwen4_m5_sdpa::prefill_on(q, k, v, selected, ends, self.ratio, self.m5, self.target)
+        let len = k.shape().as_slice()[2];
+        super::qwen4_m5_sdpa::prefill_on(
+            q,
+            k,
+            v,
+            len,
+            selected,
+            ends,
+            self.ratio,
+            self.m5,
+            self.target,
+        )
     }
     fn spans<'a>(
         &'a self,

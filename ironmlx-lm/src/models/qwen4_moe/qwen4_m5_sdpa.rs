@@ -173,12 +173,15 @@ fn pair_prefill() -> bool {
 
 /// For the checkpoint's four-token pages, four GQA heads reuse the same
 /// K/V vector. Each head retains the pinned prefill partial order. With
-/// `tensor_units`, query pairs run on the GPU tensor units instead.
+/// `tensor_units`, query pairs run on the GPU tensor units instead. `k`/`v`
+/// may hold spare rows past the `len` positions of the history; the kernels
+/// read only selected pages before each query's end.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prefill_on(
     q: &Array,
     k: &Array,
     v: &Array,
+    len: i32,
     selected: &Array,
     ends: &Array,
     ratio: i32,
@@ -190,10 +193,11 @@ pub(super) fn prefill_on(
         return Ok(None);
     };
     let ks = k.shape();
-    let &[1, 2, len, 256] = ks.as_slice() else {
+    let &[1, 2, rows, 256] = ks.as_slice() else {
         return Ok(None);
     };
     if ratio != 4
+        || len > rows
         || seq <= 1
         || q.dtype() != Dtype::Bfloat16
         || v.shape() != ks

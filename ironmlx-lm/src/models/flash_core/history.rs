@@ -126,6 +126,57 @@ impl History {
         Ok(())
     }
 
+    /// Appends `new` along the axis into spare rows, as a single-token
+    /// append does, whatever its length. Without room it reserves an eighth
+    /// of the new length ahead (rounded up to whole steps, up to `limit`), so
+    /// a long prefill copies its history a logarithmic number of times
+    /// instead of at every chunk. Readers get a strided [`Self::view_on`] or
+    /// the [`Self::buffer`] itself.
+    pub fn append_reserving_on(
+        &mut self,
+        new: &Array,
+        limit: i32,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        let new_shape = new.shape();
+        let added = *new_shape
+            .as_slice()
+            .get(self.axis)
+            .ok_or_else(|| anyhow::anyhow!("history append rank mismatch"))?;
+        ensure!(added > 0, "history append is empty");
+        let end = self
+            .len
+            .checked_add(added)
+            .ok_or_else(|| anyhow::anyhow!("history length overflow"))?;
+        self.buffer = if end <= self.capacity() {
+            let (start, stop) = self.bounds(self.len, end);
+            let strides = vec![1; start.len()];
+            slice_update_on(
+                &self.buffer,
+                new,
+                start.as_slice(),
+                stop.as_slice(),
+                strides.as_slice(),
+                target,
+            )?
+        } else {
+            let capacity = (end.saturating_add(end / 8).saturating_add(STEP - 1) / STEP * STEP)
+                .min(limit)
+                .max(end);
+            let view = self.view_on(target)?;
+            if capacity == end {
+                concatenate_on(&[&view, new], self.axis as i32, target)?
+            } else {
+                let mut spare = new_shape.as_slice().to_vec();
+                spare[self.axis] = capacity - end;
+                let spare = Array::zeros_on(spare.as_slice(), new.dtype(), target)?;
+                concatenate_on(&[&view, new, &spare], self.axis as i32, target)?
+            }
+        };
+        self.len = end;
+        Ok(())
+    }
+
     /// Drops positions at and past `len`.
     pub fn truncate(&mut self, len: i32) -> Result<()> {
         ensure!((0..=self.len).contains(&len), "invalid history truncation");
@@ -167,6 +218,24 @@ pub fn append_on(
 ) -> Result<()> {
     match history {
         Some(history) => history.append_on(new, limit, target),
+        None => {
+            *history = Some(History::exact(new.clone(), axis)?);
+            Ok(())
+        }
+    }
+}
+
+/// [`History::append_reserving_on`], starting the history with `new` when
+/// there is none.
+pub fn append_reserving_on(
+    history: &mut Option<History>,
+    new: &Array,
+    axis: usize,
+    limit: i32,
+    target: StreamOrDevice,
+) -> Result<()> {
+    match history {
+        Some(history) => history.append_reserving_on(new, limit, target),
         None => {
             *history = Some(History::exact(new.clone(), axis)?);
             Ok(())
@@ -233,6 +302,31 @@ mod tests {
         history.append_on(&rows(&[3.0, 4.0]), 4096, target).unwrap();
         assert_eq!(history.buffer().shape().as_slice(), [1, 4, 1]);
         assert_eq!(read(&history), [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn reserving_appends_write_runs_into_spare_rows() {
+        let target = StreamOrDevice::default();
+        let mut history = History::exact(rows(&[1.0, 2.0]), 1).unwrap();
+        history
+            .append_reserving_on(&rows(&[3.0, 4.0]), 4096, target)
+            .unwrap();
+        assert_eq!(history.buffer().shape().as_slice(), [1, STEP, 1]);
+        history
+            .append_reserving_on(&rows(&[5.0, 6.0, 7.0]), 4096, target)
+            .unwrap();
+        assert_eq!(history.buffer().shape().as_slice(), [1, STEP, 1]);
+        assert_eq!(read(&history), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let run: Vec<f32> = (0..2000).map(|i| i as f32).collect();
+        history
+            .append_reserving_on(&rows(&run), 2100, target)
+            .unwrap();
+        assert_eq!(history.buffer().shape().as_slice(), [1, 2100, 1]);
+        assert_eq!(history.len(), 2007);
+        assert_eq!(read(&history)[7..], run[..]);
+        history.undo_append(7).unwrap();
+        assert_eq!(read(&history), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
     }
 
     #[test]
