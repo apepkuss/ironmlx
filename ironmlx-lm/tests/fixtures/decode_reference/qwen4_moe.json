@@ -4,7 +4,7 @@
   "usable_bytes": 107374182400,
   "max_cache_cap": 8192,
   "recorded": {
-    "commit": "82e0cc80a789d67a296dc8d575a65a1428889979",
+    "commit": "87ffb28d6a038a48421d58bcf9d655756eb9ed3b",
     "chip": "Apple M5 Max"
   },
   "cases": {
@@ -12,7 +12,7 @@
       "prompt_tokens": 25,
       "steps": 32,
       "qsa_mask_steps": 0,
-      "digest": "4fa0cd73964319f14f6e459f89ae7e55a0541d37ce944f2a8d3dd029e3793de2",
+      "digest": "4dafaa51e7189fd572a95d5c58390a74a74e5b824e4cedb56c1f8694b99c58f2",
       "tokens": [
         18103,
         1017,
@@ -33,7 +33,6 @@
         3242,
         30,
         248046,
-        248046,
         198,
         248044,
         2,
@@ -44,15 +43,16 @@
         95802,
         29292,
         111708,
-        100627,
-        99986
+        95789,
+        63,
+        428
       ]
     },
     "long": {
       "prompt_tokens": 6315,
       "steps": 16,
       "qsa_mask_steps": 16,
-      "digest": "3c166d7eade52ed45c042010444a3e2adc0c33a316dd6febbecb2dcf7cdf6ee8",
+      "digest": "89ea437e5aa71993aa2aade2c56141bdd1398428cd475c9819afb4c09d7436c2",
       "tokens": [
         6269,
         220,
@@ -62,7 +62,7 @@
         22,
         369,
         5467,
-        539,
+        303,
         2972,
         44029,
         220,
