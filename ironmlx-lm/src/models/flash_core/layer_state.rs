@@ -20,6 +20,8 @@ pub(crate) enum LayerState {
     },
     Sparse(QsaState),
 }
+// Inline for the same reason as `LayerState`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub(crate) enum LayerSnapshot {
     Linear(GatedDeltaCacheSnapshot, Option<PleState>),
@@ -104,6 +106,8 @@ pub(crate) struct FlashRollback {
     position: i32,
 }
 
+// Inline for the same reason as `LayerState`.
+#[allow(clippy::large_enum_variant)]
 enum LayerRollback {
     Linear(GatedDeltaCacheSnapshot, Option<PleState>),
     Sparse(QsaRollback),

@@ -6,7 +6,6 @@ use mlx::ops::shape::{concatenate_on, contiguous_on, stack_on, transpose_axes_on
 use mlx::{Array, Dtype, StreamOrDevice};
 use std::sync::Arc;
 
-#[derive(Clone)]
 pub(crate) struct PagedQsa {
     pool: Arc<ActivePagesPool>,
     file: Arc<ActivePageFile>,
@@ -16,6 +15,106 @@ pub(crate) struct PagedQsa {
     ratio: usize,
     heads: i32,
     dim: i32,
+    /// What the next multi-row attention reads first, started by the append
+    /// before it. Owned by this history alone and dropped on any change.
+    ahead: std::sync::Mutex<Option<Box<Ahead>>>,
+    /// Pages each query row selects, as the last multi-row attention saw.
+    picks: std::sync::atomic::AtomicUsize,
+}
+/// A model's own multi-row prefill kernels for a paged history. Both take
+/// absolute page selections `[1, rows, picks]` and absolute query ends
+/// `[1, rows]`; `None` keeps the generic kernel.
+pub(crate) trait PagedPrefill {
+    /// Attention over the whole history: `k`/`v` hold every page.
+    fn whole(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        selected: &Array,
+        ends: &Array,
+    ) -> Result<Option<Array>>;
+    /// Starts folding the history span by span.
+    fn spans<'a>(
+        &'a self,
+        q: &'a Array,
+        selected: &Array,
+        ends: &Array,
+    ) -> Result<Option<Box<dyn SpanFold + 'a>>>;
+}
+/// Attention folded over contiguous history spans, in increasing order.
+pub(crate) trait SpanFold {
+    /// Folds pages `[lo, hi)`; `k`/`v` hold exactly those pages.
+    fn fold(&mut self, k: &Array, v: &Array, span: (i32, i32)) -> Result<()>;
+    /// The arrays to evaluate before the span's pages may be released.
+    fn state(&self) -> Vec<&Array>;
+    fn finish(self: Box<Self>) -> Result<Array>;
+}
+/// The generic span kernel of [`super::qsa_partial`].
+struct GenericFold<'a> {
+    state: Option<super::qsa_partial::SpanState>,
+    q: &'a Array,
+    selected: Array,
+    ends: Array,
+    scale: f32,
+    ratio: i32,
+    target: StreamOrDevice,
+}
+impl SpanFold for GenericFold<'_> {
+    fn fold(&mut self, k: &Array, v: &Array, span: (i32, i32)) -> Result<()> {
+        let state = self
+            .state
+            .take()
+            .context("active QSA span state was lost")?;
+        self.state = Some(super::qsa_partial::fold_span_on(
+            state,
+            self.q,
+            k,
+            v,
+            &self.selected,
+            &self.ends,
+            span,
+            self.scale,
+            self.ratio,
+            self.target,
+        )?);
+        Ok(())
+    }
+    fn state(&self) -> Vec<&Array> {
+        self.state.iter().flat_map(|s| s.arrays()).collect()
+    }
+    fn finish(self: Box<Self>) -> Result<Array> {
+        let dims = self.q.shape();
+        let (heads, rows) = (dims.as_slice()[1], dims.as_slice()[2]);
+        self.state
+            .context("active QSA span state was lost")?
+            .finish_on(heads, rows, self.q.dtype(), self.target)
+    }
+}
+struct Ahead {
+    span: (usize, usize),
+    /// Pages from the span start read from disk; the rest come from `extra`.
+    read: std::thread::JoinHandle<Result<Arc<Staging>>>,
+    head: usize,
+    extra: Vec<u8>,
+}
+impl Clone for PagedQsa {
+    fn clone(&self) -> Self {
+        Self {
+            pool: Arc::clone(&self.pool),
+            file: Arc::clone(&self.file),
+            pages: Arc::clone(&self.pages),
+            tail: Arc::clone(&self.tail),
+            tokens: self.tokens,
+            ratio: self.ratio,
+            heads: self.heads,
+            dim: self.dim,
+            ahead: std::sync::Mutex::default(),
+            picks: std::sync::atomic::AtomicUsize::new(
+                self.picks.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
+    }
 }
 impl PagedQsa {
     pub fn new(pool: Arc<ActivePagesPool>, heads: i32, dim: i32, ratio: i32) -> Result<Self> {
@@ -38,6 +137,8 @@ impl PagedQsa {
             ratio: ratio as usize,
             heads,
             dim,
+            ahead: std::sync::Mutex::default(),
+            picks: std::sync::atomic::AtomicUsize::new(0),
         })
     }
     fn token_bytes(&self) -> usize {
@@ -47,6 +148,7 @@ impl PagedQsa {
         self.ratio * self.token_bytes()
     }
     pub fn append(&mut self, keys: &Array, values: &Array, target: StreamOrDevice) -> Result<()> {
+        *self.ahead.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         let shape = keys.shape();
         let dims = shape.as_slice();
         ensure!(
@@ -60,6 +162,11 @@ impl PagedQsa {
                 && values.dtype() == keys.dtype(),
             "invalid active QSA append"
         );
+        let rows = dims[2] as usize;
+        let stored = self.pages.len();
+        // Read the stored part of what the attention will need first while
+        // the GPU produces these keys and values.
+        let mut ahead = self.read_ahead(rows, self.tokens + rows);
         let k = transpose_axes_on(keys, [0, 2, 1, 3], target)?;
         let v = transpose_axes_on(values, [0, 2, 1, 3], target)?;
         let packed = contiguous_on(&stack_on(&[&k, &v], 2, target)?, false, target)?;
@@ -86,10 +193,22 @@ impl PagedQsa {
             Arc::make_mut(&mut self.pages).extend(written);
         }
         self.tail = Arc::new(tail);
-        self.tokens += dims[2] as usize;
+        self.tokens += rows;
+        if let Some(ahead) = ahead.as_mut() {
+            // Pages from `stored` on start with this append's bytes.
+            let from = ahead.span.0 + ahead.head;
+            if from < ahead.span.1 {
+                let size = self.page_bytes();
+                let begin = (from - stored) * size;
+                let end = ((ahead.span.1 - stored) * size).min(combined.len());
+                ahead.extra = combined[begin..end].to_vec();
+            }
+        }
+        *self.ahead.get_mut().unwrap_or_else(|e| e.into_inner()) = ahead.map(Box::new);
         Ok(())
     }
     pub fn trim(&mut self, tokens: usize) -> Result<()> {
+        *self.ahead.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         ensure!(tokens <= self.tokens, "active QSA rollback exceeds history");
         let complete = tokens / self.ratio;
         let remainder = tokens % self.ratio;
@@ -131,20 +250,18 @@ impl PagedQsa {
             .iter()
             .map(|&p| Arc::clone(&self.pages[p]))
             .collect();
-        let size = self.page_bytes();
-        let staging = Arc::new(Staging::new(pages.len() * size)?);
-        {
-            // SAFETY: no array wraps the staging memory yet, and this is the
-            // only view of it.
-            let bytes = unsafe { staging.bytes_mut(pages.len() * size) };
-            let (head, tail) = bytes.split_at_mut(stored * size);
-            gather_into(&disk, head)?;
-            if !tail.is_empty() {
-                tail[..self.tail.len()].copy_from_slice(&self.tail);
-                tail[self.tail.len()..].fill(0);
-            }
-        }
-        let tokens = i32::try_from(pages.len() * self.ratio)?;
+        let tail = (stored < pages.len()).then(|| Arc::clone(&self.tail));
+        let staging = fill(&disk, tail.as_deref().map(Vec::as_slice), self.page_bytes())?;
+        self.wrap(staging, pages.len(), target)
+    }
+    /// Wraps a filled staging buffer of `pages` pages as keys and values.
+    fn wrap(
+        &self,
+        staging: Arc<Staging>,
+        pages: usize,
+        target: StreamOrDevice,
+    ) -> Result<(Array, Array)> {
+        let tokens = i32::try_from(pages * self.ratio)?;
         // SAFETY: the staging memory is page aligned, filled above and never
         // written again; the owner keeps it alive through the GPU's last use.
         let packed = unsafe {
@@ -185,56 +302,109 @@ impl PagedQsa {
         };
         Ok((cut(&k)?, cut(&v)?))
     }
+    /// Contiguous page spans of the history, each half the gather budget.
+    fn spans(&self) -> Vec<(usize, usize)> {
+        self.spans_for(self.tokens)
+    }
+    fn spans_for(&self, tokens: usize) -> Vec<(usize, usize)> {
+        let pages = tokens.div_ceil(self.ratio);
+        let half = (self.pool.config.pack_bytes / self.page_bytes() / 2).max(1);
+        let width = pages.div_ceil(pages.div_ceil(half)).max(1);
+        (0..pages)
+            .step_by(width)
+            .map(|lo| (lo, (lo + width).min(pages)))
+            .collect()
+    }
+    /// For an append of `rows` query rows that can select every page of the
+    /// history, starts reading the stored part of what the attention will
+    /// need first: the whole history when it fits one gather, else its first
+    /// span. The history will hold `tokens` tokens.
+    fn read_ahead(&mut self, rows: usize, tokens: usize) -> Option<Ahead> {
+        let pages = tokens.div_ceil(self.ratio);
+        let max_pages = self.pool.config.pack_bytes / self.page_bytes();
+        let reach = rows.saturating_mul(*self.picks.get_mut());
+        let span = if pages <= max_pages {
+            if rows < 2 || reach < pages {
+                return None;
+            }
+            (0, pages)
+        } else {
+            if rows < 2 || reach <= max_pages {
+                return None;
+            }
+            self.spans_for(tokens)[0]
+        };
+        let stored = span.1.min(self.pages.len()).max(span.0);
+        let disk = self.pages[span.0..stored].to_vec();
+        let head = disk.len();
+        let size = self.page_bytes();
+        let total = span.1 - span.0;
+        let read = std::thread::Builder::new()
+            .name("active-qsa-read-ahead".into())
+            .spawn(move || {
+                let staging = Arc::new(Staging::new(total * size)?);
+                // SAFETY: no array wraps the staging memory yet, and this is
+                // the only view of it.
+                let bytes = unsafe { staging.bytes_mut(head * size) };
+                gather_into(&disk, bytes)?;
+                Ok(staging)
+            })
+            .ok()?;
+        Some(Ahead {
+            span,
+            read,
+            head,
+            extra: Vec::new(),
+        })
+    }
+    /// The pages of `span`, from the read started ahead when it matches.
+    fn take_or_read(&self, span: (usize, usize), target: StreamOrDevice) -> Result<(Array, Array)> {
+        let ahead = self
+            .ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|ahead| ahead.span == span);
+        match ahead {
+            Some(ahead) => {
+                let staging = ahead
+                    .read
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("active QSA read-ahead panicked"))??;
+                let size = self.page_bytes();
+                let offset = ahead.head * size;
+                // SAFETY: the reader has finished and returned the only
+                // reference; no array wraps the memory yet.
+                let bytes = unsafe { staging.bytes_mut((span.1 - span.0) * size) };
+                bytes[offset..offset + ahead.extra.len()].copy_from_slice(&ahead.extra);
+                self.wrap(staging, span.1 - span.0, target)
+            }
+            None => self.arrays(&(span.0..span.1).collect::<Vec<_>>(), target),
+        }
+    }
     /// Multi-row sparse attention that reads the history once, in contiguous
     /// spans, folding every span into all rows. The next span is read while
     /// the GPU folds the current one, so two spans are alive at a time and
     /// each takes half the gather budget.
     fn attention_by_span(
         &self,
-        q: &Array,
-        selected: &Array,
-        start: i32,
-        scale: f32,
+        mut fold: Box<dyn SpanFold + '_>,
         target: StreamOrDevice,
     ) -> Result<Array> {
-        let dims = q.shape();
-        let (heads, rows) = (dims.as_slice()[1], dims.as_slice()[2]);
-        let pages = self.tokens.div_ceil(self.ratio);
-        let half = (self.pool.config.pack_bytes / self.page_bytes() / 2).max(1);
-        let width = pages.div_ceil(pages.div_ceil(half));
-        let spans: Vec<_> = (0..pages)
-            .step_by(width)
-            .map(|lo| (lo, (lo + width).min(pages)))
-            .collect();
+        let spans = self.spans();
         let read = |&(lo, hi): &(usize, usize)| self.arrays(&(lo..hi).collect::<Vec<_>>(), target);
-        let selected =
-            mlx::ops::sort::sort_on(&selected.astype_on(Dtype::Int32, target)?, -1, target)?;
-        let ends: Vec<i32> = (1..=rows).map(|row| start + row).collect();
-        let ends = Array::try_from((ends.as_slice(), [1, rows]))?;
-        let mut state = super::qsa_partial::SpanState::new(heads, rows, self.dim)?;
-        let mut next = Some(read(&spans[0])?);
+        let mut next = Some(self.take_or_read(spans[0], target)?);
         for (index, &(lo, hi)) in spans.iter().enumerate() {
             let (k, v) = next.take().context("active QSA span was not read")?;
-            state = super::qsa_partial::fold_span_on(
-                state,
-                q,
-                &k,
-                &v,
-                &selected,
-                &ends,
-                (i32::try_from(lo)?, i32::try_from(hi)?),
-                scale,
-                self.ratio as i32,
-                target,
-            )?;
-            mlx::transforms::async_eval(&state.arrays())?;
+            fold.fold(&k, &v, (i32::try_from(lo)?, i32::try_from(hi)?))?;
+            mlx::transforms::async_eval(&fold.state())?;
             if let Some(span) = spans.get(index + 1) {
                 next = Some(read(span)?);
             }
             // This span's pages are released only after its fold is done.
-            mlx::transforms::eval(&state.arrays())?;
+            mlx::transforms::eval(&fold.state())?;
         }
-        state.finish_on(heads, rows, q.dtype(), target)
+        fold.finish()
     }
     pub fn attention(
         &self,
@@ -242,9 +412,42 @@ impl PagedQsa {
         selected: Option<&Array>,
         start: i32,
         scale: f32,
+        prefill: Option<&dyn PagedPrefill>,
         target: StreamOrDevice,
     ) -> Result<Array> {
         let seq = q.shape().as_slice()[2] as usize;
+        let pages = self.tokens.div_ceil(self.ratio);
+        let max_pages = self.pool.config.pack_bytes / self.page_bytes();
+        if let (Some(selected), Some(prefill), true) = (selected, prefill, seq > 1) {
+            let picks = selected.shape().as_slice()[2] as usize;
+            self.picks
+                .store(picks, std::sync::atomic::Ordering::Relaxed);
+            let ends: Vec<i32> = (1..=seq as i32).map(|row| start + row).collect();
+            let ends = Array::try_from((ends.as_slice(), [1, seq as i32]))?;
+            if pages <= max_pages && seq * picks >= pages {
+                // The rows can select every page and the history fits one
+                // gather: read it whole and keep the selection on the GPU.
+                let (k, v) = self.take_or_read((0, pages), target)?;
+                return match prefill.whole(q, &k, &v, selected, &ends)? {
+                    Some(output) => Ok(output),
+                    None => super::qsa_kernel::prefill_on(
+                        q,
+                        &k,
+                        &v,
+                        selected,
+                        &ends,
+                        scale,
+                        self.ratio as i32,
+                        target,
+                    ),
+                };
+            } else if pages > max_pages && seq * picks > max_pages {
+                // The rows can select more pages than one gather holds.
+                if let Some(fold) = prefill.spans(q, selected, &ends)? {
+                    return self.attention_by_span(fold, target);
+                }
+            }
+        }
         let (selection, picks) = if let Some(selected) = selected {
             (
                 selected.to_vec::<i32>()?,
@@ -253,22 +456,60 @@ impl PagedQsa {
         } else {
             (Vec::new(), 0)
         };
+        if seq > 1 && picks > 0 {
+            self.picks
+                .store(picks, std::sync::atomic::Ordering::Relaxed);
+        }
+        let by_span = seq > 1
+            && overflows(
+                &selection,
+                picks,
+                seq,
+                start as usize,
+                self.ratio,
+                max_pages,
+            );
+        if let (Some(selected), true) = (selected, by_span) {
+            // The rows' selections together cover nearly the whole history,
+            // so splitting rows would read most of it again for every tile.
+            let rows = seq as i32;
+            let ends: Vec<i32> = (1..=rows).map(|row| start + row).collect();
+            let fold = GenericFold {
+                state: Some(super::qsa_partial::SpanState::new(
+                    q.shape().as_slice()[1],
+                    rows,
+                    self.dim,
+                )?),
+                q,
+                selected: mlx::ops::sort::sort_on(
+                    &selected.astype_on(Dtype::Int32, target)?,
+                    -1,
+                    target,
+                )?,
+                ends: Array::try_from((ends.as_slice(), [1, rows]))?,
+                scale,
+                ratio: self.ratio as i32,
+                target,
+            };
+            return self.attention_by_span(Box::new(fold), target);
+        }
         let tiles = plan(
             &selection,
             picks,
             seq,
             start as usize,
             self.ratio,
-            self.pool.config.pack_bytes / self.page_bytes(),
+            max_pages,
         )?;
-        if let (Some(selected), true) = (selected, seq > 1 && tiles.len() > 1) {
-            // The rows' selections together cover nearly the whole history,
-            // so splitting rows would read most of it again for every tile.
-            return self.attention_by_span(q, selected, start, scale, target);
-        }
         let mut outputs = Vec::new();
         for tile in tiles {
-            let (k, v) = self.arrays(&tile.pages, target)?;
+            let whole_history =
+                tile.pages.len() == pages && tile.pages.last() == Some(&(pages - 1));
+            let (k, v) = if whole_history {
+                self.take_or_read((0, pages), target)?
+            } else {
+                self.arrays(&tile.pages, target)?
+            };
             let queries = mlx::ops::indexing::slice_strided_on(
                 q,
                 [0, 0, tile.start as i32, 0],
@@ -348,6 +589,21 @@ impl PagedQsa {
 
 /// Page-aligned host memory that a gathered history is read into and the
 /// GPU then uses in place, without another copy.
+/// Reads `disk` pages, then `tail` zero-padded to a page, into new staging.
+fn fill(disk: &[Arc<ActivePage>], tail: Option<&[u8]>, page_bytes: usize) -> Result<Arc<Staging>> {
+    let pages = disk.len() + usize::from(tail.is_some());
+    let staging = Arc::new(Staging::new(pages * page_bytes)?);
+    // SAFETY: no array wraps the staging memory yet, and this is the only
+    // view of it.
+    let bytes = unsafe { staging.bytes_mut(pages * page_bytes) };
+    let (head, rest) = bytes.split_at_mut(disk.len() * page_bytes);
+    gather_into(disk, head)?;
+    if let Some(tail) = tail {
+        rest[..tail.len()].copy_from_slice(tail);
+        rest[tail.len()..].fill(0);
+    }
+    Ok(staging)
+}
 struct Staging {
     address: std::ptr::NonNull<u8>,
     layout: std::alloc::Layout,
@@ -397,6 +653,40 @@ struct Tile {
     selected: Vec<i32>,
     ends: Vec<i32>,
     picks: usize,
+}
+/// Whether the rows' pages, as [`plan`] counts them, exceed one gather:
+/// exactly when [`plan`] would return more than one tile.
+fn overflows(
+    selected: &[i32],
+    picks: usize,
+    seq: usize,
+    start: usize,
+    ratio: usize,
+    max_pages: usize,
+) -> bool {
+    if picks == 0 || ratio == 0 || selected.len() != seq * picks {
+        return false;
+    }
+    let mut member = vec![false; (start + seq) / ratio + 1];
+    let mut union = 0;
+    for row in 0..seq {
+        let end = start + row + 1;
+        let complete = end / ratio;
+        let partial = (!end.is_multiple_of(ratio)).then_some(complete);
+        let pages = selected[row * picks..(row + 1) * picks]
+            .iter()
+            .filter_map(|&b| (b >= 0 && (b as usize) < complete).then_some(b as usize))
+            .chain(partial);
+        for page in pages {
+            if !std::mem::replace(&mut member[page], true) {
+                union += 1;
+                if union > max_pages {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 fn plan(
     selected: &[i32],
@@ -606,7 +896,7 @@ mod tests {
         )
         .unwrap();
         let actual = history
-            .attention(&q, Some(&selected), start, 1. / 16., ().into())
+            .attention(&q, Some(&selected), start, 1. / 16., None, ().into())
             .unwrap();
         assert_close(&expected, &actual);
         drop(history);
@@ -667,7 +957,7 @@ mod tests {
         // Two row tiles would each read most of the history: the rows are
         // folded over history spans instead, matching one pass over it.
         let actual = history
-            .attention(&q, Some(&selected), 6145, 1. / 16., ().into())
+            .attention(&q, Some(&selected), 6145, 1. / 16., None, ().into())
             .unwrap();
         assert_close(&expected, &actual);
         history.trim(4093).unwrap();
@@ -717,6 +1007,33 @@ mod tests {
         assert_eq!(t[0].pages, [0, 3, 4]);
         assert_eq!(t[0].selected, [0, 1, 0, 2]);
         assert_eq!(t[0].ends, [11, 12]);
+    }
+    /// The span route's check agrees with the planner splitting into tiles.
+    #[test]
+    fn overflow_check_matches_planned_tiles() {
+        let mut seed = 0x2545_f491u32;
+        for case in 0..200 {
+            let (seq, picks, ratio) = (1 + case % 23, 1 + case % 7, 1 + case % 4);
+            let start = case * 3 % 41;
+            let max_pages = 1 + case % 13;
+            let mut selected = Vec::with_capacity(seq * picks);
+            for row in 0..seq {
+                let complete = (start + row + 1) / ratio;
+                for _ in 0..picks {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let pick = (seed >> 8) as usize % (complete + 2);
+                    selected.push(if pick >= complete { -1 } else { pick as i32 });
+                }
+            }
+            // A selection the planner rejects is rejected after the check too.
+            if let Ok(tiles) = plan(&selected, picks, seq, start, ratio, max_pages) {
+                assert_eq!(
+                    overflows(&selected, picks, seq, start, ratio, max_pages),
+                    tiles.len() > 1,
+                    "case {case}"
+                );
+            }
+        }
     }
     #[test]
     fn tiles_bound_union_and_keep_causal_sentinels() {

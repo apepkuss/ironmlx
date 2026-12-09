@@ -458,6 +458,7 @@ impl QsaAttention {
                     selected.as_ref(),
                     state.offset,
                     (hd as f32).powf(-0.5),
+                    None,
                     target,
                 )?;
                 state.paged = Some(history);
