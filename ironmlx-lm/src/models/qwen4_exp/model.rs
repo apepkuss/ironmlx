@@ -632,6 +632,9 @@ impl FlashTextModel {
 }
 
 impl Model for FlashTextModel {
+    fn release_optional_residency(&self) -> Result<usize> {
+        self.release_expert_cache()
+    }
     fn execution_cache_fingerprint(&self) -> Option<String> {
         Some(<Self as crate::models::dflash2::DFlash2Target>::dflash2_execution_fingerprint(self))
     }

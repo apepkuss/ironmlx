@@ -421,6 +421,28 @@ impl FlashTextModel {
     pub(crate) fn expert_paging_enabled(&self) -> bool {
         self.experts.is_some()
     }
+    /// What the paged expert cache keeps once memory pressure takes back the
+    /// rest of the headroom the load plan gave it.
+    pub(super) const RELEASED_EXPERT_CACHE_BYTES: usize = 4 << 30;
+    /// Shrink the paged expert cache to [`Self::RELEASED_EXPERT_CACHE_BYTES`];
+    /// later reads give the same experts. Runs between forwards, on the
+    /// thread that drives them.
+    pub(super) fn release_expert_cache(&self) -> Result<usize> {
+        let Some(experts) = &self.experts else {
+            return Ok(0);
+        };
+        let bytes = experts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("paged expert cache poisoned"))?
+            .shrink_to(Self::RELEASED_EXPERT_CACHE_BYTES);
+        if bytes > 0 {
+            tracing::warn!(
+                released_bytes = bytes,
+                "Flash expert cache shrunk under memory pressure"
+            );
+        }
+        Ok(bytes)
+    }
     /// Whether batches above one row run paged experts as one native group.
     /// False with fully resident experts, with batching off, and with `auto`
     /// on a GPU that does not qualify.

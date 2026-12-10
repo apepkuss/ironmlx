@@ -42,13 +42,11 @@ impl FlashLoadRequest {
             draft_bytes,
             active_pages: None,
             expert_residency: ExpertResidency::Auto,
-            expert_cache_limit_bytes: if usable_bytes <= 24 * GIB {
-                4 * GIB
-            } else if usable_bytes <= 56 * GIB {
-                8 * GIB
-            } else {
-                16 * GIB
-            },
+            // SSD-paged experts take whatever the plan leaves: the hit rate
+            // decode reads at keeps rising with the cache, and under hard
+            // memory pressure the cache shrinks back to
+            // `FlashTextModel::RELEASED_EXPERT_CACHE_BYTES`.
+            expert_cache_limit_bytes: u64::MAX,
             execution: FlashExecutionOptions::default(),
         }
     }
@@ -434,17 +432,13 @@ mod tests {
     }
 
     #[test]
-    fn low_memory_defaults_bound_cache_without_relaxing_state_cost() {
-        let low = FlashLoadRequest::new(24 * GIB, 1, 4096, 512, 0);
-        assert_eq!(low.expert_cache_limit_bytes, 4 * GIB);
-        assert_eq!(
-            FlashLoadRequest::new(56 * GIB, 2, 8192, 512, 0).expert_cache_limit_bytes,
-            8 * GIB
-        );
-        assert_eq!(
-            FlashLoadRequest::new(100 * GIB, 4, 32768, 2048, 0).expert_cache_limit_bytes,
-            16 * GIB
-        );
+    fn expert_cache_defaults_to_the_plan_headroom_without_relaxing_state_cost() {
+        for usable in [24 * GIB, 56 * GIB, 100 * GIB] {
+            assert_eq!(
+                FlashLoadRequest::new(usable, 1, 4096, 512, 0).expert_cache_limit_bytes,
+                u64::MAX
+            );
+        }
         assert_eq!(FLASH_CACHE_BYTES_PER_TOKEN, 71_040);
         assert_eq!(flash_cache_cost(false).0, 71_040);
         assert_eq!(flash_cache_cost(true).0, 16_384);
