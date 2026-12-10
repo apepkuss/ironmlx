@@ -131,6 +131,8 @@ pub struct Qwen4LoadPlan {
     pub qsa_scratch_bytes: usize,
     #[serde(skip)]
     pub prefill_peak: crate::core::model::PrefillPeak,
+    /// Per-token and per-sequence request reservation the plan was made for.
+    pub request_cache_cost: (u64, u64),
     /// What the plan holds for one prefill chunk or layer-major window.
     pub prefill_temporary_bytes: u64,
     pub paging: Option<ExpertPagingOptions>,
@@ -332,23 +334,38 @@ impl Qwen4LoadPlan {
                 .context("Flash active-state disk estimate overflow")?;
             ensure!(disk <= config.disk_bytes, "Flash active-state disk quota cannot fit configured context/concurrency: required={disk}, quota={}", config.disk_bytes);
         }
-        let (per_token, fixed_per_sequence) = model_cache_cost(request.active_pages.is_some());
-        let sequence_bytes = (request.max_cache_cap as u64)
-            .checked_mul(per_token)
-            .and_then(|n| n.checked_add(fixed_per_sequence))
-            .context("Flash cache envelope overflow")?;
-        // The governor's K/V figure for a chunk's appends: every layer, BF16.
-        let uniform_kv = (cfg.num_hidden_layers as u64)
-            .checked_mul(u64::try_from(cfg.num_key_value_heads)?)
-            .and_then(|n| n.checked_mul(u64::try_from(cfg.head_dim).ok()? * 4))
-            .context("Qwen4 K/V size overflow")?;
+        // MTP loads only beside the M5 layer-major verifier; without it
+        // the draft weights and their M5 tables are never built. A GPU that
+        // cannot run the M5 path plans without them from the start, so its
+        // request state is planned at the undrafted cost.
+        let draft_bytes = if request.execution.verify_order == FlashVerifyOrder::Layer
+            && super::qwen4_m5::Qwen4M5Profile::for_model(true)?.is_enabled()
+        {
+            request.draft_bytes
+        } else {
+            0
+        };
+        let tiered = request.active_pages.is_some();
+        let sequence_bytes_for = |draft: bool| -> Result<u64> {
+            let (per_token, fixed_per_sequence) = request_cache_cost(tiered, draft);
+            (request.max_cache_cap as u64)
+                .checked_mul(per_token)
+                .and_then(|n| n.checked_add(fixed_per_sequence))
+                .context("Flash cache envelope overflow")
+        };
+        let sequence_bytes = sequence_bytes_for(draft_bytes != 0)?;
+        // The K/V a chunk appends, as the governor counts it.
+        let kv_per_token = qwen4_persistent_bytes_per_token(&cfg);
         // One chunk (or layer-major window) as the governor plans it at the
         // largest context: the QSA scores over the whole context in
         // `scratch`; the rest of the context's share is in `sequence_bytes`.
         let temporary_for = |rows: usize, query: usize| -> Result<u64> {
             scratch
-                .checked_add(prefill_peak(chunk, rows).transient_bytes(query, 0) as u64)
-                .and_then(|n| n.checked_add(uniform_kv.checked_mul(query as u64)?))
+                .checked_add(
+                    prefill_peak(chunk, rows, kv_per_token as usize).transient_bytes(query, 0)
+                        as u64,
+                )
+                .and_then(|n| n.checked_add(kv_per_token.checked_mul(query as u64)?))
                 .context("Flash temporary bytes overflow")
         };
         let temporary = temporary_for(0, chunk)?;
@@ -364,18 +381,25 @@ impl Qwen4LoadPlan {
                 + cfg.num_experts_per_tok as u64 * 2048,
             expert_cache_limit_bytes: Some(request.expert_cache_limit_bytes),
             ple_cache_bytes: ple_cache * cfg.ple_layer_ids.len() as u64,
-            // MTP loads only beside the M5 layer-major verifier; without it
-            // the draft weights and their M5 tables are never built.
-            draft_bytes: if request.execution.verify_order == FlashVerifyOrder::Layer {
-                request.draft_bytes
-            } else {
-                0
-            },
+            draft_bytes,
             sequences: request.max_sequences,
             sequence_bytes,
             temporary_bytes: temporary,
         };
         let mut residency=budget.plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
+        // The draft loads only on the M5 path, which needs every expert
+        // resident: a paged plan never holds it. Plan the paged layout
+        // (windows and expert cache) without it.
+        if residency.mode == ExpertResidency::Ssd && budget.draft_bytes != 0 {
+            let mut undrafted = budget.clone();
+            undrafted.draft_bytes = 0;
+            undrafted.sequence_bytes = sequence_bytes_for(false)?;
+            let plan = undrafted.plan()?;
+            if plan.mode == ExpertResidency::Ssd {
+                budget = undrafted;
+                residency = plan;
+            }
+        }
         // Paged experts prefill in layer-major windows: plan one whole
         // window, or the scheduler shrinks each against the expert cache.
         // Where it does not fit, the plan keeps the chunk and windows shrink.
@@ -481,7 +505,15 @@ impl Qwen4LoadPlan {
         // Off the M5 path there is no parallel verifier, so MTP is not loaded.
         if budget.draft_bytes != 0 && !m5.is_enabled() {
             budget.draft_bytes = 0;
-            residency = budget.plan()?;
+            budget.sequence_bytes = sequence_bytes_for(false)?;
+            // On an M5 whose experts page, a plan that now keeps every
+            // expert resident would need the whole planning again (the M5
+            // path, no layer-major windows): keep the paged one, which
+            // still fits.
+            let undrafted = budget.plan()?;
+            if undrafted.mode == residency.mode {
+                residency = undrafted;
+            }
         }
         // The table takes only what experts, the M5 weights and the MTP
         // tables leave: it never shrinks the expert cache or drops them.
@@ -550,7 +582,8 @@ impl Qwen4LoadPlan {
             ple_cache_bytes: ple_cache as usize,
             ple_staging_bytes: 16 * MIB as usize,
             qsa_scratch_bytes: usize::try_from(scratch)?,
-            prefill_peak: prefill_peak(chunk, layer_major_rows),
+            prefill_peak: prefill_peak(chunk, layer_major_rows, kv_per_token as usize),
+            request_cache_cost: request_cache_cost(tiered, budget.draft_bytes != 0),
             prefill_temporary_bytes: budget.temporary_bytes,
             paging,
             execution: request.execution,
@@ -660,6 +693,10 @@ impl Qwen4LoadPlan {
             .and_then(|n| n.checked_add(usize::try_from(self.prefill_temporary_bytes).ok()?))
             .context("Flash runtime reservation overflow")?;
         model.prefill_peak = Some(self.prefill_peak);
+        model.request_cache_cost = (
+            usize::try_from(self.request_cache_cost.0)?,
+            usize::try_from(self.request_cache_cost.1)?,
+        );
         tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,usable_bytes=self.residency.usable_bytes,max_sequences=self.residency.sequences,"Flash memory plan admitted");
         self.residency.warn_sequence_limit();
         self.report_execution_profile();
@@ -710,6 +747,16 @@ pub const QWEN4_PERSISTENT_BYTES_PER_TOKEN: u64 = 26_048;
 /// decoding; MLX's own peak grows 37.1 KB per token from 128K to 1M. This
 /// covers a whole prefill per sequence without the scratch.
 pub const QWEN4_CACHE_BYTES_PER_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN * 13 / 8;
+/// Request reservation per token without the MTP draft: the persistent
+/// history plus three eighths of it. The prefill growth measured with MTP
+/// (40.5 KB per context token above, 8 KB of it the scratch's indexer
+/// scores) is ten eighths; the eighth over it is margin.
+pub const QWEN4_UNDRAFTED_CACHE_BYTES_PER_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN * 11 / 8;
+/// Per-sequence reservation without the MTP draft. The recurrent state of
+/// the 30 linear-attention layers is about 62 MiB; this leaves room for its
+/// copies. The 2 GiB with MTP also covers up to eight verification
+/// snapshots and the old and new K/V handles a verification holds.
+pub const QWEN4_UNDRAFTED_FIXED_BYTES_PER_SEQUENCE: u64 = 512 * MIB;
 /// Prefill-chunk transient per token of context beyond what the process
 /// footprint already shows and the chunk's QSA scores: the copy-on-write
 /// history appends.
@@ -728,6 +775,7 @@ pub const QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PE
 pub(crate) fn prefill_peak(
     chunk: usize,
     layer_major_rows: usize,
+    kv_bytes_per_token: usize,
 ) -> crate::core::model::PrefillPeak {
     crate::core::model::PrefillPeak {
         // Gathers, expert and n-gram staging and the forward's own work.
@@ -742,6 +790,7 @@ pub(crate) fn prefill_peak(
         bytes_per_context_token: chunk
             .saturating_mul(4)
             .saturating_add(2 * QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN as usize),
+        kv_bytes_per_token,
     }
 }
 
@@ -764,6 +813,18 @@ pub fn model_cache_cost(tiered: bool) -> (u64, u64) {
         (QWEN4_CACHE_BYTES_PER_TOKEN, FLASH_FIXED_BYTES_PER_SEQUENCE)
     } else {
         flash_cache_cost(tiered)
+    }
+}
+
+/// Request-state reservation for a load with or without the MTP draft.
+pub fn request_cache_cost(tiered: bool, draft: bool) -> (u64, u64) {
+    if tiered || draft {
+        model_cache_cost(tiered)
+    } else {
+        (
+            QWEN4_UNDRAFTED_CACHE_BYTES_PER_TOKEN,
+            QWEN4_UNDRAFTED_FIXED_BYTES_PER_SEQUENCE,
+        )
     }
 }
 

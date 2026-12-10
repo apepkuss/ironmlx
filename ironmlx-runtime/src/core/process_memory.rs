@@ -1474,16 +1474,24 @@ pub fn estimate_prefill_peak_growth(
     let batch = batch_size.max(1);
     let query = query_tokens.max(1);
     let context = kv_len.saturating_add(query).max(1);
-    // Deliberately the uniform every-layer figure, not the model's own
-    // cache cost: measured prefill peaks run above this estimate, and the
-    // overstatement on hybrid models is part of what covers them.
+    // A measured single-row peak comes with the K/V its model appends.
+    if let (1, Some(peak)) = (batch, meta.prefill_peak) {
+        let kv = match peak.kv_bytes_per_token {
+            0 => meta.uniform_kv_bytes_per_token(),
+            bytes => bytes,
+        };
+        return kv
+            .saturating_mul(query)
+            .saturating_add(peak.transient_bytes(query, kv_len));
+    }
+    // Otherwise deliberately the uniform every-layer figure, not the
+    // model's own cache cost: measured prefill peaks run above this
+    // estimate, and the overstatement on hybrid models is part of what
+    // covers them.
     let kv_growth = meta
         .uniform_kv_bytes_per_token()
         .saturating_mul(query)
         .saturating_mul(batch);
-    if let (1, Some(peak)) = (batch, meta.prefill_peak) {
-        return kv_growth.saturating_add(peak.transient_bytes(query, kv_len));
-    }
     let score_peak = (meta.num_attention_heads.max(1) as usize)
         .saturating_mul(query)
         .saturating_mul(context)
@@ -2664,6 +2672,7 @@ mod tests {
                 pass_tokens: 0,
                 bytes_per_chunk_token: 0,
                 bytes_per_context_token: 0,
+                kv_bytes_per_token: 0,
             }),
         };
         // The model's own peak does not grow with the context; the generic
@@ -2708,6 +2717,19 @@ mod tests {
             estimate_prefill_peak_growth(&passes, 16_384, 0, 1)
                 - estimate_prefill_peak_growth(&passes, 2048, 0, 1),
             meta.uniform_kv_bytes_per_token() * 14_336 + 14_336_000
+        );
+        // The model's own K/V figure replaces the uniform one.
+        let own_kv = ModelMeta {
+            prefill_peak: Some(PrefillPeak {
+                kv_bytes_per_token: 1000,
+                ..meta.prefill_peak.unwrap()
+            }),
+            ..meta
+        };
+        assert_eq!(
+            estimate_prefill_peak_growth(&meta, 2048, 0, 1)
+                - estimate_prefill_peak_growth(&own_kv, 2048, 0, 1),
+            (meta.uniform_kv_bytes_per_token() - 1000) * 2048
         );
         // Several rows fall back to the generic estimate.
         assert_eq!(

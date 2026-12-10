@@ -59,6 +59,9 @@ pub struct PrefillPeak {
     /// Transient per token already in the context, e.g. history that a
     /// chunk's append copies before the old buffer is released.
     pub bytes_per_context_token: usize,
+    /// Persistent K/V a chunk appends per token, when the model knows it.
+    /// 0: the uniform every-layer figure.
+    pub kv_bytes_per_token: usize,
 }
 
 impl PrefillPeak {

@@ -156,6 +156,9 @@ pub struct Qwen4TextModel {
     /// The load plan's prefill transient; `None` for a model built outside
     /// a load plan.
     pub(super) prefill_peak: Option<crate::core::model::PrefillPeak>,
+    /// Per-token and per-sequence request reservation of an untiered load,
+    /// as its plan made it.
+    pub(super) request_cache_cost: (usize, usize),
 }
 
 impl Qwen4TextModel {
@@ -586,6 +589,10 @@ impl Qwen4TextModel {
                 .and_then(|id| i32::try_from(id).ok())
                 .unwrap_or(-1),
             prefill_peak: None,
+            request_cache_cost: {
+                let (token, fixed) = super::load_plan::model_cache_cost(false);
+                (token as usize, fixed as usize)
+            },
         })
     }
 
@@ -604,8 +611,12 @@ impl Qwen4TextModel {
     }
 
     pub(crate) fn active_cache_cost(&self) -> (usize, usize) {
-        let (token, fixed) = super::load_plan::model_cache_cost(self.active_pages.is_some());
-        (token as usize, fixed as usize)
+        if self.active_pages.is_some() {
+            let (token, fixed) = super::load_plan::model_cache_cost(true);
+            (token as usize, fixed as usize)
+        } else {
+            self.request_cache_cost
+        }
     }
     /// Configure disposable sparse KV storage before creating request caches.
     /// Rebinding invalidates older request/draft identities; they cannot be

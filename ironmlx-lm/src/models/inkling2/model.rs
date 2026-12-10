@@ -487,6 +487,7 @@ impl Model for Inkling2Model {
                 pass_tokens: 0,
                 bytes_per_chunk_token: 0,
                 bytes_per_context_token: 0,
+                kv_bytes_per_token: 0,
             }),
         }
     }
