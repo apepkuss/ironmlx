@@ -47,7 +47,15 @@ pub struct ModelMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillPeak {
     pub fixed_bytes: usize,
+    /// Transient per chunk token, counted for at most `pass_tokens` tokens.
     pub bytes_per_token: usize,
+    /// The most tokens one pass of the forward holds transients for: a
+    /// model that runs a longer chunk in passes of this many tokens. 0: the
+    /// whole chunk is one pass.
+    pub pass_tokens: usize,
+    /// Kept for every token of the chunk across passes, e.g. the passes'
+    /// hidden states.
+    pub bytes_per_chunk_token: usize,
     /// Transient per token already in the context, e.g. history that a
     /// chunk's append copies before the old buffer is released.
     pub bytes_per_context_token: usize,
@@ -99,6 +107,15 @@ pub trait Model {
     /// Lazy, model-owned accelerator workspace reserved before first use.
     fn auxiliary_memory_bytes(&self) -> usize {
         0
+    }
+
+    /// The prefill chunk the scheduler should send for a configured
+    /// `configured` tokens. A model that runs a longer chunk in passes of
+    /// `configured` tokens, with the result of those chunks run one after
+    /// another, can ask for a larger one; [`ModelMeta::prefill_peak`] must
+    /// then describe those passes.
+    fn prefill_chunk_tokens(&self, configured: usize) -> usize {
+        configured
     }
 
     /// Architecture-specific reservation including recurrent/auxiliary state

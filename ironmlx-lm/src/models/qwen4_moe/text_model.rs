@@ -40,7 +40,18 @@ pub struct ExpertPagingOptions {
     pub cache_bytes: usize,
     pub staging_bytes: usize,
     pub pack_bytes: usize,
+    /// The configured prefill chunk. A longer window runs layer by layer
+    /// over chunks of this many tokens, so each layer's experts are read
+    /// once per window instead of once per chunk. 0: every window is one
+    /// pass.
+    pub prefill_rows: usize,
 }
+/// Chunks of [`ExpertPagingOptions::prefill_rows`] the scheduler sends in
+/// one layer-major window.
+const LAYER_MAJOR_CHUNKS: usize = 8;
+/// Kept per window token across a layer-major window: the hyper-connection
+/// streams before and after a layer, and the window's output.
+const LAYER_MAJOR_BYTES_PER_TOKEN: usize = 64 << 10;
 /// Order in which a speculative window is verified.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FlashVerifyOrder {
@@ -138,6 +149,10 @@ pub struct Qwen4TextModel {
     residency_binding_status: std::sync::atomic::AtomicU8,
     pub(crate) qsa_scratch_bytes: usize,
     pub(crate) mtp_enabled: std::sync::atomic::AtomicBool,
+    /// [`ExpertPagingOptions::prefill_rows`]; 0 without paged experts.
+    layer_major_rows: usize,
+    /// The placeholder an image embedding replaces; -1 if none.
+    image_token_id: i32,
 }
 
 impl Qwen4TextModel {
@@ -538,7 +553,34 @@ impl Qwen4TextModel {
             residency_binding_status: std::sync::atomic::AtomicU8::new(0),
             qsa_scratch_bytes,
             mtp_enabled: std::sync::atomic::AtomicBool::new(false),
+            layer_major_rows: paging.map_or(0, |options| options.prefill_rows),
+            image_token_id: loader
+                .config_raw_value()
+                .get("image_token_id")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|id| i32::try_from(id).ok())
+                .unwrap_or(-1),
         })
+    }
+
+    /// The chunk a window runs layer by layer in, if any: paged experts
+    /// with request state in memory.
+    fn layer_major_rows(&self) -> Option<usize> {
+        (self.layer_major_rows > 0 && self.active_pages.is_none()).then_some(self.layer_major_rows)
+    }
+
+    /// See [`crate::core::model::Model::prefill_chunk_tokens`].
+    pub(crate) fn layer_major_chunk_tokens(&self, configured: usize) -> usize {
+        match self.layer_major_rows() {
+            Some(rows) if configured == rows => rows * LAYER_MAJOR_CHUNKS,
+            _ => configured,
+        }
+    }
+
+    /// `(pass_tokens, bytes_per_chunk_token)` of a layer-major window.
+    pub(crate) fn prefill_passes(&self) -> (usize, usize) {
+        self.layer_major_rows()
+            .map_or((0, 0), |rows| (rows, LAYER_MAJOR_BYTES_PER_TOKEN))
     }
 
     pub(crate) fn active_cache_cost(&self) -> (usize, usize) {
@@ -1641,14 +1683,19 @@ impl Qwen4TextModel {
         embeddings: Option<&Array>,
         target: StreamOrDevice,
     ) -> Result<FlashHiddenOutput> {
+        if let Some(rows) = self.layer_major_rows().filter(|&rows| tokens.len() > rows) {
+            return self.forward_window_by_layer(
+                tokens,
+                cache,
+                capture_layers,
+                positions,
+                embeddings,
+                rows,
+                target,
+            );
+        }
         let seq = tokens.len() as i32;
-        let ids = Array::try_from((tokens, [1, seq]))?;
-        let embedding = match embeddings {
-            Some(e) => e.clone(),
-            None => self.embedding.forward_on(&ids, target)?,
-        };
-        let streams = vec![&embedding; self.config.hc_count as usize];
-        let mut hyper = mlx::ops::shape::concatenate_on(&streams, -1, target)?;
+        let mut hyper = self.window_streams_on(tokens, embeddings, target)?;
         let mut captures = Vec::new();
         // Resident single-token decode reads nothing back between groups, so
         // its groups are submitted without waiting. Paged paths keep the wait.
@@ -1690,6 +1737,121 @@ impl Qwen4TextModel {
         // `hidden` depends on every submitted group, so nothing is in flight.
         submitted.0 = None;
         cache.position += seq;
+        Ok(FlashHiddenOutput { hidden, captures })
+    }
+
+    /// The hyper-connection streams entering the first layer.
+    fn window_streams_on(
+        &self,
+        tokens: &[u32],
+        embeddings: Option<&Array>,
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        let embedding = match embeddings {
+            Some(e) => e.clone(),
+            None => {
+                let ids = Array::try_from((tokens, [1, tokens.len() as i32]))?;
+                self.embedding.forward_on(&ids, target)?
+            }
+        };
+        let streams = vec![&embedding; self.config.hc_count as usize];
+        Ok(mlx::ops::shape::concatenate_on(&streams, -1, target)?)
+    }
+
+    /// A window longer than `rows` with paged experts: every layer runs over
+    /// the window's `rows`-token chunks in order before the next layer
+    /// starts. Each chunk meets exactly the operations it would as its own
+    /// forward, so the result is that of the chunks run one after another,
+    /// while each layer's routed experts are read once for the window.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_window_by_layer(
+        &self,
+        tokens: &[u32],
+        cache: &mut FlashCache,
+        capture_layers: &[usize],
+        positions: Option<&Array>,
+        embeddings: Option<&Array>,
+        rows: usize,
+        target: StreamOrDevice,
+    ) -> Result<FlashHiddenOutput> {
+        let hidden_size = self.config.hidden_size;
+        // Chunk ends as the scheduler places them: an image's placeholder
+        // run stays in one chunk.
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < tokens.len() {
+            let end = (start + rows).min(tokens.len());
+            let end = if embeddings.is_some() {
+                crate::core::model_input::extend_vl_chunk_end_for_image_pad(
+                    tokens,
+                    self.image_token_id,
+                    start as i32,
+                    end as i32,
+                ) as usize
+            } else {
+                end
+            };
+            chunks.push((start, end));
+            start = end;
+        }
+        let mut hypers = chunks
+            .iter()
+            .map(|&(start, end)| {
+                let e = embeddings
+                    .map(|e| e.slice(&[0, start as i32, 0][..], &[1, end as i32, hidden_size][..]))
+                    .transpose()?;
+                self.window_streams_on(&tokens[start..end], e.as_ref(), target)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let chunk_positions = chunks
+            .iter()
+            .map(|&(start, end)| {
+                positions
+                    .map(|p| p.slice(&[0, 0, start as i32][..], &[3, 1, end as i32][..]))
+                    .transpose()
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut captures: Vec<Vec<Array>> = vec![Vec::new(); chunks.len()];
+        for (index, state) in cache.layers.iter_mut().enumerate() {
+            let captured = capture_layers.binary_search(&index).is_ok();
+            for (chunk, &(start, end)) in chunks.iter().enumerate() {
+                let hyper = self.forward_layer_on(
+                    index,
+                    &tokens[start..end],
+                    state,
+                    cache.position + start as i32,
+                    &hypers[chunk],
+                    chunk_positions[chunk].as_ref(),
+                    target,
+                )?;
+                if captured {
+                    let capture =
+                        capture_hc_mean_on(&hyper, self.config.hc_count, hidden_size, target)?;
+                    capture.eval()?;
+                    captures[chunk].push(capture);
+                }
+                // Each chunk's layer is complete before the next chunk
+                // reuses the layer's experts and state.
+                hyper.eval()?;
+                hypers[chunk] = hyper;
+            }
+        }
+        let hidden = hypers
+            .iter()
+            .map(|hyper| self.scheduler_hidden_on(hyper, target))
+            .collect::<Result<Vec<_>>>()?;
+        let hidden =
+            mlx::ops::shape::concatenate_on(&hidden.iter().collect::<Vec<_>>(), 1, target)?;
+        hidden.eval()?;
+        let captures = (0..capture_layers.len())
+            .map(|layer| -> Result<Array> {
+                let parts: Vec<&Array> = captures.iter().map(|chunk| &chunk[layer]).collect();
+                let joined = mlx::ops::shape::concatenate_on(&parts, 1, target)?;
+                joined.eval()?;
+                Ok(joined)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        cache.position += tokens.len() as i32;
         Ok(FlashHiddenOutput { hidden, captures })
     }
 

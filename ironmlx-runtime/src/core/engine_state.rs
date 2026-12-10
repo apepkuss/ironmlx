@@ -923,6 +923,17 @@ where
     M: Model + DenseVlMethods + Send + 'static,
     S: SchedulerActorSpawner<M>,
 {
+    // A model may run a longer chunk in passes of the configured size.
+    let prefill_chunk_size = model.prefill_chunk_tokens(prefill_chunk_size);
+    let mut scheduler_runtime_profile = scheduler_runtime_profile;
+    for config in std::iter::once(&mut scheduler_runtime_profile.config).chain(
+        scheduler_runtime_profile
+            .rules
+            .iter_mut()
+            .map(|rule| &mut rule.config),
+    ) {
+        config.prefill_chunk_size = model.prefill_chunk_tokens(config.prefill_chunk_size);
+    }
     let m1_plan = model.m1_execution_plan();
     let mut static_memory_estimate = static_memory_estimate;
     static_memory_estimate.text_cold_bytes = static_memory_estimate

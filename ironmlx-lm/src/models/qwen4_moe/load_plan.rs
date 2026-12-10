@@ -478,6 +478,11 @@ impl Qwen4LoadPlan {
             // shrinking this cap on 32 GiB would repeatedly repack the same
             // layer without releasing any admission reservation.
             pack_bytes: 2 * GIB as usize,
+            prefill_rows: if request.prefill_chunk_size == 0 {
+                0
+            } else {
+                chunk
+            },
         });
         Ok(Self {
             active_pages: request.active_pages.clone(),

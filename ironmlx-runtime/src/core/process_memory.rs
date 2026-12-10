@@ -1482,9 +1482,14 @@ pub fn estimate_prefill_peak_growth(
         .saturating_mul(query)
         .saturating_mul(batch);
     if let (1, Some(peak)) = (batch, meta.prefill_peak) {
+        let pass = match peak.pass_tokens {
+            0 => query,
+            pass => query.min(pass),
+        };
         return kv_growth
             .saturating_add(peak.fixed_bytes)
-            .saturating_add(peak.bytes_per_token.saturating_mul(query))
+            .saturating_add(peak.bytes_per_token.saturating_mul(pass))
+            .saturating_add(peak.bytes_per_chunk_token.saturating_mul(query))
             .saturating_add(peak.bytes_per_context_token.saturating_mul(kv_len));
     }
     let score_peak = (meta.num_attention_heads.max(1) as usize)
@@ -2664,6 +2669,8 @@ mod tests {
             prefill_peak: Some(PrefillPeak {
                 fixed_bytes: 1280 << 20,
                 bytes_per_token: 400 << 10,
+                pass_tokens: 0,
+                bytes_per_chunk_token: 0,
                 bytes_per_context_token: 0,
             }),
         };
@@ -2694,6 +2701,21 @@ mod tests {
             estimate_prefill_peak_growth(&copying, 2048, 57_344, 1)
                 - estimate_prefill_peak_growth(&copying, 2048, 0, 1),
             57_344_000
+        );
+        // A chunk run in passes holds one pass's transient plus what it
+        // keeps for every token.
+        let passes = ModelMeta {
+            prefill_peak: Some(PrefillPeak {
+                pass_tokens: 2048,
+                bytes_per_chunk_token: 1000,
+                ..meta.prefill_peak.unwrap()
+            }),
+            ..meta
+        };
+        assert_eq!(
+            estimate_prefill_peak_growth(&passes, 16_384, 0, 1)
+                - estimate_prefill_peak_growth(&passes, 2048, 0, 1),
+            meta.uniform_kv_bytes_per_token() * 14_336 + 14_336_000
         );
         // Several rows fall back to the generic estimate.
         assert_eq!(

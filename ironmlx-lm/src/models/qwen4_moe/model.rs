@@ -798,6 +798,9 @@ impl Model for Qwen4TextModel {
     fn paging_telemetry(&self) -> Option<Arc<crate::core::paging_stats::PagingTelemetry>> {
         Some(Arc::clone(&self.paging_telemetry))
     }
+    fn prefill_chunk_tokens(&self, configured: usize) -> usize {
+        self.layer_major_chunk_tokens(configured)
+    }
     fn release_optional_residency(&self) -> Result<usize> {
         self.release_resident_ple()
     }
@@ -1039,6 +1042,8 @@ impl Model for Qwen4TextModel {
                         .qsa_scratch_bytes
                         .saturating_add((4usize << 30) + (32usize << 20)),
                     bytes_per_token: 1 << 20,
+                    pass_tokens: self.prefill_passes().0,
+                    bytes_per_chunk_token: self.prefill_passes().1,
                     bytes_per_context_token: super::load_plan::QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN
                         as usize,
                 }),
