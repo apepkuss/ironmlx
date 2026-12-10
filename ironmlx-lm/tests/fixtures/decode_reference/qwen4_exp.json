@@ -4,7 +4,7 @@
   "usable_bytes": 107374182400,
   "max_cache_cap": 8192,
   "recorded": {
-    "commit": "00a9094bb18b26c98ee18e16390270a0e6d1dfc8",
+    "commit": "a3e748109e723972ea8f5b2e00bb8b0b29159ef1",
     "chip": "Apple M5 Max"
   },
   "cases": {
@@ -12,7 +12,7 @@
       "prompt_tokens": 14,
       "steps": 32,
       "qsa_mask_steps": 0,
-      "digest": "801d4840e56309910e028919159ae78499e895841c8c194fa618df7b19cd753c",
+      "digest": "96fa5d88f20ad78af176351457711c47ea1c57b317b9b7351420150070f31b7c",
       "tokens": [
         9419,
         0,
@@ -52,24 +52,24 @@
       "prompt_tokens": 6304,
       "steps": 16,
       "qsa_mask_steps": 16,
-      "digest": "9d819131e7d4324fedcc219ebd0a4ccbba7ce5fbfda9385f775883485635321e",
+      "digest": "01a2c10e30b3612c23423ccb53b6bf38a2227122964b19a4cb159d96d9a78e88",
       "tokens": [
         27775,
         383,
         279,
         795,
         3766,
-        25,
-        271,
-        332,
-        6269,
+        11,
+        1532,
+        369,
+        279,
+        1928,
+        364,
+        13190,
         220,
         15,
         16,
-        18,
-        22,
-        64700,
-        29128
+        18
       ]
     }
   }
