@@ -24,7 +24,8 @@ SOFTWARE.
 */
 // Each SIMD group owns the same interleaved positions as the reference.
 // Heads in a GQA group share each packed K/V load: HEADS consecutive query
-// heads per threadgroup, GROUP query heads per KV head.
+// heads per threadgroup, GROUP query heads per KV head. SG SIMD groups (32 or
+// 16) share a query; with 32 each one also writes eight output dimensions.
 const int lane = thread_index_in_simdgroup;
 const int sg = simdgroup_index_in_threadgroup;
 const int query = threadgroup_position_in_grid.y % Q_LEN;
@@ -38,13 +39,13 @@ for (int h = 0; h < HEADS; ++h) {
   for (int j = 0; j < E; ++j)
     q[h][j] = float(scale[0]) * float(queries[((head + h) * Q_LEN + query) * 256 + lane * E + j]);
 }
-for (int slot = sg; slot < 2048 + 32; slot += 32) {
+for (int slot = sg; slot < 2048 + 32; slot += SG) {
   int pos;
   if (slot < 2048) {
     int b = blocks[query * 512 + slot / 4];
     pos = b * 4 + slot % 4;
   } else {
-    pos = (end / 4) * 4 + sg;
+    pos = (end / 4) * 4 + (slot - 2048);
   }
   if (pos < 0 || pos >= end)
     continue;
@@ -63,21 +64,28 @@ for (int slot = sg; slot < 2048 + 32; slot += 32) {
       outv[h][j] = outv[h][j] * a + b * float(value[j]);
   }
 }
-threadgroup float group_mx[32], group_sum[32], temp[1024];
+// Lane i of every SIMD group combines SIMD group i's partials; lanes past
+// SG contribute nothing.
+threadgroup float group_mx[SG], group_sum[SG], temp[32 * SG];
+const bool source = lane < SG;
 for (int h = 0; h < HEADS; ++h) {
   if (lane == 0) {
     group_mx[sg] = mx[h];
     group_sum[sg] = sums[h];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float local_max = group_mx[lane], maximum = simd_max(local_max);
-  float a = fast::exp(local_max - maximum), sum = simd_sum(group_sum[lane] * a);
+  float local_max = source ? group_mx[lane] : -3.4028234663852886e38f;
+  float maximum = simd_max(local_max);
+  float a = source ? fast::exp(local_max - maximum) : 0.0f;
+  float sum = simd_sum(source ? group_sum[lane] * a : 0.0f);
   for (int j = 0; j < E; ++j) {
-    temp[lane * 32 + sg] = outv[h][j];
+    temp[lane * SG + sg] = outv[h][j];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float v = simd_sum(temp[sg * 32 + lane] * a);
-    if (lane == 0)
-      out[((head + h) * Q_LEN + query) * 256 + sg * E + j] = bfloat(sum == 0 ? 0 : v / sum);
+    for (int d = sg; d < 32; d += SG) {
+      float v = simd_sum(source ? temp[d * SG + lane] * a : 0.0f);
+      if (lane == 0)
+        out[((head + h) * Q_LEN + query) * 256 + d * E + j] = bfloat(sum == 0 ? 0 : v / sum);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }

@@ -8,6 +8,22 @@ use std::sync::OnceLock;
 /// Query heads one threadgroup serves, all within one GQA group.
 const HEADS: i32 = 4;
 
+/// SIMD groups per threadgroup on this GPU. The kernel's registers allow
+/// 1024-thread groups on M5; M1 Pro and the CI GPU report a 512-thread
+/// pipeline limit, so every other GPU runs 16 groups.
+fn simd_groups() -> i32 {
+    static GROUPS: OnceLock<i32> = OnceLock::new();
+    *GROUPS.get_or_init(|| {
+        if crate::nn::m5_affine4::tensor_unit_available()
+            && mlx::metal::nax_available().unwrap_or(false)
+        {
+            32
+        } else {
+            16
+        }
+    })
+}
+
 /// Attention of `q` `[1, H, S, 256]` over `k`/`v` `[1, KV, L, 256]` at the
 /// pages `selected` `[1, S, 512]` before each query's `ends` `[1, S]`.
 /// `None` when the layout is not one this kernel serves.
@@ -20,6 +36,21 @@ pub(crate) fn prefill_on(
     ratio: i32,
     target: StreamOrDevice,
 ) -> Result<Option<Array>> {
+    prefill_with_groups_on(q, k, v, selected, ends, ratio, simd_groups(), target)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_with_groups_on(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    selected: &Array,
+    ends: &Array,
+    ratio: i32,
+    groups: i32,
+    target: StreamOrDevice,
+) -> Result<Option<Array>> {
+    debug_assert!(groups == 16 || groups == 32);
     let shape = q.shape();
     let &[1, heads, seq, 256] = shape.as_slice() else {
         return Ok(None);
@@ -75,8 +106,9 @@ pub(crate) fn prefill_on(
         .output_dtypes(&[q.dtype()])
         .template_int("HEADS", HEADS)
         .template_int("GROUP", heads / kv)
-        .grid(1024, heads / HEADS * seq, 1)
-        .threadgroup(1024, 1, 1)
+        .template_int("SG", groups)
+        .grid(32 * groups, heads / HEADS * seq, 1)
+        .threadgroup(32 * groups, 1, 1)
         .stream(target)
         .dispatch()?;
     Ok(Some(out.take_at(0)?))
@@ -109,14 +141,23 @@ mod tests {
 
     /// Both group sizes the hybrid checkpoints use match the reference kernel
     /// within its summation-order rounding, including rows whose selection is
-    /// padded because fewer than 512 pages precede them. Its 1024-thread
-    /// groups are qualified on M5 GPUs only.
+    /// padded because fewer than 512 pages precede them. Every GPU runs its
+    /// own threadgroup width; one that runs 32 SIMD groups also checks 16.
     #[test]
     #[serial_test::serial(mlx_metal)]
     fn grouped_prefill_matches_reference() -> Result<()> {
-        if !(crate::nn::m5_affine4::tensor_unit_available() && mlx::metal::nax_available()?) {
-            return Ok(());
+        let widths: &[i32] = if simd_groups() == 32 {
+            &[32, 16]
+        } else {
+            &[16]
+        };
+        for &groups in widths {
+            grouped_prefill_case(groups)?;
         }
+        Ok(())
+    }
+
+    fn grouped_prefill_case(groups: i32) -> Result<()> {
         let target = StreamOrDevice::default();
         for (heads, len, seq) in [(16, 1300, 96), (24, 1301, 95), (24, 6000, 64)] {
             let offset = len - seq;
@@ -143,7 +184,7 @@ mod tests {
             }
             let pages = Array::try_from((pages.as_slice(), [1, seq, 512]))?;
             let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
-            let grouped = prefill_on(&q, &k, &v, &pages, &ends, 4, target)?
+            let grouped = prefill_with_groups_on(&q, &k, &v, &pages, &ends, 4, groups, target)?
                 .expect("grouped layout")
                 .astype(Dtype::Float32)?
                 .to_vec::<f32>()?;
@@ -169,7 +210,7 @@ mod tests {
             let mean = total / grouped.len() as f64;
             assert!(
                 worst <= 4e-3 && mean <= 5e-5,
-                "heads {heads}, len {len}: max {worst}, mean {mean}"
+                "{groups} SIMD groups, heads {heads}, len {len}: max {worst}, mean {mean}"
             );
         }
         Ok(())
