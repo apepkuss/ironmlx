@@ -247,6 +247,10 @@ pub struct ExpertCacheStats {
     pub resident_experts: usize,
 }
 
+/// How often the residency of pinned entries is renewed, as for pinned
+/// weights.
+const RESIDENCY_REFRESH_MS: u32 = 500;
+
 pub struct PagedExperts {
     files: Arc<ModelTensorFiles>,
     tables: Vec<ExpertTableSpec>,
@@ -267,6 +271,11 @@ pub struct PagedExperts {
     telemetry: Arc<PagingTelemetry>,
     pending: Option<PendingExpert>,
     prefetch_enabled: bool,
+    /// Keep each cached expert GPU-resident. macOS otherwise compresses the
+    /// colder entries when memory is tight; quantized weights do not shrink,
+    /// so it spends CPU to free nothing and the next use waits to restore
+    /// them. A pin ends when its entry is evicted and its buffers freed.
+    resident: bool,
 }
 
 impl PagedExperts {
@@ -356,6 +365,7 @@ impl PagedExperts {
                 "lru" => false,
                 _ => anyhow::bail!("IRONMLX_FLASH_EXPERT_CACHE_POLICY must be segmented or lru"),
             },
+            resident: false,
             stats: ExpertCacheStats::default(),
             telemetry: Arc::new(PagingTelemetry::new(true)),
             pending: None,
@@ -370,6 +380,18 @@ impl PagedExperts {
         })
     }
 
+    /// Pin entries GPU-resident as they are loaded (see `resident`).
+    pub fn with_resident_entries(mut self, resident: bool) -> Self {
+        // macOS drops residency soon after the GPU goes idle; renewing it
+        // keeps the entries between requests too. Later starts are no-ops.
+        if resident {
+            if let Err(error) = mlx::memory::start_residency_refresh(RESIDENCY_REFRESH_MS) {
+                tracing::warn!(%error, "expert cache residency refresh not started");
+            }
+        }
+        self.resident = resident;
+        self
+    }
     pub fn with_telemetry(mut self, telemetry: Arc<PagingTelemetry>) -> Self {
         self.telemetry = telemetry;
         self.publish();
@@ -569,6 +591,13 @@ impl PagedExperts {
             Some(arrays) => arrays,
             None => self.load(table, expert)?,
         };
+        if self.resident {
+            let buffers: Vec<&Array> = arrays.gate_up.iter().chain(&arrays.down).collect();
+            if let Err(error) = mlx::memory::pin_resident(&buffers) {
+                tracing::warn!(%error, "expert cache entries no longer kept GPU-resident");
+                self.resident = false;
+            }
+        }
         let pin = Arc::new(());
         let lease = ExpertLease {
             arrays: arrays.clone(),

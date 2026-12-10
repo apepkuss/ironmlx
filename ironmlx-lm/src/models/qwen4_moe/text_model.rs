@@ -351,6 +351,9 @@ impl Qwen4TextModel {
                         options.staging_bytes,
                         options.pack_bytes,
                     )?
+                    .with_resident_entries(
+                        resident_weights != crate::core::residency::ResidentWeightsMode::Off,
+                    )
                     .with_telemetry(Arc::clone(&telemetry)),
                 )))
             })
