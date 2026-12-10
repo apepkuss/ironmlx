@@ -7123,15 +7123,6 @@ impl<M: Model> Scheduler<M> {
         retry_pending_immutable_block_stores(pool, cache, self.paged_prefix_cache.as_ref(), limit)
     }
 
-    fn plan_prefill_chunk(
-        &self,
-        requested_tokens: usize,
-        kv_len: usize,
-        batch_size: usize,
-    ) -> Result<Option<crate::core::process_memory::PrefillChunkPlan>> {
-        self.plan_prefill_chunk_owned(requested_tokens, kv_len, batch_size, 0)
-    }
-
     /// Plan a chunk of request `id`'s single-row prefill, leaving its own
     /// admission reservation out of the baseline.
     fn plan_prefill_chunk_for(
@@ -7140,12 +7131,45 @@ impl<M: Model> Scheduler<M> {
         requested_tokens: usize,
         kv_len: usize,
     ) -> Result<Option<crate::core::process_memory::PrefillChunkPlan>> {
-        self.settle_materialized_admission(id, kv_len);
-        let own = self
-            .governor_admission_reservations
-            .get(&id)
-            .map_or(0, |admission| admission.reservation.bytes());
-        self.plan_prefill_chunk_owned(requested_tokens, kv_len, 1, own)
+        self.plan_prefill_chunk_for_ids(&[id], requested_tokens, kv_len)
+    }
+
+    /// Plan a chunk of the requests in `rows` prefilled together, each at
+    /// `kv_len`. Their admission reservations hold the K/V the chunk appends,
+    /// which the chunk's own growth counts again: they stay out of the
+    /// baseline, as every single-row chunk leaves its own.
+    fn plan_prefill_chunk_for_rows(
+        &mut self,
+        rows: &[usize],
+        requested_tokens: usize,
+        kv_len: usize,
+    ) -> Result<Option<crate::core::process_memory::PrefillChunkPlan>> {
+        let ids: Vec<RequestId> = rows
+            .iter()
+            .filter_map(|&row| self.slots.get(row)?.as_ref().map(|state| state.id))
+            .collect();
+        anyhow::ensure!(
+            ids.len() == rows.len(),
+            "prefill chunk planned for an empty row"
+        );
+        self.plan_prefill_chunk_for_ids(&ids, requested_tokens, kv_len)
+    }
+
+    fn plan_prefill_chunk_for_ids(
+        &mut self,
+        ids: &[RequestId],
+        requested_tokens: usize,
+        kv_len: usize,
+    ) -> Result<Option<crate::core::process_memory::PrefillChunkPlan>> {
+        for &id in ids {
+            self.settle_materialized_admission(id, kv_len);
+        }
+        let own = ids
+            .iter()
+            .filter_map(|id| self.governor_admission_reservations.get(id))
+            .map(|admission| admission.reservation.bytes())
+            .sum();
+        self.plan_prefill_chunk_owned(requested_tokens, kv_len, ids.len(), own)
     }
 
     /// A prefix restored in place from immutable blocks is resident: those
@@ -17227,18 +17251,8 @@ impl<M: Model> Scheduler<M> {
                     .as_ref()
                     .is_some_and(|state| state.pixel_values.is_none())
             });
-        // A single row's own admission reservation already holds room for
-        // its prefill: like every later chunk of that row, the first leaves
-        // it out of the baseline instead of counting it twice.
-        let own_reserved_bytes = match prefill_rows.as_slice() {
-            [row] => self.slots[*row]
-                .as_ref()
-                .and_then(|state| self.governor_admission_reservations.get(&state.id))
-                .map_or(0, |admission| admission.reservation.bytes()),
-            _ => 0,
-        };
         let prefill_plan =
-            match self.plan_prefill_chunk_owned(requested_tokens, 0, b, own_reserved_bytes) {
+            match self.plan_prefill_chunk_for_rows(&prefill_rows, requested_tokens, 0) {
                 Ok(plan) => plan,
                 Err(error) if row_by_row_fallback && is_row_memory_refusal(&error) => {
                     tracing::info!(
@@ -21334,7 +21348,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             // at once, prefill the rows one at a time instead, so only a row
             // that cannot fit alone is refused.
             let requested_tokens = usize::try_from(max_prompt_len.min(2_048))?;
-            let fits = match self.plan_prefill_chunk(requested_tokens, 0, batch) {
+            let fits = match self.plan_prefill_chunk_for_rows(active_rows, requested_tokens, 0) {
                 Ok(_) => true,
                 Err(error) if is_row_memory_refusal(&error) => false,
                 Err(error) => return Err(error),
@@ -21368,8 +21382,11 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             let mut final_start = 0_i32;
             while start < max_prompt_len {
                 let requested_tokens = usize::try_from((max_prompt_len - start).min(2_048))?;
-                let prefill_plan =
-                    self.plan_prefill_chunk(requested_tokens, usize::try_from(start)?, batch)?;
+                let prefill_plan = self.plan_prefill_chunk_for_rows(
+                    active_rows,
+                    requested_tokens,
+                    usize::try_from(start)?,
+                )?;
                 let selected_tokens = prefill_plan
                     .as_ref()
                     .map_or(requested_tokens, |plan| plan.selected_tokens);
@@ -21714,7 +21731,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             } else {
                 remaining.min(prefill_chunk_size.max(1))
             };
-            let mut prefill_plan = self.plan_prefill_chunk(n as usize, pos as usize, 1)?;
+            let mut prefill_plan = self.plan_prefill_chunk_for(id, n as usize, pos as usize)?;
             if let Some(plan) = prefill_plan.as_ref() {
                 n = plan.selected_tokens as i32;
             }
@@ -21753,7 +21770,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
                     .is_some_and(|plan| plan.selected_tokens < n as usize)
                 {
                     drop(prefill_plan.take());
-                    prefill_plan = self.plan_prefill_chunk(n as usize, pos as usize, 1)?;
+                    prefill_plan = self.plan_prefill_chunk_for(id, n as usize, pos as usize)?;
                     if prefill_plan
                         .as_ref()
                         .is_some_and(|plan| plan.selected_tokens < n as usize)
@@ -24276,7 +24293,7 @@ mod tests {
         ));
 
         let plan = scheduler
-            .plan_prefill_chunk(2048, 0, 1)
+            .plan_prefill_chunk_owned(2048, 0, 1, 0)
             .expect("the cache must give way")
             .expect("governed plan");
 
@@ -24297,7 +24314,7 @@ mod tests {
         let (scheduler, _governor, _cache, _specs) =
             scheduler_with_metered_hot_cache(23 * GIB, &[]);
         let error = scheduler
-            .plan_prefill_chunk(2048, 0, 1)
+            .plan_prefill_chunk_owned(2048, 0, 1, 0)
             .expect_err("no room and nothing to evict");
         assert!(matches!(
             error.downcast_ref::<SchedulerError>(),
@@ -30912,15 +30929,28 @@ mod tests {
             .expect("admit second");
 
         // Usage that leaves room for one row's prefill, not for both at once.
+        // Each plan leaves the prefilled rows' own admission reservations out
+        // of the baseline: a row alone still counts the other's.
         let one = crate::core::process_memory::ProcessMemoryGovernor::prefill_chunk_growth(
             prompt, 0, 1, &meta,
         );
         let both = crate::core::process_memory::ProcessMemoryGovernor::prefill_chunk_growth(
             prompt, 0, 2, &meta,
         );
+        let own = |id| {
+            scheduler.governor_admission_reservations[&id]
+                .reservation
+                .bytes()
+        };
+        let (own_first, own_second) = (own(first), own(second));
+        assert!(
+            both - one > own_first.max(own_second),
+            "a row's prefill outgrows its own admission reservation"
+        );
+        let slack = (both - one - own_first.max(own_second)) / 2;
         let target = governor.reservation_target_bytes();
-        let reserved = governor.snapshot().reserved_bytes;
-        usage.store(target - reserved - (one + both) / 2, Ordering::Relaxed);
+        let others = governor.snapshot().reserved_bytes - own_first - own_second;
+        usage.store(target - others - both + slack, Ordering::Relaxed);
         governor.refresh_process();
         governor.refresh_process();
 
