@@ -68,3 +68,6 @@ pub fn vision_input_config(
         true,
     )
 }
+
+#[cfg(all(test, unix))]
+mod verify_rows_tests;

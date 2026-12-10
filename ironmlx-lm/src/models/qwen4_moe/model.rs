@@ -469,6 +469,60 @@ impl Qwen4TextModel {
             }
             return result;
         }
+        // Equal verification windows from several requests that fit the M5
+        // Q1 kernels' width run as one layer-major pass.
+        if mode.is_verify()
+            && batch > 1
+            && capture_layers.is_empty()
+            && embeddings.is_none()
+            && lengths.iter().all(|&n| n == seq)
+            && self.verify_rows_ready(batch, seq as usize, target)
+            && rows.iter().all(|row| row.position > 0)
+        {
+            let row_positions = (0..batch as i32)
+                .map(|r| {
+                    position_ids
+                        .map(|p| p.slice(&[0, r, 0][..], &[3, r + 1, seq][..]))
+                        .transpose()
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let result = self.forward_verify_rows_on(&tokens, &mut rows, &row_positions, target);
+            for row in rows {
+                for (index, state) in row.layers.into_iter().enumerate() {
+                    let LayerCache::Flash(layer) = &mut cache[index] else {
+                        unreachable!()
+                    };
+                    layer.rows.push(state);
+                }
+            }
+            let (hidden, mut prefixes) = match result {
+                Ok(output) => output,
+                Err(err) => {
+                    for layer in cache.iter_mut() {
+                        let LayerCache::Flash(layer) = layer else {
+                            unreachable!()
+                        };
+                        layer.refresh_offsets();
+                        layer.prefixes.clear();
+                    }
+                    return Err(err);
+                }
+            };
+            for (index, layer) in cache.iter_mut().enumerate() {
+                let LayerCache::Flash(layer) = layer else {
+                    unreachable!()
+                };
+                layer.refresh_offsets();
+                layer.prefixes = std::mem::take(&mut prefixes[index]);
+            }
+            let hidden =
+                mlx::ops::shape::concatenate_on(&hidden.iter().collect::<Vec<_>>(), 0, target)?;
+            let context_hidden = Array::zeros([batch as i32, seq, 0], Dtype::Bfloat16)?;
+            return Ok(DFlash2TargetOutput {
+                hidden,
+                context_hidden,
+            });
+        }
         let bases: Vec<_> = rows.iter().map(FlashCache::snapshot).collect();
         let mut prefixes: Vec<Vec<Vec<LayerSnapshot>>> = (0..cache.len())
             .map(|_| (0..batch).map(|_| Vec::new()).collect())
@@ -918,11 +972,13 @@ impl Model for Qwen4TextModel {
         verify_width: usize,
     ) -> bool {
         // Qwen4 MTP uses the same row-private Q=1 arithmetic in the
-        // ordinary and verification paths, including expert paging. Several
-        // rows verify one at a time, so where ordinary decode runs them as
-        // one batch, MTP serves a single row and retires when a second joins.
+        // ordinary and verification paths, including expert paging. Where
+        // ordinary decode runs several rows as one batch, MTP keeps only the
+        // window shape that also verifies them in one pass, and otherwise
+        // retires so the rows decode batched.
         self.use_mtp_hidden()
             && (batch_width == 1
+                || self.verify_rows_ready(batch_width, verify_width, StreamOrDevice::Default)
                 || (batch_width > 1
                     && !self.batched_decode_ready(StreamOrDevice::Default)
                     && !self.native_paged_batching_enabled()))

@@ -101,6 +101,17 @@ pub trait MtpSpeculativeModel: Model {
         false
     }
 
+    /// Whether several rows' MTP windows should open together. A model whose
+    /// one-pass verification of several rows needs windows of equal width
+    /// returns true; the scheduler then lets rows that finish their verified
+    /// tokens first wait for the others instead of verifying alone, and
+    /// narrows every row's drafts to the widest window
+    /// [`Self::supports_exact_batched_speculative_verify`] accepts for the
+    /// batch, where otherwise only the configured width is tried.
+    fn mtp_windows_in_lockstep(&self) -> bool {
+        false
+    }
+
     /// The format of the prefix state this head's `cache` keeps when it is
     /// not dense K/V layers, which a saved prefix names in its key. `None`:
     /// the cache's dense layers are the whole state.

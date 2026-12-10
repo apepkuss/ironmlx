@@ -1236,6 +1236,130 @@ impl BatchLinearBlock {
     }
 }
 
+/// A verification window of `SEQ` tokens from each of `ROWS` requests
+/// through a linear-attention layer, at most four positions in all. The
+/// mixers and experts take every position as one position-stable width, as
+/// [`LinearBlock`] does for one request's window; each request's GDN runs
+/// [`Delta::trace`] on its own tokens and state. Every position's arithmetic
+/// is therefore that of the single-request window, which is that of decode.
+pub(super) struct WindowRowsLinearBlock {
+    graph: CompiledFn,
+    rows: usize,
+    seq: usize,
+}
+
+impl WindowRowsLinearBlock {
+    pub(super) fn new(
+        attn: &super::hyper::HyperConnection,
+        delta: &Delta,
+        mlp: &super::hyper::HyperConnection,
+        experts: &Experts,
+        rows: usize,
+        seq: usize,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            rows >= 2 && seq >= 2 && rows * seq <= 4,
+            "invalid Qwen4 verify window rows"
+        );
+        let DeltaWeights::M5(delta) = &delta.weights else {
+            bail!("expected Qwen4 M5 GDN")
+        };
+        let delta = Arc::clone(&delta.weights);
+        let experts = Arc::clone(&experts.0.weights);
+        let attn = attn
+            .compiled_weights()
+            .context("missing M5 attention mixer")?;
+        let mlp = mlp.compiled_weights().context("missing M5 expert mixer")?;
+        let graph = compile(
+            move |inputs| {
+                let execute = || -> Result<Vec<Array>> {
+                    let target = StreamOrDevice::Default;
+                    let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+                    let _linear = crate::nn::position_stable_linear::scope();
+                    let _experts = moe_fast_path::scope();
+                    let branch = attn
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("attention mixer poisoned"))?
+                        .branch_on(inputs[0], target)?;
+                    let width = branch.input.shape().as_slice()[2];
+                    let gdn = delta.lock().map_err(|_| anyhow::anyhow!("GDN poisoned"))?;
+                    let mut ys = Vec::with_capacity(rows);
+                    let mut states = Vec::with_capacity(rows * seq * 2);
+                    for r in 0..rows {
+                        let (lo, hi) = ((r * seq) as i32, ((r + 1) * seq) as i32);
+                        let x = branch.input.slice(&[0, lo, 0][..], &[1, hi, width][..])?;
+                        let mut out =
+                            Delta::trace(&gdn, &[&x, inputs[1 + 2 * r], inputs[2 + 2 * r]])?
+                                .into_iter();
+                        ys.push(out.next().context("missing GDN output")?);
+                        states.extend(out);
+                    }
+                    drop(gdn);
+                    let y =
+                        mlx::ops::shape::concatenate_on(&ys.iter().collect::<Vec<_>>(), 1, target)?;
+                    let branch = mlp
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("expert mixer poisoned"))?
+                        .after_branch_on(&branch, &y, target)?;
+                    let y = experts
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("experts poisoned"))?
+                        .forward_qwen4_branch_on(&branch, target, 0)?;
+                    Ok(std::iter::once(y).chain(states).collect())
+                };
+                execute().map_err(|e| mlx::Error::Mlx(e.to_string()))
+            },
+            ShapeMode::Fixed,
+        )?;
+        Ok(Self { graph, rows, seq })
+    }
+
+    pub(super) fn shape(&self) -> (usize, usize) {
+        (self.rows, self.seq)
+    }
+
+    /// `input` holds each request's window in turn, `[1, rows * seq, hc *
+    /// hidden]`. Each cache advances by its window and records one prefix
+    /// snapshot per token in `captures[row]`.
+    pub(super) fn forward(
+        &self,
+        input: &Array,
+        caches: &mut [&mut GatedDeltaCache],
+        captures: &mut [Vec<super::text_model::LayerSnapshot>],
+    ) -> Result<Array> {
+        let (rows, seq) = (self.rows, self.seq);
+        anyhow::ensure!(
+            caches.len() == rows
+                && captures.len() == rows
+                && input.shape().as_slice()[1] == (rows * seq) as i32,
+            "invalid Qwen4 verify window rows"
+        );
+        let mut inputs = vec![input];
+        for cache in caches.iter() {
+            inputs.extend([cache.conv_state(), cache.recurrent_state()]);
+        }
+        let outputs = self.graph.invoke_metal_block(&inputs)?;
+        anyhow::ensure!(
+            outputs.len() == 1 + rows * seq * 2,
+            "invalid Qwen4 verify window outputs"
+        );
+        let mut outputs = outputs.into_iter();
+        let y = outputs.next().unwrap();
+        for (cache, capture) in caches.iter_mut().zip(captures.iter_mut()) {
+            for _ in 0..seq {
+                cache.advance(&[1])?;
+                cache.update_conv(outputs.next().unwrap());
+                cache.update_recurrent(outputs.next().unwrap());
+                capture.push(super::text_model::LayerSnapshot::Linear(
+                    cache.snapshot(),
+                    None,
+                ));
+            }
+        }
+        Ok(y)
+    }
+}
+
 /// Parallelize the long hidden dimension of HC's skinny projection, then
 /// combine lane partials in the single-token order.
 pub(super) fn hc_projection_on(

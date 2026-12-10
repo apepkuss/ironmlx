@@ -230,6 +230,38 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         self.qwen4_m5.is_enabled() && self.layer_major_verify
     }
 
+    /// Layer-major verification records every row's recurrent state after
+    /// each verified token, so a window that rejects drafts keeps its
+    /// accepted prefix instead of replaying it.
+    fn supports_mtp_accepted_prefix_restore(&self) -> bool {
+        self.has_parallel_mtp_verifier()
+    }
+
+    /// Two rows verify in one pass only with equal two-token windows.
+    fn mtp_windows_in_lockstep(&self) -> bool {
+        self.has_parallel_mtp_verifier()
+    }
+
+    fn begin_mtp_accepted_prefix_capture(
+        &self,
+        cache: &mut [crate::core::cache::layer::LayerCache],
+    ) -> Result<()> {
+        for layer in cache {
+            layer.begin_speculative_prefix_capture()?;
+        }
+        Ok(())
+    }
+
+    fn restore_mtp_accepted_prefix_rows_on(
+        &self,
+        cache: &mut [crate::core::cache::layer::LayerCache],
+        snapshots: &[crate::core::cache::layer::LayerCacheSnapshot],
+        accepted_lens: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        self.restore_prefix_rows_on(cache, snapshots, accepted_lens, target)
+    }
+
     fn try_restore_mtp_single_prefix_on(
         &self,
         cache: &mut [crate::core::cache::layer::LayerCache],

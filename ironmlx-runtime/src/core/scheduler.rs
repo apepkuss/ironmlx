@@ -9144,15 +9144,49 @@ impl<M: Model> Scheduler<M> {
         context_tokens: usize,
         remaining_tokens: usize,
         kv_bits: Option<TurboQuantKVBits>,
-    ) -> bool {
-        let max_draft_tokens = cfg.max_draft_tokens.min(remaining_tokens);
-        max_draft_tokens > 0
-            && model.supports_exact_batched_speculative_verify_for_kv_cache(
-                batch_width,
-                context_tokens,
-                max_draft_tokens.saturating_add(1),
-                kv_bits,
-            )
+    ) -> bool
+    where
+        M: MtpSpeculativeModel,
+    {
+        Self::exact_verify_draft_cap(
+            model,
+            cfg.max_draft_tokens.min(remaining_tokens),
+            batch_width,
+            context_tokens,
+            kv_bits,
+        ) > 0
+    }
+
+    /// The most draft tokens per row, up to `max_draft_tokens`, whose
+    /// windows the model verifies exactly for `batch_width` rows; 0 if none.
+    /// A model with lockstep windows can take narrower windows from more rows
+    /// at once; for every other model only the full width counts.
+    fn exact_verify_draft_cap(
+        model: &M,
+        max_draft_tokens: usize,
+        batch_width: usize,
+        context_tokens: usize,
+        kv_bits: Option<TurboQuantKVBits>,
+    ) -> usize
+    where
+        M: MtpSpeculativeModel,
+    {
+        let narrowest = if model.mtp_windows_in_lockstep() {
+            1
+        } else {
+            max_draft_tokens
+        };
+        (narrowest.max(1)..=max_draft_tokens)
+            .rev()
+            .find(|&draft| {
+                model.supports_exact_batched_speculative_verify_for_kv_cache(
+                    batch_width,
+                    context_tokens,
+                    draft + 1,
+                    kv_bits,
+                )
+            })
+            .unwrap_or(0)
     }
 
     pub(crate) fn native_mtp_fresh_exact_verify_eligible(
@@ -14888,8 +14922,12 @@ impl<M: Model> Scheduler<M> {
         }
 
         let mut events = Vec::with_capacity(active_rows.len());
+        // A model that verifies several rows in one pass only for equal
+        // windows opens them together: rows that ran out of verified tokens
+        // wait, without a window of their own, until every row has.
+        let lockstep = model.mtp_windows_in_lockstep();
 
-        let rows_needing_prefill = active_rows
+        let mut rows_needing_prefill = active_rows
             .iter()
             .copied()
             .filter(|row_idx| {
@@ -14899,6 +14937,9 @@ impl<M: Model> Scheduler<M> {
                     .is_some_and(|row| row.pending_tokens.is_empty())
             })
             .collect::<Vec<_>>();
+        if lockstep && rows_needing_prefill.len() != active_rows.len() {
+            rows_needing_prefill.clear();
+        }
         self.fill_mtp_windows_batched(
             &rows_needing_prefill,
             cfg,
@@ -14910,20 +14951,24 @@ impl<M: Model> Scheduler<M> {
             reborrow_mtp_window_observations(&mut observations),
         )?;
 
+        let mut emitting_rows = Vec::with_capacity(active_rows.len());
         for &row_idx in &active_rows {
-            let token = mtp_state
+            let pending = &mut mtp_state
                 .rows
                 .get_mut(&row_idx)
                 .ok_or_else(|| anyhow!("step_mtp_batch: row {row_idx} MTP state absent"))?
-                .pending_tokens
-                .pop_front()
-                .ok_or_else(|| {
-                    anyhow!("step_mtp_batch: row {row_idx} pending token queue is empty")
-                })?;
+                .pending_tokens;
+            if lockstep && pending.is_empty() {
+                continue;
+            }
+            let token = pending.pop_front().ok_or_else(|| {
+                anyhow!("step_mtp_batch: row {row_idx} pending token queue is empty")
+            })?;
+            emitting_rows.push(row_idx);
             events.push(self.emit_token_for_row(row_idx, token)?);
         }
 
-        let rows_needing_postfill = active_rows
+        let mut rows_needing_postfill = emitting_rows
             .iter()
             .zip(events.iter())
             .filter_map(|(&row_idx, event)| event.finish_reason.is_none().then_some(row_idx))
@@ -14934,6 +14979,20 @@ impl<M: Model> Scheduler<M> {
                     .is_some_and(|row| row.pending_tokens.is_empty())
             })
             .collect::<Vec<_>>();
+        if lockstep {
+            let unfinished: Vec<usize> = active_rows
+                .iter()
+                .copied()
+                .filter(|&row_idx| self.slots[row_idx].as_ref().is_some_and(|s| !s.finished))
+                .collect();
+            let all_drained = unfinished.iter().all(|row_idx| {
+                mtp_state
+                    .rows
+                    .get(row_idx)
+                    .is_some_and(|row| row.pending_tokens.is_empty())
+            });
+            rows_needing_postfill = if all_drained { unfinished } else { Vec::new() };
+        }
         if refill_after_emit {
             self.fill_mtp_windows_batched(
                 &rows_needing_postfill,
@@ -15270,6 +15329,24 @@ impl<M: Model> Scheduler<M> {
         }
         if contexts.is_empty() {
             return Ok(());
+        }
+        if contexts.len() > 1 && model.mtp_windows_in_lockstep() {
+            let rows: Vec<usize> = contexts.iter().map(|ctx| ctx.row_idx).collect();
+            let context_tokens = contexts
+                .iter()
+                .map(|ctx| ctx.verify_start_pos.max(0) as usize + 1)
+                .max()
+                .unwrap_or(0);
+            let cap = Self::exact_verify_draft_cap(
+                model,
+                max_supported_draft_tokens,
+                contexts.len(),
+                context_tokens,
+                self.kv_cache_turboquant_bits_for_rows(&rows)?,
+            );
+            for ctx in &mut contexts {
+                ctx.draft_budget = ctx.draft_budget.min(cap);
+            }
         }
         let policy_batch_width = self
             .slots

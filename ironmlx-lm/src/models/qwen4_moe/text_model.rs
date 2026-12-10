@@ -93,6 +93,7 @@ struct Layer {
     sparse_decode: Option<super::ordinary_decode::SparseBlock>,
     linear_block: Option<super::qwen4_m5::LinearBlock>,
     batch_linear_block: Option<super::qwen4_m5::BatchLinearBlock>,
+    window_rows_block: Option<super::qwen4_m5::WindowRowsLinearBlock>,
     attention: Attention,
     ple: Option<PleLayer>,
     attn_hc: HyperConnection,
@@ -358,6 +359,7 @@ impl Qwen4TextModel {
                 sparse_decode: None,
                 linear_block: None,
                 batch_linear_block: None,
+                window_rows_block: None,
                 attention,
                 ple,
                 attn_hc: HyperConnection::from_weights(
@@ -410,6 +412,14 @@ impl Qwen4TextModel {
                     delta,
                     &layer.mlp_hc,
                     experts,
+                )?);
+                layer.window_rows_block = Some(super::qwen4_m5::WindowRowsLinearBlock::new(
+                    &layer.attn_hc,
+                    delta,
+                    &layer.mlp_hc,
+                    experts,
+                    Self::VERIFY_WINDOW_ROWS.0,
+                    Self::VERIFY_WINDOW_ROWS.1,
                 )?);
             }
             if let (Attention::Linear(delta), Moe::Resident(experts)) =
@@ -970,6 +980,215 @@ impl Qwen4TextModel {
             cache.restore(&base)?;
         }
         result
+    }
+
+    /// The one multi-request verification shape with its own layer-major
+    /// path: two requests with two tokens each fill the four positions the
+    /// M5 Q1 kernels take in one pass.
+    pub(crate) const VERIFY_WINDOW_ROWS: (usize, usize) = (2, 2);
+
+    /// Whether [`Self::forward_verify_rows_on`] can take `rows` windows of
+    /// `seq` tokens.
+    pub(crate) fn verify_rows_ready(
+        &self,
+        rows: usize,
+        seq: usize,
+        target: StreamOrDevice,
+    ) -> bool {
+        (rows, seq) == Self::VERIFY_WINDOW_ROWS
+            && self.batched_decode_ready(target)
+            && self.layer_major_verify
+    }
+
+    /// Verification windows of equal width from several requests in one
+    /// layer-major pass. Each position keeps the Q1 arithmetic of its own
+    /// request's [`Self::forward_verify_hidden_tokens_on`]: the mixers,
+    /// experts and head take all positions as one position-stable width, and
+    /// each request's recurrence and attention run on its own tokens and
+    /// state. Returns each request's hidden window and its prefix snapshots by
+    /// layer. On error every cache is restored.
+    pub(crate) fn forward_verify_rows_on(
+        &self,
+        tokens: &[u32],
+        rows: &mut [FlashCache],
+        positions: &[Option<Array>],
+        target: StreamOrDevice,
+    ) -> Result<(Vec<Array>, GroupPrefixes)> {
+        let count = rows.len();
+        ensure!(
+            count > 0 && tokens.len().is_multiple_of(count) && positions.len() == count,
+            "invalid Qwen4 verify rows"
+        );
+        let seq = tokens.len() / count;
+        ensure!(
+            self.verify_rows_ready(count, seq, target),
+            "unsupported Qwen4 verify rows"
+        );
+        self.bind_weight_residency(target);
+        for (r, row) in rows.iter().enumerate() {
+            self.validate_request(&tokens[r * seq..(r + 1) * seq], row, &[])?;
+            ensure!(row.position > 0, "Qwen4 verify rows need a prefix");
+        }
+        let _phase = crate::core::paging_stats::PhaseGuard::enter(
+            crate::core::paging_stats::PagingPhase::Verify,
+        );
+        let bases: Vec<_> = rows.iter().map(FlashCache::snapshot).collect();
+        let result = self.verify_rows_inner(tokens, rows, seq, positions, target);
+        if result.is_err() {
+            for (row, base) in rows.iter_mut().zip(&bases) {
+                row.restore(base)?;
+            }
+        }
+        result
+    }
+
+    fn verify_rows_inner(
+        &self,
+        tokens: &[u32],
+        rows: &mut [FlashCache],
+        seq: usize,
+        positions: &[Option<Array>],
+        target: StreamOrDevice,
+    ) -> Result<(Vec<Array>, GroupPrefixes)> {
+        let count = rows.len();
+        let width = self.config.hc_count * self.config.hidden_size;
+        let ids = Array::try_from((tokens, [1, tokens.len() as i32]))?;
+        let embedding = self.embedding.forward_on(&ids, target)?;
+        let streams = vec![&embedding; self.config.hc_count as usize];
+        let mut hyper = mlx::ops::shape::concatenate_on(&streams, -1, target)?;
+        let window = |a: &Array, r: usize| {
+            let (lo, hi) = ((r * seq) as i32, ((r + 1) * seq) as i32);
+            let w = a.shape().as_slice()[2];
+            a.slice(&[0, lo, 0][..], &[1, hi, w][..])
+        };
+        let mut prefixes: GroupPrefixes = (0..self.layers.len())
+            .map(|_| (0..count).map(|_| Vec::new()).collect())
+            .collect();
+        let mut submitted = SubmittedGroup(None);
+        let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+        for (index, layer) in self.layers.iter().enumerate() {
+            let block = layer.window_rows_block.as_ref().filter(|block| {
+                block.shape() == (count, seq)
+                    && rows.iter().all(|row| match &row.layers[index] {
+                        LayerState::Linear { gdn, ple } => {
+                            gdn.offsets()[0] > 0 && ple.is_some() == layer.ple.is_some()
+                        }
+                        LayerState::Sparse(_) => false,
+                    })
+            });
+            hyper = if let Some(block) = block {
+                let mut ple_states: Vec<Vec<super::ple::PleState>> =
+                    (0..count).map(|_| Vec::new()).collect();
+                let input = if let Some(ple) = &layer.ple {
+                    let mut deltas = Vec::with_capacity(count);
+                    for (r, row) in rows.iter_mut().enumerate() {
+                        let LayerState::Linear {
+                            ple: Some(state), ..
+                        } = &mut row.layers[index]
+                        else {
+                            unreachable!()
+                        };
+                        deltas.push(ple.forward_collect_on(
+                            &window(&hyper, r)?,
+                            &tokens[r * seq..(r + 1) * seq],
+                            None,
+                            state,
+                            Some(&mut ple_states[r]),
+                            target,
+                        )?);
+                    }
+                    &hyper
+                        + &mlx::ops::shape::concatenate_on(
+                            &deltas.iter().collect::<Vec<_>>(),
+                            1,
+                            target,
+                        )?
+                } else {
+                    hyper.clone()
+                };
+                let mut caches = Vec::with_capacity(count);
+                for row in rows.iter_mut() {
+                    let position = row.position;
+                    let LayerState::Linear { gdn, .. } = &mut row.layers[index] else {
+                        unreachable!()
+                    };
+                    ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
+                    caches.push(&mut **gdn);
+                }
+                let y = block.forward(&input, &mut caches, &mut prefixes[index])?;
+                for (snapshots, states) in prefixes[index].iter_mut().zip(ple_states) {
+                    for (snapshot, ple) in snapshots.iter_mut().zip(states) {
+                        if let LayerSnapshot::Linear(_, state) = snapshot {
+                            *state = Some(ple);
+                        }
+                    }
+                }
+                y
+            } else {
+                match (&layer.attention, &layer.mlp) {
+                    (Attention::Sparse(attention), Moe::Qwen4M5(moe))
+                        if self.active_pages.is_none()
+                            && rows
+                                .iter()
+                                .all(|row| matches!(row.layers[index], LayerState::Sparse(_))) =>
+                    {
+                        let _linear = crate::nn::product_stable_qmm::scope();
+                        let branch = layer.attn_hc.branch_on(&hyper, target)?;
+                        let mut ys = Vec::with_capacity(count);
+                        for (r, row) in rows.iter_mut().enumerate() {
+                            let position = row.position;
+                            let LayerState::Sparse(state) = &mut row.layers[index] else {
+                                unreachable!()
+                            };
+                            ensure!(state.offset == position, "Qwen4 QSA position mismatch");
+                            ys.push(attention.forward_window_on(
+                                &window(&branch.input, r)?,
+                                state,
+                                positions[r].as_ref(),
+                                true,
+                                target,
+                            )?);
+                        }
+                        let y = mlx::ops::shape::concatenate_on(
+                            &ys.iter().collect::<Vec<_>>(),
+                            1,
+                            target,
+                        )?;
+                        let mlp = layer.mlp_hc.after_branch_on(&branch, &y, target)?;
+                        let _scope = crate::nn::moe_fast_path::scope();
+                        moe.forward_branch_on(&mlp, target, index as i32)?
+                    }
+                    _ => anyhow::bail!("Qwen4 verify rows: layer {index} has no batched path"),
+                }
+            };
+            ensure!(
+                hyper.shape().as_slice() == [1, (count * seq) as i32, width],
+                "Qwen4 verify rows hidden shape"
+            );
+            if index % 4 == 3 {
+                mlx::transforms::async_eval(&[&hyper])?;
+                submitted.0 = Some(hyper.clone());
+            }
+        }
+        let hidden = if self.use_mtp_hidden() {
+            hyper
+        } else {
+            let mut mixed = Vec::with_capacity(count * seq);
+            for token in 0..(count * seq) as i32 {
+                let input = hyper.slice(&[0, token, 0][..], &[1, token + 1, width][..])?;
+                mixed.push(self.scheduler_hidden_on(&input, target)?);
+            }
+            mlx::ops::shape::concatenate_on(&mixed.iter().collect::<Vec<_>>(), 1, target)?
+        };
+        let hidden = (0..count)
+            .map(|r| window(&hidden, r))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        mlx::transforms::eval(&hidden.iter().collect::<Vec<_>>())?;
+        submitted.0 = None;
+        for row in rows.iter_mut() {
+            row.position += seq as i32;
+        }
+        Ok((hidden, prefixes))
     }
 
     #[allow(clippy::too_many_arguments)]
