@@ -25,10 +25,24 @@ impl Array {
             .map_err(crate::Error::from)
     }
 
-    /// Construct an owned, byte-exact tensor (the input bytes are copied).
+    /// Construct an owned, evaluated, byte-exact tensor (the input bytes are
+    /// copied).
     pub fn from_bytes(data: &[u8], shape: &[i32], dtype: Dtype) -> Result<Self> {
         Ok(Self::from_inner(
             mlx_sys::array::ffi::array_from_bytes(data, shape, dtype as u8)
+                .map_err(crate::Error::from)?,
+        ))
+    }
+
+    /// [`Self::from_bytes`] of `first` followed by `second`, copied once.
+    pub fn from_byte_pair(
+        first: &[u8],
+        second: &[u8],
+        shape: &[i32],
+        dtype: Dtype,
+    ) -> Result<Self> {
+        Ok(Self::from_inner(
+            mlx_sys::array::ffi::array_from_byte_pair(first, second, shape, dtype as u8)
                 .map_err(crate::Error::from)?,
         ))
     }

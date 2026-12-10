@@ -35,6 +35,12 @@ pub mod ffi {
         fn array_pending_first_input(a: &MlxArray) -> UniquePtr<MlxArray>;
         fn array_read_bytes(a: &MlxArray, offset: usize, output: &mut [u8]) -> Result<()>;
         fn array_from_bytes(data: &[u8], shape: &[i32], dtype: u8) -> Result<UniquePtr<MlxArray>>;
+        fn array_from_byte_pair(
+            first: &[u8],
+            second: &[u8],
+            shape: &[i32],
+            dtype: u8,
+        ) -> Result<UniquePtr<MlxArray>>;
 
         // from_slice family — Result-wrapped per the shim throw rule
         // (MLX may throw on shape×dtype size mismatch).

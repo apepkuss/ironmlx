@@ -6,6 +6,7 @@
 #include <string>
 #include <type_traits>
 
+#include "mlx/allocator.h"
 #include "mlx/dtype.h"
 #include "mlx/ops.h"
 #include "mlx/transforms.h"
@@ -163,25 +164,35 @@ void array_read_bytes(const MlxArray& a, size_t offset, rust::Slice<uint8_t> out
   }
   if (output.size()) std::memcpy(output.data(), a.data<char>() + offset, output.size());
 }
-std::unique_ptr<MlxArray> array_from_bytes(rust::Slice<const uint8_t> data, rust::Slice<const int32_t> shape, uint8_t dtype) {
+std::unique_ptr<MlxArray> array_from_byte_pair(rust::Slice<const uint8_t> first, rust::Slice<const uint8_t> second, rust::Slice<const int32_t> shape, uint8_t dtype) {
   auto dt = dtype_from_u8(dtype);
   size_t count = 1;
   for (auto dim : shape) {
     if (dim < 0 || (dim && count > SIZE_MAX / static_cast<size_t>(dim))) throw std::invalid_argument("snapshot shape overflow");
     count *= dim;
   }
-  if (count > SIZE_MAX / dt.size() || count * dt.size() != data.size()) throw std::invalid_argument("snapshot byte count mismatch");
+  const size_t size = first.size() + second.size();
+  if (size < first.size() || count > SIZE_MAX / dt.size() || count * dt.size() != size) throw std::invalid_argument("snapshot byte count mismatch");
   // C++/Rust scalar bool values require a canonical representation.
   if (dt == mlx::core::bool_) {
-    for (auto byte : data) if (byte > 1) throw std::invalid_argument("snapshot bool byte must be 0 or 1");
+    for (auto byte : first) if (byte > 1) throw std::invalid_argument("snapshot bool byte must be 0 or 1");
+    for (auto byte : second) if (byte > 1) throw std::invalid_argument("snapshot bool byte must be 0 or 1");
   }
-  // Preserve the tensor's bounded dimensions instead of flattening byte count
-  // into a single int32 dimension (which would reject tensors over 2 GiB).
-  mlx::core::Shape byte_shape(shape.begin(), shape.end());
-  byte_shape.push_back(static_cast<int32_t>(dt.size()));
-  mlx::core::array bytes(data.data(), byte_shape, mlx::core::uint8);
-  auto typed = mlx::core::view(bytes, dt);
-  return std::make_unique<MlxArray>(mlx::core::reshape(typed, mlx::core::Shape(shape.begin(), shape.end())));
+  // An evaluated copy: no graph node waits on, or is shared before, a GPU
+  // evaluation.
+  auto owned = mlx::core::allocator::malloc(size);
+  if (size) {
+    auto buffer = owned.buffer();
+    auto* out = static_cast<uint8_t*>(buffer.raw_ptr());
+    if (!first.empty()) std::memcpy(out, first.data(), first.size());
+    if (!second.empty()) std::memcpy(out + first.size(), second.data(), second.size());
+  }
+  return std::make_unique<MlxArray>(
+      mlx::core::array(std::move(owned), mlx::core::Shape(shape.begin(), shape.end()), dt));
+}
+
+std::unique_ptr<MlxArray> array_from_bytes(rust::Slice<const uint8_t> data, rust::Slice<const int32_t> shape, uint8_t dtype) {
+  return array_from_byte_pair(data, rust::Slice<const uint8_t>(), shape, dtype);
 }
 
 bool array_is_available(const MlxArray& a) {
