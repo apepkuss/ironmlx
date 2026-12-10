@@ -800,28 +800,53 @@ pub struct RawRows {
     pub data: Vec<u8>,
 }
 impl RawRows {
-    pub fn into_array(self, staging_budget: usize) -> Result<mlx::Array> {
-        let mut header = serde_json::to_vec(
-            &serde_json::json!({"rows":{"dtype":self.info.dtype,"shape":self.info.shape,"data_offsets":[0,self.data.len()]}}),
-        )?;
-        while header.len() % 8 != 0 {
-            header.push(b' ');
-        }
-        ensure!(
-            (self.data.len() + header.len() + 8)
-                .checked_mul(3)
-                .is_some_and(|n| n <= staging_budget),
-            "raw decoder exceeds staging budget"
-        );
-        let mut envelope = Vec::with_capacity(8 + header.len() + self.data.len());
-        envelope.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        envelope.extend(header);
-        envelope.extend(self.data);
-        let mut reader = mlx::io::Reader::from_bytes(&envelope);
-        let (mut arrays, _) = mlx::io::load_safetensors_from_reader(&mut reader)?;
-        let array = arrays.remove("rows").context("decoder returned no rows")?;
-        array.eval()?;
-        Ok(array)
+    /// Row `index` as an evaluated MLX array copied once from the read
+    /// buffer, followed along axis 1 by the same row of `joined` when given
+    /// (a byte concatenation, since a single row leads both). The copy needs
+    /// no GPU work, so a load never waits for queued model work.
+    pub fn row_array(&self, index: u64, joined: Option<&RawRows>) -> Result<mlx::Array> {
+        let first = self.row_bytes(index)?;
+        let mut shape = self
+            .info
+            .shape
+            .iter()
+            .map(|&dim| i32::try_from(dim).context("raw row dimension overflow"))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(shape.len() >= 2, "raw rows need a row axis and columns");
+        shape[0] = 1;
+        let second = match joined {
+            Some(other) => {
+                let (a, b) = (&self.info.shape, &other.info.shape);
+                ensure!(
+                    self.info.dtype == other.info.dtype && a.len() == b.len() && a[2..] == b[2..],
+                    "rows cannot be joined along axis 1"
+                );
+                shape[1] += i32::try_from(b[1]).context("raw row dimension overflow")?;
+                other.row_bytes(index)?
+            }
+            None => &[],
+        };
+        let dtype = match self.info.dtype.as_str() {
+            "U8" => mlx::Dtype::Uint8,
+            "U16" => mlx::Dtype::Uint16,
+            "U32" => mlx::Dtype::Uint32,
+            "I8" => mlx::Dtype::Int8,
+            "I16" => mlx::Dtype::Int16,
+            "I32" => mlx::Dtype::Int32,
+            "F16" => mlx::Dtype::Float16,
+            "BF16" => mlx::Dtype::Bfloat16,
+            "F32" => mlx::Dtype::Float32,
+            other => anyhow::bail!("unsupported raw row dtype {other}"),
+        };
+        Ok(mlx::Array::from_byte_pair(first, second, &shape, dtype)?)
+    }
+
+    fn row_bytes(&self, index: u64) -> Result<&[u8]> {
+        let count = *self.info.shape.first().context("scalar rows")?;
+        ensure!(index < count, "raw row index out of bounds");
+        let bytes = self.data.len() / usize::try_from(count)?;
+        let start = usize::try_from(index)? * bytes;
+        Ok(&self.data[start..start + bytes])
     }
 }
 type IoJob = Box<dyn FnOnce() + Send + 'static>;

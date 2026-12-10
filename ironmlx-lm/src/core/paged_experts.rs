@@ -100,13 +100,13 @@ mod tests {
         let (_fixture, files, spec) = fixture();
         let mut cache = PagedExperts::new(files, vec![spec], 5888, 16 * 1024, 3840).unwrap();
         assert_eq!(cache.max_batch_experts(0).unwrap(), 1);
-        let pinned = cache.lease(0, 0, ().into()).unwrap();
-        assert!(cache.lease(0, 1, ().into()).is_err());
+        let pinned = cache.lease(0, 0).unwrap();
+        assert!(cache.lease(0, 1).is_err());
         assert_eq!(cache.stats().charged_bytes, 5888);
-        let hit = cache.lease(0, 0, ().into()).unwrap();
+        let hit = cache.lease(0, 0).unwrap();
         drop(hit);
         drop(pinned);
-        let next = cache.lease(0, 1, ().into()).unwrap();
+        let next = cache.lease(0, 1).unwrap();
         assert_eq!(next.arrays.gate_up[0].shape().as_slice(), [1, 64, 8]);
         assert!(next.arrays.gate_up[0]
             .to_vec::<u32>()
@@ -117,9 +117,9 @@ mod tests {
         assert_eq!(cache.stats().peak_charged_bytes, 5888);
         drop(next);
         let batch = cache.pack(0, &[2], ().into()).unwrap();
-        assert!(cache.lease(0, 0, ().into()).is_err());
+        assert!(cache.lease(0, 0).is_err());
         drop(batch);
-        assert!(cache.lease(0, 0, ().into()).is_ok());
+        assert!(cache.lease(0, 0).is_ok());
         assert_eq!(cache.stats().charged_bytes, 5888);
     }
 
@@ -205,6 +205,9 @@ pub struct ExpertLease {
     pub arrays: ExpertArrays,
     _pin: Arc<()>,
 }
+/// A compact working set. From `pack_shared` its arrays may still be lazy:
+/// evaluate whatever reads them before dropping the batch, which unpins the
+/// cached experts they join.
 pub struct ExpertBatch {
     pub arrays: ExpertArrays,
     _leases: Vec<ExpertLease>,
@@ -238,6 +241,8 @@ pub struct PagedExperts {
     staging_bytes: usize,
     pack_bytes: usize,
     protected_bytes: usize,
+    /// Decode batches whose forward has not been waited on yet.
+    deferred: Vec<ExpertBatch>,
     scan_resistant: bool,
     stats: ExpertCacheStats,
     telemetry: Arc<PagingTelemetry>,
@@ -323,6 +328,7 @@ impl PagedExperts {
             staging_bytes,
             pack_bytes,
             protected_bytes: 0,
+            deferred: Vec::new(),
             scan_resistant: match std::env::var("IRONMLX_FLASH_EXPERT_CACHE_POLICY")
                 .unwrap_or_else(|_| "segmented".into())
                 .as_str()
@@ -380,7 +386,21 @@ impl PagedExperts {
     pub fn finished_batch(&self) {
         self.publish();
     }
+    /// Keeps a batch whose forward is still unevaluated until the caller has
+    /// waited on work that reads it.
+    pub fn defer(&mut self, batch: ExpertBatch) {
+        self.deferred.push(batch);
+    }
+    /// Unpins deferred batches once the caller has waited on every forward
+    /// that reads them.
+    pub fn release_deferred(&mut self) {
+        self.deferred.clear();
+    }
     fn requests(&self, table: usize, expert: u32) -> Vec<(String, u64, u64)> {
+        self.range_requests(table, expert, 1)
+    }
+    /// The nine projection tensors' rows of `count` consecutive experts.
+    fn range_requests(&self, table: usize, first: u32, count: u64) -> Vec<(String, u64, u64)> {
         ["gate_proj", "up_proj", "down_proj"]
             .into_iter()
             .flat_map(|projection| {
@@ -389,8 +409,8 @@ impl PagedExperts {
                     .map(move |suffix| {
                         (
                             format!("{}.{projection}.{suffix}", self.tables[table].prefix),
-                            expert as u64,
-                            1,
+                            first as u64,
+                            count,
                         )
                     })
             })
@@ -471,35 +491,24 @@ impl PagedExperts {
         Ok((self.cache_bytes / charge).min(self.pack_bytes / (charge - ENTRY_OVERHEAD)))
     }
 
-    pub fn lease(
-        &mut self,
-        table: usize,
-        expert: u32,
-        target: StreamOrDevice,
-    ) -> Result<ExpertLease> {
+    pub fn lease(&mut self, table: usize, expert: u32) -> Result<ExpertLease> {
         let spec = self
             .tables
             .get(table)
             .context("expert table index out of bounds")?;
         ensure!(expert < spec.experts, "expert index out of bounds");
         self.files.validate_sources()?;
-        let lease = self.lease_validated(table, expert, target)?;
+        let lease = self.lease_validated(table, expert)?;
         self.files.validate_sources()?;
         Ok(lease)
     }
-    fn lease_validated(
-        &mut self,
-        table: usize,
-        expert: u32,
-        target: StreamOrDevice,
-    ) -> Result<ExpertLease> {
-        self.lease_loaded(table, expert, target, None)
+    fn lease_validated(&mut self, table: usize, expert: u32) -> Result<ExpertLease> {
+        self.lease_loaded(table, expert, None)
     }
     fn lease_loaded(
         &mut self,
         table: usize,
         expert: u32,
-        target: StreamOrDevice,
         loaded: Option<ExpertArrays>,
     ) -> Result<ExpertLease> {
         self.tick();
@@ -561,7 +570,7 @@ impl PagedExperts {
         }
         let arrays = match loaded {
             Some(arrays) => arrays,
-            None => self.load(table, expert, target)?,
+            None => self.load(table, expert)?,
         };
         let pin = Arc::new(());
         let lease = ExpertLease {
@@ -621,7 +630,7 @@ impl PagedExperts {
         let pack_start = Instant::now();
         let mut leases = Vec::with_capacity(experts.len());
         for &expert in experts {
-            leases.push(self.lease_validated(table, expert, target)?);
+            leases.push(self.lease_validated(table, expert)?);
         }
         let combine = |gate_up: bool, index: usize| -> Result<Array> {
             let rows: Vec<&Array> = leases
@@ -678,8 +687,8 @@ impl PagedExperts {
             pending,
         }
     }
-    fn load(&mut self, table: usize, expert: u32, target: StreamOrDevice) -> Result<ExpertArrays> {
-        self.prepare_load(table, expert).run(target)
+    fn load(&mut self, table: usize, expert: u32) -> Result<ExpertArrays> {
+        self.prepare_load(table, expert).run()
     }
     /// Loading and MLX materialization happen outside the metadata lock. Raw
     /// and decoded replacement overlap is bounded by the staging reservation.
@@ -710,33 +719,136 @@ impl PagedExperts {
             (Arc::clone(&cache.files), Arc::clone(&cache.telemetry))
         };
         files.validate_sources()?;
-        let mut leases = Vec::new();
-        for &expert in experts {
+        // Hits lease now; a prefetched expert finishes its own load; the
+        // other misses are read as runs of consecutive experts, so a scan
+        // reads long sequential ranges and scattered misses read together.
+        let mut slots: Vec<Option<ExpertLease>> = Vec::with_capacity(experts.len());
+        let mut prefetched = Vec::new();
+        let mut missing = Vec::new();
+        let (charge, staging, runs_of) = {
             let waiting = Instant::now();
-            let prepared = {
-                let mut cache = store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
-                telemetry
-                    .experts
-                    .current()
-                    .lock_wait_us
-                    .fetch_add(elapsed_us(waiting), Relaxed);
+            let mut cache = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+            telemetry
+                .experts
+                .current()
+                .lock_wait_us
+                .fetch_add(elapsed_us(waiting), Relaxed);
+            for (slot, &expert) in experts.iter().enumerate() {
                 if cache.entries.contains_key(&(table, expert)) {
-                    leases.push(cache.lease_validated(table, expert, target)?);
-                    None
-                } else {
-                    Some(cache.prepare_load(table, expert))
+                    slots.push(Some(cache.lease_validated(table, expert)?));
+                    continue;
                 }
-            };
-            if let Some(prepared) = prepared {
-                let arrays = prepared.run(target)?;
-                let mut cache = store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
-                leases.push(cache.lease_loaded(table, expert, target, Some(arrays))?);
+                slots.push(None);
+                if cache
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.key == (table, expert))
+                {
+                    prefetched.push((slot, cache.prepare_load(table, expert)));
+                } else {
+                    missing.push((expert, slot));
+                }
+            }
+            missing.sort_unstable();
+            let expert_bytes = cache.charges[table] - ENTRY_OVERHEAD;
+            // Raw rows and the arrays built from them both fit the staging
+            // reservation.
+            let per_read = (cache.staging_bytes / 2 / expert_bytes).max(1);
+            let mut runs: Vec<Vec<(u32, u64, Vec<usize>)>> = Vec::new();
+            let mut group: Vec<(u32, u64, Vec<usize>)> = Vec::new();
+            let mut in_group = 0usize;
+            for &(expert, slot) in &missing {
+                if in_group == per_read {
+                    runs.push(std::mem::take(&mut group));
+                    in_group = 0;
+                }
+                match group.last_mut() {
+                    Some((first, count, slots)) if *first as u64 + *count == expert as u64 => {
+                        *count += 1;
+                        slots.push(slot);
+                    }
+                    _ => group.push((expert, 1, vec![slot])),
+                }
+                in_group += 1;
+            }
+            if !group.is_empty() {
+                runs.push(group);
+            }
+            let runs_of: Vec<_> = runs
+                .into_iter()
+                .map(|group| {
+                    let requests: Vec<_> = group
+                        .iter()
+                        .flat_map(|(first, count, _)| cache.range_requests(table, *first, *count))
+                        .collect();
+                    (group, requests)
+                })
+                .collect();
+            (cache.charges[table], cache.staging_bytes, runs_of)
+        };
+        for (slot, prepared) in prefetched {
+            let arrays = prepared.run()?;
+            let mut cache = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+            slots[slot] = Some(cache.lease_loaded(table, experts[slot], Some(arrays))?);
+        }
+        for (group, requests) in runs_of {
+            let started = Instant::now();
+            let raw = files.read_rows_batch(&requests, staging)?;
+            telemetry
+                .experts
+                .current()
+                .read_bytes
+                .fetch_add(raw.iter().map(|r| r.data.len() as u64).sum(), Relaxed);
+            telemetry
+                .experts
+                .current()
+                .read_us
+                .fetch_add(elapsed_us(started), Relaxed);
+            let mut loaded = Vec::new();
+            for ((first, count, run_slots), rows) in group.iter().zip(raw.chunks(9)) {
+                for (offset, &slot) in (0..*count).zip(run_slots) {
+                    let gate_up = (0..3)
+                        .map(|i| rows[i].row_array(offset, Some(&rows[i + 3])))
+                        .collect::<Result<Vec<_>>>()?;
+                    let down = (6..9)
+                        .map(|i| rows[i].row_array(offset, None))
+                        .collect::<Result<Vec<_>>>()?;
+                    let arrays = ExpertArrays {
+                        gate_up: gate_up
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("missing gate rows"))?,
+                        down: down
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("missing down rows"))?,
+                    };
+                    let bytes: usize = arrays
+                        .gate_up
+                        .iter()
+                        .chain(&arrays.down)
+                        .map(|a| a.size() * a.dtype().byte_size())
+                        .sum();
+                    ensure!(
+                        bytes == charge - ENTRY_OVERHEAD,
+                        "expert load disagrees with residency accounting"
+                    );
+                    loaded.push((slot, first + offset as u32, arrays));
+                }
+            }
+            let mut cache = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+            for (slot, expert, arrays) in loaded {
+                slots[slot] = Some(cache.lease_loaded(table, expert, Some(arrays))?);
             }
         }
+        let leases: Vec<ExpertLease> = slots
+            .into_iter()
+            .map(|lease| lease.context("expert lease missing after load"))
+            .collect::<Result<_>>()?;
         let combine = |gate_up: bool, index: usize| -> Result<Array> {
             let rows: Vec<_> = leases
                 .iter()
@@ -758,13 +870,8 @@ impl PagedExperts {
             gate_up: [combine(true, 0)?, combine(true, 1)?, combine(true, 2)?],
             down: [combine(false, 0)?, combine(false, 1)?, combine(false, 2)?],
         };
-        mlx::transforms::eval(
-            &arrays
-                .gate_up
-                .iter()
-                .chain(&arrays.down)
-                .collect::<Vec<_>>(),
-        )?;
+        // The joined rows stay lazy: the caller's forward evaluates them while
+        // the batch still holds its leases.
         files.validate_sources()?;
         telemetry
             .experts
@@ -826,7 +933,9 @@ struct PreparedExpertLoad {
     pending: Option<PendingExpert>,
 }
 impl PreparedExpertLoad {
-    fn run(mut self, target: StreamOrDevice) -> Result<ExpertArrays> {
+    /// The expert read and fused on the CPU into evaluated arrays: a load
+    /// never waits for the GPU.
+    fn run(mut self) -> Result<ExpertArrays> {
         let started = Instant::now();
         let pending = self.pending.take();
         let prefetched = pending.is_some();
@@ -860,25 +969,18 @@ impl PreparedExpertLoad {
                 .read_us
                 .fetch_add(read_us, Relaxed);
         }
-        let mut arrays = raw
-            .into_iter()
-            .map(|r| r.into_array(self.staging_bytes))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter();
-        let mut gate_up = Vec::new();
-        let gate: Vec<_> = arrays.by_ref().take(3).collect();
-        let up: Vec<_> = arrays.by_ref().take(3).collect();
-        for (gate, up) in gate.iter().zip(&up) {
-            let fused = mlx::ops::shape::concatenate_on(&[gate, up], 1, target)?;
-            fused.eval()?;
-            gate_up.push(fused);
-        }
+        ensure!(raw.len() == 9, "expert load returned the wrong row count");
+        let gate_up = (0..3)
+            .map(|i| raw[i].row_array(0, Some(&raw[i + 3])))
+            .collect::<Result<Vec<_>>>()?;
+        let down = (6..9)
+            .map(|i| raw[i].row_array(0, None))
+            .collect::<Result<Vec<_>>>()?;
         let arrays = ExpertArrays {
             gate_up: gate_up
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("missing gate rows"))?,
-            down: arrays
-                .collect::<Vec<_>>()
+            down: down
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("missing down rows"))?,
         };
