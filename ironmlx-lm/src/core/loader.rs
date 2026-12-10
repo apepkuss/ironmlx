@@ -89,6 +89,18 @@ fn validate_dflash2_draft_metadata(config: &serde_json::Value) -> Result<()> {
     let hidden_size = positive_integer(config, "hidden_size")?;
     let vocab_size = positive_integer(config, "vocab_size")?;
     let _num_hidden_layers = positive_integer(config, "num_hidden_layers")?;
+    // A draft may write the key as null and leave its target's depth to the
+    // runtime. That is a draft this version does not run, not a broken one:
+    // the "unsupported DFlash2 configuration:" prefix lets a client still
+    // download its files.
+    if config
+        .get("num_target_layers")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        return Err(anyhow!(
+            "unsupported DFlash2 configuration: num_target_layers is not stated"
+        ));
+    }
     let num_target_layers = positive_integer(config, "num_target_layers")?;
     let dflash = config
         .get("dflash_config")
@@ -1873,6 +1885,12 @@ mod tests {
         assert!(!error
             .to_string()
             .starts_with("unsupported DFlash2 configuration:"));
+        config["num_target_layers"] = json!(null);
+        let error = validate_dflash2_draft_metadata(&config).expect_err("unstated target count");
+        assert_eq!(
+            error.to_string(),
+            "unsupported DFlash2 configuration: num_target_layers is not stated"
+        );
     }
 
     #[test]

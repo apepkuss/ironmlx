@@ -107,9 +107,11 @@ public enum ModelMetadataPreflightError: LocalizedError {
     case invalidResponse(String)
 
     /// Restrict the override to explicit runtime incompatibility, never malformed metadata.
+    /// The backend marks a well-formed DFlash2 draft it does not run with the
+    /// "unsupported DFlash2 configuration:" prefix; a malformed one gets another message.
     static func allowsDownloadOnly(_ message: String) -> Bool {
         message.range(
-            of: #"(?:^|Error: |\n)(?:unsupported model_type: [A-Za-z0-9_.-]+|unsupported (?:quantization|quantization_config|optiq_metadata)\.(?:mode|bits|group_size|method)\b|unsupported DFlash2 configuration: target_layer_ids count [1-9][0-9]* differs from draft layer count [1-9][0-9]*(?:$|\n))"#,
+            of: #"(?:^|Error: |\n)(?:unsupported model_type: [A-Za-z0-9_.-]+|unsupported (?:quantization|quantization_config|optiq_metadata)\.(?:mode|bits|group_size|method)\b|unsupported DFlash2 configuration: [^\n]+)"#,
             options: .regularExpression
         ) != nil
     }

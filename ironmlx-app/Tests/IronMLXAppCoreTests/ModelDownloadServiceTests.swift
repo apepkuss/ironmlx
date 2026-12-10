@@ -920,11 +920,17 @@ private struct AcceptingDFlash2DraftPreflight: ModelMetadataPreflighting {
     #expect(try ModelSnapshotVerifier().verify(snapshot: snapshot).compatibility.downloadOnly == true)
 }
 
+@Test(arguments: ["Error: unsupported DFlash2 configuration: num_target_layers is not stated",
+                  "Error: unsupported DFlash2 configuration: target_layer_ids count 8 differs from draft layer count 6"])
+func downloadOnlyAcceptsDraftsTheBackendCallsUnsupported(message: String) {
+    #expect(ModelMetadataPreflightError.allowsDownloadOnly(message))
+}
+
 @Test(arguments: ["Invalid config.json", "Missing tokenizer", "unsupported architecture",
                   "Error: DFlash2 config missing integer num_target_layers",
                   "Error: DFlash2 target_layer_ids must be unique and strictly increasing",
                   "Error: DFlash2 target layer 40 is outside num_target_layers 40",
-                  "Error: unsupported DFlash2 configuration: target_layer_ids count 0 differs from draft layer count 6"])
+                  "Error: unsupported DFlash2 configuration: "])
 func downloadOnlyCannotOverrideMalformedOrUnclassifiedMetadata(message: String) async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
