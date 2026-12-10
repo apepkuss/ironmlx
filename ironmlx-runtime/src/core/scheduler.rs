@@ -17227,18 +17227,29 @@ impl<M: Model> Scheduler<M> {
                     .as_ref()
                     .is_some_and(|state| state.pixel_values.is_none())
             });
-        let prefill_plan = match self.plan_prefill_chunk(requested_tokens, 0, b) {
-            Ok(plan) => plan,
-            Err(error) if row_by_row_fallback && is_row_memory_refusal(&error) => {
-                tracing::info!(
-                    rows = b,
-                    requested_tokens = t,
-                    "batched prefill does not fit; prefilling row by row"
-                );
-                return self.prefill_admitted_row_isolated(model, &prefill_rows);
-            }
-            Err(error) => return Err(error),
+        // A single row's own admission reservation already holds room for
+        // its prefill: like every later chunk of that row, the first leaves
+        // it out of the baseline instead of counting it twice.
+        let own_reserved_bytes = match prefill_rows.as_slice() {
+            [row] => self.slots[*row]
+                .as_ref()
+                .and_then(|state| self.governor_admission_reservations.get(&state.id))
+                .map_or(0, |admission| admission.reservation.bytes()),
+            _ => 0,
         };
+        let prefill_plan =
+            match self.plan_prefill_chunk_owned(requested_tokens, 0, b, own_reserved_bytes) {
+                Ok(plan) => plan,
+                Err(error) if row_by_row_fallback && is_row_memory_refusal(&error) => {
+                    tracing::info!(
+                        rows = b,
+                        requested_tokens = t,
+                        "batched prefill does not fit; prefilling row by row"
+                    );
+                    return self.prefill_admitted_row_isolated(model, &prefill_rows);
+                }
+                Err(error) => return Err(error),
+            };
         let selected_tokens = prefill_plan
             .as_ref()
             .map_or(requested_tokens, |plan| plan.selected_tokens);

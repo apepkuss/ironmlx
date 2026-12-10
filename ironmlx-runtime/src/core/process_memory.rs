@@ -1482,15 +1482,7 @@ pub fn estimate_prefill_peak_growth(
         .saturating_mul(query)
         .saturating_mul(batch);
     if let (1, Some(peak)) = (batch, meta.prefill_peak) {
-        let pass = match peak.pass_tokens {
-            0 => query,
-            pass => query.min(pass),
-        };
-        return kv_growth
-            .saturating_add(peak.fixed_bytes)
-            .saturating_add(peak.bytes_per_token.saturating_mul(pass))
-            .saturating_add(peak.bytes_per_chunk_token.saturating_mul(query))
-            .saturating_add(peak.bytes_per_context_token.saturating_mul(kv_len));
+        return kv_growth.saturating_add(peak.transient_bytes(query, kv_len));
     }
     let score_peak = (meta.num_attention_heads.max(1) as usize)
         .saturating_mul(query)

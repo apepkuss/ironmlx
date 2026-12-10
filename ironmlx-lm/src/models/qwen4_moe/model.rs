@@ -1030,23 +1030,8 @@ impl Model for Qwen4TextModel {
                 }
             }),
             // QSA reads a bounded key budget, so a chunk never holds a dense
-            // score matrix. Its transient is the load plan's temporary
-            // envelope (gathers, expert work and indexer scores sized for
-            // the largest chunk and context) plus the copy-on-write history
-            // appends, which grow with the context.
-            prefill_peak: self
-                .active_pages
-                .is_none()
-                .then(|| crate::core::model::PrefillPeak {
-                    fixed_bytes: self
-                        .qsa_scratch_bytes
-                        .saturating_add((4usize << 30) + (32usize << 20)),
-                    bytes_per_token: 1 << 20,
-                    pass_tokens: self.prefill_passes().0,
-                    bytes_per_chunk_token: self.prefill_passes().1,
-                    bytes_per_context_token: super::load_plan::QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN
-                        as usize,
-                }),
+            // score matrix: see `load_plan::prefill_peak`.
+            prefill_peak: self.prefill_peak.filter(|_| self.active_pages.is_none()),
         }
     }
     fn num_hidden_layers(&self) -> usize {

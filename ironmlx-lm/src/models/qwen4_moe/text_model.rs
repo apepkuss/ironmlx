@@ -48,10 +48,10 @@ pub struct ExpertPagingOptions {
 }
 /// Chunks of [`ExpertPagingOptions::prefill_rows`] the scheduler sends in
 /// one layer-major window.
-const LAYER_MAJOR_CHUNKS: usize = 8;
+pub(super) const LAYER_MAJOR_CHUNKS: usize = 8;
 /// Kept per window token across a layer-major window: the hyper-connection
 /// streams before and after a layer, and the window's output.
-const LAYER_MAJOR_BYTES_PER_TOKEN: usize = 64 << 10;
+pub(super) const LAYER_MAJOR_BYTES_PER_TOKEN: usize = 64 << 10;
 /// Order in which a speculative window is verified.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FlashVerifyOrder {
@@ -153,6 +153,9 @@ pub struct Qwen4TextModel {
     layer_major_rows: usize,
     /// The placeholder an image embedding replaces; -1 if none.
     image_token_id: i32,
+    /// The load plan's prefill transient; `None` for a model built outside
+    /// a load plan.
+    pub(super) prefill_peak: Option<crate::core::model::PrefillPeak>,
 }
 
 impl Qwen4TextModel {
@@ -582,6 +585,7 @@ impl Qwen4TextModel {
                 .and_then(serde_json::Value::as_i64)
                 .and_then(|id| i32::try_from(id).ok())
                 .unwrap_or(-1),
+            prefill_peak: None,
         })
     }
 
@@ -597,12 +601,6 @@ impl Qwen4TextModel {
             Some(rows) if configured == rows => rows * LAYER_MAJOR_CHUNKS,
             _ => configured,
         }
-    }
-
-    /// `(pass_tokens, bytes_per_chunk_token)` of a layer-major window.
-    pub(crate) fn prefill_passes(&self) -> (usize, usize) {
-        self.layer_major_rows()
-            .map_or((0, 0), |rows| (rows, LAYER_MAJOR_BYTES_PER_TOKEN))
     }
 
     pub(crate) fn active_cache_cost(&self) -> (usize, usize) {

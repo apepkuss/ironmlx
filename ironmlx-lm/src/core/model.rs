@@ -61,6 +61,21 @@ pub struct PrefillPeak {
     pub bytes_per_context_token: usize,
 }
 
+impl PrefillPeak {
+    /// One single-sequence chunk of `query` tokens after `kv_len` context
+    /// tokens, without the K/V the chunk appends.
+    pub fn transient_bytes(&self, query: usize, kv_len: usize) -> usize {
+        let pass = match self.pass_tokens {
+            0 => query,
+            pass => query.min(pass),
+        };
+        self.fixed_bytes
+            .saturating_add(self.bytes_per_token.saturating_mul(pass))
+            .saturating_add(self.bytes_per_chunk_token.saturating_mul(query))
+            .saturating_add(self.bytes_per_context_token.saturating_mul(kv_len))
+    }
+}
+
 impl ModelMeta {
     /// BF16 K and V on every layer.
     pub fn uniform_kv_bytes_per_token(&self) -> usize {

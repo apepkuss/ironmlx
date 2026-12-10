@@ -252,7 +252,9 @@ pub struct PagedExperts {
     tables: Vec<ExpertTableSpec>,
     charges: Vec<usize>,
     entries: HashMap<(usize, u32), Entry>,
-    ages: BTreeMap<u64, (usize, u32)>,
+    /// Entries by `(protected, age)`: oldest unprotected first, so the next
+    /// victim never needs a walk past the protected ones.
+    ages: BTreeMap<(bool, u64), (usize, u32)>,
     clock: u64,
     cache_bytes: usize,
     staging_bytes: usize,
@@ -533,13 +535,13 @@ impl PagedExperts {
         if let Some(entry) = self.entries.get_mut(&key) {
             // A scan hit must not change the decode recency/frequency history.
             if !self.scan_resistant || !crate::core::paging_stats::is_prefill() {
-                self.ages.remove(&entry.age);
+                self.ages.remove(&(entry.protected, entry.age));
                 entry.age = self.clock;
                 if self.scan_resistant && !entry.protected {
                     self.protected_bytes += entry.charge;
                 }
                 entry.protected = self.scan_resistant;
-                self.ages.insert(self.clock, key);
+                self.ages.insert((entry.protected, self.clock), key);
             }
             self.stats.hits = self.stats.hits.saturating_add(1);
             self.telemetry.experts.current().hits.fetch_add(1, Relaxed);
@@ -549,17 +551,15 @@ impl PagedExperts {
             });
         }
         let charge = self.charges[table];
-        if self.protected_bytes > self.cache_bytes / 4 * 3 {
-            for key in self.ages.values() {
-                let entry = self.entries.get_mut(key).expect("indexed entry");
-                if entry.protected {
-                    entry.protected = false;
-                    self.protected_bytes -= entry.charge;
-                }
-                if self.protected_bytes <= self.cache_bytes / 4 * 3 {
-                    break;
-                }
-            }
+        while self.protected_bytes > self.cache_bytes / 4 * 3 {
+            let Some((&(_, age), &key)) = self.ages.range((true, 0)..).next() else {
+                break;
+            };
+            self.ages.remove(&(true, age));
+            let entry = self.entries.get_mut(&key).expect("indexed entry");
+            entry.protected = false;
+            self.protected_bytes -= entry.charge;
+            self.ages.insert((false, age), key);
         }
         while self.stats.charged_bytes > self.cache_bytes.saturating_sub(charge) {
             self.evict_oldest()
@@ -584,7 +584,7 @@ impl PagedExperts {
                 protected: false,
             },
         );
-        self.ages.insert(self.clock, key);
+        self.ages.insert((false, self.clock), key);
         self.stats.charged_bytes += charge;
         self.stats.peak_charged_bytes = self.stats.peak_charged_bytes.max(self.stats.charged_bytes);
         self.stats.misses = self.stats.misses.saturating_add(1);
@@ -606,14 +606,12 @@ impl PagedExperts {
     /// Drops the oldest unpinned entry, an unprotected one first. `None`
     /// when every entry is pinned by execution in flight.
     fn evict_oldest(&mut self) -> Option<()> {
-        let (age, key) = [false, true].into_iter().find_map(|protected| {
-            self.ages.iter().find_map(|(&age, &key)| {
-                let entry = &self.entries[&key];
-                (entry.protected == protected && Arc::strong_count(&entry.pin) == 1)
-                    .then_some((age, key))
-            })
-        })?;
-        self.ages.remove(&age);
+        let (slot, key) = self
+            .ages
+            .iter()
+            .find(|(_, key)| Arc::strong_count(&self.entries[*key].pin) == 1)
+            .map(|(&slot, &key)| (slot, key))?;
+        self.ages.remove(&slot);
         let removed = self.entries.remove(&key).expect("indexed cache entry");
         self.stats.charged_bytes -= removed.charge;
         if removed.protected {
@@ -929,12 +927,16 @@ impl PagedExperts {
 
     fn tick(&mut self) {
         if self.clock == u64::MAX {
-            let order: Vec<_> = self.ages.values().copied().collect();
+            let order: Vec<_> = self
+                .ages
+                .iter()
+                .map(|(&(protected, _), &key)| (protected, key))
+                .collect();
             self.ages.clear();
-            for (i, key) in order.into_iter().enumerate() {
+            for (i, (protected, key)) in order.into_iter().enumerate() {
                 let age = i as u64 + 1;
                 self.entries.get_mut(&key).unwrap().age = age;
-                self.ages.insert(age, key);
+                self.ages.insert((protected, age), key);
             }
             self.clock = self.entries.len() as u64;
         }

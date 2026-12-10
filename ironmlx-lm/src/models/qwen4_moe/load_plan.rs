@@ -129,6 +129,10 @@ pub struct Qwen4LoadPlan {
     pub ple_cache_bytes: usize,
     pub ple_staging_bytes: usize,
     pub qsa_scratch_bytes: usize,
+    #[serde(skip)]
+    pub prefill_peak: crate::core::model::PrefillPeak,
+    /// What the plan holds for one prefill chunk or layer-major window.
+    pub prefill_temporary_bytes: u64,
     pub paging: Option<ExpertPagingOptions>,
     #[serde(skip)]
     pub execution: Qwen4ExecutionOptions,
@@ -333,9 +337,21 @@ impl Qwen4LoadPlan {
             .checked_mul(per_token)
             .and_then(|n| n.checked_add(fixed_per_sequence))
             .context("Flash cache envelope overflow")?;
-        let temporary = scratch
-            .checked_add(4 * GIB + 32 * MIB)
-            .context("Flash temporary bytes overflow")?;
+        // The governor's K/V figure for a chunk's appends: every layer, BF16.
+        let uniform_kv = (cfg.num_hidden_layers as u64)
+            .checked_mul(u64::try_from(cfg.num_key_value_heads)?)
+            .and_then(|n| n.checked_mul(u64::try_from(cfg.head_dim).ok()? * 4))
+            .context("Qwen4 K/V size overflow")?;
+        // One chunk (or layer-major window) as the governor plans it at the
+        // largest context: the QSA scores over the whole context in
+        // `scratch`; the rest of the context's share is in `sequence_bytes`.
+        let temporary_for = |rows: usize, query: usize| -> Result<u64> {
+            scratch
+                .checked_add(prefill_peak(chunk, rows).transient_bytes(query, 0) as u64)
+                .and_then(|n| n.checked_add(uniform_kv.checked_mul(query as u64)?))
+                .context("Flash temporary bytes overflow")
+        };
+        let temporary = temporary_for(0, chunk)?;
         let mut budget = ResidencyRequest {
             mode: request.expert_residency,
             usable_bytes: request.usable_bytes,
@@ -360,6 +376,47 @@ impl Qwen4LoadPlan {
             temporary_bytes: temporary,
         };
         let mut residency=budget.plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
+        // Paged experts prefill in layer-major windows: plan one whole
+        // window, or the scheduler shrinks each against the expert cache.
+        // Where it does not fit, the plan keeps the chunk and windows shrink.
+        let layer_major_rows = if residency.mode == ExpertResidency::Ssd
+            && request.prefill_chunk_size != 0
+        {
+            let window = temporary_for(chunk, chunk * super::text_model::LAYER_MAJOR_CHUNKS)?;
+            let plan_with = |temporary: u64| {
+                let mut windowed = budget.clone();
+                windowed.temporary_bytes = temporary;
+                windowed
+                    .plan()
+                    .ok()
+                    .filter(|plan| plan.mode == ExpertResidency::Ssd)
+                    .map(|plan| (windowed, plan))
+            };
+            // MLX reuses a layer's packed experts for the next layer's pack
+            // only with room to cache them; without it every pack is a fresh
+            // allocation (30K prefill pack time 1.0 s with room, 1.8 s
+            // without). Room for two layers' packs, unless that takes more
+            // than an eighth of the expert cache, whose decode reads cost more
+            // on small machines.
+            let pack_reuse = experts / cfg.num_hidden_layers as u64 * 2;
+            let bare = plan_with(window);
+            let reuse = window
+                .checked_add(pack_reuse)
+                .and_then(plan_with)
+                .filter(|(_, plan)| {
+                    bare.as_ref().is_some_and(|(_, bare)| {
+                        plan.resident_expert_bytes.saturating_mul(8)
+                            >= bare.resident_expert_bytes.saturating_mul(7)
+                    })
+                });
+            if let Some((windowed, plan)) = reuse.or(bare) {
+                budget = windowed;
+                residency = plan;
+            }
+            chunk
+        } else {
+            0
+        };
         let mut m5 =
             super::qwen4_m5::Qwen4M5Profile::for_model(residency.mode == ExpertResidency::Full)?;
         let mut m5_projection_bytes = 0u64;
@@ -472,15 +529,12 @@ impl Qwen4LoadPlan {
         let paging = (residency.mode == ExpertResidency::Ssd).then_some(ExpertPagingOptions {
             cache_bytes: usize::try_from(residency.resident_expert_bytes)?,
             staging_bytes: 16 * MIB as usize,
-            // Already covered by the fixed temporary envelope. Artificially
+            // A cap, not an allocation: one layer's pack sits inside the
+            // measured prefill transient (`prefill_peak`). Artificially
             // shrinking this cap on 32 GiB would repeatedly repack the same
             // layer without releasing any admission reservation.
             pack_bytes: 2 * GIB as usize,
-            prefill_rows: if request.prefill_chunk_size == 0 {
-                0
-            } else {
-                chunk
-            },
+            prefill_rows: layer_major_rows,
         });
         Ok(Self {
             active_pages: request.active_pages.clone(),
@@ -496,6 +550,8 @@ impl Qwen4LoadPlan {
             ple_cache_bytes: ple_cache as usize,
             ple_staging_bytes: 16 * MIB as usize,
             qsa_scratch_bytes: usize::try_from(scratch)?,
+            prefill_peak: prefill_peak(chunk, layer_major_rows),
+            prefill_temporary_bytes: budget.temporary_bytes,
             paging,
             execution: request.execution,
         })
@@ -601,9 +657,9 @@ impl Qwen4LoadPlan {
             .resident_bytes
             .checked_add(usize::try_from(self.vision_weight_bytes)?)
             .and_then(|n| n.checked_add(usize::try_from(self.m5_projection_bytes).ok()?))
-            .and_then(|n| n.checked_add(self.qsa_scratch_bytes))
-            .and_then(|n| n.checked_add((4 * GIB + 32 * MIB) as usize))
+            .and_then(|n| n.checked_add(usize::try_from(self.prefill_temporary_bytes).ok()?))
             .context("Flash runtime reservation overflow")?;
+        model.prefill_peak = Some(self.prefill_peak);
         tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,usable_bytes=self.residency.usable_bytes,max_sequences=self.residency.sequences,"Flash memory plan admitted");
         self.residency.warn_sequence_limit();
         self.report_execution_profile();
@@ -655,11 +711,39 @@ pub const QWEN4_PERSISTENT_BYTES_PER_TOKEN: u64 = 26_048;
 /// covers a whole prefill per sequence without the scratch.
 pub const QWEN4_CACHE_BYTES_PER_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN * 13 / 8;
 /// Prefill-chunk transient per token of context beyond what the process
-/// footprint already shows, on top of the QSA scratch sized for the largest
-/// chunk and context. At 1M context a 2048-token chunk adds 13.7 GiB over
-/// the footprint, under the 17.4 GiB this, the scratch and the fixed
-/// envelope estimate.
+/// footprint already shows and the chunk's QSA scores: the copy-on-write
+/// history appends.
 pub const QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN / 8;
+
+/// What one prefill forward of `chunk`-token chunks holds beyond the process
+/// footprint and the K/V it appends; `layer_major_rows` runs a window in
+/// passes of that many rows. Measured per forward (MLX peak over the active
+/// memory before it), 2048-token chunks resident and 16384-token windows
+/// paged, contexts to 240K: at most 2.6 GB plus 13.6 KB per context token,
+/// whatever the context capacity, every forward under this estimate by at
+/// least 0.57 GB. Each chunk row's QSA scores span the context (4 bytes a
+/// token) beside twice the copy-on-write history appends; at 1M context a
+/// 2048-token chunk adds 13.7 GiB over the footprint, under the 17 GiB this
+/// estimates.
+pub(crate) fn prefill_peak(
+    chunk: usize,
+    layer_major_rows: usize,
+) -> crate::core::model::PrefillPeak {
+    crate::core::model::PrefillPeak {
+        // Gathers, expert and n-gram staging and the forward's own work.
+        fixed_bytes: (512 * MIB + 32 * MIB) as usize,
+        bytes_per_token: MIB as usize,
+        pass_tokens: layer_major_rows,
+        bytes_per_chunk_token: if layer_major_rows == 0 {
+            0
+        } else {
+            super::text_model::LAYER_MAJOR_BYTES_PER_TOKEN
+        },
+        bytes_per_context_token: chunk
+            .saturating_mul(4)
+            .saturating_add(2 * QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN as usize),
+    }
+}
 
 pub(crate) fn qwen4_persistent_bytes_per_token(cfg: &FlashTextConfig) -> u64 {
     let sparse = cfg
