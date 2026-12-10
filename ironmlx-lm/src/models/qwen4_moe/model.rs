@@ -802,7 +802,7 @@ impl Model for Qwen4TextModel {
         self.layer_major_chunk_tokens(configured)
     }
     fn release_optional_residency(&self) -> Result<usize> {
-        self.release_resident_ple()
+        Ok(self.release_resident_ple()? + self.release_expert_cache()?)
     }
     fn requires_split_batched_prefill_for_token_parity(&self) -> bool {
         !self.native_paged_batching_enabled()

@@ -125,6 +125,23 @@ mod tests {
 
     #[test]
     #[serial_test::serial(mlx_metal)]
+    fn shrinking_evicts_unpinned_entries_and_keeps_one_entry_of_budget() {
+        let (_fixture, files, spec) = fixture();
+        let mut cache = PagedExperts::new(files, vec![spec], 3 * 5888, 16 * 1024, 3840).unwrap();
+        let pinned = cache.lease(0, 0).unwrap();
+        drop(cache.lease(0, 1).unwrap());
+        drop(cache.lease(0, 2).unwrap());
+        assert_eq!(cache.shrink_to(1), 2 * 5888);
+        assert_eq!(cache.stats().charged_bytes, 5888);
+        assert_eq!(cache.shrink_to(0), 0);
+        assert!(cache.lease(0, 1).is_err());
+        drop(pinned);
+        assert!(cache.lease(0, 1).is_ok());
+        assert_eq!(cache.stats().charged_bytes, 5888);
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
     fn rejects_bad_budgets_and_invalid_working_sets_before_reading_payload() {
         let (_fixture, files, spec) = fixture();
         assert!(PagedExperts::new(
@@ -544,29 +561,9 @@ impl PagedExperts {
                 }
             }
         }
-        while self.stats.charged_bytes > self.cache_bytes - charge {
-            let victim = [false, true].into_iter().find_map(|protected| {
-                self.ages.iter().find_map(|(&age, &key)| {
-                    let entry = &self.entries[&key];
-                    (entry.protected == protected && Arc::strong_count(&entry.pin) == 1)
-                        .then_some((age, key))
-                })
-            });
-            let (age, key) = victim
+        while self.stats.charged_bytes > self.cache_bytes.saturating_sub(charge) {
+            self.evict_oldest()
                 .context("expert cache is pinned by in-flight execution; finish/chunk the batch")?;
-            self.ages.remove(&age);
-            let removed = self.entries.remove(&key).expect("indexed cache entry");
-            self.stats.charged_bytes -= removed.charge;
-            if removed.protected {
-                self.protected_bytes -= removed.charge;
-            }
-            self.stats.evictions = self.stats.evictions.saturating_add(1);
-            self.telemetry
-                .experts
-                .current()
-                .evictions
-                .fetch_add(1, Relaxed);
-            drop(removed);
         }
         let arrays = match loaded {
             Some(arrays) => arrays,
@@ -604,6 +601,48 @@ impl PagedExperts {
                 .fetch_add(1, Relaxed);
         }
         Ok(lease)
+    }
+
+    /// Drops the oldest unpinned entry, an unprotected one first. `None`
+    /// when every entry is pinned by execution in flight.
+    fn evict_oldest(&mut self) -> Option<()> {
+        let (age, key) = [false, true].into_iter().find_map(|protected| {
+            self.ages.iter().find_map(|(&age, &key)| {
+                let entry = &self.entries[&key];
+                (entry.protected == protected && Arc::strong_count(&entry.pin) == 1)
+                    .then_some((age, key))
+            })
+        })?;
+        self.ages.remove(&age);
+        let removed = self.entries.remove(&key).expect("indexed cache entry");
+        self.stats.charged_bytes -= removed.charge;
+        if removed.protected {
+            self.protected_bytes -= removed.charge;
+        }
+        self.stats.evictions = self.stats.evictions.saturating_add(1);
+        self.telemetry
+            .experts
+            .current()
+            .evictions
+            .fetch_add(1, Relaxed);
+        Some(())
+    }
+
+    /// Lowers the cache budget to `bytes`, never below the largest entry,
+    /// and evicts the oldest entries above it. Entries pinned by execution
+    /// in flight stay until a later lease evicts them. Returns the bytes
+    /// released now.
+    pub fn shrink_to(&mut self, bytes: usize) -> usize {
+        let largest = self.charges.iter().copied().max().unwrap_or(0);
+        let bytes = bytes.max(largest);
+        if bytes >= self.cache_bytes {
+            return 0;
+        }
+        self.cache_bytes = bytes;
+        let before = self.stats.charged_bytes;
+        while self.stats.charged_bytes > self.cache_bytes && self.evict_oldest().is_some() {}
+        self.publish();
+        before - self.stats.charged_bytes
     }
 
     /// `experts` must be unique; order defines the compact gather indices.

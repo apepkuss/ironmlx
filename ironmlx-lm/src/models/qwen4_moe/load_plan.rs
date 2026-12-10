@@ -52,13 +52,11 @@ impl Qwen4LoadRequest {
             ngram_table: None,
             physical_ram_bytes: 0,
             expert_residency: ExpertResidency::Auto,
-            expert_cache_limit_bytes: if usable_bytes <= 24 * GIB {
-                4 * GIB
-            } else if usable_bytes <= 56 * GIB {
-                8 * GIB
-            } else {
-                16 * GIB
-            },
+            // SSD-paged experts take whatever the plan leaves: the hit rate
+            // decode reads at keeps rising with the cache, and under hard
+            // memory pressure the cache shrinks back to
+            // `Qwen4TextModel::RELEASED_EXPERT_CACHE_BYTES`.
+            expert_cache_limit_bytes: u64::MAX,
             execution: Qwen4ExecutionOptions::default(),
         }
     }
@@ -714,17 +712,13 @@ mod tests {
     }
 
     #[test]
-    fn low_memory_defaults_bound_cache_without_relaxing_state_cost() {
-        let low = Qwen4LoadRequest::new(24 * GIB, 1, 4096, 512, 0);
-        assert_eq!(low.expert_cache_limit_bytes, 4 * GIB);
-        assert_eq!(
-            Qwen4LoadRequest::new(56 * GIB, 2, 8192, 512, 0).expert_cache_limit_bytes,
-            8 * GIB
-        );
-        assert_eq!(
-            Qwen4LoadRequest::new(100 * GIB, 4, 32768, 2048, 0).expert_cache_limit_bytes,
-            16 * GIB
-        );
+    fn expert_cache_defaults_to_the_plan_headroom() {
+        for usable in [24 * GIB, 56 * GIB, 100 * GIB] {
+            assert_eq!(
+                Qwen4LoadRequest::new(usable, 1, 4096, 512, 0).expert_cache_limit_bytes,
+                u64::MAX
+            );
+        }
     }
 
     #[test]

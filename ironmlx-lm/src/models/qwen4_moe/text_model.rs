@@ -190,6 +190,28 @@ impl Qwen4TextModel {
         );
         Ok(usize::try_from(bytes)?)
     }
+    /// What the paged expert cache keeps once memory pressure takes back the
+    /// rest of the headroom the load plan gave it.
+    pub(super) const RELEASED_EXPERT_CACHE_BYTES: usize = 4 << 30;
+    /// Shrink the paged expert cache to [`Self::RELEASED_EXPERT_CACHE_BYTES`];
+    /// later reads give the same experts. Runs between forwards, on the
+    /// thread that drives them.
+    pub(super) fn release_expert_cache(&self) -> Result<usize> {
+        let Some(experts) = &self.experts else {
+            return Ok(0);
+        };
+        let bytes = experts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("paged expert cache poisoned"))?
+            .shrink_to(Self::RELEASED_EXPERT_CACHE_BYTES);
+        if bytes > 0 {
+            tracing::warn!(
+                released_bytes = bytes,
+                "Qwen4 expert cache shrunk under memory pressure"
+            );
+        }
+        Ok(bytes)
+    }
     /// What was decided for the text-weight lease; `None` while experts are
     /// paged, which keeps no lease.
     pub fn weight_residency_report(&self) -> Option<crate::core::residency::ResidentModel> {
