@@ -27,3 +27,4 @@ pub(crate) mod qsa_kernel;
 #[cfg(unix)]
 pub(crate) mod qsa_partial;
 pub mod qsa_state;
+pub(crate) mod qsa_tensor_prefill;

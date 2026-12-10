@@ -40,8 +40,8 @@ pub struct QsaAttention {
     cfg: FlashTextConfig,
     /// Dense fallback mask/scores are allowed only inside this reservation.
     scratch_bytes: usize,
-    /// Prefill with the grouped kernel, whose 1024-thread groups are
-    /// qualified on M5 GPUs only.
+    /// Prefill with the M5 kernels: the tensor-unit kernel, and the grouped
+    /// kernel whose 1024-thread groups are qualified on M5 GPUs only.
     grouped_prefill: bool,
 }
 
@@ -64,7 +64,34 @@ fn sparse_decode() -> bool {
         .get_or_init(|| std::env::var("IRONMLX_FLASH_SPARSE_DECODE").map_or(true, |m| m != "dense"))
 }
 
-/// Whether this GPU runs the grouped prefill kernel. `IRONMLX_FLASH_QSA_PREFILL
+/// Indexed prefill attention on an M5 GPU: the tensor-unit kernel, or with
+/// `IRONMLX_FLASH_QSA_PREFILL=grouped` the SIMD grouped kernel.
+fn m5_prefill_on(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    selected: &Array,
+    ends: &Array,
+    ratio: i32,
+    target: StreamOrDevice,
+) -> Result<Option<Array>> {
+    static TENSOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let tensor = *TENSOR.get_or_init(|| {
+        std::env::var("IRONMLX_FLASH_QSA_PREFILL").map_or(true, |m| m != "grouped")
+    });
+    if tensor {
+        if let Some(out) = crate::models::flash_core::qsa_tensor_prefill::prefill_on(
+            q, k, v, selected, ends, ratio, target,
+        )? {
+            return Ok(Some(out));
+        }
+    }
+    crate::models::flash_core::qsa_grouped_prefill::prefill_on(
+        q, k, v, selected, ends, ratio, target,
+    )
+}
+
+/// Whether this GPU runs the M5 prefill kernels. `IRONMLX_FLASH_QSA_PREFILL
 /// =generic` keeps the reference kernel.
 fn grouped_prefill() -> bool {
     static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -665,15 +692,7 @@ impl QsaAttention {
                 let k = state.keys.as_ref().unwrap().buffer();
                 let v = state.values.as_ref().unwrap().buffer();
                 let grouped = if self.grouped_prefill {
-                    crate::models::flash_core::qsa_grouped_prefill::prefill_on(
-                        &q,
-                        k,
-                        v,
-                        pages,
-                        &ends,
-                        cfg.indexer_compress_ratio,
-                        target,
-                    )?
+                    m5_prefill_on(&q, k, v, pages, &ends, cfg.indexer_compress_ratio, target)?
                 } else {
                     None
                 };
@@ -715,7 +734,7 @@ impl QsaAttention {
     }
 }
 
-/// The grouped prefill kernel over a paged history that one gather holds;
+/// The M5 prefill kernels over a paged history that one gather holds;
 /// longer histories keep the span fold.
 #[cfg(unix)]
 struct GroupedPrefill {
@@ -732,15 +751,7 @@ impl super::paged_qsa::PagedPrefill for GroupedPrefill {
         selected: &Array,
         ends: &Array,
     ) -> Result<Option<Array>> {
-        crate::models::flash_core::qsa_grouped_prefill::prefill_on(
-            q,
-            k,
-            v,
-            selected,
-            ends,
-            self.ratio,
-            self.target,
-        )
+        m5_prefill_on(q, k, v, selected, ends, self.ratio, self.target)
     }
     fn spans<'a>(
         &'a self,
