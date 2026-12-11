@@ -858,6 +858,9 @@ const DEFAULT_CONTEXT_STEPS: [usize; 3] = [262_144, 131_072, 65_536];
 /// What a larger default context leaves unplanned, so that other processes
 /// and the host's own use do not push the load onto a weaker plan.
 const DEFAULT_CONTEXT_MARGIN: u64 = 4 * GIB;
+/// Installed memory below which the default stays at the scheduler's: there
+/// the margin is a few GiB at most, which other applications can take.
+const DEFAULT_CONTEXT_MIN_RAM: u64 = 64 * GIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PlanLayout {
@@ -873,10 +876,14 @@ struct PlanLayout {
 /// the largest step whose plan keeps everything the plan at
 /// `request.max_cache_cap` keeps (resident experts, the M5 path and its MTP
 /// tables, the resident n-gram table, concurrency and in-memory request KV)
-/// and still leaves [`DEFAULT_CONTEXT_MARGIN`] unplanned; else that context.
+/// and still leaves [`DEFAULT_CONTEXT_MARGIN`] unplanned; else that context,
+/// which a machine with less than [`DEFAULT_CONTEXT_MIN_RAM`] always keeps.
 /// `request.usable_bytes` should be what the machine admits, not what is free
 /// now, so one machine always gets the same default.
 pub fn default_context_cap(path: &Path, request: &Qwen4LoadRequest) -> Result<usize> {
+    if request.physical_ram_bytes < DEFAULT_CONTEXT_MIN_RAM {
+        return Ok(request.max_cache_cap);
+    }
     let root: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
     let limit = super::config::from_root(&root)?.max_position_embeddings as usize;
