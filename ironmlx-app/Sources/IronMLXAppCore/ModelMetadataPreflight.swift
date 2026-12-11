@@ -106,14 +106,11 @@ public enum ModelMetadataPreflightError: LocalizedError {
     case rejected(String)
     case invalidResponse(String)
 
-    /// Restrict the override to explicit runtime incompatibility, never malformed metadata.
-    /// The backend marks a well-formed DFlash2 draft it does not run with the
-    /// "unsupported DFlash2 configuration:" prefix; a malformed one gets another message.
-    static func allowsDownloadOnly(_ message: String) -> Bool {
-        message.range(
-            of: #"(?:^|Error: |\n)(?:unsupported model_type: [A-Za-z0-9_.-]+|unsupported (?:quantization|quantization_config|optiq_metadata)\.(?:mode|bits|group_size|method)\b|unsupported DFlash2 configuration: [^\n]+)"#,
-            options: .regularExpression
-        ) != nil
+    /// A rejection is the backend's verdict on the model: IronMLX cannot run
+    /// it, but its files can still be kept. Any other failure is a fault of
+    /// the check itself and says nothing about the model.
+    var isModelRejection: Bool {
+        if case .rejected = self { true } else { false }
     }
 
     public var errorDescription: String? {

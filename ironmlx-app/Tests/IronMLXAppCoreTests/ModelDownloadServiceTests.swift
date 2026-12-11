@@ -664,8 +664,11 @@ private func configureDownloadOnlyFixture(
         client.dataResponses["https://huggingface.co/api/models/\(repoID)?blobs=true"]
 }
 
+// Whatever the backend's reason for not running a model, its files stay
+// downloadable once the user asks for them.
 @Test(arguments: ["Error: unsupported model_type: embedding_gemma2 (expected 'llama')",
-                  "Error: unsupported quantization.mode `future_format`"])
+                  "Error: unsupported quantization.mode `future_format`",
+                  "Invalid config.json", "Error: DFlash2 config missing integer num_target_layers"])
 func downloadOnlyCompletesVerifiedSnapshotWithoutMakingItLoadable(message: String) async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -733,22 +736,15 @@ func qwen3ASRDownloadOnlyUsesASRMetadata(layout: String, forcedAligner: Bool) as
     }
     let status = try #require(await service.downloadStatuses().first)
     let snapshot = try ModelDownloadStore(rootURL: root).snapshotURL(provider: .huggingFace, repoID: repoID, commitSHA: testCommit)
-    if layout != "split", layout != "consolidated" {
-        #expect(status.status == "rejected")
-        #expect(status.errorCode == "repo_missing_metadata")
-        #expect(status.error?.contains(layout) == true)
-        #expect(client.streamRequests.isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: snapshot.path))
-        return
-    }
     #expect(status.status == "completed")
     let manifest = try ModelSnapshotVerifier().verify(snapshot: snapshot)
     #expect(manifest.compatibility.modelType == "qwen3_asr")
     #expect(manifest.compatibility.downloadOnly == true)
     #expect(manifest.compatibility.runtimeSupportError == message)
     #expect(try Data(contentsOf: snapshot.appendingPathComponent("model.safetensors")) == weights)
-    #expect(manifest.files.contains { $0.path == "tokenizer_config.json" })
-    #expect(manifest.files.contains { $0.path == "preprocessor_config.json" })
+    for path in ["tokenizer_config.json", "preprocessor_config.json"] where path != layout {
+        #expect(manifest.files.contains { $0.path == path })
+    }
     let scanner = LocalModelScanner(rootURL: root)
     #expect(scanner.model(for: repoID)?.type == "asr")
     #expect(scanner.readiness(for: repoID)?.isLoadable == false)
@@ -920,26 +916,142 @@ private struct AcceptingDFlash2DraftPreflight: ModelMetadataPreflighting {
     #expect(try ModelSnapshotVerifier().verify(snapshot: snapshot).compatibility.downloadOnly == true)
 }
 
-@Test(arguments: ["Error: unsupported DFlash2 configuration: num_target_layers is not stated",
-                  "Error: unsupported DFlash2 configuration: target_layer_ids count 8 differs from draft layer count 6"])
-func downloadOnlyAcceptsDraftsTheBackendCallsUnsupported(message: String) {
-    #expect(ModelMetadataPreflightError.allowsDownloadOnly(message))
+private struct AcceptingFutureModelPreflight: ModelMetadataPreflighting {
+    func validate(metadataDirectory _: URL) async throws -> ModelMetadataPreflightResult {
+        ModelMetadataPreflightResult(modelType: "future_model", artifactRole: "base", quantization: nil)
+    }
 }
 
-@Test(arguments: ["Invalid config.json", "Missing tokenizer", "unsupported architecture",
-                  "Error: DFlash2 config missing integer num_target_layers",
-                  "Error: DFlash2 target_layer_ids must be unique and strictly increasing",
-                  "Error: DFlash2 target layer 40 is outside num_target_layers 40",
-                  "Error: unsupported DFlash2 configuration: "])
-func downloadOnlyCannotOverrideMalformedOrUnclassifiedMetadata(message: String) async throws {
+private struct FailingPreflight: ModelMetadataPreflighting {
+    func validate(metadataDirectory _: URL) async throws -> ModelMetadataPreflightResult {
+        throw ModelMetadataPreflightError.invalidResponse("not JSON")
+    }
+}
+
+@Test func missingRuntimeFileIsReportedAndStillDownloadableOnRequest() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let repoID = "org/other-tokenizer-format"
+    let client = FakeModelDownloadHTTPClient()
+    configureDownloadOnlyFixture(client, repoID: repoID, tokenizer: false, config: Data(#"{"model_type":"future_model"}"#.utf8))
+    let service = ModelDownloadService(rootURL: root, httpClient: client,
+        metadataPreflight: AcceptingFutureModelPreflight(),
+        fileDownloader: ResumableFileDownloader(httpClient: client), telemetryLogger: { _ in })
+    #expect(!(await service.downloadHuggingFace(repoID: repoID, token: nil)).success)
+    let rejected = try #require(await service.downloadStatuses().first)
+    #expect(rejected.errorCode == "repo_missing_metadata")
+    #expect(rejected.error == "Repository \(repoID) is missing tokenizer.json.")
+    #expect(rejected.canContinueDownload == true)
+    #expect(client.streamRequests.isEmpty)
+
+    #expect(await service.resumeDownload(provider: .huggingFace, repoID: repoID, downloadOnly: true).success)
+    try await waitForDownloadCondition { await service.downloadStatuses().first?.status == "completed" }
+    let snapshot = try ModelDownloadStore(rootURL: root).snapshotURL(provider: .huggingFace, repoID: repoID, commitSHA: testCommit)
+    let manifest = try ModelSnapshotVerifier().verify(snapshot: snapshot)
+    #expect(manifest.compatibility.downloadOnly == true)
+    #expect(manifest.compatibility.runtimeSupportError == rejected.error)
+    let scanner = LocalModelScanner(rootURL: root)
+    #expect(scanner.readiness(for: repoID)?.reasonCode == "download_only_model")
+    #expect(scanner.resolveModelPath(for: repoID) == nil)
+    // The backend accepts the type, but the file it needs is still absent.
+    #expect(await service.downloadHuggingFace(repoID: repoID, token: nil).downloadOnly == true)
+    #expect(try ModelSnapshotVerifier().verify(snapshot: snapshot).compatibility.downloadOnly == true)
+}
+
+// Continuing a rejected task starts from the files its rejection already
+// fetched, so the wait before the first weight byte stays short.
+@Test func continuingARejectedTaskDoesNotFetchItsMetadataAgain() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let repoID = "org/continued"
+    let client = FakeModelDownloadHTTPClient()
+    configureDownloadOnlyFixture(client, repoID: repoID)
+    let service = ModelDownloadService(rootURL: root, httpClient: client,
+        metadataPreflight: DownloadOnlyRejectingPreflight(),
+        fileDownloader: ResumableFileDownloader(httpClient: client), telemetryLogger: { _ in })
+    #expect(!(await service.downloadHuggingFace(repoID: repoID, token: nil)).success)
+    let fetches = { (name: String) in client.dataRequests.filter { $0.hasSuffix("/resolve/\(testCommit)/\(name)") }.count }
+    #expect(fetches("config.json") == 1)
+    #expect(fetches("tokenizer.json") == 1)
+    #expect(await service.resumeDownload(provider: .huggingFace, repoID: repoID, downloadOnly: true).success)
+    try await waitForDownloadCondition { await service.downloadStatuses().first?.status == "completed" }
+    #expect(fetches("config.json") == 1)
+    #expect(fetches("tokenizer.json") == 1)
+    let snapshot = try ModelDownloadStore(rootURL: root).snapshotURL(provider: .huggingFace, repoID: repoID, commitSHA: testCommit)
+    let manifest = try ModelSnapshotVerifier().verify(snapshot: snapshot)
+    #expect(manifest.files.contains { $0.path == "tokenizer.json" })
+    #expect(try Data(contentsOf: snapshot.appendingPathComponent("config.json")) == Data(#"{"model_type":"embedding_gemma2"}"#.utf8))
+}
+
+@Test func fileOnlySnapshotOfAnyModelTypeBecomesRunnableOnceTheBackendAcceptsIt() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let repoID = "org/future-model"
+    let client = FakeModelDownloadHTTPClient()
+    configureDownloadOnlyFixture(client, repoID: repoID, config: Data(#"{"model_type":"future_model"}"#.utf8))
+    let older = ModelDownloadService(rootURL: root, httpClient: client,
+        metadataPreflight: DownloadOnlyRejectingPreflight(message: "Error: unsupported model_type: future_model"),
+        fileDownloader: ResumableFileDownloader(httpClient: client), telemetryLogger: { _ in })
+    #expect(!(await older.downloadHuggingFace(repoID: repoID, token: nil)).success)
+    #expect(await older.resumeDownload(provider: .huggingFace, repoID: repoID, downloadOnly: true).success)
+    try await waitForDownloadCondition { await older.downloadStatuses().first?.status == "completed" }
+    let streamedBefore = client.streamRequests.count
+
+    let newer = ModelDownloadService(rootURL: root, httpClient: client,
+        metadataPreflight: AcceptingFutureModelPreflight(),
+        fileDownloader: ResumableFileDownloader(httpClient: client), telemetryLogger: { _ in })
+    let result = await newer.downloadHuggingFace(repoID: repoID, token: nil)
+    #expect(result.success)
+    #expect(result.downloadOnly != true)
+    #expect(client.streamRequests.count == streamedBefore)
+    let snapshot = try ModelDownloadStore(rootURL: root).snapshotURL(provider: .huggingFace, repoID: repoID, commitSHA: testCommit)
+    let manifest = try ModelSnapshotVerifier().verify(snapshot: snapshot)
+    #expect(manifest.compatibility.artifactRole == "base")
+    #expect(manifest.compatibility.downloadOnly == nil)
+    #expect(manifest.compatibility.runtimeSupportError == nil)
+}
+
+@Test func repositoryWithoutConfigIsStillDownloadableOnRequest() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let repoID = "org/bare-weights"
+    let client = FakeModelDownloadHTTPClient()
+    let weights = Data("weights".utf8)
+    configureHuggingFace(client, repoID: repoID, files: [("model.safetensors", weights, sha256(weights))])
+    client.dataResponses["https://huggingface.co/api/models/\(repoID)/revision/\(testCommit)?blobs=true"] =
+        client.dataResponses["https://huggingface.co/api/models/\(repoID)?blobs=true"]
+    let service = ModelDownloadService(rootURL: root, httpClient: client,
+        metadataPreflight: DownloadOnlyRejectingPreflight(message: "Error: reading config.json"),
+        fileDownloader: ResumableFileDownloader(httpClient: client), telemetryLogger: { _ in })
+    #expect(!(await service.downloadHuggingFace(repoID: repoID, token: nil)).success)
+    #expect(await service.downloadStatuses().first?.canContinueDownload == true)
+    #expect(await service.resumeDownload(provider: .huggingFace, repoID: repoID, downloadOnly: true).success)
+    try await waitForDownloadCondition {
+        let queue = await service.downloadQueueSnapshot()
+        return queue.activeCount == 0 && queue.queuedCount == 0
+    }
+    #expect(await service.downloadStatuses().first?.status == "completed")
+    let snapshot = try ModelDownloadStore(rootURL: root).snapshotURL(provider: .huggingFace, repoID: repoID, commitSHA: testCommit)
+    let manifest = try ModelSnapshotVerifier().verify(snapshot: snapshot)
+    #expect(manifest.compatibility.modelType == "unknown")
+    #expect(manifest.compatibility.downloadOnly == true)
+    #expect(LocalModelScanner(rootURL: root).resolveModelPath(for: repoID) == nil)
+}
+
+// A check that could not run says nothing about the model, so it does not
+// turn into an offer to download a model "IronMLX cannot run".
+@Test func failedCompatibilityCheckIsNotAnUnsupportedModel() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let client = FakeModelDownloadHTTPClient()
-    configureDownloadOnlyFixture(client, repoID: "org/invalid")
+    configureDownloadOnlyFixture(client, repoID: "org/unchecked")
     let service = ModelDownloadService(rootURL: root, httpClient: client,
-        metadataPreflight: DownloadOnlyRejectingPreflight(message: message), telemetryLogger: { _ in })
-    #expect(!(await service.downloadHuggingFace(repoID: "org/invalid", token: nil)).success)
-    let result = await service.resumeDownload(provider: .huggingFace, repoID: "org/invalid", downloadOnly: true)
+        metadataPreflight: FailingPreflight(), telemetryLogger: { _ in })
+    #expect(!(await service.downloadHuggingFace(repoID: "org/unchecked", token: nil)).success)
+    let status = try #require(await service.downloadStatuses().first)
+    #expect(status.errorCode == "model_preflight_failed")
+    #expect(status.canContinueDownload != true)
+    let result = await service.resumeDownload(provider: .huggingFace, repoID: "org/unchecked", downloadOnly: true)
     #expect(result.code == "download_only_not_allowed")
     #expect(client.streamRequests.isEmpty)
 }
@@ -951,13 +1063,13 @@ private final class DownloadOnlyCapacity: @unchecked Sendable {
     func exhaust() { lock.withLock { bytes = 0 } }
 }
 
-@Test(arguments: ["checksum", "disk", "tokenizer"])
-func downloadOnlyKeepsDiskMetadataAndChecksumGates(gate: String) async throws {
+@Test(arguments: ["checksum", "disk"])
+func downloadOnlyKeepsDiskAndChecksumGates(gate: String) async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let repoID = "org/protected-download"
     let client = FakeModelDownloadHTTPClient()
-    configureDownloadOnlyFixture(client, repoID: repoID, tokenizer: gate != "tokenizer")
+    configureDownloadOnlyFixture(client, repoID: repoID)
     let capacity = DownloadOnlyCapacity()
     let service = ModelDownloadService(rootURL: root, httpClient: client,
         metadataPreflight: DownloadOnlyRejectingPreflight(),
@@ -976,7 +1088,7 @@ func downloadOnlyKeepsDiskMetadataAndChecksumGates(gate: String) async throws {
     }
     let status = try #require(await service.downloadStatuses().first)
     #expect(status.status != "completed")
-    #expect(status.errorCode == (gate == "tokenizer" ? "repo_missing_metadata" : gate == "disk" ? "insufficient_disk" : "download_interrupted"))
+    #expect(status.errorCode == (gate == "disk" ? "insufficient_disk" : "download_interrupted"))
     if gate == "checksum" { #expect(status.status == "corrupt") }
     if gate != "checksum" { #expect(client.streamRequests.isEmpty) }
     let snapshot = try ModelDownloadStore(rootURL: root).snapshotURL(provider: .huggingFace, repoID: repoID, commitSHA: testCommit)

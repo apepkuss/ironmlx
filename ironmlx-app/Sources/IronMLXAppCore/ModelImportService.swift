@@ -112,7 +112,7 @@ public struct ModelImportService: Sendable {
             do {
                 compatibility = try await preflight.validate(metadataDirectory: source)
             } catch {
-                guard ModelMetadataPreflightError.allowsDownloadOnly(error.localizedDescription) else { throw error }
+                guard (error as? ModelMetadataPreflightError)?.isModelRejection == true else { throw error }
                 let data = try Data(contentsOf: source.appendingPathComponent("config.json"))
                 guard let config = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let modelType = config["model_type"] as? String,

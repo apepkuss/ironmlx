@@ -125,6 +125,77 @@ test('unsupported DFlash2 context layout offers explicit download-only continuat
   assert.equal(p.requests[0][1].download_only, true);
 });
 
+// Which file IronMLX looks for is its own requirement, not a defect of the
+// repository, so the task only says the model is not supported.
+test('a repository without a file this version needs reads as unsupported and stays downloadable', () => {
+  const p = page();
+  const output = p.render([{ ...rejection, repo_id: 'mlx-community/Qwen4-35B-A3B-4bit',
+    error_code: 'repo_missing_metadata', error: 'Repository mlx-community/Qwen4-35B-A3B-4bit is missing tiktoken.model.' }]);
+  assert.match(output, /模型不兼容/);
+  assert.match(output, /当前版本的 IronMLX 不支持该模型。/);
+  assert.match(output, /当前版本无法加载运行/);
+  assert.doesNotMatch(output, /下载失败。|Repository |tiktoken|data-download-action="resume"/);
+  p.element('download-task-list').buttons.find(button => button.dataset.downloadAction === 'continue').click();
+  assert.equal(p.requests[0][1].download_only, true);
+});
+
+test('a model too large for this Mac states both sizes and stays downloadable', () => {
+  const p = page();
+  const output = p.render([{ ...rejection, error_code: 'insufficient_memory',
+    error: 'Model is expected to require 2000 bytes, exceeding the 1000-byte memory budget.' }]);
+  assert.match(output, /已拒绝/);
+  assert.match(output, /内存不足以运行该模型（约需 2000，可用 1000）/);
+  assert.match(output, /data-download-action="continue"/);
+  assert.doesNotMatch(output, /下载失败。|expected to require/);
+});
+
+test('an unrecognized failure is logged once, not on every redraw of the queue', () => {
+  const p = page();
+  let logged = 0;
+  p.context.console.error = () => { logged += 1; };
+  const task = { ...rejection, can_continue_download: false, error_code: 'something_new', error: 'novel failure' };
+  assert.match(p.render([task]), /下载失败。/);
+  assert.match(p.render([task]), /下载失败。/);
+  assert.equal(logged, 1);
+  p.render([{ ...task, error: 'another failure' }]);
+  assert.equal(logged, 2);
+});
+
+test('from the click until bytes arrive the task shows that work is under way', () => {
+  const p = page();
+  p.render([JSON.parse(JSON.stringify(rejection))]);
+  p.element('download-task-list').buttons.find(button => button.dataset.downloadAction === 'continue').click();
+  const starting = p.element('download-task-list').innerHTML;
+  assert.match(starting, /正在开始…/);
+  assert.match(starting, /ds-progress is-indeterminate/);
+  assert.doesNotMatch(starting, /download-task-error|模型不兼容|is-failed/);
+  // The accepted task does not fall back to its rejection while the queue is read again.
+  p.context.onDownloadTaskActionResult('resume', JSON.stringify({ success: true, status: 'queued',
+    provider: rejection.provider, repo_id: rejection.repo_id }));
+  assert.doesNotMatch(p.element('download-task-list').innerHTML, /download-task-error|模型不兼容|仍然下载/);
+  for (const [status, label] of [['resolving', '解析仓库'], ['preflighting', '检查文件与磁盘']]) {
+    const output = p.render([{ ...rejection, status, error: null, error_code: null, can_continue_download: false }]);
+    assert.match(output, new RegExp(label));
+    assert.match(output, /ds-progress is-indeterminate/);
+    assert.doesNotMatch(output, /ds-progress-pct|aria-valuenow/);
+  }
+  const downloading = p.render([{ ...rejection, status: 'downloading', progress_pct: 3, total_bytes: 1000, remaining_bytes: 970 }]);
+  assert.match(downloading, /aria-valuenow="3"/);
+  assert.doesNotMatch(downloading, /is-indeterminate/);
+});
+
+test('an unchanged queue is not redrawn, so the sliding progress bar keeps moving', () => {
+  const p = page();
+  const task = { ...rejection, status: 'preflighting', error: null, error_code: null, can_continue_download: false };
+  p.render([task]);
+  const list = p.element('download-task-list');
+  const drawn = list.buttons;
+  p.render([JSON.parse(JSON.stringify(task))]);
+  assert.equal(list.buttons, drawn);
+  p.render([{ ...task, status: 'downloading' }]);
+  assert.notEqual(list.buttons, drawn);
+});
+
 test('active downloads hide stale failure details and untrusted errors cannot become markup', () => {
   const p = page();
   const active = p.render([{ ...rejection, status: 'downloading' }]);

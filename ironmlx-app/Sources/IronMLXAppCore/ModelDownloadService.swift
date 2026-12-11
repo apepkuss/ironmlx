@@ -1651,12 +1651,10 @@ public actor ModelDownloadService {
                     // current backend's metadata preflight accepts it; the
                     // manifest is then rewritten from that result.
                     if manifest.compatibility.downloadOnly == true,
-                       ["embedding_gemma2", "qwen3_asr", "nemotron_diarization", "inkling2", "inkling2_loop", "breeze_tts"].contains(manifest.compatibility.modelType)
-                        || manifest.compatibility.artifactRole == ModelArtifactRole.dflash2Drafter,
                        let compatibility = try? await metadataPreflight.validate(metadataDirectory: finalSnapshot),
                        compatibility.modelType == manifest.compatibility.modelType,
-                       compatibility.artifactRole == manifest.compatibility.artifactRole
-                        || ["embedding_gemma2", "qwen3_asr", "nemotron_diarization", "inkling2", "inkling2_loop", "breeze_tts"].contains(manifest.compatibility.modelType) {
+                       ["embedding_gemma2", "qwen3_asr", "nemotron_diarization", "inkling2", "inkling2_loop", "breeze_tts"].contains(manifest.compatibility.modelType)
+                        || snapshotIsRunnable(manifest, as: compatibility) {
                         manifest.compatibility = ModelSnapshotCompatibility(
                             modelType: compatibility.modelType, artifactRole: compatibility.artifactRole,
                             quantizationMode: compatibility.quantization?.mode,
@@ -1704,15 +1702,24 @@ public actor ModelDownloadService {
                 token: token,
                 staging: staging,
                 telemetry: telemetry,
-                pinnedSHA256: pinned?.sha256ByPath
+                pinnedSHA256: pinned?.sha256ByPath,
+                requireRuntimeMetadata: !downloadOnly
             )
             var metadata = metadataResult.files
             var validations = metadataResult.validations
+            // Why IronMLX cannot run this model. Without a file-only request
+            // each such finding rejects the download; with one it is recorded
+            // and the files are fetched all the same.
+            var runtimeSupportError: String?
             let ttsProfile: TTSModelDownloadProfile?
             do {
                 ttsProfile = try TTSModelDownloadProfile.inspect(directory: staging, files: repository.files)
             } catch {
-                throw DownloadFailure(repoID: repoID, code: "unsupported_model_metadata", message: error.localizedDescription)
+                guard downloadOnly else {
+                    throw DownloadFailure(repoID: repoID, code: "unsupported_model_metadata", message: error.localizedDescription)
+                }
+                ttsProfile = nil
+                runtimeSupportError = error.localizedDescription
             }
             if let ttsProfile {
                 let existing = Set(metadata.map(\.path))
@@ -1755,7 +1762,6 @@ public actor ModelDownloadService {
             }
 
             let compatibility: ModelMetadataPreflightResult
-            var runtimeSupportError: String?
             do {
                 if let ttsProfile {
                     compatibility = ttsProfile.compatibility
@@ -1763,35 +1769,35 @@ public actor ModelDownloadService {
                     compatibility = try await metadataPreflight.validate(metadataDirectory: staging)
                 }
             } catch {
-                guard downloadOnly, ModelMetadataPreflightError.allowsDownloadOnly(error.localizedDescription) else {
+                guard (error as? ModelMetadataPreflightError)?.isModelRejection == true else {
+                    throw DownloadFailure(repoID: repoID, code: "model_preflight_failed", message: error.localizedDescription)
+                }
+                guard downloadOnly else {
                     throw DownloadFailure(
                         repoID: repoID, code: "unsupported_model_metadata", message: error.localizedDescription
                     )
                 }
-                let configData = try Data(contentsOf: staging.appendingPathComponent("config.json"))
-                guard let config = try JSONSerialization.jsonObject(with: configData) as? [String: Any],
-                      let modelType = config["model_type"] as? String, !modelType.isEmpty else {
-                    throw DownloadFailure(repoID: repoID, code: "repo_missing_metadata", message: "Missing model_type in config.json.")
-                }
+                let config = (try? Data(contentsOf: staging.appendingPathComponent("config.json")))
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let modelType = (config?["model_type"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 // Auxiliary drafters share the target tokenizer. Keep their
                 // role when downloading for file use, without enabling them.
-                let isDFlash2Draft = (config["architectures"] as? [String])?.contains("DFlash2DraftModel") == true
+                let isDFlash2Draft = (config?["architectures"] as? [String])?.contains("DFlash2DraftModel") == true
                 compatibility = ModelMetadataPreflightResult(
-                    modelType: modelType,
+                    modelType: modelType ?? "unknown",
                     artifactRole: isDFlash2Draft ? ModelArtifactRole.dflash2Drafter : "download_only",
                     quantization: nil
                 )
-                runtimeSupportError = error.localizedDescription
+                runtimeSupportError = runtimeSupportError ?? error.localizedDescription
             }
             let requiredMetadataPaths = compatibility.requiredMetadataPaths(availablePaths: Set(metadata.map(\.path)))
-            if ttsProfile == nil, compatibility.artifactRole != ModelArtifactRole.dflash2Drafter {
-                for path in requiredMetadataPaths where !metadata.contains(where: { $0.path == path }) {
-                    throw DownloadFailure(
-                        repoID: repoID,
-                        code: "repo_missing_metadata",
-                        message: "Repository \(repoID) is missing \(path)."
-                    )
+            if ttsProfile == nil, compatibility.artifactRole != ModelArtifactRole.dflash2Drafter, runtimeSupportError == nil,
+               let path = requiredMetadataPaths.first(where: { path in !metadata.contains(where: { $0.path == path }) }) {
+                let message = "Repository \(repoID) is missing \(path)."
+                guard downloadOnly else {
+                    throw DownloadFailure(repoID: repoID, code: "repo_missing_metadata", message: message)
                 }
+                runtimeSupportError = message
             }
             let weightBytes = try checkedTotalBytes(
                 weights,
@@ -1818,7 +1824,12 @@ public actor ModelDownloadService {
                 physicalMemoryBytes: Int64(clamping: ProcessInfo.processInfo.physicalMemory)
             )
             if runtimeSupportError == nil {
-                try resources.validate(requireResidentWeights: compatibility.requiresFullWeightResidency)
+                do {
+                    try resources.validate(requireResidentWeights: compatibility.requiresFullWeightResidency)
+                } catch let error as ModelResourcePreflightError {
+                    guard downloadOnly, case .insufficientMemory = error else { throw error }
+                    runtimeSupportError = error.localizedDescription
+                }
             }
 
             let metadataBytes = try checkedTotalBytes(
@@ -2249,7 +2260,8 @@ public actor ModelDownloadService {
         staging: URL,
         telemetry: ModelDownloadTelemetryTracker,
         pinnedSHA256: [String: String]? = nil,
-        selectedFiles: [RemoteModelFile]? = nil
+        selectedFiles: [RemoteModelFile]? = nil,
+        requireRuntimeMetadata: Bool = true
     ) async throws -> (files: [ModelSnapshotFile], validations: [ModelValidatedFile]) {
         let required: [String]
         if repository.repoID == "aac6fef/laya-multilingual-mlx" {
@@ -2268,7 +2280,7 @@ public actor ModelDownloadService {
             required = ["config.json"]
         }
         let byPath = Dictionary(uniqueKeysWithValues: repository.files.map { ($0.path, $0) })
-        for path in required where byPath[path] == nil {
+        for path in required where requireRuntimeMetadata && byPath[path] == nil {
             throw DownloadFailure(
                 repoID: repository.repoID,
                 code: "repo_missing_metadata",
@@ -2330,38 +2342,54 @@ public actor ModelDownloadService {
                 continue
             }
 
+            // The provider names a file without an LFS hash by its git blob
+            // id. A copy an earlier attempt at this commit left in staging
+            // with that id is the same content; it is not fetched again.
+            let blobID = file.blobID?.lowercased()
+            let staged = blobID.flatMap { blobID -> Data? in
+                guard let data = try? Data(contentsOf: destination), Int64(data.count) == file.size,
+                      Self.gitBlobSHA1(data) == blobID else { return nil }
+                return data
+            }
             await telemetry.registerFile(
                 path: file.path,
                 expectedBytes: file.size,
-                resumedBytes: 0
+                resumedBytes: staged == nil ? 0 : file.size
             )
-            let (data, response) = try await httpClient.data(for: request)
-            if let responseCommit = response.value(forHTTPHeaderField: "X-Repo-Commit"),
-               responseCommit.lowercased() != repository.commitSHA {
-                throw DownloadFailure(
-                    repoID: repository.repoID,
-                    code: "remote_identity_changed",
-                    message: "Remote commit changed while fetching \(file.path)."
-                )
-            }
-            guard Int64(data.count) == file.size else {
-                throw DownloadFailure(
-                    repoID: repository.repoID,
-                    code: "metadata_size_mismatch",
-                    message: "Metadata \(file.path) has size \(data.count), expected \(file.size)."
-                )
-            }
-            if let blobID = file.blobID?.lowercased() {
-                let actualBlobID = Self.gitBlobSHA1(data)
-                guard blobID == actualBlobID else {
+            let data: Data
+            var etag: String?
+            if let staged {
+                data = staged
+            } else {
+                let (fetched, response) = try await httpClient.data(for: request)
+                if let responseCommit = response.value(forHTTPHeaderField: "X-Repo-Commit"),
+                   responseCommit.lowercased() != repository.commitSHA {
                     throw DownloadFailure(
                         repoID: repository.repoID,
-                        code: "metadata_identity_mismatch",
-                        message: "Metadata \(file.path) does not match remote blob identity."
+                        code: "remote_identity_changed",
+                        message: "Remote commit changed while fetching \(file.path)."
                     )
                 }
+                guard Int64(fetched.count) == file.size else {
+                    throw DownloadFailure(
+                        repoID: repository.repoID,
+                        code: "metadata_size_mismatch",
+                        message: "Metadata \(file.path) has size \(fetched.count), expected \(file.size)."
+                    )
+                }
+                if let blobID {
+                    guard blobID == Self.gitBlobSHA1(fetched) else {
+                        throw DownloadFailure(
+                            repoID: repository.repoID,
+                            code: "metadata_identity_mismatch",
+                            message: "Metadata \(file.path) does not match remote blob identity."
+                        )
+                    }
+                }
+                try ModelDownloadStore.atomicWrite(fetched, to: destination)
+                data = fetched
+                etag = response.value(forHTTPHeaderField: "ETag")
             }
-            try ModelDownloadStore.atomicWrite(data, to: destination)
             await telemetry.recordProgress(
                 path: file.path,
                 availableBytes: file.size
@@ -2387,7 +2415,7 @@ public actor ModelDownloadService {
                     path: file.path,
                     size: file.size,
                     sha256: actualSHA256,
-                    etag: response.value(forHTTPHeaderField: "ETag"),
+                    etag: etag,
                     blobID: file.blobID
                 )
             )
@@ -2409,6 +2437,26 @@ public actor ModelDownloadService {
         } catch {
             throw DownloadFailure(repoID: repository.repoID, code: "repo_broken_shards", message: error.localizedDescription)
         }
+    }
+
+    /// Rejections that say IronMLX cannot run the model, as opposed to its
+    /// files being unobtainable. The user may still download those files.
+    static let fileOnlyContinuableCodes: Set<String> = [
+        "unsupported_model_metadata", "repo_missing_metadata", "insufficient_memory",
+    ]
+
+    /// Whether a snapshot fetched for file use holds everything the model
+    /// type the backend now accepts needs on this Mac.
+    private func snapshotIsRunnable(
+        _ manifest: ModelSnapshotManifest, as compatibility: ModelMetadataPreflightResult
+    ) -> Bool {
+        let paths = Set(manifest.files.map(\.path))
+        guard compatibility.requiredMetadataPaths(availablePaths: paths).allSatisfy(paths.contains) else { return false }
+        let resources = ModelResourcePreflight(
+            weightBytes: manifest.resources.weightBytes, remainingDownloadBytes: 0, availableDiskBytes: nil,
+            physicalMemoryBytes: Int64(clamping: ProcessInfo.processInfo.physicalMemory)
+        )
+        return (try? resources.validate(requireResidentWeights: compatibility.requiresFullWeightResidency)) != nil
     }
 
     private func snapshotContainsRepositoryWeights(
@@ -2594,7 +2642,7 @@ public actor ModelDownloadService {
             error: message,
             errorCode: code,
             downloadOnly: existing?.downloadOnly,
-            canContinueDownload: code == "unsupported_model_metadata" && ModelMetadataPreflightError.allowsDownloadOnly(message),
+            canContinueDownload: code.map(Self.fileOnlyContinuableCodes.contains) ?? false,
             queuePosition: nil,
             totalBytes: journal?.totalBytes ?? existing?.totalBytes,
             remainingBytes: existing?.remainingBytes,
@@ -2674,7 +2722,7 @@ public actor ModelDownloadService {
             error: journal.error,
             errorCode: journal.errorCode,
             downloadOnly: journal.downloadOnly,
-            canContinueDownload: journal.errorCode == "unsupported_model_metadata" && ModelMetadataPreflightError.allowsDownloadOnly(journal.error ?? ""),
+            canContinueDownload: journal.errorCode.map(fileOnlyContinuableCodes.contains) ?? false,
             queuePosition: nil,
             totalBytes: journal.totalBytes,
             remainingBytes: max(0, journal.totalBytes - journal.progressBytes),
