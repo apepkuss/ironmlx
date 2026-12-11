@@ -30,13 +30,15 @@ pub enum NativeOutputDialect {
 }
 
 impl NativeOutputDialect {
-    /// Reasoning effort levels the chat template understands natively.
-    /// Empty when the model only supports thinking on/off.
+    /// Reasoning effort levels the chat template understands natively, as
+    /// clients send them in `reasoning_effort`, so every entry is a value
+    /// the API accepts. Empty when the model only supports thinking on/off.
+    /// Qwen4's template level `off` is not one: a client turns thinking off.
     pub fn native_efforts(self) -> &'static [&'static str] {
         match self {
             Self::Inkling2 => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::Qwen38 => &["low", "medium", "xhigh"],
-            Self::Qwen4 => &["off", "low", "high", "xhigh"],
+            Self::Qwen4 => &["low", "high", "xhigh"],
             Self::Qwen35
             | Self::Qwen36
             | Self::Glm
@@ -678,6 +680,18 @@ mod tests {
         }
         assert_eq!(dialect.template_effort("bogus"), None);
         assert_eq!(NativeOutputDialect::Qwen38.template_effort("medium"), None);
+    }
+
+    #[test]
+    fn qwen4_native_efforts_are_request_values() {
+        // A client offers these as `reasoning_effort` choices, so each one
+        // must reach a template level of its own name.
+        for effort in NativeOutputDialect::Qwen4.native_efforts() {
+            assert_eq!(
+                NativeOutputDialect::Qwen4.template_effort(effort),
+                Some(*effort)
+            );
+        }
     }
 
     #[test]

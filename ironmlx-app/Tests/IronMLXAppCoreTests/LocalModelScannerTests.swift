@@ -1217,6 +1217,25 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     #expect(scanner.scan().first?.readiness?.isLoadable == false)
 }
 
+@Test func localModelScannerOffersQwen4EffortsAClientCanRequest() throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    _ = try writeVerifiedTestSnapshot(
+        root: root, repoID: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        files: [
+            "config.json": Data(#"{"model_type":"qwen4_moe"}"#.utf8),
+            "tokenizer_config.json": Data("{}".utf8),
+            "model.safetensors": Data("weights".utf8),
+        ]
+    )
+    let reasoning = try #require(LocalModelScanner(rootURL: root).scan().first?.reasoning)
+    // Agent configurations send each of these as `reasoning_effort`; the
+    // template's own `off` is reached by turning thinking off instead.
+    #expect(reasoning.nativeEfforts == ["low", "high", "xhigh"])
+    #expect(reasoning.defaultEffort == "high")
+    #expect(reasoning.supportsDisable)
+}
+
 @Test func localModelScannerReadsInklingVisionContextAndReasoning() throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

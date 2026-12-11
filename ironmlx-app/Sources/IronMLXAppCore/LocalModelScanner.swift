@@ -1345,8 +1345,10 @@ public struct LocalModelScanner: Sendable {
     ) -> LocalModelReasoningMetadata? {
         guard let modelType = config["model_type"] as? String else { return nil }
         if modelType == "qwen4_moe" {
+            // Clients send these as `reasoning_effort`, which has no `off`:
+            // turning thinking off is `supportsDisable`.
             return LocalModelReasoningMetadata(
-                nativeEfforts: ["off", "low", "high", "xhigh"],
+                nativeEfforts: ["low", "high", "xhigh"],
                 defaultEffort: "high", supportsDisable: true, source: "model_config"
             )
         }
