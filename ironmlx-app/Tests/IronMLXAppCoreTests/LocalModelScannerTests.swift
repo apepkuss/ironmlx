@@ -1335,8 +1335,10 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     #expect(model.capabilities?.supportsVision == vision)
     #expect(model.capabilities?.supportsMtp == false)
     #expect(scanner.supportsActiveKvOffload(for: targetID) == false)
+    // KV offload does not extend Flash's context: the load leaves the cap to
+    // the backend, which keeps its default for Flash-Next.
     let parameters = ModelParameterStore(url: root.appendingPathComponent("parameters.json"))
     #expect(
         ModelLoadParameters.maxCacheCap(
-            for: targetID, scanner: scanner, parameterStore: parameters, activeKvOffloadEnabled: true) == 32768)
+            for: targetID, scanner: scanner, parameterStore: parameters, activeKvOffloadEnabled: true) == nil)
 }

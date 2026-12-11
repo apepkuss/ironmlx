@@ -780,17 +780,23 @@ public enum ModelLoadParameters {
     public static let backendDefaultMaxCacheCap = 32_768
 
     /// The KV cap a load runs with: the cap the load sends (`maxCacheCap`),
-    /// else the launch `--max-cache-cap`, else the backend default. Scheduler
-    /// profile calibration uses it so the profile matches that load.
+    /// else the launch `--max-cache-cap`, else the context the backend
+    /// reports for the registered model (its own choice for this Mac), else
+    /// the backend default. Scheduler profile calibration uses it so the
+    /// profile matches that load.
     public static func calibrationMaxCacheCap(
         loadCap: Int?,
-        launchOptions: BackendLaunchOptions
+        launchOptions: BackendLaunchOptions,
+        backendContextWindow: Int? = nil
     ) -> Int {
         if let loadCap {
             return loadCap
         }
         if let launchCap = launchOptions.maxCacheCap, launchCap > 0 {
             return launchCap
+        }
+        if let backendContextWindow, backendContextWindow > 0 {
+            return backendContextWindow
         }
         return backendDefaultMaxCacheCap
     }
@@ -843,17 +849,20 @@ public enum ModelLoadParameters {
         )
     }
 
+    /// The cap a load sends when none is saved: the whole context with KV
+    /// offload, a context shorter than the backend default, else none, so the
+    /// backend picks what the model plans for on this Mac.
     public static func defaultMaxCacheCap(
         contextWindow: Int,
         activeKvOffloadEnabled: Bool
-    ) -> Int {
+    ) -> Int? {
         guard contextWindow > 0 else {
-            return conservativeLongContextCap
+            return nil
         }
         guard !activeKvOffloadEnabled else {
             return contextWindow
         }
-        return min(contextWindow, conservativeLongContextCap)
+        return contextWindow < backendDefaultMaxCacheCap ? contextWindow : nil
     }
 }
 

@@ -226,6 +226,66 @@ struct AdmissionBudgets {
     host_recovered: usize,
 }
 
+/// The most of this machine a Flash load may plan for: physical memory less
+/// the host's reserve, within what Metal recommends.
+fn device_ceiling(physical: usize, memory: &mlx::memory::MemorySnapshot) -> usize {
+    physical.saturating_sub(8usize << 30).min(
+        memory
+            .max_recommended_bytes
+            .unwrap_or(physical)
+            .saturating_sub(2usize << 30),
+    )
+}
+
+/// What this machine admits to a Flash load whatever else runs now: the
+/// reservation target without the host's share and with nothing occupied.
+/// A choice made against it is the same on every load.
+fn machine_budget(limit: Option<usize>) -> usize {
+    let physical = super::memory_budget::system_total_ram_bytes();
+    let governor = super::process_memory::global_process_memory_governor();
+    let telemetry = governor.refresh_process();
+    device_ceiling(physical, &mlx::memory::snapshot())
+        .min(governor.reservation_target_without_host_limit(&telemetry))
+        .min(limit.unwrap_or(usize::MAX))
+}
+
+/// The context a load of the model at `path` serves when neither the load
+/// nor the launch sets one, chosen by the model's own planner for this
+/// machine from the load's scheduler default `cap`; `None` keeps `cap`.
+pub fn default_context_cap(
+    path: &Path,
+    batch: usize,
+    cap: usize,
+    chunk: usize,
+    mtp: bool,
+    limit: Option<usize>,
+    ngram_table: Option<NgramTableMode>,
+) -> Result<Option<usize>> {
+    Ok(match read_model_type(path)?.as_str() {
+        "qwen4_moe" => {
+            let draft_bytes = if mtp {
+                qwen4_moe::mtp::embedded_weight_bytes(path)?
+            } else {
+                0
+            };
+            let mut request = qwen4_moe::load_plan::Qwen4LoadRequest::new(
+                machine_budget(limit) as u64,
+                batch,
+                cap,
+                chunk,
+                draft_bytes,
+            );
+            request.ngram_table = ngram_table;
+            request.physical_ram_bytes = super::memory_budget::system_total_ram_bytes() as u64;
+            Some(qwen4_moe::load_plan::default_context_cap(
+                path,
+                &request.with_environment()?,
+            )?)
+        }
+        _ => None,
+    })
+}
+
 fn admission_budgets(
     minimum_occupied: usize,
     limit: Option<usize>,
@@ -254,12 +314,7 @@ fn admission_budgets(
         .max(memory.active_bytes)
         .max(minimum_occupied)
         .saturating_add(telemetry.reserved_bytes);
-    let device_ceiling = physical.saturating_sub(8usize << 30).min(
-        memory
-            .max_recommended_bytes
-            .unwrap_or(physical)
-            .saturating_sub(2usize << 30),
-    );
+    let device_ceiling = device_ceiling(physical, &memory);
     let budget = |watermark: usize| {
         device_ceiling
             .min(if watermark > 0 { watermark } else { physical })

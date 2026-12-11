@@ -3597,6 +3597,18 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     }
 
     /// The loaded causal model an agent client will be configured for, or nil.
+    /// The context the backend serves a registered model with, from
+    /// `/v1/models`; `nil` when the backend or the model is not there.
+    private func backendContextWindow(of modelID: String, config: AppConfig) async -> Int? {
+        let client = BackendAPIClient(host: config.host, port: config.port)
+        guard let data = try? await client.fetchData(path: "/v1/models"),
+              let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = response["data"] as? [[String: Any]] else {
+            return nil
+        }
+        return models.first { $0["id"] as? String == modelID }?["context_window"] as? Int
+    }
+
     private func loadedAgentModel(_ modelID: String, client: BackendAPIClient,
                                   config: AppConfig) async throws -> BackendLoadedModelInfo? {
         try await Self.loadedAgentModel(
@@ -3825,14 +3837,18 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         let mtpRuntime = target.mtpRuntime
 
         let launchOptions = BackendLaunchOptions(config: config)
+        let loadCap = ModelLoadParameters.maxCacheCap(
+            for: model,
+            scanner: scanner,
+            parameterStore: parameterStore,
+            activeKvOffloadEnabled: launchOptions.activeKvOffload
+        )
         let maxCacheCap = ModelLoadParameters.calibrationMaxCacheCap(
-            loadCap: ModelLoadParameters.maxCacheCap(
-                for: model,
-                scanner: scanner,
-                parameterStore: parameterStore,
-                activeKvOffloadEnabled: launchOptions.activeKvOffload
-            ),
-            launchOptions: launchOptions
+            loadCap: loadCap,
+            launchOptions: launchOptions,
+            backendContextWindow: loadCap == nil && !config.isLANMode
+                ? await backendContextWindow(of: model, config: config)
+                : nil
         )
 
         return SchedulerProfileGenerationRequest(

@@ -291,7 +291,9 @@ import WebKit
     let data = try #require(payload.data(using: .utf8))
     let models = try #require(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
     let model = try #require(models.first)
-    #expect(model["effective_max_tokens"] as? Int == 32768)
+    // A context longer than the backend default is left to the backend: the
+    // settings field stays blank (Auto).
+    #expect(model["effective_max_tokens"] == nil)
     withExtendedLifetime(bridge) {}
 }
 

@@ -501,6 +501,24 @@ private func containsFlagValue(_ arguments: [String], flag: String, value: Strin
 
     // A cap the load sends wins over the launch value, as in the backend.
     #expect(ModelLoadParameters.calibrationMaxCacheCap(loadCap: 8_192, launchOptions: launch) == 8_192)
+
+    // A context longer than the backend default sends no cap: the backend
+    // picks the model's own for this Mac, and calibration uses what it reports.
+    #expect(ModelLoadParameters.effectiveMaxCacheCap(
+        savedMaxCacheCap: nil, contextWindow: 1_048_576, activeKvOffloadEnabled: false
+    ) == nil)
+    #expect(ModelLoadParameters.effectiveMaxCacheCap(
+        savedMaxCacheCap: nil, contextWindow: 16_384, activeKvOffloadEnabled: false
+    ) == 16_384)
+    #expect(ModelLoadParameters.effectiveMaxCacheCap(
+        savedMaxCacheCap: nil, contextWindow: 1_048_576, activeKvOffloadEnabled: true
+    ) == 1_048_576)
+    #expect(ModelLoadParameters.calibrationMaxCacheCap(
+        loadCap: nil, launchOptions: defaultLaunch, backendContextWindow: 262_144
+    ) == 262_144)
+    #expect(ModelLoadParameters.calibrationMaxCacheCap(
+        loadCap: nil, launchOptions: launch, backendContextWindow: 262_144
+    ) == 65_536)
 }
 
 private func tuningListJSON(schemaVersion: Int = 1, records: [(hardware: String, path: String, updated: Int64, exists: Bool)]) -> Data {

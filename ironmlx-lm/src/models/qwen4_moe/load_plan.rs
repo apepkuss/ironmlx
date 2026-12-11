@@ -589,6 +589,18 @@ impl Qwen4LoadPlan {
             execution: request.execution,
         })
     }
+    /// What a plan for a larger context must keep of this one to replace it.
+    fn layout(&self) -> PlanLayout {
+        PlanLayout {
+            capability_rank: self.capability_rank(),
+            residency: self.residency.mode,
+            sequences: self.residency.sequences,
+            resident_ple_bytes: self.resident_ple_bytes,
+            m5_projection_bytes: self.m5_projection_bytes,
+            pages_request_kv: self.active_pages.is_some(),
+        }
+    }
+
     /// Orders plans for the same request by what they keep: resident experts
     /// first, then the M5 path, its MTP tables and the resident n-gram table.
     /// Admission waits for a recovering host rather than adopt a lower rank.
@@ -840,9 +852,111 @@ pub fn flash_cache_cost(tiered: bool) -> (u64, u64) {
     }
 }
 
+/// Contexts a load that sets none may serve beyond the scheduler default,
+/// largest first.
+const DEFAULT_CONTEXT_STEPS: [usize; 3] = [262_144, 131_072, 65_536];
+/// What a larger default context leaves unplanned, so that other processes
+/// and the host's own use do not push the load onto a weaker plan.
+const DEFAULT_CONTEXT_MARGIN: u64 = 4 * GIB;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlanLayout {
+    capability_rank: u8,
+    residency: ExpertResidency,
+    sequences: usize,
+    resident_ple_bytes: u64,
+    m5_projection_bytes: u64,
+    pages_request_kv: bool,
+}
+
+/// The context a load serves when neither the load nor the launch sets one:
+/// the largest step whose plan keeps everything the plan at
+/// `request.max_cache_cap` keeps (resident experts, the M5 path and its MTP
+/// tables, the resident n-gram table, concurrency and in-memory request KV)
+/// and still leaves [`DEFAULT_CONTEXT_MARGIN`] unplanned; else that context.
+/// `request.usable_bytes` should be what the machine admits, not what is free
+/// now, so one machine always gets the same default.
+pub fn default_context_cap(path: &Path, request: &Qwen4LoadRequest) -> Result<usize> {
+    let root: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
+    let limit = super::config::from_root(&root)?.max_position_embeddings as usize;
+    largest_default_context(request.max_cache_cap, limit, |cap| {
+        let plan = Qwen4LoadPlan::inspect(
+            path,
+            &Qwen4LoadRequest {
+                max_cache_cap: cap,
+                ..request.clone()
+            },
+        )?;
+        let unplanned = plan
+            .residency
+            .usable_bytes
+            .saturating_sub(plan.residency.peak_bytes);
+        Ok((plan.layout(), unplanned))
+    })
+}
+
+/// [`default_context_cap`] over a planner returning each context's layout
+/// and unplanned bytes.
+fn largest_default_context<L: PartialEq>(
+    base: usize,
+    limit: usize,
+    plan: impl Fn(usize) -> Result<(L, u64)>,
+) -> Result<usize> {
+    let (layout, _) = plan(base)?;
+    for step in DEFAULT_CONTEXT_STEPS {
+        if step <= base || step > limit {
+            continue;
+        }
+        if let Ok((larger, unplanned)) = plan(step) {
+            if larger == layout && unplanned >= DEFAULT_CONTEXT_MARGIN {
+                return Ok(step);
+            }
+        }
+    }
+    Ok(base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_context_is_the_largest_step_that_keeps_the_plan_with_margin() {
+        // Layout 0 is the base plan; a planner gives each context a layout
+        // and its unplanned bytes.
+        let pick = |limit: usize, planner: fn(usize) -> (u8, u64)| {
+            largest_default_context(32_768, limit, |cap| Ok(planner(cap))).unwrap()
+        };
+        let roomy = |cap: usize| (0, 40 * GIB - cap as u64 * 64 * 1024);
+        assert_eq!(pick(1 << 20, roomy), 262_144);
+        // A step past the model's context is never offered.
+        assert_eq!(pick(131_072, roomy), 131_072);
+        // Too little room left at 256K and 128K.
+        let tight = |cap: usize| (0, (10 * GIB).saturating_sub(cap as u64 * 50 * 1024));
+        assert_eq!(pick(1 << 20, tight), 65_536);
+        // A larger context that changes the plan (fewer sequences, a
+        // streamed table) is refused even with room to spare.
+        let changes = |cap: usize| (u8::from(cap > 65_536), 40 * GIB);
+        assert_eq!(pick(1 << 20, changes), 65_536);
+        let small = |_: usize| (0, 2 * GIB);
+        assert_eq!(pick(1 << 20, small), 32_768);
+        // A base that does not plan is an error, a step that does not is skipped.
+        assert!(
+            largest_default_context(32_768, 1 << 20, |_| -> Result<(u8, u64)> {
+                anyhow::bail!("does not fit")
+            })
+            .is_err()
+        );
+        assert_eq!(
+            largest_default_context(32_768, 1 << 20, |cap| {
+                anyhow::ensure!(cap < 262_144, "does not fit");
+                Ok((0u8, 40 * GIB))
+            })
+            .unwrap(),
+            131_072
+        );
+    }
 
     fn qwen4_root() -> serde_json::Value {
         serde_json::from_str(include_str!(

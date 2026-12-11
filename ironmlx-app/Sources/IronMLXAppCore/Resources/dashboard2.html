@@ -7338,7 +7338,7 @@
       max_context_tokens: "MAX CONTEXT TOKENS",
       default_max_output_tokens: "MAX OUTPUT TOKENS",
       context_size_help_label: "About context size", context_size_help: "Read-only model context window from its configuration. It does not set the runtime context limit.",
-      max_context_tokens_help_label: "About max context tokens", max_context_tokens_help: "Runtime KV cache limit per sequence. Input and generated tokens share this context; this is not the output limit.",
+      max_context_tokens_help_label: "About max context tokens", max_context_tokens_help: "Runtime KV cache limit per sequence. Input and generated tokens share this context; this is not the output limit. Leave blank for Auto: IronMLX picks what this model can hold on this Mac.",
       default_max_output_tokens_help_label: "About max output tokens", default_max_output_tokens_help: "Used as this model's per-reply output budget when Chat Completions or Responses requests omit their output budget.",
       default_max_output_tokens_help_budget: "Reasoning and visible answer tokens share the budget. If it runs out, the answer may be incomplete or may not begin at all.",
       default_max_output_tokens_help_priority: "Chat requests prefer max_completion_tokens, then max_tokens; Responses uses max_output_tokens. Explicit request values take precedence. Leave blank to use 256.",
@@ -7466,7 +7466,7 @@
       params_saved: "Model parameters saved.",
       params_reloaded: "Model parameters applied. The model has been reloaded.",
       params_reload_deferred: "Model parameters saved. The model is processing requests and will reload automatically when it becomes idle.",
-      params_invalid_max_tokens: "MAX CONTEXT TOKENS must be a positive integer.",
+      params_invalid_max_tokens: "MAX CONTEXT TOKENS must be a positive integer, or empty for Auto.",
       params_max_tokens_exceeds_context: "MAX CONTEXT TOKENS cannot exceed the model context window ({context}).",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens must be a positive integer, or empty for Auto.",
       model_max_sequences: "CONCURRENT REQUESTS",
@@ -8234,7 +8234,7 @@
       max_context_tokens: "最大上下文 Token 数",
       default_max_output_tokens: "最大输出 Token 数",
       context_size_help_label: "关于上下文长度", context_size_help: "只读：从模型配置读取的上下文长度，不用于设置运行时上限。",
-      max_context_tokens_help_label: "关于最大上下文 Token 数", max_context_tokens_help: "每条序列的运行时 KV Cache 上限。输入与生成内容共享该容量；这不是输出上限。",
+      max_context_tokens_help_label: "关于最大上下文 Token 数", max_context_tokens_help: "每条序列的运行时 KV Cache 上限。输入与生成内容共享该容量；这不是输出上限。留空表示自动：IronMLX 按这台 Mac 能为该模型容纳的容量选择。",
       default_max_output_tokens_help_label: "关于最大输出 Token 数", default_max_output_tokens_help: "Chat Completions 或 Responses 请求未指定输出预算时，此值作为该模型每次回答的默认输出预算。",
       default_max_output_tokens_help_budget: "推理过程（reasoning）与可见正文共同消耗预算；耗尽时，正文可能不完整，甚至还未开始输出。",
       default_max_output_tokens_help_priority: "Chat 请求优先使用 max_completion_tokens，其次为 max_tokens；Responses 使用 max_output_tokens。请求值优先；此处留空则默认 256。",
@@ -8362,7 +8362,7 @@
       params_saved: "模型参数已保存。",
       params_reloaded: "模型参数已生效，模型已重新加载。",
       params_reload_deferred: "模型参数已保存。该模型正在处理请求，将在空闲后自动重新加载。",
-      params_invalid_max_tokens: "「最大上下文 Token 数」必须是正整数。",
+      params_invalid_max_tokens: "「最大上下文 Token 数」必须是正整数，或留空表示自动。",
       params_max_tokens_exceeds_context: "「最大上下文 Token 数」不能超过模型上下文窗口（{context}）。",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens 必须是正整数；留空则使用自动值。",
       model_max_sequences: "并发请求数",
@@ -9132,7 +9132,7 @@
       max_context_tokens: "最大上下文 Token 數",
       default_max_output_tokens: "最大輸出 Token 數",
       context_size_help_label: "關於上下文長度", context_size_help: "唯讀：從模型設定讀取的上下文長度，不用於設定執行時上限。",
-      max_context_tokens_help_label: "關於最大上下文 Token 數", max_context_tokens_help: "每條序列的執行時 KV Cache 上限。輸入與生成內容共用此容量；這不是輸出上限。",
+      max_context_tokens_help_label: "關於最大上下文 Token 數", max_context_tokens_help: "每條序列的執行時 KV Cache 上限。輸入與生成內容共用此容量；這不是輸出上限。留空表示自動：IronMLX 依這台 Mac 能為該模型容納的容量選擇。",
       default_max_output_tokens_help_label: "關於最大輸出 Token 數", default_max_output_tokens_help: "Chat Completions 或 Responses 請求未指定輸出預算時，此值作為該模型每次回答的預設輸出預算。",
       default_max_output_tokens_help_budget: "推理過程（reasoning）與可見正文共同消耗預算；耗盡時，正文可能不完整，甚至尚未開始輸出。",
       default_max_output_tokens_help_priority: "Chat 請求優先使用 max_completion_tokens，其次為 max_tokens；Responses 使用 max_output_tokens。請求值優先；此處留空則預設 256。",
@@ -9261,7 +9261,7 @@
       params_saved: "模型參數已儲存。",
       params_reloaded: "模型參數已生效，模型已重新載入。",
       params_reload_deferred: "模型參數已儲存。該模型正在處理請求，將在空閒後自動重新載入。",
-      params_invalid_max_tokens: "「最大上下文 Token 數」必須是正整數。",
+      params_invalid_max_tokens: "「最大上下文 Token 數」必須是正整數，或留空表示自動。",
       params_max_tokens_exceeds_context: "「最大上下文 Token 數」不能超過模型上下文視窗（{context}）。",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens 必須是正整數；留空則使用自動值。",
       model_max_sequences: "並行請求數",
@@ -10031,7 +10031,7 @@
       max_context_tokens: "最大コンテキストトークン数",
       default_max_output_tokens: "最大出力トークン数",
       context_size_help_label: "コンテキスト長について", context_size_help: "読み取り専用。モデル設定に記載されたコンテキスト長で、実行時の上限設定ではありません。",
-      max_context_tokens_help_label: "最大コンテキストトークン数について", max_context_tokens_help: "シーケンスごとの実行時 KV Cache 上限です。入力と生成トークンで共有し、出力上限とは異なります。",
+      max_context_tokens_help_label: "最大コンテキストトークン数について", max_context_tokens_help: "シーケンスごとの実行時 KV Cache 上限です。入力と生成トークンで共有し、出力上限とは異なります。空欄なら自動で、この Mac がこのモデルに確保できる容量を IronMLX が選びます。",
       default_max_output_tokens_help_label: "最大出力トークン数について", default_max_output_tokens_help: "Chat Completions または Responses リクエストで出力予算が省略された場合、このモデルの回答ごとの既定値として使います。",
       default_max_output_tokens_help_budget: "推論（reasoning）と表示される回答は同じ予算を消費します。使い切ると回答が途中で終わるか、本文を出せない場合があります。",
       default_max_output_tokens_help_priority: "Chat は max_completion_tokens、次に max_tokens を優先し、Responses は max_output_tokens を使います。リクエスト値が優先され、空欄なら既定値は 256 です。",
@@ -10160,7 +10160,7 @@
       params_saved: "モデルパラメータが保存されました。",
       params_reloaded: "モデルパラメータが適用され、モデルを再読み込みしました。",
       params_reload_deferred: "モデルパラメータを保存しました。モデルはリクエスト処理中のため、アイドル状態になった後に自動で再読み込みします。",
-      params_invalid_max_tokens: "「最大コンテキストトークン数」は正の整数にしてください。",
+      params_invalid_max_tokens: "「最大コンテキストトークン数」は正の整数にするか、空欄で自動にしてください。",
       params_max_tokens_exceeds_context: "「最大コンテキストトークン数」はモデルのコンテキスト長（{context}）を超えられません。",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens は正の整数にしてください。空欄の場合は自動値を使用します。",
       model_max_sequences: "同時リクエスト数",
@@ -10930,7 +10930,7 @@
       max_context_tokens: "최대 컨텍스트 토큰 수",
       default_max_output_tokens: "최대 출력 토큰 수",
       context_size_help_label: "컨텍스트 크기 정보", context_size_help: "읽기 전용입니다. 모델 설정의 컨텍스트 길이를 표시하며 실행 시 상한을 설정하지 않습니다.",
-      max_context_tokens_help_label: "최대 컨텍스트 토큰 정보", max_context_tokens_help: "시퀀스별 실행 시 KV Cache 상한입니다. 입력과 생성 토큰이 이 용량을 공유하며 출력 상한은 아닙니다.",
+      max_context_tokens_help_label: "최대 컨텍스트 토큰 정보", max_context_tokens_help: "시퀀스별 실행 시 KV Cache 상한입니다. 입력과 생성 토큰이 이 용량을 공유하며 출력 상한은 아닙니다. 비워 두면 자동이며, 이 Mac이 이 모델에 확보할 수 있는 용량을 IronMLX가 선택합니다.",
       default_max_output_tokens_help_label: "최대 출력 토큰 수 정보", default_max_output_tokens_help: "Chat Completions 또는 Responses 요청에서 출력 예산을 생략하면 이 모델의 응답당 기본값으로 사용합니다.",
       default_max_output_tokens_help_budget: "추론(reasoning)과 표시되는 답변이 같은 예산을 사용합니다. 예산이 소진되면 답변이 중간에 끊기거나 본문이 시작되지 않을 수 있습니다.",
       default_max_output_tokens_help_priority: "Chat은 max_completion_tokens, 다음으로 max_tokens를 사용하며 Responses는 max_output_tokens를 사용합니다. 요청 값이 우선하며 비워 두면 기본값은 256입니다.",
@@ -11059,7 +11059,7 @@
       params_saved: "모델 매개변수가 저장되었습니다.",
       params_reloaded: "모델 매개변수가 적용되었고 모델을 다시 로드했습니다.",
       params_reload_deferred: "모델 매개변수가 저장되었습니다. 모델이 요청을 처리 중이므로 유휴 상태가 되면 자동으로 다시 로드됩니다.",
-      params_invalid_max_tokens: "'최대 컨텍스트 토큰 수'는 양의 정수여야 합니다.",
+      params_invalid_max_tokens: "'최대 컨텍스트 토큰 수'는 양의 정수이거나 비워 두어 자동으로 설정해야 합니다.",
       params_max_tokens_exceeds_context: "'최대 컨텍스트 토큰 수'는 모델 컨텍스트 창({context})을 초과할 수 없습니다.",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens는 양의 정수여야 합니다. 비워 두면 자동값을 사용합니다.",
       model_max_sequences: "동시 요청 수",
@@ -13293,6 +13293,17 @@
     closeDecisionDetails();
   }
 
+  // A blank context field means the backend's choice for this Mac: show it
+  // once /v1/models has reported it.
+  function renderAutoContextPlaceholder() {
+    const input = document.getElementById('modal-max-tokens');
+    if (!input) return;
+    const dict = I18N[currentLang] || I18N.en;
+    const auto = dict.auto || 'Auto';
+    const context = dshModelCapacities.get(input.dataset.modelId || '')?.contextWindow;
+    input.placeholder = context ? auto + ' · ' + context : auto;
+  }
+
   function openParamsModal(modelId) {
     const model = window.__LOCAL_MODELS__[modelId];
     if (model && model.type === 'decision') { openDecisionDetails(model); return; }
@@ -13334,7 +13345,13 @@
       || local.type === 'block_diffusion_vlm';
     const contextWindow = local.max_position_embeddings || saved.context_size || '';
     document.getElementById('modal-context-size').value = contextWindow || '--';
-    document.getElementById('modal-max-tokens').value = local.effective_max_tokens || saved.max_tokens || contextWindow || '';
+    // Without a saved or App-chosen cap the backend picks the context for
+    // this Mac; the field stays blank and shows what the backend reports.
+    const maxTokensInput = document.getElementById('modal-max-tokens');
+    maxTokensInput.value = local.effective_max_tokens || saved.max_tokens || '';
+    maxTokensInput.dataset.modelId = modelId;
+    renderAutoContextPlaceholder();
+    if (!maxTokensInput.value) apiFetch('/v1/models');
     document.getElementById('modal-max-output-tokens').value = saved.max_output_tokens || '';
     // Shows the value in effect: the model's own, else the global setting.
     // Saving the global value stores nothing, so the model keeps following it.
@@ -13689,19 +13706,20 @@
     const isBlockDiffusion = capabilities.runtime_kind === 'block_diffusion'
       || local.type === 'block_diffusion_vlm';
     const contextText = document.getElementById('modal-context-size').value;
-    const maxTokensText = document.getElementById('modal-max-tokens').value;
-    const maxTokens = parsePositiveInteger(maxTokensText);
+    // Blank keeps the backend's choice for this Mac.
+    const maxTokensText = document.getElementById('modal-max-tokens').value.trim();
+    const maxTokens = maxTokensText ? parsePositiveInteger(maxTokensText) : null;
     const maxOutputTokensText = document.getElementById('modal-max-output-tokens').value.trim();
     if (maxOutputTokensText && !parsePositiveInteger(maxOutputTokensText)) {
       showToast(t('params_invalid_max_output_tokens'), 'warn');
       return;
     }
-    if (!maxTokens) {
-      showToast(dict.params_invalid_max_tokens || 'MAX CONTEXT TOKENS must be a positive integer.', 'warn');
+    if (maxTokensText && !maxTokens) {
+      showToast(dict.params_invalid_max_tokens || 'MAX CONTEXT TOKENS must be a positive integer, or empty for Auto.', 'warn');
       return;
     }
     const contextWindow = parsePositiveInteger(contextText);
-    if (!isBlockDiffusion && contextWindow && maxTokens > contextWindow) {
+    if (maxTokens && !isBlockDiffusion && contextWindow && maxTokens > contextWindow) {
       showToast(
         (dict.params_max_tokens_exceeds_context || 'MAX CONTEXT TOKENS cannot exceed the model context window ({context}).')
           .replace('{context}', contextWindow),
@@ -13740,7 +13758,7 @@
       model_id: modelId,
       alias: document.getElementById('modal-alias-input').value,
       context_size: contextWindow ? String(contextWindow) : '',
-      max_tokens: String(maxTokens),
+      max_tokens: maxTokens ? String(maxTokens) : '',
       max_sequences: isBlockDiffusion || capabilities.supports_kv_cache === false
         ? '' : maxSequencesText,
       max_output_tokens: maxOutputTokensText,
@@ -21538,6 +21556,7 @@
           });
         }
         renderAgentGuideConfiguration();
+        renderAutoContextPlaceholder();
       } else if (path === '/admin/api/audio/voices') {
         const result = JSON.parse(jsonStr || '{}');
         if (result && result.success === false) showToast(localizeErrorResult(result), 'warn');

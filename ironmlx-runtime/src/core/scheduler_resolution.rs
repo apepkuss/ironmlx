@@ -689,6 +689,47 @@ pub(crate) fn read_model_type_if_present(model_dir: &Path) -> Result<Option<Stri
         .map(str::to_owned))
 }
 
+/// The context a model serves when neither its load nor the launch sets one:
+/// its own choice for this machine at the default scheduler configuration,
+/// else [`DEFAULT_MAX_CACHE_CAP`]. A failure to choose keeps the default.
+pub fn model_default_max_cache_cap(
+    args: &SchedulerResolutionOptions,
+    model_dir: &Path,
+    mtp_enabled: bool,
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
+) -> usize {
+    let choose = || -> Result<Option<usize>> {
+        if !model_dir.join("config.json").is_file() {
+            return Ok(None);
+        }
+        let config = apply_scheduler_overrides(args, default_scheduler_profile_config());
+        let adaptive =
+            ironmlx_lm::models::ModelArchitecture::from_model_type(&read_model_type(model_dir)?)
+                .ok()
+                .and_then(|architecture| adaptive_mtp_physical_b_max(architecture, mtp_enabled))
+                .filter(|_| args.b_max.is_none());
+        crate::core::flash_load::default_context_cap(
+            model_dir,
+            adaptive.map_or(config.b_max, |target| config.b_max.max(target)),
+            config.max_cache_cap,
+            config.prefill_chunk_size,
+            mtp_enabled,
+            resolve_memory_limit_bytes(args.memory_limit_model_gb, "--memory-limit-model-gb")?,
+            ngram_table,
+        )
+    };
+    match choose() {
+        Ok(cap) => cap.unwrap_or(DEFAULT_MAX_CACHE_CAP),
+        Err(error) => {
+            tracing::warn!(
+                model = %model_dir.display(),
+                "model default context unavailable, using {DEFAULT_MAX_CACHE_CAP}: {error:#}"
+            );
+            DEFAULT_MAX_CACHE_CAP
+        }
+    }
+}
+
 pub struct SchedulerProfileRequest<'a> {
     /// Profile named for this model; it takes precedence over the store.
     pub manifest_profile: Option<&'a Path>,
@@ -716,6 +757,15 @@ pub fn resolve_scheduler_for_model_with_store(
         ngram_table,
         max_cache_cap_override,
     } = request;
+    let explicit_profile = manifest_profile.or(args.scheduler_profile.as_deref());
+    // A context nothing sets is the model's own choice for this machine,
+    // resolved (profile lookup included) exactly as if the load had set it.
+    let model_default_cap = (max_cache_cap_override.is_none()
+        && args.max_cache_cap.is_none()
+        && explicit_profile.is_none())
+    .then(|| model_default_max_cache_cap(args, model_dir, mtp_model_dir.is_some(), ngram_table))
+    .filter(|&cap| cap != DEFAULT_MAX_CACHE_CAP);
+    let max_cache_cap_override = max_cache_cap_override.or(model_default_cap);
     let runtime_context = scheduler_runtime_context_for_model(
         args,
         model_dir,
@@ -725,7 +775,6 @@ pub fn resolve_scheduler_for_model_with_store(
         ngram_table,
         max_cache_cap_override,
     )?;
-    let explicit_profile = manifest_profile.or(args.scheduler_profile.as_deref());
     let (scheduler_profile_load, profile_outcome) = select_scheduler_profile(
         explicit_profile,
         model_dir,
@@ -733,11 +782,22 @@ pub fn resolve_scheduler_for_model_with_store(
         hardware_label,
         &runtime_context,
     )?;
-    let scheduler_runtime_profile = resolve_scheduler_runtime_profile(
+    let mut scheduler_runtime_profile = resolve_scheduler_runtime_profile(
         args,
         scheduler_profile_load.as_ref().map(|load| &load.profile),
         &runtime_context,
     )?;
+    if let Some(cap) = model_default_cap {
+        tracing::info!(
+            model = %model_dir.display(),
+            max_cache_cap = cap,
+            "model default context chosen for this machine"
+        );
+        scheduler_runtime_profile.config.max_cache_cap = cap;
+        for rule in &mut scheduler_runtime_profile.rules {
+            rule.config.max_cache_cap = cap;
+        }
+    }
     match (&scheduler_profile_load, store) {
         (Some(load), _) => tracing::info!(
             "ironmlx serve: scheduler profile applied source={} path={} model_name={} hardware_label={} rules={}",
