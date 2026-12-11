@@ -2635,6 +2635,62 @@ impl KVCache {
             }
             return self.adopt_row_from_inner(&dense, dst_row, 0);
         }
+        if let (Some(_), None) = (&self.int8, &src.int8) {
+            // A one-row 8-bit cache takes a dense row's history quantized, as
+            // if that history had been written to it (a batch shrinking to
+            // one row hands its survivor over this way).
+            anyhow::ensure!(
+                self.batch == 1 && dst_row == 0,
+                "KVCache::adopt_row_from: 8-bit storage holds one row"
+            );
+            let mut dense = KVCache::new(
+                1,
+                self.n_kv_heads,
+                self.head_dim,
+                self.v_head_dim,
+                self.dtype,
+                self.cap,
+            )
+            .with_step(self.step);
+            dense.adopt_row_from_inner(src, 0, src_row)?;
+            let len = dense.offsets[0];
+            let mut packed =
+                super::int8_kv::Int8KvStorage::new(self.n_kv_heads, self.head_dim, self.v_head_dim);
+            if len > 0 {
+                let (keys, values) = dense
+                    .keys
+                    .as_ref()
+                    .zip(dense.values.as_ref())
+                    .expect("a dense row with history has keys and values");
+                let k = slice_strided_on(
+                    keys,
+                    [0, 0, 0, 0],
+                    [1, self.n_kv_heads, len, self.head_dim],
+                    [1_i32, 1, 1, 1],
+                    (),
+                )?;
+                let v = slice_strided_on(
+                    values,
+                    [0, 0, 0, 0],
+                    [1, self.n_kv_heads, len, self.v_head_dim],
+                    [1_i32, 1, 1, 1],
+                    (),
+                )?;
+                packed.update_and_fetch_on(
+                    &k,
+                    &v,
+                    0,
+                    len,
+                    self.step,
+                    self.cap,
+                    self.dtype,
+                    StreamOrDevice::default(),
+                )?;
+            }
+            self.int8 = Some(Box::new(packed));
+            self.offsets[0] = len;
+            return Ok(());
+        }
         if self.int8.is_some() || src.int8.is_some() {
             // One-row 8-bit caches hand over their buffers whole.
             anyhow::ensure!(

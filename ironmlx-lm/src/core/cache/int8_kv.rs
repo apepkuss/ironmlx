@@ -636,4 +636,28 @@ mod tests {
             .unwrap();
         assert!(same(&dense_k, &want_k));
     }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn a_one_row_eight_bit_cache_adopts_a_dense_batch_row_quantized() {
+        // What the row would hold had its history been written to it.
+        let (k, v) = (normal(&[1, 2, 70, 128], 11), normal(&[1, 2, 70, 128], 12));
+        let mut want = cache();
+        let (want_k, want_v) = want.update_and_fetch(&k, &v, &[70]).unwrap();
+        let mut batch = KVCache::new(2, 2, 128, 128, Dtype::Bfloat16, 1024);
+        let pad = |a: &Array| {
+            mlx::ops::shape::concatenate(&[&normal(&[1, 2, 70, 128], 13), a], 0).unwrap()
+        };
+        batch
+            .update_and_fetch(&pad(&k), &pad(&v), &[40, 70])
+            .unwrap();
+        let mut dst = cache();
+        dst.adopt_row_from(&batch, 0, 1).unwrap();
+        assert_eq!(dst.offsets(), &[70]);
+        assert!(dst.int8().is_some());
+        let (got_k, got_v) = dst
+            .update_and_fetch(&slice(&k, 0, 0), &slice(&v, 0, 0), &[0])
+            .unwrap();
+        assert!(same(&got_k, &want_k) && same(&got_v, &want_v));
+    }
 }
