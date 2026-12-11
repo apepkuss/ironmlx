@@ -12,7 +12,12 @@ between machines that share the model store layout. Each run uses a
 fresh data root that is removed afterwards. `target/release` needs
 `mlx.metallib` beside the binary.
 
-    scripts/greedy-output-reference.py scripts/fixtures/greedy_reference/qwen4-moe.json
+Reference files are not kept in the repository: the outputs depend on the
+chip and change with every accepted numeric change. Record one with the build
+to compare against, then check the other build against it:
+
+    scripts/greedy-output-reference.py /tmp/ref.json --record --binary <base build> --model <snapshot>
+    scripts/greedy-output-reference.py /tmp/ref.json
 """
 
 import argparse
