@@ -227,6 +227,24 @@ private struct OpenCodeFixture {
 }
 
 @MainActor
+@Test func openCodeNativeNoneEffortBecomesTheSingleThinkingOffVariant() async throws {
+    let fixture = OpenCodeFixture()
+    defer { fixture.clean() }
+    var model = fixture.model
+    model.reasoning = .init(nativeEfforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+                            defaultEffort: "medium", supportsDisable: true, source: "chat_template")
+    #expect(await fixture.service().configure(model: model, port: 9068).success)
+    let document = try fixture.document(fixture.jsonc)
+    let provider = try #require((document["providers"] as? [String: [String: Any]])?["ironmlx"])
+    let selected = try #require((provider["models"] as? [String: [String: Any]])?[model.id])
+    let variants = try #require(selected["variants"] as? [[String: Any]])
+    #expect(variants.compactMap { $0["id"] as? String } == ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    let off = try #require((variants[0]["body"] as? [String: [String: Bool]])?["chat_template_kwargs"])
+    #expect(off["enable_thinking"] == false)
+    #expect(variants[0]["settings"] == nil)
+}
+
+@MainActor
 @Test func openCodeNewConfigurationIsNativeChatAndLeavesSelectionToTheUser() async throws {
     let fixture = OpenCodeFixture()
     defer { fixture.clean() }

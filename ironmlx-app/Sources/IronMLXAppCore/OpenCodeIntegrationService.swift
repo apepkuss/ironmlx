@@ -140,7 +140,9 @@ struct OpenCodeIntegrationService {
                                                   "toggle": reasoning.supportsDisable] as [String: Any]
                     definition["capabilities"] = capabilities
                     definition["compatibility"] = ["reasoningField": "reasoning_content", "requireReasoning": true] as [String: Any]
-                    var variants: [[String: Any]] = reasoning.nativeEfforts.map { effort in
+                    // With thinking switchable, `none` is the thinking-off variant below, not a level.
+                    let levels = reasoning.nativeEfforts.filter { !(reasoning.supportsDisable && $0 == "none") }
+                    var variants: [[String: Any]] = levels.map { effort in
                         ["id": effort, "settings": ["reasoningEffort": effort],
                          "body": ["chat_template_kwargs": ["enable_thinking": true, "preserve_thinking": true]]]
                     }
