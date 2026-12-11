@@ -23,6 +23,7 @@ pub(super) fn closed_scheduler_stream(events: Vec<GenerateEvent>) -> AdmitReply 
     AdmitReply {
         request_id,
         event_rx,
+        cached_prompt_tokens: Default::default(),
     }
 }
 

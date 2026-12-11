@@ -1453,6 +1453,12 @@ impl Usage {
         self.output_tokens_details.reasoning_tokens = reasoning_tokens;
         self
     }
+
+    /// Prompt tokens restored from the prefix cache rather than computed.
+    pub(crate) fn with_cached_tokens(mut self, cached_tokens: u32) -> Self {
+        self.input_tokens_details.cached_tokens = cached_tokens.min(self.input_tokens);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1719,6 +1725,8 @@ pub(crate) struct CollectedOutput {
     pub(crate) completion_tokens: u32,
     pub(crate) reasoning_tokens: u32,
     pub(crate) reasoning_incomplete: bool,
+    /// Prompt tokens the engine restored from the prefix cache.
+    pub(crate) cached_tokens: u32,
 }
 
 impl CollectedOutput {
@@ -1732,6 +1740,7 @@ impl CollectedOutput {
             completion_tokens: 0,
             reasoning_tokens: 0,
             reasoning_incomplete: false,
+            cached_tokens: 0,
         }
     }
 
@@ -1836,7 +1845,8 @@ pub(crate) fn unary_response(
             items,
             Some(
                 Usage::new(input_tokens, output.completion_tokens)
-                    .with_reasoning_tokens(output.reasoning_tokens),
+                    .with_reasoning_tokens(output.reasoning_tokens)
+                    .with_cached_tokens(output.cached_tokens),
             ),
         ),
     )
@@ -2359,6 +2369,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = match admit_request(
         &state,
         prepared.request,
@@ -2448,6 +2459,7 @@ where
         );
     }
     performance.complete();
+    output.cached_tokens = cached_prompt_tokens.get();
     unary_response(meta, input_tokens, output)
 }
 
@@ -2495,6 +2507,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = match admit_request(
         &state,
         prepared.request,
@@ -2630,7 +2643,8 @@ where
         for frame in formatter.completed(
             output.finish_reason,
             Usage::new(input_tokens, output.completion_tokens)
-                .with_reasoning_tokens(output.reasoning_tokens),
+                .with_reasoning_tokens(output.reasoning_tokens)
+                .with_cached_tokens(cached_prompt_tokens.get()),
             decoder.reasoning_incomplete(),
         ) {
             if tx.send(Ok(frame)).await.is_err() {

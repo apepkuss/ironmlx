@@ -33,7 +33,7 @@ use crate::core::adaptive_admission::{
 use crate::core::cache::{
     ActiveKvOffloadConfig, ActiveKvOffloadSharedStats, PagedPrefixCacheConfig, PrefixLruCacheConfig,
 };
-use crate::core::generation_types::GenerateRequest;
+use crate::core::generation_types::{CachedPromptTokens, GenerateRequest};
 use crate::core::prompt_lookup::{
     PromptLookupConfig, PromptLookupCostAction, PromptLookupCostController,
     PromptLookupDraftLimits, PromptLookupProposalSource, PromptLookupQualificationRegime,
@@ -2694,6 +2694,9 @@ enum RollingControl {
 pub struct AdmitReply {
     pub request_id: RequestId,
     pub event_rx: mpsc::UnboundedReceiver<StepEvent>,
+    /// Prompt tokens this request took from the prefix cache; final once
+    /// its first event has arrived.
+    pub cached_prompt_tokens: CachedPromptTokens,
 }
 
 /// Native execution handle. Cheap to clone
@@ -4671,10 +4674,12 @@ fn handle_admit<M>(
         Ok(id) => {
             admit_count.fetch_add(1, Ordering::Relaxed);
             event_txs.insert(id, event_tx);
+            let cached_prompt_tokens = sched.cached_prompt_tokens(id).unwrap_or_default();
             if reply_tx
                 .send(Ok(AdmitReply {
                     request_id: id,
                     event_rx,
+                    cached_prompt_tokens,
                 }))
                 .is_err()
             {
@@ -4781,10 +4786,12 @@ where
         );
     }
     event_txs.insert(id, event_tx);
+    let cached_prompt_tokens = sched.cached_prompt_tokens(id).unwrap_or_default();
     if reply_tx
         .send(Ok(AdmitReply {
             request_id: id,
             event_rx,
+            cached_prompt_tokens,
         }))
         .is_err()
     {

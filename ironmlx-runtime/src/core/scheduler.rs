@@ -150,7 +150,7 @@ pub fn fit_output_budget(
     Ok(requested.min(room))
 }
 
-use crate::core::generation_types::GenerateRequest;
+use crate::core::generation_types::{CachedPromptTokens, GenerateRequest};
 #[cfg(test)]
 use crate::core::prompt_lookup::PromptLookupHistoryFingerprint;
 use crate::core::prompt_lookup::{
@@ -1151,6 +1151,8 @@ pub struct RequestState {
     pub row_idx: usize,
     /// Original prompt token ids; copied from `GenerateRequest::prompt_ids`.
     pub prompt_ids: Vec<u32>,
+    /// Prompt tokens restored from the prefix cache rather than prefilled.
+    pub cached_prompt_tokens: CachedPromptTokens,
     /// Decode-time tokens produced so far. Empty at admit. 3b pushes one
     /// token per `Scheduler::step()` per row.
     pub generated_tokens: Vec<u32>,
@@ -5344,6 +5346,8 @@ struct BatchedTextPrefixReplay<'a> {
     prefix_cache_config: Option<&'a PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&'a PrefixLruCacheHandle>,
     runtime_usage: &'a crate::core::runtime_usage::ModelRuntimeUsageCounters,
+    /// Per row: where that row's request records what it restored.
+    cached_prompt_tokens: &'a [CachedPromptTokens],
 }
 
 fn batched_text_input_ids(
@@ -5600,6 +5604,7 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
         prefix_cache_config,
         prefix_lru_cache,
         runtime_usage,
+        cached_prompt_tokens,
     } = input;
     anyhow::ensure!(
         !prompt_ids.is_empty(),
@@ -5640,6 +5645,7 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
         runtime_usage
             .record_prefix_cache_hit_tokens((restored as u64).saturating_mul(group.len() as u64));
         for row in group {
+            cached_prompt_tokens[row].record(restored);
             replay_from[row] = restored;
         }
     }
@@ -5807,6 +5813,8 @@ struct BatchedVlPrefixReplay<'a> {
     prefix_cache_config: Option<&'a PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&'a PrefixLruCacheHandle>,
     runtime_usage: &'a crate::core::runtime_usage::ModelRuntimeUsageCounters,
+    /// Per row: where that row's request records what it restored.
+    cached_prompt_tokens: &'a [CachedPromptTokens],
 }
 
 fn batched_vl_input_ids(
@@ -6138,6 +6146,7 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
         prefix_cache_config,
         prefix_lru_cache,
         runtime_usage,
+        cached_prompt_tokens,
     } = input;
     let b = prompt_ids.len();
     anyhow::ensure!(b > 0, "forward_batched_vl_with_paged_prefix: empty batch");
@@ -6230,6 +6239,7 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
                 (restored as u64).saturating_mul(group.len() as u64),
             );
             for row in group {
+                cached_prompt_tokens[row].record(restored);
                 replay_from[row] = restored;
             }
         }
@@ -8998,6 +9008,7 @@ impl<M: Model> Scheduler<M> {
             priority: req.priority,
             row_idx,
             prompt_ids: req.prompt_ids,
+            cached_prompt_tokens: CachedPromptTokens::default(),
             generated_tokens: Vec::new(),
             max_new_tokens: req.max_new_tokens,
             stop_token_ids: req.stop_token_ids,
@@ -9128,6 +9139,16 @@ impl<M: Model> Scheduler<M> {
     }
 
     /// Number of occupied slots.
+    /// Where the admitted request `id` records the prompt tokens it restored
+    /// from the prefix cache.
+    pub fn cached_prompt_tokens(&self, id: RequestId) -> Option<CachedPromptTokens> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|state| state.id == id)
+            .map(|state| state.cached_prompt_tokens.clone())
+    }
+
     pub fn active_count(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
@@ -14056,6 +14077,9 @@ impl<M: Model> Scheduler<M> {
         {
             self.runtime_usage
                 .record_prefix_cache_hit_tokens(restore_len as u64);
+            if let Some(state) = self.slots[row_idx].as_ref() {
+                state.cached_prompt_tokens.record(restore_len as usize);
+            }
             pos = restore_len;
             mtp_prev_hidden = Some(restored_last_hidden);
         }
@@ -17241,6 +17265,16 @@ impl<M: Model> Scheduler<M> {
         }
 
         let prefill_rows = active_rows;
+        let cached_prompt_tokens: Vec<CachedPromptTokens> = prefill_rows
+            .iter()
+            .map(|&row| {
+                self.slots[row]
+                    .as_ref()
+                    .expect("prefill rows are occupied")
+                    .cached_prompt_tokens
+                    .clone()
+            })
+            .collect();
 
         // Build the model-facing prefill batch in active slot order. When
         // there are empty scheduler slots, the model and cache see only
@@ -17437,6 +17471,7 @@ impl<M: Model> Scheduler<M> {
                         (restored as u64).saturating_mul(group_len as u64),
                     );
                     for row in group {
+                        cached_prompt_tokens[row].record(restored);
                         immutable_replay_from[row] = restored;
                         prefix_restore_attempted[row] = true;
                     }
@@ -17478,6 +17513,7 @@ impl<M: Model> Scheduler<M> {
                             .record_prefix_cache_hit_tokens(restored as u64);
                         immutable_replay_from[cache_row] = usize::try_from(restored)
                             .map_err(|_| anyhow!("negative immutable restore length"))?;
+                        cached_prompt_tokens[cache_row].record(immutable_replay_from[cache_row]);
                         tracing::info!(cache_row, restored, "FullPaged immutable prefix block hit");
                     }
                 }
@@ -17591,6 +17627,7 @@ impl<M: Model> Scheduler<M> {
                     )? {
                         self.runtime_usage
                             .record_prefix_cache_hit_tokens(start_pos as u64);
+                        cached_prompt_tokens[0].record(start_pos as usize);
                         let (vision_embeds_full, vision_rows_start) = match pv {
                             Some(pv) => vision_embeds_after_prefix(
                                 model,
@@ -17801,6 +17838,7 @@ impl<M: Model> Scheduler<M> {
                             prefix_cache_config: paged_prefix_cache_config.as_ref(),
                             prefix_lru_cache: prefix_lru_cache.as_ref(),
                             runtime_usage: &self.runtime_usage,
+                            cached_prompt_tokens: &cached_prompt_tokens,
                         },
                     )?
                 } else {
@@ -17871,6 +17909,7 @@ impl<M: Model> Scheduler<M> {
                     let start_pos = restored.len;
                     self.runtime_usage
                         .record_prefix_cache_hit_tokens(start_pos as u64);
+                    cached_prompt_tokens[0].record(start_pos as usize);
                     if let Some(logits) = restored.whole_prompt_logits {
                         restored_whole_prompt = true;
                         return Ok(logits);
@@ -18036,6 +18075,7 @@ impl<M: Model> Scheduler<M> {
                         prefix_cache_config: paged_prefix_cache_config.as_ref(),
                         prefix_lru_cache: prefix_lru_cache.as_ref(),
                         runtime_usage: &self.runtime_usage,
+                        cached_prompt_tokens: &cached_prompt_tokens,
                     },
                 )?
             } else {
@@ -19164,6 +19204,11 @@ impl<M: Model> Scheduler<M> {
         };
         self.runtime_usage
             .record_prefix_cache_hit_tokens(prefix_restored_start as u64);
+        if let Some(state) = self.slots[row_idx].as_ref() {
+            state
+                .cached_prompt_tokens
+                .record(prefix_restored_start as usize);
+        }
         let position_ids_required = model.requires_position_ids();
 
         let chunk_size = if prefill_chunk_size == 0 {
@@ -19970,6 +20015,9 @@ impl<M: Model> Scheduler<M> {
         {
             self.runtime_usage
                 .record_prefix_cache_hit_tokens(restore_len as u64);
+            if let Some(state) = self.slots[row_idx].as_ref() {
+                state.cached_prompt_tokens.record(restore_len as usize);
+            }
             chunk_start = restore_len;
             mtp_prev_hidden = Some(restored_last_hidden.clone());
             if chunk_start >= prompt_len {
@@ -32426,6 +32474,7 @@ mod tests {
         scheduler
             .prefill_admitted(&warm_model)
             .expect("warm prefill");
+        assert_eq!(scheduler.cached_prompt_tokens(warm).unwrap().get(), 0);
         let warm_stats = scheduler.request_owned_kv_stats();
         assert_eq!(warm_stats.immutable_prefix.blocks, 2);
         assert_eq!(warm_stats.immutable_prefix.published_blocks, 2);
@@ -32455,6 +32504,14 @@ mod tests {
         let usage = scheduler.runtime_usage.snapshot(true);
         assert_eq!(
             usage.prefix_cache.expect("causal prefix cache").hit_tokens,
+            4
+        );
+        // The request itself reports what it took from the cache.
+        assert_eq!(
+            scheduler
+                .cached_prompt_tokens(hit)
+                .expect("admitted request")
+                .get(),
             4
         );
         scheduler

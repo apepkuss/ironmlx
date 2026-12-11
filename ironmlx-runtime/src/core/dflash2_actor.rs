@@ -19,7 +19,9 @@ use crate::core::dflash2::{
     DFlash2TextGenerationStream,
 };
 use crate::core::dflash2_step_diagnostic::DFlash2StepDiagnostic;
-use crate::core::generation_types::{GenerateEvent, GenerateRequest, RequestPriority};
+use crate::core::generation_types::{
+    CachedPromptTokens, GenerateEvent, GenerateRequest, RequestPriority,
+};
 use crate::core::memory_budget::BudgetState;
 use crate::core::runtime_health::DFlash2RaggedLinearCounters;
 use crate::core::scheduler::{GenerationError, RequestId, SchedulerError, StepEvent};
@@ -2014,6 +2016,9 @@ where
                         .send(Ok(AdmitReply {
                             request_id,
                             event_rx,
+                            cached_prompt_tokens: CachedPromptTokens::new(
+                                stream.prefix_cache_hit_tokens(),
+                            ),
                         }))
                         .is_err()
                     {

@@ -1,9 +1,36 @@
 //! Native execution request and incremental token events. No transport DTOs or scheduler ownership.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
 use ironmlx_core::sampler::Sampler;
 use ironmlx_lm::core::cache::turboquant_kv::TurboQuantKVBits;
 use ironmlx_lm::core::constrained::ConstraintPlan;
 use mlx::Array;
+
+/// How many of one request's prompt tokens came from the prefix cache
+/// instead of being computed. The engine records it while prefilling; the
+/// handle the admission returns reads it once generation has begun.
+#[derive(Debug, Clone, Default)]
+pub struct CachedPromptTokens(Arc<AtomicU32>);
+
+impl CachedPromptTokens {
+    pub fn new(tokens: usize) -> Self {
+        let this = Self::default();
+        this.record(tokens);
+        this
+    }
+
+    /// Restores that extend an earlier one keep the longest.
+    pub fn record(&self, tokens: usize) {
+        self.0
+            .fetch_max(u32::try_from(tokens).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 /// Scheduling importance for one inference request.
 ///

@@ -499,18 +499,20 @@ struct StreamUsageChunk {
 }
 
 impl StreamUsageChunk {
-    fn new(id: impl Into<String>, model: impl Into<String>, prompt: u32, completion: u32) -> Self {
+    fn new(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        prompt: u32,
+        completion: u32,
+        cached: u32,
+    ) -> Self {
         Self {
             id: id.into(),
             object: "chat.completion.chunk",
             created: now_unix(),
             model: model.into(),
             choices: Vec::new(),
-            usage: Usage {
-                prompt_tokens: prompt,
-                completion_tokens: completion,
-                total_tokens: prompt + completion,
-            },
+            usage: Usage::new(prompt, completion, cached),
         }
     }
 }
@@ -551,6 +553,26 @@ struct Usage {
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u32,
+    prompt_tokens_details: PromptTokensDetails,
+}
+
+#[derive(Debug, Serialize)]
+struct PromptTokensDetails {
+    /// Prompt tokens restored from the prefix cache rather than computed.
+    cached_tokens: u32,
+}
+
+impl Usage {
+    fn new(prompt: u32, completion: u32, cached: u32) -> Self {
+        Self {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            prompt_tokens_details: PromptTokensDetails {
+                cached_tokens: cached.min(prompt),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1645,6 +1667,7 @@ fn tool_completion_response(
     id: String,
     model_id: String,
     prompt_tokens: u32,
+    cached_tokens: u32,
     output: ParsedAssistantOutput,
 ) -> Response {
     let message = CompletionMessage {
@@ -1675,11 +1698,7 @@ fn tool_completion_response(
             message,
             finish_reason: output.finish_reason,
         }],
-        usage: Usage {
-            prompt_tokens,
-            completion_tokens: output.completion_tokens,
-            total_tokens: prompt_tokens + output.completion_tokens,
-        },
+        usage: Usage::new(prompt_tokens, output.completion_tokens, cached_tokens),
     };
     Json(response).into_response()
 }
@@ -1787,6 +1806,7 @@ fn tool_stream_response(
             model_id,
             prompt_tokens,
             output.completion_tokens,
+            0,
         ))));
     }
     frames.push(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
@@ -1993,6 +2013,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = reply;
     let mut performance =
         state.record_request_started(prompt_tokens, started_at, "/v1/chat/completions");
@@ -2125,6 +2146,7 @@ where
                 model_id.clone(),
                 prompt_tokens,
                 completion_tokens,
+                cached_prompt_tokens.get(),
             );
             if tx.send(Ok(format_sse_data(&usage))).await.is_err() {
                 return;
@@ -2192,6 +2214,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = reply;
     let mut performance =
         state.record_request_started(prompt_tokens, started_at, "/v1/chat/completions");
@@ -2263,7 +2286,13 @@ where
         return generation_err_to_response(error);
     }
     performance.complete();
-    tool_completion_response(id, model_id, prompt_tokens, output)
+    tool_completion_response(
+        id,
+        model_id,
+        prompt_tokens,
+        cached_prompt_tokens.get(),
+        output,
+    )
 }
 
 async fn serve_via_scheduler_stream<M>(
@@ -2320,6 +2349,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = reply;
     let mut performance =
         state.record_request_started(prompt_tokens, started_at, "/v1/chat/completions");
@@ -2454,6 +2484,7 @@ where
                 model_id_for_task.clone(),
                 prompt_tokens,
                 completion_tokens,
+                cached_prompt_tokens.get(),
             );
             let _ = tx.send(Ok(format_sse_data(&usage))).await;
         }
@@ -2511,6 +2542,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = reply;
     let mut performance =
         state.record_request_started(prompt_tokens, started_at, "/v1/chat/completions");
@@ -2580,11 +2612,11 @@ where
             },
             finish_reason: output.finish_reason,
         }],
-        usage: Usage {
+        usage: Usage::new(
             prompt_tokens,
-            completion_tokens: output.completion_tokens,
-            total_tokens: prompt_tokens + output.completion_tokens,
-        },
+            output.completion_tokens,
+            cached_prompt_tokens.get(),
+        ),
     };
     Json(resp).into_response()
 }
@@ -2655,6 +2687,7 @@ mod tests {
             AdmitReply {
                 request_id,
                 event_rx,
+                cached_prompt_tokens: Default::default(),
             }
         }
 
@@ -2692,6 +2725,7 @@ mod tests {
             AdmitReply {
                 request_id,
                 event_rx,
+                cached_prompt_tokens: Default::default(),
             }
         }
 
@@ -2717,6 +2751,7 @@ mod tests {
                 AdmitReply {
                     request_id,
                     event_rx,
+                    cached_prompt_tokens: Default::default(),
                 },
                 Instant::now(),
                 "failure-test".into(),
@@ -3055,7 +3090,7 @@ mod tests {
                 .collect::<String>();
             assert!(wire.contains("reasoning_content"));
             assert!(!wire.contains("</think>"));
-            let response = tool_completion_response("id".into(), "model".into(), 3, output);
+            let response = tool_completion_response("id".into(), "model".into(), 3, 0, output);
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -3288,7 +3323,7 @@ mod tests {
 
     #[test]
     fn stream_usage_chunk_reports_authoritative_token_counts() {
-        let chunk = StreamUsageChunk::new("x", "m", 50, 512);
+        let chunk = StreamUsageChunk::new("x", "m", 50, 512, 32);
         let value = serde_json::to_value(chunk).expect("serialize usage chunk");
 
         assert_eq!(value["object"], "chat.completion.chunk");
@@ -3296,6 +3331,10 @@ mod tests {
         assert_eq!(value["usage"]["prompt_tokens"], 50);
         assert_eq!(value["usage"]["completion_tokens"], 512);
         assert_eq!(value["usage"]["total_tokens"], 562);
+        assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 32);
+        // Never more cached than the prompt holds.
+        let over = serde_json::to_value(Usage::new(8, 1, 20)).unwrap();
+        assert_eq!(over["prompt_tokens_details"]["cached_tokens"], 8);
     }
 
     #[test]
@@ -3357,11 +3396,7 @@ mod tests {
                 },
                 finish_reason: "stop",
             }],
-            usage: Usage {
-                prompt_tokens: 5,
-                completion_tokens: 1,
-                total_tokens: 6,
-            },
+            usage: Usage::new(5, 1, 0),
         };
         let s = serde_json::to_string(&r).unwrap();
         assert!(s.contains("\"object\":\"chat.completion\""));

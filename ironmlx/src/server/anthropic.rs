@@ -2128,6 +2128,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        ..
     } = match admit_request(&state, request).await {
         Ok(reply) => reply,
         Err(response) => return response,
@@ -2257,6 +2258,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        ..
     } = match admit_request(&state, request).await {
         Ok(reply) => reply,
         Err(response) => return response,

@@ -1764,6 +1764,7 @@ pub(crate) async fn openai_responses_with_state(
             completion_tokens: completion.completion_tokens,
             reasoning_tokens: completion.reasoning_tokens,
             reasoning_incomplete: completion.reasoning_incomplete,
+            cached_tokens: 0,
         },
     )
 }
