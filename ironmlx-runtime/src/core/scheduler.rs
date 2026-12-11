@@ -117,6 +117,39 @@ pub enum SchedulerError {
     },
 }
 
+/// The output budget a request runs with: what it asked for, cut to the room
+/// its prompt leaves in the context. Agent clients ask for a fixed output
+/// budget whatever their prompt length, so refusing every request whose sum
+/// overflows would fail long conversations that still fit; a cut request
+/// ends with a length finish instead. Only a prompt that leaves no room for a
+/// single output token is refused.
+pub fn fit_output_budget(
+    prompt_len: usize,
+    requested: usize,
+    capacity: usize,
+) -> std::result::Result<usize, SchedulerError> {
+    let room = capacity.saturating_sub(prompt_len);
+    if room == 0 {
+        return Err(SchedulerError::RequestTooLarge {
+            required_total_tokens: prompt_len.saturating_add(requested),
+            input_tokens: prompt_len,
+            requested_max_output_tokens: requested,
+            server_max_context_tokens: capacity,
+            max_allowed_output_tokens: 0,
+        });
+    }
+    if requested > room {
+        tracing::info!(
+            prompt_tokens = prompt_len,
+            requested_output_tokens = requested,
+            granted_output_tokens = room,
+            context_tokens = capacity,
+            "output budget cut to the room left in the context"
+        );
+    }
+    Ok(requested.min(room))
+}
+
 use crate::core::generation_types::GenerateRequest;
 #[cfg(test)]
 use crate::core::prompt_lookup::PromptLookupHistoryFingerprint;
@@ -23392,6 +23425,23 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_budget_is_cut_to_the_room_the_prompt_leaves() {
+        // The agent case: a 28,307-token prompt asking for 8,527 tokens.
+        assert_eq!(fit_output_budget(28_307, 8_527, 32_768).unwrap(), 4_461);
+        assert_eq!(fit_output_budget(100, 256, 32_768).unwrap(), 256);
+        assert_eq!(fit_output_budget(32_767, 256, 32_768).unwrap(), 1);
+        for prompt in [32_768, 40_000] {
+            assert!(matches!(
+                fit_output_budget(prompt, 256, 32_768),
+                Err(SchedulerError::RequestTooLarge {
+                    max_allowed_output_tokens: 0,
+                    ..
+                })
+            ));
+        }
+    }
 
     thread_local! {
         /// Test fault injection: the row-isolated prefill refuses this slot

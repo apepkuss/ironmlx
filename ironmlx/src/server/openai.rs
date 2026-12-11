@@ -1249,6 +1249,17 @@ where
     };
 
     let prompt_len = prompt_ids.len();
+    let max_tokens = match ironmlx_runtime::core::scheduler::fit_output_budget(
+        prompt_len,
+        max_tokens,
+        state.effective_cap_max,
+    ) {
+        Ok(budget) => budget,
+        Err(error) => {
+            return super::api_error::ApiError::request_token_capacity(&error)
+                .into_response(super::api_error::ApiProtocol::OpenAi)
+        }
+    };
     let scheduler_config = state.scheduler_request_config(prompt_len, max_tokens);
 
     let stop_token_ids = stop_token_ids_for_request(state.tokenizer.eos_token_ids(), ignore_eos);
@@ -1452,18 +1463,17 @@ pub(crate) async fn chat_completions_with_gemma4_drafter_state(
         }
     };
     let prompt_len = prompt_ids.len();
-    let total_tokens = prompt_len.saturating_add(max_tokens);
-    if total_tokens > state.base.effective_cap_max {
-        let error = ironmlx_runtime::core::scheduler::SchedulerError::RequestTooLarge {
-            required_total_tokens: total_tokens,
-            input_tokens: prompt_len,
-            requested_max_output_tokens: max_tokens,
-            server_max_context_tokens: state.base.effective_cap_max,
-            max_allowed_output_tokens: state.base.effective_cap_max.saturating_sub(prompt_len),
-        };
-        return super::api_error::ApiError::request_token_capacity(&error)
-            .into_response(super::api_error::ApiProtocol::OpenAi);
-    }
+    let max_tokens = match ironmlx_runtime::core::scheduler::fit_output_budget(
+        prompt_len,
+        max_tokens,
+        state.base.effective_cap_max,
+    ) {
+        Ok(budget) => budget,
+        Err(error) => {
+            return super::api_error::ApiError::request_token_capacity(&error)
+                .into_response(super::api_error::ApiProtocol::OpenAi)
+        }
+    };
     let scheduler_config = state.base.scheduler_request_config(prompt_len, max_tokens);
     let stop_token_ids =
         stop_token_ids_for_request(state.base.tokenizer.eos_token_ids(), ignore_eos);

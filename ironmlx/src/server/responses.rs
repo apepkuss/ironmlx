@@ -1334,6 +1334,17 @@ where
         }
     };
     let prompt_len = prompt_ids.len();
+    // The response object reports the budget the client asked for.
+    let requested_max_output_tokens = max_output_tokens;
+    let max_output_tokens = ironmlx_runtime::core::scheduler::fit_output_budget(
+        prompt_len,
+        max_output_tokens,
+        state.effective_cap_max,
+    )
+    .map_err(|error| {
+        super::api_error::ApiError::request_token_capacity(&error)
+            .into_response(super::api_error::ApiProtocol::OpenAi)
+    })?;
     let scheduler_config = state.scheduler_request_config(prompt_len, max_output_tokens);
     let output_schema = text_format.constraint_schema();
     let constraint = match openai::compile_output_constraint_with_native(
@@ -1391,7 +1402,7 @@ where
         model,
         prompt_tokens: prompt_len as u32,
         stream,
-        max_output_tokens,
+        max_output_tokens: requested_max_output_tokens,
         instructions,
         text_format,
         tools: response_tools,
