@@ -103,6 +103,69 @@ impl<'m, M: MtpSpeculativeModel + DenseVlMethods> MtpSchedulerGenerationStream<'
     }
 }
 
+/// Prompt and output lengths of the startup warmup requests: long enough for
+/// the draft policy to open windows of each width it uses.
+const STARTUP_WARMUP_PROMPT_TOKENS: u32 = 40;
+const STARTUP_WARMUP_NEW_TOKENS: usize = 16;
+
+/// Runs one short synthetic greedy request and one sampled request through
+/// the single-request MTP pipeline before serving starts, so the Metal
+/// libraries and pipelines specialized on the verification width are
+/// compiled here instead of inside the first requests (about half a second
+/// when the system's shader cache does not hold them). The token ids are
+/// fixed and no prefix cache is involved, so serving state is unchanged.
+pub(crate) fn run_mtp_startup_warmup<M>(
+    model: &M,
+    mtp: &M::MtpHead,
+    tokenizer: &Tokenizer,
+    draft_tokens: usize,
+    prefill_chunk_size: usize,
+) -> Result<()>
+where
+    M: MtpSpeculativeModel + DenseVlMethods,
+{
+    let started = std::time::Instant::now();
+    let samplers = [
+        ironmlx_core::sampler::Sampler::greedy(),
+        ironmlx_core::sampler::Sampler::greedy()
+            .with_temperature(1.0)
+            .with_top_k(20)
+            .with_top_p(0.95),
+    ];
+    for (salt, sampler) in samplers.into_iter().enumerate() {
+        let request = GenerateRequest {
+            priority: Default::default(),
+            prompt_ids: (0..STARTUP_WARMUP_PROMPT_TOKENS)
+                .map(|i| 1000 + (i * 7919 + salt as u32 * 104_729) % 50_000)
+                .collect(),
+            max_new_tokens: STARTUP_WARMUP_NEW_TOKENS,
+            sampler,
+            stop_token_ids: Vec::new(),
+            prefill_chunk_size,
+            decode_cadence_mid_chunk_cap: 1,
+            kv_cache_turboquant_bits: None,
+            pixel_values: None,
+            image_grid_thw: None,
+            image_spatial_merge_size: 2,
+            image_token_id: ironmlx_lm::core::model_input::IMAGE_TOKEN_ID,
+            constraint: None,
+        };
+        let cfg = MtpSpeculativeConfig::new(draft_tokens, sampler)?;
+        let mut stream = MtpSchedulerGenerationStream::new(model, mtp, tokenizer, request, cfg)
+            .context("MTP startup warmup")?;
+        while let Some(event) = stream.next_token()? {
+            if event.finish_reason.is_some() {
+                break;
+            }
+        }
+    }
+    tracing::info!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "MTP startup warmup finished"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

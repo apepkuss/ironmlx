@@ -114,6 +114,13 @@ pub trait MtpSpeculativeModel: Model {
         Ok(None)
     }
 
+    /// Whether short synthetic requests should run before serving starts:
+    /// a model whose decode kernels are specialized on the verification
+    /// width compiles them there instead of inside its first requests.
+    fn mtp_startup_warmup(&self) -> bool {
+        false
+    }
+
     /// Optional model-specific proposal head for unconstrained greedy MTP.
     /// The caller verifies each proposal against the full target distribution.
     #[allow(clippy::too_many_arguments)]

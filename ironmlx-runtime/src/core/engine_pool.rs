@@ -4878,6 +4878,18 @@ where
         .scheduler_runtime_profile
         .clone()
         .context("causal engine model is missing scheduler runtime profile")?;
+    if model_impl.mtp_startup_warmup() {
+        run_load_section(|| {
+            crate::core::single_request::run_mtp_startup_warmup(
+                &model_impl,
+                &mtp,
+                &tokenizer,
+                mtp_config.draft_tokens,
+                profile.config.prefill_chunk_size,
+            )
+        })
+        .context("MTP startup warmup")?;
+    }
     let state = crate::core::engine_state::build_mtp_app_state(
         model_impl,
         mtp,

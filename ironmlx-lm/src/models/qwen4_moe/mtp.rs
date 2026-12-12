@@ -482,6 +482,11 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         )))
     }
 
+    fn mtp_startup_warmup(&self) -> bool {
+        // The M5 decode kernels are compiled per window width.
+        self.qwen4_m5.is_enabled()
+    }
+
     fn mtp_sampled_proposal_on(
         &self,
         mtp: &Qwen4Mtp,
