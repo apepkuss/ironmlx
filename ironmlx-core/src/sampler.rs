@@ -588,75 +588,111 @@ pub fn sample_candidates_with_uniform(
     Ok(Some(sample_unnormalized_support(&support, uniform)?))
 }
 
-/// Most rows [`sample_compact_top_k_rows`] settles in one transfer.
+/// Most rows [`CompactTopKRows`] settles in one transfer.
 const COMPACT_TOP_K_ROWS: usize = 8;
 
-/// The tokens of a few rows that all sample with a small top-k: each row's
-/// candidates come from [`compact_top_k_payload`] and all of them reach the
-/// host in one transfer, so nothing sorts or scans the vocabulary per row on
-/// the host. `None` when a row does not qualify or its candidates are not
-/// certain to hold its k largest logits; the caller then takes the batched
-/// pipeline.
+/// The candidates of a few rows that all sample with a small top-k: each
+/// row's come from [`compact_top_k_payload`] and all of them reach the host
+/// in one transfer, so nothing sorts or scans the vocabulary per row on the
+/// host. The payload is lazy, so a caller can evaluate it together with
+/// whatever else the same step reads back.
+pub struct CompactTopKRows {
+    payload: Array,
+    /// Each row's top-k, top-p and min-p.
+    rows: Vec<(i32, f32, f32)>,
+}
+
+impl CompactTopKRows {
+    /// `None` when a row does not qualify: more than
+    /// [`COMPACT_TOP_K_ROWS`] rows, or a row without a top-k of at most 64
+    /// over a vocabulary the tiles cover.
+    pub fn prepare(
+        samplers: &[&Sampler],
+        logits: &Array,
+        histories: &[&[u32]],
+    ) -> Result<Option<Self>> {
+        let &[rows, vocab] = logits.shape().as_slice() else {
+            return Ok(None);
+        };
+        if samplers.is_empty()
+            || samplers.len() > COMPACT_TOP_K_ROWS
+            || rows as usize != samplers.len()
+            || histories.len() != samplers.len()
+            || samplers
+                .iter()
+                .any(|sampler| compact_top_k(sampler, vocab).is_none())
+        {
+            return Ok(None);
+        }
+        let configs = collect_per_row_configs(samplers, vocab)?;
+        let history_count = if configs.need_history {
+            Some(build_history_count(histories, vocab as usize)?)
+        } else {
+            None
+        };
+        let tempered = apply_penalties(logits, history_count.as_ref(), &configs)?;
+        let tempered = apply_temperature(&tempered, &configs.temp)?;
+        let mut payloads = Vec::with_capacity(samplers.len());
+        let mut settings = Vec::with_capacity(samplers.len());
+        for (row, sampler) in samplers.iter().enumerate() {
+            let row = i32::try_from(row)?;
+            let one = indexing::slice(&tempered, &[row, 0][..], &[row + 1, vocab][..])?;
+            let k = compact_top_k(sampler, vocab).expect("checked above");
+            payloads.push(compact_top_k_payload(&one, k)?);
+            settings.push((k, sampler.top_p.unwrap_or(1.), sampler.min_p.unwrap_or(0.)));
+        }
+        let refs: Vec<&Array> = payloads.iter().collect();
+        Ok(Some(Self {
+            payload: mlx::ops::shape::concatenate(&refs, 0)?,
+            rows: settings,
+        }))
+    }
+
+    /// The lazy array [`Self::sample`] reads.
+    pub fn payload(&self) -> &Array {
+        &self.payload
+    }
+
+    /// One token per row, picked with that row's uniform. `None` when a
+    /// row's candidates are not certain to hold its whole top-k (ties, NaN);
+    /// the caller then takes the batched pipeline.
+    pub fn sample(&self, uniforms: &[f32]) -> Result<Option<Vec<u32>>> {
+        anyhow::ensure!(
+            uniforms.len() == self.rows.len()
+                && uniforms
+                    .iter()
+                    .all(|uniform| uniform.is_finite() && (0.0..1.0).contains(uniform)),
+            "target token sampling requires one finite [0, 1) uniform per row"
+        );
+        let host = self.payload.to_vec::<f32>()?;
+        let mut tokens = Vec::with_capacity(self.rows.len());
+        let mut start = 0;
+        for (&(k, top_p, min_p), &uniform) in self.rows.iter().zip(uniforms) {
+            let len = compact_top_k_payload_len(k);
+            let Some(support) = compact_top_k_support(&host[start..start + len], k, top_p, min_p)
+            else {
+                return Ok(None);
+            };
+            start += len;
+            tokens.push(sample_unnormalized_support(&support, uniform)?);
+        }
+        Ok(Some(tokens))
+    }
+}
+
 fn sample_compact_top_k_rows(
     samplers: &[&Sampler],
     logits: &Array,
     histories: &[&[u32]],
     uniforms: &[f32],
 ) -> Result<Option<Vec<u32>>> {
-    let &[rows, vocab] = logits.shape().as_slice() else {
-        return Ok(None);
-    };
-    if samplers.is_empty()
-        || samplers.len() > COMPACT_TOP_K_ROWS
-        || rows as usize != samplers.len()
-        || histories.len() != samplers.len()
-        || uniforms.len() != samplers.len()
-        || samplers
-            .iter()
-            .any(|sampler| compact_top_k(sampler, vocab).is_none())
-    {
+    if uniforms.len() != samplers.len() {
         return Ok(None);
     }
-    anyhow::ensure!(
-        uniforms
-            .iter()
-            .all(|uniform| uniform.is_finite() && (0.0..1.0).contains(uniform)),
-        "target token sampling requires one finite [0, 1) uniform per row"
-    );
-    let configs = collect_per_row_configs(samplers, vocab)?;
-    let history_count = if configs.need_history {
-        Some(build_history_count(histories, vocab as usize)?)
-    } else {
-        None
-    };
-    let tempered = apply_penalties(logits, history_count.as_ref(), &configs)?;
-    let tempered = apply_temperature(&tempered, &configs.temp)?;
-    let mut payloads = Vec::with_capacity(samplers.len());
-    for (row, sampler) in samplers.iter().enumerate() {
-        let row = i32::try_from(row)?;
-        let one = indexing::slice(&tempered, &[row, 0][..], &[row + 1, vocab][..])?;
-        let k = compact_top_k(sampler, vocab).expect("checked above");
-        payloads.push(compact_top_k_payload(&one, k)?);
+    match CompactTopKRows::prepare(samplers, logits, histories)? {
+        Some(rows) => rows.sample(uniforms),
+        None => Ok(None),
     }
-    let refs: Vec<&Array> = payloads.iter().collect();
-    let host = mlx::ops::shape::concatenate(&refs, 0)?.to_vec::<f32>()?;
-    let mut tokens = Vec::with_capacity(samplers.len());
-    let mut start = 0;
-    for (sampler, &uniform) in samplers.iter().zip(uniforms) {
-        let k = compact_top_k(sampler, vocab).expect("checked above");
-        let len = compact_top_k_payload_len(k);
-        let Some(support) = compact_top_k_support(
-            &host[start..start + len],
-            k,
-            sampler.top_p.unwrap_or(1.),
-            sampler.min_p.unwrap_or(0.),
-        ) else {
-            return Ok(None);
-        };
-        start += len;
-        tokens.push(sample_unnormalized_support(&support, uniform)?);
-    }
-    Ok(Some(tokens))
 }
 
 pub struct PreparedTargetTokenSampling {

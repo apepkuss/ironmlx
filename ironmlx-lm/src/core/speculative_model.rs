@@ -9,6 +9,42 @@ use crate::Result;
 use anyhow::anyhow;
 use mlx::{Array, Dtype, StreamOrDevice};
 
+/// How the draft steps of a sampling row pick their tokens on the device: the
+/// row's temperature, top-k, top-p and min-p.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftSampling {
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+}
+
+impl DraftSampling {
+    /// Largest top-k a device draft sampler has to keep.
+    pub const MAX_TOP_K: u32 = 64;
+
+    /// `None` for a sampler a device draft cannot follow: greedy, one that
+    /// reads the token history, or one without a top-k of at most
+    /// [`Self::MAX_TOP_K`].
+    pub fn new(sampler: &ironmlx_core::sampler::Sampler) -> Option<Self> {
+        let top_k = u32::try_from(sampler.top_k?).ok()?;
+        let top_p = sampler.top_p.unwrap_or(1.0);
+        let min_p = sampler.min_p.unwrap_or(0.0);
+        (sampler.temperature > 0.0
+            && sampler.temperature.is_finite()
+            && !sampler.requires_sampling_history()
+            && (1..=Self::MAX_TOP_K).contains(&top_k)
+            && top_p > 0.0
+            && min_p >= 0.0)
+            .then_some(Self {
+                temperature: sampler.temperature,
+                top_k,
+                top_p,
+                min_p,
+            })
+    }
+}
+
 /// One draft step's candidates, read to the host: the next hidden state and
 /// the score of each token id in `ids`.
 pub struct MtpCandidateScores {
@@ -88,6 +124,28 @@ pub trait MtpSpeculativeModel: Model {
         _token: &Array,
         _positions: &Array,
         _cache: &mut MtpCache,
+        _target: StreamOrDevice,
+    ) -> Result<Option<(Array, Array)>> {
+        Ok(None)
+    }
+
+    /// Optional proposal for one draft step of a sampling row, sampled on
+    /// the device as `sampling` describes with `uniforms[uniform]`, the
+    /// uniform the row's verification draws for the same position (the
+    /// uniforms may not be evaluated yet): the next hidden state and the
+    /// token. The caller verifies it against the full target distribution.
+    /// A model that returns `None` must leave `cache` untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_sampled_proposal_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _token: &Array,
+        _positions: &Array,
+        _cache: &mut MtpCache,
+        _sampling: DraftSampling,
+        _uniforms: &Array,
+        _uniform: usize,
         _target: StreamOrDevice,
     ) -> Result<Option<(Array, Array)>> {
         Ok(None)

@@ -1,7 +1,10 @@
 //! Model-side speculative verification, sampling composition, and cache operations.
 use crate::core::cache::layer::{LayerCache, LayerCacheSnapshot};
 use crate::core::cache::MtpCache;
-use crate::core::sampler::{draw_uniforms, sample_target_tokens_with_uniforms_batch, Sampler};
+use crate::core::sampler::{
+    draw_uniforms, prepare_target_tokens_with_uniforms_batch,
+    sample_target_tokens_with_uniforms_batch, CompactTopKRows, Sampler,
+};
 #[cfg(test)]
 use crate::core::sampler::{SamplingDistribution, SamplingTestExt};
 use crate::core::speculative_model::MtpSpeculativeModel;
@@ -357,6 +360,61 @@ pub fn resolve_exact_deterministic_target_logits(
     let target_tokens =
         sample_target_tokens_with_uniforms_batch(&sampler_refs, &rows, &history_refs, &uniforms)?;
     resolve_exact_deterministic_target_tokens(draft_tokens, &target_tokens)
+}
+
+/// [`resolve_exact_deterministic_target_logits`] for a sampler that reads no
+/// token history, with nothing read back before the verification: the
+/// window's input `[1, positions]` (the committed token, then the draft) and
+/// the `positions` uniforms may still be on the device. The target's
+/// candidates, the uniforms, the input and `also` are evaluated together, so
+/// the window waits for the device once. Returns the draft with the
+/// resolution.
+pub fn resolve_exact_deterministic_device_draft(
+    verify_input: &Array,
+    target_logits: &Array,
+    sampler: Sampler,
+    uniforms: &Array,
+    also: &[&Array],
+) -> Result<(Vec<u32>, SpeculativeResolution)> {
+    anyhow::ensure!(
+        sampler.temperature > 0.0 && !sampler.requires_sampling_history(),
+        "a device draft resolves only under a sampler that reads no token history"
+    );
+    let shape = target_logits.shape();
+    let dims = shape.as_slice();
+    anyhow::ensure!(
+        dims.len() == 3
+            && dims[0] == 1
+            && dims[1] > 0
+            && verify_input.size() == dims[1] as usize
+            && uniforms.size() == dims[1] as usize,
+        "device draft target logits must be [1, positions, V] for {} window tokens and {} uniforms, got {dims:?}",
+        verify_input.size(),
+        uniforms.size()
+    );
+    let positions = dims[1] as usize;
+    let rows = target_logits.reshape(&[dims[1], dims[2]][..])?;
+    let sampler_refs = vec![&sampler; positions];
+    let histories: Vec<&[u32]> = vec![&[]; positions];
+    let compact = CompactTopKRows::prepare(&sampler_refs, &rows, &histories)?;
+    let mut pending: Vec<&Array> = vec![uniforms, verify_input];
+    pending.extend(compact.as_ref().map(CompactTopKRows::payload));
+    pending.extend_from_slice(also);
+    mlx::transforms::eval(&pending)?;
+    let uniforms: Vec<f32> = uniforms.to_vec()?;
+    let settled = match &compact {
+        Some(compact) => compact.sample(&uniforms)?,
+        None => None,
+    };
+    let target_tokens = match settled {
+        Some(tokens) => tokens,
+        None => prepare_target_tokens_with_uniforms_batch(&sampler_refs, &rows, &histories)?
+            .sample(&uniforms)?,
+    };
+    let input: Vec<u32> = verify_input.to_vec()?;
+    let draft_tokens = input[1..].to_vec();
+    let resolution = resolve_exact_deterministic_target_tokens(&draft_tokens, &target_tokens)?;
+    Ok((draft_tokens, resolution))
 }
 
 #[cfg(test)]
@@ -1268,6 +1326,76 @@ mod tests {
         assert_eq!(resolution.accepted_draft_len, 2);
         assert_eq!(resolution.tokens_to_append, vec![1, 2, 3]);
         assert!(!resolution.needs_rollback);
+    }
+
+    /// With the draft and the uniforms left on the device, a window resolves
+    /// as it does when both are read first, and leaves the generator in the
+    /// same state: over a vocabulary the compact candidates cover and over
+    /// one they do not.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn device_draft_resolves_as_the_host_draft_does() {
+        for vocab in [65_536_usize, 1_000] {
+            let positions = 3_usize;
+            let values: Vec<f32> = (0..positions * vocab)
+                .map(|i| ((i * 2_654_435_761) % 4_093) as f32 / 4_093.0 * 6.0 - 3.0)
+                .collect();
+            let logits: Array = (&values[..], &[1_i32, positions as i32, vocab as i32][..])
+                .try_into()
+                .unwrap();
+            let sampler = Sampler::greedy()
+                .with_temperature(0.9)
+                .with_top_k(20)
+                .with_top_p(0.95);
+            for seed in 0..12_u64 {
+                let key = mlx::random::key(100 + seed).unwrap();
+                let mut host_prng = key.clone();
+                // A draft the target sometimes takes: its own first token.
+                let mut probe = key.clone();
+                let first = resolve_exact_deterministic_target_logits(
+                    &[0, 0],
+                    &logits,
+                    sampler,
+                    &[],
+                    &mut probe,
+                )
+                .unwrap()
+                .tokens_to_append[0];
+                let draft = [first, (seed as u32 * 37) % vocab as u32];
+                let host = resolve_exact_deterministic_target_logits(
+                    &draft,
+                    &logits,
+                    sampler,
+                    &[],
+                    &mut host_prng,
+                )
+                .unwrap();
+
+                let mut device_prng = key.clone();
+                let uniforms =
+                    ironmlx_core::sampler::prepare_uniforms(&mut device_prng, positions).unwrap();
+                let input: Array = (&[7_u32, draft[0], draft[1]][..], &[1_i32, 3][..])
+                    .try_into()
+                    .unwrap();
+                let (read, device) = resolve_exact_deterministic_device_draft(
+                    &input,
+                    &logits,
+                    sampler,
+                    &uniforms,
+                    &[&device_prng],
+                )
+                .unwrap();
+                assert_eq!(read, draft);
+                assert_eq!(device.accepted_draft_len, host.accepted_draft_len);
+                assert_eq!(device.tokens_to_append, host.tokens_to_append);
+                assert_eq!(device.needs_rollback, host.needs_rollback);
+                assert_eq!(
+                    device_prng.to_vec::<u32>().unwrap(),
+                    host_prng.to_vec::<u32>().unwrap(),
+                    "vocab {vocab} seed {seed}"
+                );
+            }
+        }
     }
 
     #[test]

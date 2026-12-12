@@ -178,8 +178,10 @@ use crate::core::vl_prefix::{
 };
 use ironmlx_lm::core::cache::active_payload::ActiveKvEntryChunkReader;
 use ironmlx_lm::core::model::Model;
-use ironmlx_lm::core::speculative_model::MtpSpeculativeModel;
-use ironmlx_lm::core::speculative_ops::{resolve_speculative_tokens, SpeculativeResolution};
+use ironmlx_lm::core::speculative_model::{DraftSampling, MtpSpeculativeModel};
+use ironmlx_lm::core::speculative_ops::{
+    resolve_exact_deterministic_device_draft, resolve_speculative_tokens, SpeculativeResolution,
+};
 use {
     crate::core::cache::export_segmented_prefix_for_row,
     ironmlx_lm::core::cache::prefix_segments::prefix_segment_layout,
@@ -207,9 +209,9 @@ use {
     ironmlx_lm::core::cache::turboquant_kv::TurboQuantKVBits,
 };
 use {
-    ironmlx_core::sampler::draw_uniforms,
     ironmlx_core::sampler::sample_target_tokens_with_uniforms_batch,
     ironmlx_core::sampler::Sampler,
+    ironmlx_core::sampler::{draw_uniforms, prepare_uniforms},
 };
 use {
     ironmlx_lm::core::cache::layer::enable_paged_hot_cold_tiering_caches,
@@ -319,8 +321,28 @@ struct MtpBatchedFillContext {
 /// verification will draw, and its token history when a penalty reads it.
 struct CoupledDraft {
     sampler: Sampler,
-    uniforms: Vec<f32>,
+    /// Not evaluated until something reads them: a draft sampled on the
+    /// device takes them there, and the verification that draws the same
+    /// count reads them with its own result.
+    uniforms: Array,
+    /// The generator state after drawing `uniforms`.
+    advanced: Array,
+    host: Option<Vec<f32>>,
     history: Vec<u32>,
+}
+
+impl CoupledDraft {
+    /// The uniform of draft position `offset` on the host, for a draft that
+    /// is sampled there.
+    fn host_uniform(&mut self, offset: usize) -> Result<f32> {
+        if self.host.is_none() {
+            self.host = Some(self.uniforms.to_vec()?);
+        }
+        self.host
+            .as_deref()
+            .and_then(|uniforms| uniforms.get(offset).copied())
+            .ok_or_else(|| anyhow!("coupled draft has no uniform for position {offset}"))
+    }
 }
 
 struct MtpDeviceDraftResult {
@@ -16513,13 +16535,15 @@ impl<M: Model> Scheduler<M> {
         // next: where the draft distribution is close to the target's, both
         // pick the same token. The target still samples every position from
         // its own distribution, so the output distribution does not change.
-        let coupled = if sampler.is_pipelinable() || draft_budget == 0 {
+        let mut coupled = if sampler.is_pipelinable() || draft_budget == 0 {
             None
         } else {
             let mut peek = compact_prng.clone();
             Some(CoupledDraft {
                 sampler,
-                uniforms: draw_uniforms(&mut peek, draft_budget + 1)?,
+                uniforms: prepare_uniforms(&mut peek, draft_budget + 1)?,
+                advanced: peek,
+                host: None,
                 history: if sampler.requires_sampling_history() {
                     history.clone()
                 } else {
@@ -16539,7 +16563,7 @@ impl<M: Model> Scheduler<M> {
             draft_budget,
             history.len(),
             self.row_rope_delta(model, row_idx),
-            coupled,
+            coupled.as_mut(),
         )?;
         let draft_budget = draft_result.tokens.len();
         let current: Array = (&[current_token][..], &[1_i32, 1_i32][..]).try_into()?;
@@ -16769,31 +16793,57 @@ impl<M: Model> Scheduler<M> {
                 )?;
                 add_elapsed_us(&mut stats.projection_us, projection_start);
                 let sampling_start = Instant::now();
-                let draft_arr = draft_arr.as_ref().ok_or_else(|| {
-                    anyhow!("fill_mtp_window_single: non-greedy draft array absent")
-                })?;
-                let sync_start = Instant::now();
-                let draft_tokens: Vec<u32> = draft_arr.to_vec()?;
-                stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
-                add_elapsed_us(&mut stats.draft_host_sync_us, sync_start);
-                let verified_logits = if let Some((masks, _)) = speculative_masks.as_ref() {
-                    ironmlx_lm::core::constrained::apply_speculative_token_masks(
+                let settled = if speculative_masks.is_none() && !sampler.requires_sampling_history()
+                {
+                    // Nothing of the window has been read back yet: the
+                    // target's candidates, the uniforms, the draft and the
+                    // generator state reach the host in one evaluation.
+                    stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
+                    let uniforms = match coupled
+                        .as_ref()
+                        .filter(|coupled| coupled.uniforms.size() == verify_len)
+                    {
+                        // The draft peeked at exactly this draw.
+                        Some(coupled) => {
+                            compact_prng = coupled.advanced.clone();
+                            coupled.uniforms.clone()
+                        }
+                        None => prepare_uniforms(&mut compact_prng, verify_len)?,
+                    };
+                    resolve_exact_deterministic_device_draft(
+                        &verify_arr,
                         &verified_logits,
-                        &[Some(masks.clone())],
+                        sampler,
+                        &uniforms,
+                        &[&compact_prng],
                     )?
                 } else {
-                    verified_logits
+                    let draft_arr = draft_arr.as_ref().ok_or_else(|| {
+                        anyhow!("fill_mtp_window_single: non-greedy draft array absent")
+                    })?;
+                    let sync_start = Instant::now();
+                    let draft_tokens: Vec<u32> = draft_arr.to_vec()?;
+                    stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
+                    add_elapsed_us(&mut stats.draft_host_sync_us, sync_start);
+                    let verified_logits = if let Some((masks, _)) = speculative_masks.as_ref() {
+                        ironmlx_lm::core::constrained::apply_speculative_token_masks(
+                            &verified_logits,
+                            &[Some(masks.clone())],
+                        )?
+                    } else {
+                        verified_logits
+                    };
+                    let resolution = resolve_exact_deterministic_target_logits(
+                        &draft_tokens,
+                        &verified_logits,
+                        sampler,
+                        &history,
+                        &mut compact_prng,
+                    )?;
+                    (draft_tokens, resolution)
                 };
-                let resolution = resolve_exact_deterministic_target_logits(
-                    &draft_tokens,
-                    &verified_logits,
-                    sampler,
-                    &history,
-                    &mut compact_prng,
-                )?;
-                let (draft_tokens, resolution) = (draft_tokens, resolution);
                 add_elapsed_us(&mut stats.sampling_us, sampling_start);
-                (draft_tokens, resolution)
+                settled
             };
         let verify_input = verify_input(current_token, &draft_tokens);
         if let Some(observations) = observations {
@@ -16998,7 +17048,7 @@ impl<M: Model> Scheduler<M> {
         draft_budget: usize,
         history_len: usize,
         rope_delta: i32,
-        mut coupled: Option<CoupledDraft>,
+        mut coupled: Option<&mut CoupledDraft>,
     ) -> Result<MtpDeviceDraftResult>
     where
         M: MtpSpeculativeModel,
@@ -17042,9 +17092,30 @@ impl<M: Model> Scheduler<M> {
                 }
             }
             if let Some(coupled) = coupled
-                .as_ref()
+                .as_deref_mut()
                 .filter(|coupled| !coupled.sampler.requires_sampling_history())
             {
+                // Sampled on the device when the model can: neither the
+                // uniform nor the token is read back here.
+                if let Some(sampling) = DraftSampling::new(&coupled.sampler) {
+                    if let Some((hidden, next)) = model.mtp_sampled_proposal_on(
+                        mtp,
+                        &input_hidden,
+                        &input_token,
+                        &position_ids,
+                        &mut row_state.mtp_cache,
+                        sampling,
+                        &coupled.uniforms,
+                        offset,
+                        mlx::StreamOrDevice::default(),
+                    )? {
+                        add_elapsed_us(&mut stats.draft_forward_us, draft_forward_start);
+                        tokens.push(next.clone());
+                        input_hidden = hidden;
+                        input_token = next;
+                        continue;
+                    }
+                }
                 if let Some(candidates) = model.mtp_candidate_scores_on(
                     mtp,
                     &input_hidden,
@@ -17056,11 +17127,12 @@ impl<M: Model> Scheduler<M> {
                     add_elapsed_us(&mut stats.draft_forward_us, draft_forward_start);
                     let sampling_start = Instant::now();
                     stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
+                    let uniform = coupled.host_uniform(offset)?;
                     let token = match ironmlx_core::sampler::sample_candidates_with_uniform(
                         &coupled.sampler,
                         &candidates.scores,
                         &candidates.ids,
-                        coupled.uniforms[offset],
+                        uniform,
                     )? {
                         Some(token) => token,
                         // Scores no sampler accepts: propose the best one.
@@ -17092,14 +17164,15 @@ impl<M: Model> Scheduler<M> {
             )?;
             add_elapsed_us(&mut stats.draft_forward_us, draft_forward_start);
             let sampling_start = Instant::now();
-            let next_token = match coupled.as_mut() {
+            let next_token = match coupled.as_deref_mut() {
                 Some(coupled) => {
                     let vocab = *output.logits.shape().as_slice().last().unwrap_or(&0);
+                    let uniform = coupled.host_uniform(offset)?;
                     let token = sample_target_tokens_with_uniforms_batch(
                         &[&coupled.sampler],
                         &output.logits.reshape(&[1_i32, vocab][..])?,
                         &[coupled.history.as_slice()],
-                        &coupled.uniforms[offset..=offset],
+                        &[uniform],
                     )?[0];
                     stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
                     if !coupled.history.is_empty() {

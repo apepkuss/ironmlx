@@ -1,5 +1,6 @@
 //! A compact screening projection for unconstrained greedy MTP proposals.
 //! The target and the final ranking of the proposed rows use the checkpoint head.
+use crate::core::speculative_model::DraftSampling;
 use crate::nn::Linear;
 use anyhow::Result;
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
@@ -190,7 +191,69 @@ impl ContextVocabulary {
         let (scores, ids) = self.scores(base, head, h, t)?;
         rank(&scores, &ids, t)
     }
+
+    /// One candidate sampled on the device as `sampling` describes with
+    /// `uniform.0[uniform.1]`; the token stays there.
+    pub(super) fn propose_sampled(
+        &mut self,
+        base: &DraftBase,
+        head: &Linear,
+        h: &Array,
+        sampling: DraftSampling,
+        uniform: (&Array, usize),
+        t: StreamOrDevice,
+    ) -> Result<Array> {
+        let (scores, ids) = self.scores(base, head, h, t)?;
+        sample(&scores, &ids, sampling, uniform, t)
+    }
 }
+/// One of `ids` sampled from `scores` `[1, 1, C]` with element `uniform.1`
+/// of the FP32 uniforms `uniform.0` (see the kernel source).
+fn sample(
+    scores: &Array,
+    ids: &Array,
+    sampling: DraftSampling,
+    uniform: (&Array, usize),
+    target: StreamOrDevice,
+) -> Result<Array> {
+    anyhow::ensure!(
+        uniform.0.dtype() == Dtype::Float32 && uniform.1 < uniform.0.size(),
+        "draft sampling needs FP32 uniforms holding position {}",
+        uniform.1
+    );
+    static SAMPLE: OnceLock<MetalKernel> = OnceLock::new();
+    if SAMPLE.get().is_none() {
+        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_draft_sample")
+            .inputs(&["logits", "ids", "params", "uniforms"])
+            .outputs(&["token"])
+            .source(include_str!("qwen4_m5_draft_sample.metal"))
+            .build()?;
+        let _ = SAMPLE.set(kernel);
+    }
+    let params = [
+        sampling.temperature.recip(),
+        sampling.top_p,
+        sampling.min_p,
+        uniform.1 as f32,
+        sampling.top_k as f32,
+    ];
+    let params = Array::try_from((&params[..], [5]))?;
+    let mut out = SAMPLE
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[scores, ids, &params, uniform.0])
+        .output_shapes(&[Shape::from([1, 1])])
+        .output_dtypes(&[Dtype::Uint32])
+        // Room for the ties a BF16 cutoff keeps beyond the top-k.
+        .template_int("CAP", 2 * DraftSampling::MAX_TOP_K as i32)
+        .grid(256, 1, 1)
+        .threadgroup(256, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(out.take_at(0)?)
+}
+
 fn rank(exact: &Array, ids: &Array, target: StreamOrDevice) -> Result<Array> {
     static RANK: OnceLock<MetalKernel> = OnceLock::new();
     if RANK.get().is_none() {
@@ -213,4 +276,84 @@ fn rank(exact: &Array, ids: &Array, target: StreamOrDevice) -> Result<Array> {
         .stream(target)
         .dispatch()?;
     Ok(out.take_at(0)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironmlx_core::sampler::{sample_candidates_with_uniform, Sampler};
+    use serial_test::serial;
+
+    /// The device draft sampler picks the token the host picks from the same
+    /// scores with the same uniform, away from the last-bit ties of a
+    /// cumulative boundary.
+    #[test]
+    #[serial(mlx_metal)]
+    fn device_sampling_follows_the_host_sampler() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        let count = 37_003_usize;
+        // A few close leaders over a flat tail, with repeated values so the
+        // top-k cutoff has ties; ids are not in ascending order.
+        let scores: Vec<f32> = (0..count)
+            .map(|i| {
+                let noise = ((i * 2_654_435_761) % 1_000) as f32 / 1_000.0;
+                match i % 1_571 {
+                    0 => 9.0 + noise,
+                    1..=3 => 8.0,
+                    _ => noise * 4.0 - 6.0,
+                }
+            })
+            .collect();
+        let ids: Vec<u32> = (0..count as u32)
+            .map(|i| (i * 7 + 3) % count as u32)
+            .collect();
+        let device_scores = mlx::ops::cast::astype(
+            &Array::try_from((scores.as_slice(), [1, 1, count as i32]))?,
+            Dtype::Bfloat16,
+        )?;
+        // The host reads the scores the device does.
+        let scores: Vec<f32> = mlx::ops::cast::astype(&device_scores, Dtype::Float32)?.to_vec()?;
+        let device_ids = Array::try_from((ids.as_slice(), [count as i32]))?;
+        let target = StreamOrDevice::default();
+        for sampler in [
+            Sampler::greedy().with_temperature(1.0).with_top_k(20),
+            Sampler::greedy()
+                .with_temperature(0.7)
+                .with_top_k(20)
+                .with_top_p(0.95),
+            Sampler::greedy()
+                .with_temperature(1.3)
+                .with_top_k(64)
+                .with_top_p(0.8)
+                .with_min_p(0.05),
+            Sampler::greedy().with_temperature(1.0).with_top_k(1),
+        ] {
+            let mut differing = 0;
+            let draws = 200;
+            for step in 0..draws {
+                let uniform = (step as f32 + 0.37) / draws as f32;
+                let sampling = DraftSampling::new(&sampler).expect("device sampler");
+                // The kernel reads its uniform from the second position.
+                let uniforms = Array::try_from((&[0.5, uniform][..], [2]))?;
+                let token: Vec<u32> = sample(
+                    &device_scores,
+                    &device_ids,
+                    sampling,
+                    (&uniforms, 1),
+                    target,
+                )?
+                .to_vec()?;
+                let host = sample_candidates_with_uniform(&sampler, &scores, &ids, uniform)?
+                    .expect("host sampler");
+                differing += usize::from(token != [host]);
+            }
+            assert!(
+                differing <= draws / 100,
+                "{differing} of {draws} draws differ under {sampler:?}"
+            );
+        }
+        Ok(())
+    }
 }

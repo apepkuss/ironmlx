@@ -482,6 +482,43 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         )))
     }
 
+    fn mtp_sampled_proposal_on(
+        &self,
+        mtp: &Qwen4Mtp,
+        hidden: &Array,
+        token: &Array,
+        positions: &Array,
+        cache: &mut MtpCache,
+        sampling: crate::core::speculative_model::DraftSampling,
+        uniforms: &Array,
+        uniform: usize,
+        target: StreamOrDevice,
+    ) -> Result<Option<(Array, Array)>> {
+        let Some(base) = &mtp.draft_base else {
+            return Ok(None);
+        };
+        let states =
+            self.mtp_forward_hidden_on(mtp, hidden, token, positions, None, Some(cache), target)?;
+        let mixed = mtp.mixer.final_mix_on(&states, target)?;
+        let row = &mut cache.qsa_rows_mut()?[0];
+        // As in the greedy proposal: only a committed token is on the host.
+        if token.is_available() {
+            row.draft_context().vocabulary.record(base, token)?;
+        }
+        let next = row.draft_context().vocabulary.propose_sampled(
+            base,
+            &self.head,
+            &mixed,
+            sampling,
+            (uniforms, uniform),
+            target,
+        )?;
+        Ok(Some((
+            row.draft_context().alignment.apply(&states, target)?,
+            next,
+        )))
+    }
+
     fn mtp_candidate_scores_on(
         &self,
         mtp: &Qwen4Mtp,
