@@ -14493,11 +14493,9 @@ impl<M: Model> Scheduler<M> {
         let mut row_states = HashMap::with_capacity(active_rows.len());
         let mut stats = MtpSpeculativeStats::default();
         let mut events = Vec::with_capacity(active_rows.len());
-        let fill_single_row_initial_window = active_rows.len() == 1;
         // A single dense prefilled row already owns the production cache.
         // Paged caches still need the destination's storage configuration.
-        let reuse_single_row_cache =
-            fill_single_row_initial_window && self.paged_prefix_cache.is_none();
+        let reuse_single_row_cache = active_rows.len() == 1 && self.paged_prefix_cache.is_none();
         let mut final_cache = if reuse_single_row_cache {
             None
         } else {
@@ -14524,18 +14522,14 @@ impl<M: Model> Scheduler<M> {
             let prefilled = self
                 .temp_mtp_scheduler_for_row(row_idx)
                 .and_then(|mut temp| {
-                    // For B>1, materialize only the prompt and first target token
+                    // Materialize only the prompt and the first target token
                     // in each temporary scheduler. Drafting here would select
                     // tokens with B=1 execution morphology before the rows are
-                    // assembled into the production batch. A true B=1 request
-                    // retains the established single-row fast path.
+                    // assembled into the production batch, and would hold a
+                    // lone row's first token back for a whole window: the
+                    // first decode step opens that window instead.
                     let event = temp.prefill_admitted_mtp_single_with_options(
-                        model,
-                        mtp,
-                        cfg,
-                        None,
-                        fill_single_row_initial_window,
-                        projection,
+                        model, mtp, cfg, None, false, projection,
                     )?;
                     Ok((temp, event))
                 });
@@ -30015,10 +30009,11 @@ mod tests {
         scheduler
             .prefill_admitted_mtp_batch(&model, &FakeMtpHead, cfg)
             .expect("MTP prefill");
-        assert!(!scheduler.mtp_at_batch_window_boundary());
+        // Prefill returns the first token without opening a window.
+        assert!(scheduler.mtp_at_batch_window_boundary());
         scheduler
             .step_mtp_batch_without_postfill(&model, &FakeMtpHead)
-            .expect("emit first pending token");
+            .expect("open the window and emit its first token");
         assert!(!scheduler.mtp_at_batch_window_boundary());
         scheduler
             .step_mtp_batch_without_postfill(&model, &FakeMtpHead)
@@ -30688,6 +30683,20 @@ mod tests {
                 finish_reason: None
             }]
         );
+        // Prefill returns the first token without opening a window; row 0's
+        // first step opens it.
+        let opened = s
+            .step_mtp_batch(&model, &FakeMtpHead)
+            .expect("row 0 opens its first window");
+        assert_eq!(
+            opened,
+            vec![StepEvent {
+                error: None,
+                id: id0,
+                token: 4,
+                finish_reason: None
+            }]
+        );
         model.arm_first_token_projections(1);
 
         let mut handle = s
@@ -30740,8 +30749,8 @@ mod tests {
                 StepEvent {
                     error: None,
                     id: id0,
-                    token: 4,
-                    finish_reason: None
+                    token: 5,
+                    finish_reason: Some("length")
                 },
                 StepEvent {
                     error: None,
@@ -30757,20 +30766,12 @@ mod tests {
             .expect("second batch MTP step after mid-admit");
         assert_eq!(
             step_2,
-            vec![
-                StepEvent {
-                    error: None,
-                    id: id0,
-                    token: 5,
-                    finish_reason: Some("length")
-                },
-                StepEvent {
-                    error: None,
-                    id: id1,
-                    token: 7,
-                    finish_reason: Some("length")
-                }
-            ]
+            vec![StepEvent {
+                error: None,
+                id: id1,
+                token: 7,
+                finish_reason: Some("length")
+            }]
         );
     }
 

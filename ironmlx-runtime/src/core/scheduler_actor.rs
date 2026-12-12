@@ -8166,6 +8166,9 @@ pub(crate) mod tests {
             counters.mtp_prefill_fallback_count.load(Ordering::Relaxed),
             0
         );
+        // Prefill returns the first token; the first step opens the window.
+        mode.step(&mut scheduler, &SchedulerActorFakeModel, &counters, false)
+            .expect("first sampled exact MTP step");
         assert!(counters.mtp_drafted_tokens.load(Ordering::Relaxed) > 0);
         assert!(counters.mtp_exact_sampling_windows.load(Ordering::Relaxed) > 0);
         assert!(scheduler.mtp_stats().is_some());
