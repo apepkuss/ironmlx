@@ -40,6 +40,8 @@ pub fn embedded_weight_bytes(path: &std::path::Path) -> Result<u64> {
 
 pub struct Qwen4Mtp {
     target_head: Option<super::qwen4_m5_head::GreedyHead>,
+    /// Draft candidate rows; present exactly when `target_head` is.
+    draft_base: Option<super::qwen4_m5_draft::DraftBase>,
     embedding_norm: GroupedRms,
     hidden_norm: GroupedRms,
     embedding_projection: Linear,
@@ -278,12 +280,18 @@ impl MtpSpeculativeModel for Qwen4TextModel {
 
     fn load_mtp_head(&self, loader: &Loader) -> Result<Self::MtpHead> {
         let cfg = &self.config;
+        let target_head = if self.qwen4_m5.mtp_tables_enabled() {
+            super::qwen4_m5_head::GreedyHead::new(&self.head)?
+        } else {
+            None
+        };
+        let draft_base = target_head
+            .is_some()
+            .then(|| super::qwen4_m5_draft::DraftBase::new(&self.head, StreamOrDevice::default()))
+            .transpose()?;
         let head = Qwen4Mtp {
-            target_head: if self.qwen4_m5.mtp_tables_enabled() {
-                super::qwen4_m5_head::GreedyHead::new(&self.head)?
-            } else {
-                None
-            },
+            target_head,
+            draft_base,
             embedding_norm: GroupedRms::new(
                 loader.tensor("mtp.pre_fc_norm_embedding.weight")?,
                 cfg.hidden_size,
@@ -391,8 +399,8 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         let seq = seq - i32::from(first);
         // Prompt and accepted tokens both join the draft candidates, so words
         // first produced during generation can be drafted afterwards.
-        if mtp.target_head.is_some() {
-            rows[0].draft_context().vocabulary.record(tokens)?;
+        if let Some(base) = &mtp.draft_base {
+            rows[0].draft_context().vocabulary.record(base, tokens)?;
         }
         if mtp.target_head.is_some()
             && seq >= 64
@@ -407,26 +415,6 @@ impl MtpSpeculativeModel for Qwen4TextModel {
                 Some(cache),
                 target,
             )?;
-            let samples = mlx::ops::indexing::slice_strided_on(
-                &states,
-                &[0, 0, 0][..],
-                &[1, seq, width][..],
-                &[1, 32, 1][..],
-                target,
-            )?;
-            let mixed = mtp.mixer.final_mix_on(&samples, target)?;
-            let logits = self.head.forward_on(&mixed, target)?;
-            let dims = logits.shape();
-            let d = dims.as_slice();
-            let ids = mlx::ops::sort::argpartition_on(&logits, -64, -1, target)?.slice_on(
-                [0, 0, d[2] - 64],
-                [1, d[1], d[2]],
-                target,
-            )?;
-            cache.qsa_rows_mut()?[0]
-                .draft_context()
-                .vocabulary
-                .record(&ids)?;
             cache.qsa_rows_mut()?[0]
                 .draft_context()
                 .alignment
@@ -472,7 +460,7 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         cache: &mut MtpCache,
         target: StreamOrDevice,
     ) -> Result<Option<(Array, Array)>> {
-        let Some(head) = &mtp.target_head else {
+        let Some(base) = &mtp.draft_base else {
             return Ok(None);
         };
         let states =
@@ -482,16 +470,12 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         // The committed token arrives from the host; a token drafted in this
         // window is still on the device and is not read back.
         if token.is_available() {
-            row.draft_context().vocabulary.record(token)?;
+            row.draft_context().vocabulary.record(base, token)?;
         }
-        let next = match row
+        let next = row
             .draft_context()
             .vocabulary
-            .propose(&self.head, &mixed, target)?
-        {
-            Some(t) => t,
-            None => head.argmax_on(&self.head, &mixed, target)?,
-        };
+            .propose(base, &self.head, &mixed, target)?;
         Ok(Some((
             row.draft_context().alignment.apply(&states, target)?,
             next,

@@ -465,12 +465,14 @@ impl Qwen4LoadPlan {
                     .context("Qwen4 projection budget overflow")?;
             }
             let mtp_tables = if budget.draft_bytes != 0 {
-                // The four-bit verifier head with its exact bounds, and
-                // request-local prompt examples and gathered output rows.
+                // The four-bit verifier head with its exact bounds, the draft
+                // candidate rows, and request-local prompt examples and
+                // gathered output rows.
                 let vocab = u64::from(cfg.vocab_size);
                 let h = u64::try_from(cfg.hidden_size)?;
                 vocab
                     .checked_mul(h / 2 + h / 64 * 4 + 4)
+                    .and_then(|table| table.checked_add(super::qwen4_m5_draft::DraftBase::bytes(h)))
                     .and_then(|table| {
                         table.checked_add((residency.sequences as u64).checked_mul(128 * MIB)?)
                     })
