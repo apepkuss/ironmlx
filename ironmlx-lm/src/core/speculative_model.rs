@@ -9,6 +9,14 @@ use crate::Result;
 use anyhow::anyhow;
 use mlx::{Array, Dtype, StreamOrDevice};
 
+/// One draft step's candidates, read to the host: the next hidden state and
+/// the score of each token id in `ids`.
+pub struct MtpCandidateScores {
+    pub hidden: Array,
+    pub scores: Vec<f32>,
+    pub ids: std::sync::Arc<[u32]>,
+}
+
 /// Narrow model capability required by single-request MTP speculative decoding.
 pub trait MtpSpeculativeModel: Model {
     type MtpHead;
@@ -82,6 +90,22 @@ pub trait MtpSpeculativeModel: Model {
         _cache: &mut MtpCache,
         _target: StreamOrDevice,
     ) -> Result<Option<(Array, Array)>> {
+        Ok(None)
+    }
+
+    /// Optional candidate scores for one draft step of a sampling row. The
+    /// caller samples the draft from them and verifies it against the full
+    /// target distribution.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_candidate_scores_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _token: &Array,
+        _positions: &Array,
+        _cache: &mut MtpCache,
+        _target: StreamOrDevice,
+    ) -> Result<Option<MtpCandidateScores>> {
         Ok(None)
     }
 

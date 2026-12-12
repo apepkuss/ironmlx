@@ -518,6 +518,76 @@ pub fn sample_target_tokens_with_uniforms_batch(
     prepare_target_tokens_with_uniforms_batch(samplers, logits, histories)?.sample(uniforms)
 }
 
+/// One token from a draft's candidate scores under `sampler`'s temperature,
+/// top-k, top-p and min-p, picked with `uniform` in token order as
+/// [`sample_target_tokens_with_uniforms_batch`] picks the target's token.
+/// `scores[i]` belongs to token `ids[i]`. `None` when the sampler reads the
+/// token history (penalties) or the scores are not finite numbers; the
+/// caller then drafts another way.
+pub fn sample_candidates_with_uniform(
+    sampler: &Sampler,
+    scores: &[f32],
+    ids: &[u32],
+    uniform: f32,
+) -> Result<Option<u32>> {
+    anyhow::ensure!(
+        scores.len() == ids.len() && uniform.is_finite() && (0.0..1.0).contains(&uniform),
+        "candidate sampling needs one id per score and a [0, 1) uniform"
+    );
+    if scores.is_empty() || sampler.temperature <= 0.0 || sampler.requires_sampling_history() {
+        return Ok(None);
+    }
+    if scores.iter().any(|score| score.is_nan()) {
+        return Ok(None);
+    }
+    let k = sampler
+        .top_k
+        .and_then(|k| usize::try_from(k).ok())
+        .filter(|&k| k > 0)
+        .unwrap_or(scores.len())
+        .min(scores.len());
+    let cutoff = if k < scores.len() {
+        let mut ranked = scores.to_vec();
+        *ranked
+            .select_nth_unstable_by(k - 1, |left, right| right.total_cmp(left))
+            .1
+    } else {
+        f32::NEG_INFINITY
+    };
+    let mut kept: Vec<(u32, f32)> = scores
+        .iter()
+        .zip(ids)
+        .filter(|(&score, _)| score >= cutoff)
+        .map(|(&score, &id)| (id, score))
+        .collect();
+    let top = kept
+        .iter()
+        .map(|&(_, score)| score)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !top.is_finite() {
+        return Ok(None);
+    }
+    kept.sort_unstable_by_key(|&(id, _)| id);
+    let weights: Vec<f64> = kept
+        .iter()
+        .map(|&(_, score)| f64::from((score - top) / sampler.temperature).exp())
+        .collect();
+    let total: f64 = weights.iter().sum();
+    let probabilities: Vec<f32> = weights.iter().map(|w| (w / total) as f32).collect();
+    let mut support = filter_sampling_support(
+        &probabilities,
+        sampler.top_p.unwrap_or(1.0),
+        sampler.min_p.unwrap_or(0.0),
+    );
+    for (token, _) in &mut support {
+        *token = kept[*token as usize].0;
+    }
+    if support.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(sample_unnormalized_support(&support, uniform)?))
+}
+
 /// Most rows [`sample_compact_top_k_rows`] settles in one transfer.
 const COMPACT_TOP_K_ROWS: usize = 8;
 
@@ -1889,6 +1959,39 @@ mod tests {
         assert!(
             sample_compact_top_k_rows(&[&nucleus], &logits, &[&[]], &[0.5])
                 .expect("compact rows")
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn candidate_sampling_picks_the_target_token_for_the_same_scores() {
+        let vocab = 131_072_usize;
+        let sampler = Sampler::greedy()
+            .with_temperature(0.7)
+            .with_top_k(20)
+            .with_top_p(0.95);
+        let values = peaked_logits(1, vocab, 11);
+        let logits: Array = (&values[..], &[1_i32, vocab as i32][..])
+            .try_into()
+            .expect("logits");
+        // The candidates arrive in any order.
+        let ids: Vec<u32> = (0..vocab as u32).rev().collect();
+        let scores: Vec<f32> = ids.iter().map(|&id| values[id as usize]).collect();
+        for step in 0..32 {
+            let uniform = step as f32 / 32.0 + 0.01;
+            let target =
+                sample_target_tokens_with_uniforms_batch(&[&sampler], &logits, &[&[]], &[uniform])
+                    .expect("target token")[0];
+            let draft = sample_candidates_with_uniform(&sampler, &scores, &ids, uniform)
+                .expect("candidate sampling")
+                .expect("sampler qualifies");
+            assert_eq!(draft, target, "uniform {uniform}");
+        }
+        let penalized = sampler.with_repetition_penalty(1.2);
+        assert!(
+            sample_candidates_with_uniform(&penalized, &scores, &ids, 0.5)
+                .expect("candidate sampling")
                 .is_none()
         );
     }

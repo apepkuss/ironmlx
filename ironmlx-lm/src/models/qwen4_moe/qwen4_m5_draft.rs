@@ -22,6 +22,7 @@ const EXTRA: usize = 16_384;
 /// ids, gathered from the checkpoint head once per model.
 pub(super) struct DraftBase {
     member: Vec<u64>,
+    host: std::sync::Arc<[u32]>,
     ids: Array,
     rows: [Array; 3],
 }
@@ -45,7 +46,8 @@ impl DraftBase {
         for &id in &ids {
             member[id as usize / 64] |= 1 << (id % 64);
         }
-        let ids = Array::try_from((ids.as_slice(), [i32::try_from(ids.len())?]))?;
+        let host: std::sync::Arc<[u32]> = ids.into();
+        let ids = Array::try_from((&host[..], [i32::try_from(host.len())?]))?;
         let p = head.quantized_parts().expect("checked draft head");
         let gather = |a| mlx::ops::indexing::take_on(a, &ids, 0, t);
         let rows = [
@@ -54,7 +56,12 @@ impl DraftBase {
             gather(p.biases.expect("checked affine biases"))?,
         ];
         mlx::transforms::eval(&[&rows[0], &rows[1], &rows[2]])?;
-        Ok(Self { member, ids, rows })
+        Ok(Self {
+            member,
+            host,
+            ids,
+            rows,
+        })
     }
 
     fn contains(&self, id: u32) -> bool {
@@ -70,6 +77,8 @@ impl DraftBase {
 pub(super) struct ContextVocabulary {
     prompt: std::sync::Arc<std::collections::BTreeSet<u32>>,
     projected: Option<(Array, Array, Array, Array)>,
+    /// The ids of [`Self::scores`] on the host, for the current candidates.
+    host: Option<std::sync::Arc<[u32]>>,
 }
 impl ContextVocabulary {
     /// The recorded ids in ascending order; the projection is derived from them.
@@ -80,6 +89,7 @@ impl ContextVocabulary {
         Self {
             prompt: std::sync::Arc::new(ids.into_iter().collect()),
             projected: None,
+            host: None,
         }
     }
     pub(super) fn record(&mut self, base: &DraftBase, tokens: &Array) -> Result<()> {
@@ -106,6 +116,7 @@ impl ContextVocabulary {
             known.insert(id);
         }
         self.projected = None;
+        self.host = None;
         Ok(())
     }
     /// Every candidate's score for `h` and the token id of each score.
@@ -150,6 +161,22 @@ impl ContextVocabulary {
         let (ids, w, sc, b) = self.projected.as_ref().unwrap();
         let logits = mlx::ops::shape::concatenate_on(&[&common, &project(w, sc, b)?], -1, t)?;
         Ok((logits, ids.clone()))
+    }
+
+    /// The token id of each score [`Self::scores`] returns, in its order.
+    pub(super) fn host_ids(&mut self, base: &DraftBase) -> std::sync::Arc<[u32]> {
+        if self.prompt.is_empty() {
+            return base.host.clone();
+        }
+        self.host
+            .get_or_insert_with(|| {
+                base.host
+                    .iter()
+                    .copied()
+                    .chain(self.prompt.iter().copied())
+                    .collect()
+            })
+            .clone()
     }
 
     /// The highest scoring candidate.

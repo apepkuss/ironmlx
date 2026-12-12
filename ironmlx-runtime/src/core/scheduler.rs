@@ -315,6 +315,14 @@ struct MtpBatchedFillContext {
     deferred_tail_commit: Option<MtpDeferredTailCommit>,
 }
 
+/// A sampling row's draft inputs: its sampler, the uniforms its next
+/// verification will draw, and its token history when a penalty reads it.
+struct CoupledDraft {
+    sampler: Sampler,
+    uniforms: Vec<f32>,
+    history: Vec<u32>,
+}
+
 struct MtpDeviceDraftResult {
     tokens: Vec<Array>,
     cache_snapshot: MtpCacheSnapshot,
@@ -16501,6 +16509,24 @@ impl<M: Model> Scheduler<M> {
             .min(remaining);
         let maintain_mtp_cache = row_state.draft_policy.should_maintain_mtp_cache();
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
+        // A sampling row drafts with the uniforms its verification draws
+        // next: where the draft distribution is close to the target's, both
+        // pick the same token. The target still samples every position from
+        // its own distribution, so the output distribution does not change.
+        let coupled = if sampler.is_pipelinable() || draft_budget == 0 {
+            None
+        } else {
+            let mut peek = compact_prng.clone();
+            Some(CoupledDraft {
+                sampler,
+                uniforms: draw_uniforms(&mut peek, draft_budget + 1)?,
+                history: if sampler.requires_sampling_history() {
+                    history.clone()
+                } else {
+                    Vec::new()
+                },
+            })
+        };
         // A constrained row drafts unmasked: the draft only proposes, and
         // the target's masks are computed from its tokens during the verify
         // forward, so the grammar never stalls a draft step.
@@ -16513,7 +16539,7 @@ impl<M: Model> Scheduler<M> {
             draft_budget,
             history.len(),
             self.row_rope_delta(model, row_idx),
-            sampler.is_pipelinable(),
+            coupled,
         )?;
         let draft_budget = draft_result.tokens.len();
         let current: Array = (&[current_token][..], &[1_i32, 1_i32][..]).try_into()?;
@@ -16972,11 +16998,12 @@ impl<M: Model> Scheduler<M> {
         draft_budget: usize,
         history_len: usize,
         rope_delta: i32,
-        greedy: bool,
+        mut coupled: Option<CoupledDraft>,
     ) -> Result<MtpDeviceDraftResult>
     where
         M: MtpSpeculativeModel,
     {
+        let greedy = coupled.is_none();
         let cache_snapshot = row_state.mtp_cache.snapshot();
         let mut tokens = Vec::with_capacity(draft_budget);
         let mut input_hidden = row_state.last_hidden.clone();
@@ -17014,6 +17041,46 @@ impl<M: Model> Scheduler<M> {
                     continue;
                 }
             }
+            if let Some(coupled) = coupled
+                .as_ref()
+                .filter(|coupled| !coupled.sampler.requires_sampling_history())
+            {
+                if let Some(candidates) = model.mtp_candidate_scores_on(
+                    mtp,
+                    &input_hidden,
+                    &input_token,
+                    &position_ids,
+                    &mut row_state.mtp_cache,
+                    mlx::StreamOrDevice::default(),
+                )? {
+                    add_elapsed_us(&mut stats.draft_forward_us, draft_forward_start);
+                    let sampling_start = Instant::now();
+                    stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
+                    let token = match ironmlx_core::sampler::sample_candidates_with_uniform(
+                        &coupled.sampler,
+                        &candidates.scores,
+                        &candidates.ids,
+                        coupled.uniforms[offset],
+                    )? {
+                        Some(token) => token,
+                        // Scores no sampler accepts: propose the best one.
+                        None => candidates
+                            .scores
+                            .iter()
+                            .zip(candidates.ids.iter())
+                            .max_by(|left, right| left.0.total_cmp(right.0))
+                            .map(|(_, &id)| id)
+                            .ok_or_else(|| anyhow!("MTP draft returned no candidates"))?,
+                    };
+                    add_elapsed_us(&mut stats.sampling_us, sampling_start);
+                    let hidden = candidates.hidden;
+                    let next = Array::try_from((&[token][..], &[1_i32, 1_i32][..]))?;
+                    tokens.push(next.clone());
+                    input_hidden = hidden;
+                    input_token = next;
+                    continue;
+                }
+            }
             let output = model.mtp_forward_on(
                 mtp,
                 &input_hidden,
@@ -17025,7 +17092,23 @@ impl<M: Model> Scheduler<M> {
             )?;
             add_elapsed_us(&mut stats.draft_forward_us, draft_forward_start);
             let sampling_start = Instant::now();
-            let next_token = mlx::ops::reduction::argmax(&output.logits, -1, false)?;
+            let next_token = match coupled.as_mut() {
+                Some(coupled) => {
+                    let vocab = *output.logits.shape().as_slice().last().unwrap_or(&0);
+                    let token = sample_target_tokens_with_uniforms_batch(
+                        &[&coupled.sampler],
+                        &output.logits.reshape(&[1_i32, vocab][..])?,
+                        &[coupled.history.as_slice()],
+                        &coupled.uniforms[offset..=offset],
+                    )?[0];
+                    stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
+                    if !coupled.history.is_empty() {
+                        coupled.history.push(token);
+                    }
+                    Array::try_from((&[token][..], &[1_i32, 1_i32][..]))?
+                }
+                None => mlx::ops::reduction::argmax(&output.logits, -1, false)?,
+            };
             add_elapsed_us(&mut stats.sampling_us, sampling_start);
             tokens.push(next_token.clone());
             input_hidden = output.hidden_states;
