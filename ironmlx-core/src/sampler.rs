@@ -512,7 +512,81 @@ pub fn sample_target_tokens_with_uniforms_batch(
     histories: &[&[u32]],
     uniforms: &[f32],
 ) -> Result<Vec<u32>> {
+    if let Some(tokens) = sample_compact_top_k_rows(samplers, logits, histories, uniforms)? {
+        return Ok(tokens);
+    }
     prepare_target_tokens_with_uniforms_batch(samplers, logits, histories)?.sample(uniforms)
+}
+
+/// Most rows [`sample_compact_top_k_rows`] settles in one transfer.
+const COMPACT_TOP_K_ROWS: usize = 8;
+
+/// The tokens of a few rows that all sample with a small top-k: each row's
+/// candidates come from [`compact_top_k_payload`] and all of them reach the
+/// host in one transfer, so nothing sorts or scans the vocabulary per row on
+/// the host. `None` when a row does not qualify or its candidates are not
+/// certain to hold its k largest logits; the caller then takes the batched
+/// pipeline.
+fn sample_compact_top_k_rows(
+    samplers: &[&Sampler],
+    logits: &Array,
+    histories: &[&[u32]],
+    uniforms: &[f32],
+) -> Result<Option<Vec<u32>>> {
+    let &[rows, vocab] = logits.shape().as_slice() else {
+        return Ok(None);
+    };
+    if samplers.is_empty()
+        || samplers.len() > COMPACT_TOP_K_ROWS
+        || rows as usize != samplers.len()
+        || histories.len() != samplers.len()
+        || uniforms.len() != samplers.len()
+        || samplers
+            .iter()
+            .any(|sampler| compact_top_k(sampler, vocab).is_none())
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        uniforms
+            .iter()
+            .all(|uniform| uniform.is_finite() && (0.0..1.0).contains(uniform)),
+        "target token sampling requires one finite [0, 1) uniform per row"
+    );
+    let configs = collect_per_row_configs(samplers, vocab)?;
+    let history_count = if configs.need_history {
+        Some(build_history_count(histories, vocab as usize)?)
+    } else {
+        None
+    };
+    let tempered = apply_penalties(logits, history_count.as_ref(), &configs)?;
+    let tempered = apply_temperature(&tempered, &configs.temp)?;
+    let mut payloads = Vec::with_capacity(samplers.len());
+    for (row, sampler) in samplers.iter().enumerate() {
+        let row = i32::try_from(row)?;
+        let one = indexing::slice(&tempered, &[row, 0][..], &[row + 1, vocab][..])?;
+        let k = compact_top_k(sampler, vocab).expect("checked above");
+        payloads.push(compact_top_k_payload(&one, k)?);
+    }
+    let refs: Vec<&Array> = payloads.iter().collect();
+    let host = mlx::ops::shape::concatenate(&refs, 0)?.to_vec::<f32>()?;
+    let mut tokens = Vec::with_capacity(samplers.len());
+    let mut start = 0;
+    for (sampler, &uniform) in samplers.iter().zip(uniforms) {
+        let k = compact_top_k(sampler, vocab).expect("checked above");
+        let len = compact_top_k_payload_len(k);
+        let Some(support) = compact_top_k_support(
+            &host[start..start + len],
+            k,
+            sampler.top_p.unwrap_or(1.),
+            sampler.min_p.unwrap_or(0.),
+        ) else {
+            return Ok(None);
+        };
+        start += len;
+        tokens.push(sample_unnormalized_support(&support, uniform)?);
+    }
+    Ok(Some(tokens))
 }
 
 pub struct PreparedTargetTokenSampling {
@@ -1103,25 +1177,34 @@ fn configured_distributions(
         .collect()
 }
 
-// Select tiles by their maximum. K such tiles already contribute K values
-// at least as large as any outside value. Keep extra tiles for cutoff ties;
-// softmax retains the full vocabulary shape and reference reduction order.
-fn compact_topk_distribution(
-    logits: &Array,
-    sampler: &Sampler,
-) -> Result<Option<SamplingDistribution>> {
-    let Some(k @ 1..=64) = sampler.top_k else {
-        return Ok(None);
-    };
-    let [1, vocab] = *logits.shape().as_slice() else {
-        return Ok(None);
-    };
-    const TILE: i32 = 128;
+const COMPACT_TOP_K_TILE: i32 = 128;
+
+/// The top-k of a sampler whose candidates [`compact_top_k_payload`] can
+/// extract from a `vocab`-wide row.
+fn compact_top_k(sampler: &Sampler, vocab: i32) -> Option<i32> {
+    let k = sampler.top_k.filter(|k| (1..=64).contains(k))?;
+    let tiles = vocab / COMPACT_TOP_K_TILE;
+    (vocab >= 65536 && vocab % COMPACT_TOP_K_TILE == 0 && tiles > 2 * k && sampler.temperature > 0.)
+        .then_some(k)
+}
+
+fn compact_top_k_payload_len(k: i32) -> usize {
+    let kept = 2 * k;
+    (kept * COMPACT_TOP_K_TILE + kept + 1) as usize
+}
+
+/// One `[1, vocab]` row of tempered logits as a lazy f32 payload: the
+/// probabilities of the `2 * k` tiles with the largest maxima, those tiles'
+/// indices, and whether the tiles are certain to hold every logit at or
+/// above the k-th largest. `k` such tiles already hold `k` values at least
+/// as large as any outside value; the extra tiles cover ties at the cutoff.
+/// The softmax keeps the full vocabulary shape and reduction order, so the
+/// probabilities are the batched pipeline's bit for bit.
+fn compact_top_k_payload(logits: &Array, k: i32) -> Result<Array> {
+    const TILE: i32 = COMPACT_TOP_K_TILE;
+    let vocab = logits.shape().as_slice()[1];
     let kept = 2 * k;
     let tiles = vocab / TILE;
-    if vocab < 65536 || vocab % TILE != 0 || tiles <= kept || sampler.temperature <= 0. {
-        return Ok(None);
-    }
     let tiled = logits.reshape([tiles, TILE])?;
     let maxima = reduction::max(&tiled, -1, false)?;
     let order = sort::argsort(&maxima, -1)?;
@@ -1142,27 +1225,56 @@ fn compact_topk_distribution(
     let probabilities = apply_softmax(&masked)?;
     let compact =
         indexing::take(&probabilities.reshape([tiles, TILE])?, &chosen, 0)?.reshape([width])?;
-    let payload = mlx::ops::shape::concatenate(
+    Ok(mlx::ops::shape::concatenate(
         &[
-            &compact,
+            &compact.astype(Dtype::Float32)?,
             &chosen.astype(Dtype::Float32)?,
             &safe.astype(Dtype::Float32)?,
         ],
         0,
-    )?
-    .to_vec::<f32>()?;
-    if payload.last() != Some(&1.) || payload[..width as usize].iter().any(|p| !p.is_finite()) {
-        return Ok(None);
+    )?)
+}
+
+/// The sampling support a [`compact_top_k_payload`] holds, or `None` when
+/// its tiles may miss a candidate.
+fn compact_top_k_support(
+    payload: &[f32],
+    k: i32,
+    top_p: f32,
+    min_p: f32,
+) -> Option<Vec<(u32, f32)>> {
+    let tile = COMPACT_TOP_K_TILE as u32;
+    let width = (2 * k * COMPACT_TOP_K_TILE) as usize;
+    if payload.last() != Some(&1.) || payload[..width].iter().any(|p| !p.is_finite()) {
+        return None;
     }
-    let (probs, ids) = payload.split_at(width as usize);
-    let mut support = filter_sampling_support(
-        probs,
+    let (probs, ids) = payload.split_at(width);
+    let mut support = filter_sampling_support(probs, top_p, min_p);
+    for (token, _) in &mut support {
+        *token = ids[(*token / tile) as usize] as u32 * tile + *token % tile;
+    }
+    Some(support)
+}
+
+fn compact_topk_distribution(
+    logits: &Array,
+    sampler: &Sampler,
+) -> Result<Option<SamplingDistribution>> {
+    let &[1, vocab] = logits.shape().as_slice() else {
+        return Ok(None);
+    };
+    let Some(k) = compact_top_k(sampler, vocab) else {
+        return Ok(None);
+    };
+    let payload = compact_top_k_payload(logits, k)?.to_vec::<f32>()?;
+    let Some(support) = compact_top_k_support(
+        &payload,
+        k,
         sampler.top_p.unwrap_or(1.),
         sampler.min_p.unwrap_or(0.),
-    );
-    for (token, _) in &mut support {
-        *token = ids[(*token / TILE as u32) as usize] as u32 * TILE as u32 + *token % TILE as u32;
-    }
+    ) else {
+        return Ok(None);
+    };
     Ok(Some(SamplingDistribution::from_unnormalized_support(
         vocab as usize,
         support,
@@ -1687,6 +1799,98 @@ mod tests {
         let mut prng = mlx::random::key(42).unwrap();
         let id = s.sample(&logits, &[], &mut prng).unwrap();
         assert!((id as i32) < 10);
+    }
+
+    /// `[rows, vocab]` logits with a few clear leaders per row.
+    fn peaked_logits(rows: usize, vocab: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut values: Vec<f32> = (0..rows * vocab).map(|_| next() * 4.0 - 8.0).collect();
+        for row in 0..rows {
+            for leader in 0..40 {
+                let token = (next() * vocab as f32) as usize % vocab;
+                values[row * vocab + token] = 6.0 - 0.3 * leader as f32 + next();
+            }
+        }
+        values
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn compact_rows_pick_the_tokens_of_the_batched_pipeline() {
+        let (rows, vocab) = (3_usize, 131_072_usize);
+        let sampler = Sampler::greedy()
+            .with_temperature(0.8)
+            .with_top_k(20)
+            .with_top_p(0.9);
+        let samplers = vec![&sampler; rows];
+        let histories: Vec<&[u32]> = vec![&[]; rows];
+        for seed in 1..=6_u64 {
+            let values = peaked_logits(rows, vocab, seed);
+            let logits: Array = (&values[..], &[rows as i32, vocab as i32][..])
+                .try_into()
+                .expect("logits");
+            for step in 0..8 {
+                let uniforms: Vec<f32> = (0..rows)
+                    .map(|row| ((seed as usize * 7 + step * 3 + row * 5) % 16) as f32 / 16.0 + 0.03)
+                    .collect();
+                let compact = sample_compact_top_k_rows(&samplers, &logits, &histories, &uniforms)
+                    .expect("compact rows")
+                    .expect("small top-k qualifies");
+                let batched =
+                    prepare_target_tokens_with_uniforms_batch(&samplers, &logits, &histories)
+                        .expect("batched pipeline")
+                        .sample(&uniforms)
+                        .expect("batched tokens");
+                assert_eq!(compact, batched, "seed {seed} step {step}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn compact_rows_keep_cutoff_ties_and_refuse_rows_they_cannot_settle() {
+        let (rows, vocab) = (1_usize, 131_072_usize);
+        let sampler = Sampler::greedy().with_temperature(1.0).with_top_k(2);
+        // Three tokens tie at the cutoff of a top-2 row: all of them stay.
+        let mut values = vec![-9.0_f32; vocab];
+        for token in [17, 40_000, 99_999] {
+            values[token] = 3.0;
+        }
+        let logits: Array = (&values[..], &[rows as i32, vocab as i32][..])
+            .try_into()
+            .expect("logits");
+        let picked: std::collections::BTreeSet<u32> = (0..12)
+            .map(|step| {
+                sample_compact_top_k_rows(&[&sampler], &logits, &[&[]], &[step as f32 / 12.0])
+                    .expect("compact rows")
+                    .expect("ties fit the kept tiles")[0]
+            })
+            .collect();
+        assert_eq!(picked.into_iter().collect::<Vec<_>>(), [17, 40_000, 99_999]);
+
+        // A NaN anywhere sends the row to the batched pipeline.
+        values[5] = f32::NAN;
+        let logits: Array = (&values[..], &[rows as i32, vocab as i32][..])
+            .try_into()
+            .expect("logits");
+        assert!(
+            sample_compact_top_k_rows(&[&sampler], &logits, &[&[]], &[0.5])
+                .expect("compact rows")
+                .is_none()
+        );
+        // So does a sampler without a small top-k.
+        let nucleus = Sampler::greedy().with_temperature(1.0).with_top_p(0.9);
+        assert!(
+            sample_compact_top_k_rows(&[&nucleus], &logits, &[&[]], &[0.5])
+                .expect("compact rows")
+                .is_none()
+        );
     }
 
     #[test]
