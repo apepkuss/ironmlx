@@ -14548,6 +14548,10 @@ impl<M: Model> Scheduler<M> {
                     return Err(error.context(format!("prefill_admitted_mtp_batch row {row_idx}")));
                 }
             };
+            // The row keeps the generator state its first token left, so its
+            // first window does not draw the first token's numbers again.
+            let temp_prng_key = temp.prng_key_for_row(0)?;
+            self.write_row_prng_host(row_idx, temp_prng_key)?;
             let mut temp_cache = temp.cache.take().ok_or_else(|| {
                 anyhow!("prefill_admitted_mtp_batch row {row_idx}: temp cache absent")
             })?;
@@ -30773,6 +30777,58 @@ mod tests {
                 finish_reason: Some("length")
             }]
         );
+    }
+
+    /// A sampled row leaves MTP prefill with the generator state its first
+    /// token left behind, not with its seed's untouched state.
+    #[test]
+    #[serial(mlx_metal)]
+    fn mtp_batch_prefill_commits_the_row_prng_state() {
+        let sampled = |seed: u64| {
+            let mut request = mtp_req(vec![1, 2], 5);
+            request.sampler = Sampler::greedy().with_temperature(0.7).with_seed(seed);
+            request
+        };
+        let cfg =
+            MtpSpeculativeConfig::new(1, Sampler::greedy().with_temperature(0.7)).expect("mtp cfg");
+        for seed in [7_u64, 11] {
+            let new_scheduler = || {
+                Scheduler::<ScriptedMtpSchedulerModel>::new(
+                    1,
+                    32768,
+                    crate::core::memory_budget::test_meta_qwen35(),
+                )
+                .expect("scheduler startup")
+            };
+            let model = ScriptedMtpSchedulerModel::new(3, vec![4], vec![vec![4, 5]]);
+            let mut single = new_scheduler();
+            single.admit(sampled(seed)).expect("admit");
+            let seeded = single.prng_key_for_row(0).expect("seed key");
+            single
+                .prefill_admitted_mtp_single_with_options(
+                    &model,
+                    &FakeMtpHead,
+                    cfg,
+                    None,
+                    false,
+                    MtpTargetProjection::Neural,
+                )
+                .expect("single-row MTP prefill");
+            let after_first_token = single.prng_key_for_row(0).expect("key after prefill");
+            assert_ne!(after_first_token, seeded, "the first token draws a number");
+
+            let model = ScriptedMtpSchedulerModel::new(3, vec![4], vec![vec![4, 5]]);
+            let mut batched = new_scheduler();
+            batched.admit(sampled(seed)).expect("admit");
+            batched
+                .prefill_admitted_mtp_batch(&model, &FakeMtpHead, cfg)
+                .expect("MTP batch prefill");
+            assert_eq!(
+                batched.prng_key_for_row(0).expect("batched key"),
+                after_first_token,
+                "seed {seed}"
+            );
+        }
     }
 
     #[test]
