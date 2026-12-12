@@ -385,6 +385,21 @@ impl Delta {
             cache.recurrent_state().clone(),
         ])
     }
+    /// The buffers of the fused input projection, when the checkpoint's
+    /// projections were replaced by one.
+    pub(super) fn fused_input_arrays(&self) -> Result<Option<Vec<Array>>> {
+        let fused = |gdn: &GatedDeltaNet| {
+            gdn.fused_input_projection()
+                .map(crate::nn::Linear::quantized_arrays)
+        };
+        match &self.weights {
+            DeltaWeights::Plain(gdn) => {
+                let gdn = gdn.lock().map_err(|_| anyhow::anyhow!("GDN poisoned"))?;
+                Ok(fused(&gdn))
+            }
+            DeltaWeights::M5(compiled) => Ok(fused(&*compiled.weights()?)),
+        }
+    }
     pub(super) fn plain_weights(&self) -> Option<Arc<Mutex<GatedDeltaNet>>> {
         match &self.weights {
             DeltaWeights::Plain(w) => Some(w.clone()),

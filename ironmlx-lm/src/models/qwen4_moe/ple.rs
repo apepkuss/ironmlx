@@ -77,11 +77,11 @@ impl PleLayer {
         })
     }
 
-    pub(super) fn load_resident(&self) -> Result<()> {
+    pub(super) fn load_resident(&self, lease: bool) -> Result<()> {
         self.rows
             .lock()
             .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?
-            .load_resident()
+            .load_resident(lease)
     }
     pub(super) fn release_resident(&self) -> Result<bool> {
         Ok(self

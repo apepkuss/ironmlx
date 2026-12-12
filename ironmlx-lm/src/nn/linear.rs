@@ -148,6 +148,24 @@ impl Linear {
         self.inner.quantized_parts()
     }
 
+    /// The buffers of a quantized projection: codes, scales, group biases.
+    pub(crate) fn quantized_arrays(&self) -> Vec<Array> {
+        self.quantized_parts()
+            .map(|parts| {
+                [
+                    Some(parts.weight),
+                    Some(parts.scales),
+                    parts.biases,
+                    parts.bias,
+                ]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Affine4/g64 `(weight, scales, biases)` in the checkpoint layout, from
     /// this Linear or its shared store (`None` for other formats).
     pub(crate) fn native_affine4_arrays(

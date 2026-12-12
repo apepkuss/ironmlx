@@ -163,9 +163,15 @@ pub struct Qwen4TextModel {
 
 impl Qwen4TextModel {
     pub(super) fn load_resident_ple(&mut self, bytes: u64) -> Result<()> {
+        // The table joins the text weights' residency decision: leased when
+        // they are and both fit the device's recommended working set.
+        let lease = self._weight_residency.as_ref().is_some_and(|text| {
+            let limit = mlx::memory::snapshot().max_recommended_bytes.unwrap_or(0) as u64;
+            (text.bytes() as u64).saturating_add(bytes) <= limit
+        });
         for layer in &self.layers {
             if let Some(ple) = &layer.ple {
-                ple.load_resident()?;
+                ple.load_resident(lease)?;
             }
         }
         self.resident_ple_bytes
@@ -541,8 +547,32 @@ impl Qwen4TextModel {
             vision_config.as_ref(),
             crate::models::vision::VisionNumerics::PinnedReference,
         )?;
+        let mut fused = super::weight_residency::FusedProjections {
+            arrays: Vec::new(),
+            linear_inputs: true,
+            sparse_inputs: true,
+            hyper_down: true,
+        };
+        for layer in &layers {
+            let inputs = match &layer.attention {
+                Attention::Linear(gdn) => gdn.fused_input_arrays()?,
+                Attention::Sparse(attention) => attention.joint_projection_arrays(),
+            };
+            let all = match &layer.attention {
+                Attention::Linear(_) => &mut fused.linear_inputs,
+                Attention::Sparse(_) => &mut fused.sparse_inputs,
+            };
+            *all &= inputs.is_some();
+            fused.arrays.extend(inputs.into_iter().flatten());
+            for hc in [&layer.attn_hc, &layer.mlp_hc] {
+                let joined = hc.joined_arrays()?;
+                fused.hyper_down &= joined.is_some();
+                fused.arrays.extend(joined.into_iter().flatten());
+            }
+        }
         let (weight_residency, weight_residency_report) =
-            super::weight_residency::prepare(loader, paging.is_none(), resident_weights)?;
+            super::weight_residency::prepare(loader, &fused, paging.is_none(), resident_weights)?;
+        drop(fused);
         Ok(Self {
             vision,
             vision_config,

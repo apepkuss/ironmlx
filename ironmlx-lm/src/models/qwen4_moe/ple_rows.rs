@@ -123,13 +123,15 @@ impl PleRows {
         })
     }
 
-    pub(super) fn load_resident(&mut self) -> Result<()> {
+    /// `lease`: keep the table GPU-resident with a residency lease.
+    pub(super) fn load_resident(&mut self, lease: bool) -> Result<()> {
         self.resident = Some(super::qwen4_m5_ple::ResidentPle::load(
             &self.files,
             &self.shards,
             self.index.row_count(),
             self.width,
             self.index.device_hash_parameters()?,
+            lease,
         )?);
         Ok(())
     }

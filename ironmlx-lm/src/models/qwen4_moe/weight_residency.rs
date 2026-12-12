@@ -44,11 +44,43 @@ fn text_weight(key: &str) -> bool {
         && !key.contains(".mtp.")
 }
 
+/// Projections the layers fused into joint buffers at load. The model no
+/// longer reads the checkpoint tensors they were built from, so the lease
+/// holds the joint buffers instead: leasing the originals would keep
+/// unused copies alive and leave the buffers every token reads unprotected.
+#[derive(Default)]
+pub(super) struct FusedProjections {
+    /// The joint buffers.
+    pub(super) arrays: Vec<mlx::Array>,
+    /// Every linear-attention layer fused its four input projections.
+    pub(super) linear_inputs: bool,
+    /// Every sparse-attention layer fused its query, key, value and index
+    /// projections.
+    pub(super) sparse_inputs: bool,
+    /// Every layer fused the down and injection projection of both of its
+    /// hyper connections.
+    pub(super) hyper_down: bool,
+}
+
+impl FusedProjections {
+    /// Whether `key` names a checkpoint tensor a joint buffer replaced.
+    fn replaced(&self, key: &str) -> bool {
+        let any = |parts: &[&str]| parts.iter().any(|part| key.contains(part));
+        key.starts_with("model.layers.")
+            && ((self.linear_inputs
+                && any(&[".in_proj_qkv.", ".in_proj_z.", ".in_proj_b.", ".in_proj_a."]))
+                || (self.sparse_inputs
+                    && any(&[".q_proj.", ".k_proj.", ".v_proj.", ".index_qk_proj."]))
+                || (self.hyper_down && any(&[".input_mix_weight_down.", ".block_inject_weight."])))
+    }
+}
+
 /// The lease for the text weights, and what was decided for them; neither
 /// while experts are paged from SSD (`full` false): the paged buffers are
 /// swapped under the paging budget, which a lease would contend with.
 pub(super) fn prepare(
     loader: &Loader,
+    fused: &FusedProjections,
     full: bool,
     mode: ResidentWeightsMode,
 ) -> Result<(Option<mlx::memory::WeightResidency>, Option<ResidentModel>)> {
@@ -59,8 +91,9 @@ pub(super) fn prepare(
     // the request to the loaded text inventory, not process active memory.
     let weights: Vec<_> = loader
         .keys()
-        .filter(|key| text_weight(key))
+        .filter(|key| text_weight(key) && !fused.replaced(key))
         .filter_map(|key| loader.tensor_opt(key))
+        .chain(fused.arrays.iter())
         .collect();
     let budget = weights
         .iter()
@@ -153,5 +186,42 @@ mod tests {
         assert!(!text_weight("vision_tower.blocks.0.weight"));
         assert!(!text_weight("model.mtp.layers.0.weight"));
         assert!(!text_weight("draft.layers.0.weight"));
+    }
+    #[test]
+    fn fused_projections_leave_the_lease_only_where_every_layer_fused_them() {
+        let all = FusedProjections {
+            arrays: Vec::new(),
+            linear_inputs: true,
+            sparse_inputs: true,
+            hyper_down: true,
+        };
+        for key in [
+            "model.layers.0.linear_attn.in_proj_qkv.weight",
+            "model.layers.0.linear_attn.in_proj_a.scales",
+            "model.layers.3.self_attn.q_proj.weight",
+            "model.layers.3.self_attn.indexer.index_qk_proj.biases",
+            "model.layers.5.attn_hc.input_mix_weight_down.weight",
+            "model.layers.5.mlp_hc.block_inject_weight.scales",
+        ] {
+            assert!(all.replaced(key), "{key}");
+            assert!(!FusedProjections::default().replaced(key), "{key}");
+        }
+        // The output mixer has no injection projection and is never joined;
+        // projections nobody fuses stay leased.
+        for key in [
+            "model.hyper_connection_mixer.input_mix_weight_down.weight",
+            "model.layers.0.linear_attn.out_proj.weight",
+            "model.layers.3.self_attn.o_proj.weight",
+            "model.layers.5.attn_hc.input_mix_weight_up.weight",
+            "model.layers.0.mlp.switch_mlp.gate_proj.weight",
+        ] {
+            assert!(!all.replaced(key), "{key}");
+        }
+        let linear_only = FusedProjections {
+            linear_inputs: true,
+            ..FusedProjections::default()
+        };
+        assert!(linear_only.replaced("model.layers.0.linear_attn.in_proj_z.weight"));
+        assert!(!linear_only.replaced("model.layers.3.self_attn.k_proj.weight"));
     }
 }

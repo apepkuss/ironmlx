@@ -15,6 +15,10 @@ pub(super) struct ResidentPle {
     slabs: Vec<Array>,
     hash: Array,
     rows_per_slab: i32,
+    /// Keeps the slabs GPU-resident across idle gaps. Every lookup binds all
+    /// of them, so without it the first token after a pause waits for the
+    /// whole table to be made resident again. Dropped with the table.
+    lease: Option<mlx::memory::WeightResidency>,
 }
 impl ResidentPle {
     pub(super) fn load(
@@ -23,6 +27,7 @@ impl ResidentPle {
         rows: u64,
         width: usize,
         hash: Array,
+        lease: bool,
     ) -> Result<Self> {
         ensure!(
             width == WIDTH && shards.len() == 128 && rows.is_multiple_of(128),
@@ -77,11 +82,39 @@ impl ResidentPle {
             slabs.push(slab);
         }
         files.validate_sources()?;
+        let lease = if lease { Self::lease(&slabs) } else { None };
         Ok(Self {
             slabs,
             hash,
             rows_per_slab: i32::try_from(slab_rows)?,
+            lease,
         })
+    }
+
+    /// A residency lease over the slabs; like the text-weight lease it is
+    /// withdrawn under memory pressure. `None` (automatic Metal residency)
+    /// when the request fails.
+    fn lease(slabs: &[Array]) -> Option<mlx::memory::WeightResidency> {
+        let bytes = slabs
+            .iter()
+            .map(|slab| slab.size() * slab.dtype().byte_size())
+            .sum::<usize>();
+        let refs: Vec<&Array> = slabs.iter().collect();
+        match mlx::memory::WeightResidency::new(&refs, bytes + (64 << 20)) {
+            Ok(lease) => {
+                let activated = lease.activate_on_current_queue().unwrap_or(false);
+                tracing::info!(
+                    bytes = lease.bytes(),
+                    activated,
+                    "Qwen4 n-gram table GPU residency prepared"
+                );
+                Some(lease)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Qwen4 n-gram table residency unavailable; using automatic Metal residency");
+                None
+            }
+        }
     }
 
     pub(super) fn embeddings(
@@ -146,6 +179,10 @@ impl ResidentPle {
                 .source(source)
                 .build()?;
             let _ = KERNEL.set(k);
+        }
+        if let Some(lease) = &self.lease {
+            // A failed bind leaves the lookup on automatic Metal residency.
+            let _ = lease.bind_on(target);
         }
         let rows = i32::try_from(indices.size())?;
         let inputs = std::iter::once(indices)

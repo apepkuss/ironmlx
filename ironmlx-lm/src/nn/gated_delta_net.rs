@@ -108,6 +108,15 @@ enum GatedDeltaInputProjections {
 mod qwen4_token;
 
 impl GatedDeltaNet {
+    /// The input projection that replaced the checkpoint's four, when they
+    /// were fused into one buffer.
+    pub(crate) fn fused_input_projection(&self) -> Option<&Linear> {
+        match &self.input_projections {
+            GatedDeltaInputProjections::Fused { projection, .. } => Some(projection),
+            GatedDeltaInputProjections::Separate { .. } => None,
+        }
+    }
+
     /// Flash reuses the recurrence and replay machinery, with distinct q/k
     /// normalization and a sigmoid output gate. Legacy fused preparation
     /// kernels encode Qwen3.5 math and must never be selected for this flavor.

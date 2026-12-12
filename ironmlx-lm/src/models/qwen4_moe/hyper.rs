@@ -302,6 +302,20 @@ enum HyperExecution {
 }
 
 impl HyperConnection {
+    /// The buffers of the joined down and injection projection, when it
+    /// replaced the checkpoint's two.
+    pub(super) fn joined_arrays(&self) -> Result<Option<Vec<mlx::Array>>> {
+        let weights = match &self.inner {
+            HyperExecution::Plain(weights) | HyperExecution::Compiled { weights, .. } => weights,
+        };
+        Ok(weights
+            .lock()
+            .map_err(|_| anyhow::anyhow!("HC weights poisoned"))?
+            .down_inject
+            .as_ref()
+            .map(Linear::quantized_arrays))
+    }
+
     pub(super) fn plain_weights(&self) -> Option<std::sync::Arc<std::sync::Mutex<HyperWeights>>> {
         match &self.inner {
             HyperExecution::Plain(w) => Some(w.clone()),

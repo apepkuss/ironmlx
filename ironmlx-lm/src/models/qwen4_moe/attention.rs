@@ -160,6 +160,12 @@ impl QsaAttention {
         )
     }
 
+    /// The buffers of the joint input projection, when the checkpoint's
+    /// projections were replaced by one.
+    pub(super) fn joint_projection_arrays(&self) -> Option<Vec<Array>> {
+        self.joint_projection.as_ref().map(Linear::quantized_arrays)
+    }
+
     pub(super) fn from_weights(
         source: &(impl WeightSource + ?Sized),
         prefix: &str,
