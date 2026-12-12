@@ -94,7 +94,8 @@ pub(crate) fn apply_on(
         .grid(grid_x, 1, 1)
         .threadgroup(THREADS, 1, 1)
         .stream(target)
-        .template_int("TOKENS", tokens)
+        // The token count stays out of the template constants: a library
+        // specialized on it would be compiled again for every chunk length.
         .template_int("TOP_K", top_k)
         .template_int("HIDDEN", hidden)
         .template_int("THREADS", THREADS)
@@ -125,11 +126,9 @@ fn kernel() -> Result<&'static MetalKernel> {
     }
 
     let source = r#"
+        // One threadgroup per token: the grid is exactly `tokens * THREADS`.
         uint token = threadgroup_position_in_grid.x;
         uint lid = thread_index_in_threadgroup;
-        if (token >= TOKENS) {
-            return;
-        }
 
         threadgroup uint rows[TOP_K];
         threadgroup float route_scores[TOP_K];

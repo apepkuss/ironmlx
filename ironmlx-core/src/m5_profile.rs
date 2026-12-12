@@ -59,7 +59,6 @@ pub mod settings {
     pub const PREFILL_QMM_MTILE_ANY_SHAPE: &str =
         "IRONMLX_EXPERIMENTAL_PREFILL_QMM_MTILE_ANY_SHAPE";
     pub const MLX_CACHE_MAX_MIB: &str = "IRONMLX_EXPERIMENTAL_MLX_CACHE_MAX_MIB";
-    pub const QEMBEDDING_RUNTIME_COUNT: &str = "IRONMLX_EXPERIMENTAL_QEMBEDDING_RUNTIME_COUNT";
     /// Wire the loaded DFlash2 weights (MLX residency sets) at serve start.
     pub const WIRED_WEIGHTS: &str = "IRONMLX_EXPERIMENTAL_WIRED_WEIGHTS";
     /// Qwen3.6 MoE: expert-grouped gather qmv for multi-token verification.
@@ -310,7 +309,6 @@ const MOE_PROFILE_VALUES: &[(&str, &str)] = &[
     (settings::DFLASH2_DRAFT_M5_RESIDENT, "1"),
     (settings::GDN_COMMIT_KERNEL, "1"),
     (settings::DFLASH2_STARTUP_WARMUP, "1"),
-    (settings::QEMBEDDING_RUNTIME_COUNT, "1"),
     (settings::MLX_CACHE_MAX_MIB, "512"),
     (settings::WIRED_WEIGHTS, "1"),
     (settings::PREFILL_D256_NAX_MIN_KEYS, "2048"),
@@ -390,7 +388,6 @@ const PROFILE_VALUES: &[(&str, &str)] = &[
     // 2048 MiB buffer-cache ceiling: short B4 peak 20.41 -> 18.86 GiB at
     // -1% throughput (512 MiB: 17.47 GiB but windows +9%, buffer churn).
     (settings::MLX_CACHE_MAX_MIB, "2048"),
-    (settings::QEMBEDDING_RUNTIME_COUNT, "1"),
     (settings::DFLASH2_DRAFT_M5_RESIDENT, "1"),
     (settings::DENSE_GDN_FAST_PATH, "1"),
     (settings::DFLASH2_RAGGED_BUDGET, "3"),
@@ -1238,8 +1235,7 @@ mod tests {
     fn moe_profile_never_inherits_dense_lane_settings() {
         let moe = Some(M5ProfileTarget::Qwen36Moe.values());
         for (name, _) in PROFILE_VALUES {
-            if *name == settings::QEMBEDDING_RUNTIME_COUNT
-                || *name == settings::MLX_CACHE_MAX_MIB
+            if *name == settings::MLX_CACHE_MAX_MIB
                 || *name == settings::DFLASH2_RAGGED_LINEAR
                 || *name == settings::M5_SHARED_WEIGHT_LAYOUT
                 || *name == settings::M5_PRECOMPILE
@@ -1323,10 +1319,6 @@ mod tests {
             );
         }
         // Shared settings with target-specific values.
-        assert_eq!(
-            setting_with(None, moe, settings::QEMBEDDING_RUNTIME_COUNT).as_deref(),
-            Some("1")
-        );
         assert_eq!(
             setting_with(None, moe, settings::MLX_CACHE_MAX_MIB).as_deref(),
             Some("512")
