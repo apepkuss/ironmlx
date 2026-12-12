@@ -1698,7 +1698,6 @@ where
             })
             .unwrap_or(NeuralExactAction::Exact);
         let stats_before = sched.mtp_stats().unwrap_or_default();
-        let started = Instant::now();
         let events = if action == NeuralExactAction::Exact
             && sched.speculative_batch_active_fresh_eligible()
             && sched.native_mtp_fresh_exact_verify_eligible(model, self.cfg)?
@@ -1717,8 +1716,10 @@ where
             self.exact_episode = Some(NeuralExactMeasuredEpisode {
                 regime,
                 action,
-                elapsed_ns: duration_ns(started.elapsed()),
-                committed_tokens: events.len(),
+                // Decode steps only: prefill costs the same either way and
+                // would bury the per-token difference under a long prompt.
+                elapsed_ns: 0,
+                committed_tokens: 0,
                 stats_before,
             });
             if sched.active_batch_finished() {
@@ -2261,7 +2262,6 @@ impl SchedulerActorMtpMode<ironmlx_lm::models::Gemma4Model> for SchedulerActorGe
             })
             .unwrap_or(NeuralExactAction::Exact);
         let stats_before = sched.gemma4_drafter_stats().unwrap_or_default();
-        let started = Instant::now();
         let events = if action == NeuralExactAction::Exact
             && sched.speculative_batch_active_fresh_eligible()
         {
@@ -2280,8 +2280,10 @@ impl SchedulerActorMtpMode<ironmlx_lm::models::Gemma4Model> for SchedulerActorGe
             self.exact_episode = Some(NeuralExactMeasuredEpisode {
                 regime,
                 action,
-                elapsed_ns: duration_ns(started.elapsed()),
-                committed_tokens: events.len(),
+                // Decode steps only: prefill costs the same either way and
+                // would bury the per-token difference under a long prompt.
+                elapsed_ns: 0,
+                committed_tokens: 0,
                 stats_before,
             });
             if sched.active_batch_finished() {
