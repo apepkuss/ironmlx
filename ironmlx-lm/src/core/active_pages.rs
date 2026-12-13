@@ -690,6 +690,9 @@ pub fn gather_into(pages: &[Arc<ActivePage>], out: &mut [u8]) -> Result<()> {
                     })
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("active-state reader panicked")));
+                // Release the page handles before reporting, so once
+                // `gather_into` returns no reader still keeps the file alive.
+                drop(job);
                 let _ = done.send(outcome);
             });
             match readers().and_then(|pool| {
