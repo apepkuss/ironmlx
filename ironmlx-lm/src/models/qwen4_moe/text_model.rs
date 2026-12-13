@@ -111,6 +111,24 @@ struct Layer {
     mlp_hc: HyperConnection,
     mlp: Moe,
 }
+impl Layer {
+    /// Whether the layer reads the streams themselves before its first
+    /// mixer (the n-gram embedding does).
+    fn reads_streams(&self, state: &LayerState) -> bool {
+        self.ple.is_some() && matches!(state, LayerState::Linear { ple: Some(_), .. })
+    }
+}
+
+/// What a layer hands to the next.
+enum LayerOutput {
+    Streams(Array),
+    /// The expert output and the branch it returns to, not yet joined into
+    /// the streams. The next layer's first mixer makes that residual update
+    /// and its own normalization in one pass over the streams, where the
+    /// two separately take two; the values are the same.
+    Open(super::hyper::HyperBranch, Array),
+}
+
 pub struct FlashOutput {
     pub logits: Array,
     pub captures: Vec<Array>,
@@ -1308,13 +1326,42 @@ impl Qwen4TextModel {
         positions: Option<&Array>,
         target: StreamOrDevice,
     ) -> Result<Array> {
+        match self.forward_open_layer_on(
+            index, tokens, state, position, input, None, false, positions, target,
+        )? {
+            LayerOutput::Streams(streams) => Ok(streams),
+            LayerOutput::Open(..) => anyhow::bail!("Qwen4 layer left open unasked"),
+        }
+    }
+
+    /// One layer. `open` is the previous layer's output still apart from its
+    /// streams (see [`LayerOutput::Open`]), which `input` then does not
+    /// hold; `leave_open` asks for this layer's output in that form, and is
+    /// honoured only on the M5 expert route.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_open_layer_on(
+        &self,
+        index: usize,
+        tokens: &[u32],
+        state: &mut LayerState,
+        position: i32,
+        input: &Array,
+        open: Option<&(super::hyper::HyperBranch, Array)>,
+        leave_open: bool,
+        positions: Option<&Array>,
+        target: StreamOrDevice,
+    ) -> Result<LayerOutput> {
         let layer = &self.layers[index];
+        ensure!(
+            open.is_none() || tokens.len() > 1,
+            "Qwen4 open layer input outside a chunk"
+        );
         if let (Some(block), LayerState::Linear { gdn, ple: None }) =
             (&layer.linear_block, &mut *state)
         {
             if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) && position > 0 {
                 ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
-                return block.forward(input, gdn, None);
+                return block.forward(input, gdn, None).map(LayerOutput::Streams);
             }
         }
         if let (Some(graph), LayerState::Linear { gdn, ple }) = (&layer.decode, &mut *state) {
@@ -1332,7 +1379,7 @@ impl Qwen4TextModel {
                 gdn.advance(&[1])?;
                 gdn.update_conv(conv);
                 gdn.update_recurrent(recurrent);
-                return Ok(y);
+                return Ok(LayerOutput::Streams(y));
             }
         }
         if let (Some(block), Attention::Sparse(attention), LayerState::Sparse(state)) =
@@ -1351,11 +1398,11 @@ impl Qwen4TextModel {
                     .invoke_metal_block(&[input, &gate, &y])?
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("Qwen4 sparse MLP outputs"))?;
-                return Ok(out);
+                return Ok(LayerOutput::Streams(out));
             }
         }
         let branch = self.forward_attention_branch_on(
-            index, tokens, state, position, input, positions, target,
+            index, tokens, state, position, input, open, positions, target,
         )?;
         let output = match &layer.mlp {
             Moe::Resident(moe) => moe
@@ -1364,11 +1411,17 @@ impl Qwen4TextModel {
                 .forward_on(&branch.input, target, index as i32)?,
             Moe::Qwen4M5(moe) => {
                 let _m5 = crate::nn::moe_fast_path::scope();
-                return moe.forward_branch_on(&branch, target, index as i32);
+                if leave_open {
+                    let output = moe.forward_on(&branch.input, target, index as i32)?;
+                    return Ok(LayerOutput::Open(branch, output));
+                }
+                return moe
+                    .forward_branch_on(&branch, target, index as i32)
+                    .map(LayerOutput::Streams);
             }
             Moe::Paged(moe) => moe.forward_on(&branch.input, target, index as i32)?,
         };
-        branch.combine_on(&output, target)
+        branch.combine_on(&output, target).map(LayerOutput::Streams)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1379,22 +1432,31 @@ impl Qwen4TextModel {
         state: &mut LayerState,
         position: i32,
         input: &Array,
+        open: Option<&(super::hyper::HyperBranch, Array)>,
         positions: Option<&Array>,
         target: StreamOrDevice,
     ) -> Result<super::hyper::HyperBranch> {
         let layer = &self.layers[index];
-        let mut hyper = input.clone();
-        if let (
-            Some(ple),
-            LayerState::Linear {
-                ple: Some(state), ..
-            },
-        ) = (&layer.ple, &mut *state)
-        {
-            let delta = ple.forward_on(&hyper, tokens, state, target)?;
-            hyper = mlx::ops::binary::add_on(&hyper, &delta, target)?;
-        }
-        let branch = layer.attn_hc.branch_on(&hyper, target)?;
+        let branch = if let Some((previous, output)) = open {
+            ensure!(
+                !layer.reads_streams(state),
+                "Qwen4 open layer input before a layer that reads the streams"
+            );
+            layer.attn_hc.after_branch_on(previous, output, target)?
+        } else {
+            let mut hyper = input.clone();
+            if let (
+                Some(ple),
+                LayerState::Linear {
+                    ple: Some(state), ..
+                },
+            ) = (&layer.ple, &mut *state)
+            {
+                let delta = ple.forward_on(&hyper, tokens, state, target)?;
+                hyper = mlx::ops::binary::add_on(&hyper, &delta, target)?;
+            }
+            layer.attn_hc.branch_on(&hyper, target)?
+        };
         let output = match (&layer.attention, &mut *state) {
             (Attention::Linear(gdn), LayerState::Linear { gdn: state, .. }) => {
                 ensure!(state.offsets() == [position], "Flash GDN position mismatch");
@@ -1474,6 +1536,7 @@ impl Qwen4TextModel {
                         &mut rows[r].layers[index],
                         position,
                         &input,
+                        None,
                         p.as_ref(),
                         target,
                     )?;
@@ -1695,6 +1758,7 @@ impl Qwen4TextModel {
                         &mut row.layers[index],
                         position,
                         &input,
+                        None,
                         positions[r].as_ref(),
                         target,
                     )?);
@@ -1765,17 +1829,39 @@ impl Qwen4TextModel {
         // its groups are submitted without waiting. Paged paths keep the wait.
         let nonblocking = self.experts.is_none() && self.active_pages.is_none();
         let mut submitted = SubmittedGroup(None);
+        // A prefill chunk hands each layer's output to the next still open
+        // (see `LayerOutput::Open`), except where something reads the
+        // streams between the two.
+        let chunk = seq > 4
+            && matches!(target, StreamOrDevice::Default)
+            && hyper.dtype() == Dtype::Bfloat16;
+        let mut open: Option<(super::hyper::HyperBranch, Array)> = None;
         for (index, state) in cache.layers.iter_mut().enumerate() {
-            hyper = self.forward_layer_on(
+            if self.layers[index].reads_streams(state) {
+                if let Some((branch, output)) = open.take() {
+                    hyper = super::qwen4_m5::combine_on(&branch, &output, target)?;
+                }
+            }
+            let captured = capture_layers.binary_search(&index).is_ok();
+            let leave_open = chunk && !captured && index + 1 < self.layers.len();
+            match self.forward_open_layer_on(
                 index,
                 tokens,
                 state,
                 cache.position,
                 &hyper,
+                open.as_ref(),
+                leave_open,
                 positions,
                 target,
-            )?;
-            if capture_layers.binary_search(&index).is_ok() {
+            )? {
+                LayerOutput::Streams(streams) => {
+                    hyper = streams;
+                    open = None;
+                }
+                LayerOutput::Open(branch, output) => open = Some((branch, output)),
+            }
+            if captured {
                 captures.push(capture_hc_mean_on(
                     &hyper,
                     self.config.hc_count,
@@ -1784,15 +1870,18 @@ impl Qwen4TextModel {
                 )?);
             }
             // Submit bounded subgraphs; do not retain a 48-layer lazy graph.
+            // An open layer's expert output is the last thing it computed.
             if index % 4 == 3 {
+                let group = open.as_ref().map_or(&hyper, |(_, output)| output);
                 if nonblocking {
-                    mlx::transforms::async_eval(&[&hyper])?;
-                    submitted.0 = Some(hyper.clone());
+                    mlx::transforms::async_eval(&[group])?;
+                    submitted.0 = Some(group.clone());
                 } else {
-                    hyper.eval()?;
+                    group.eval()?;
                 }
             }
         }
+        ensure!(open.is_none(), "Qwen4 last layer left open");
         let hidden = self.scheduler_hidden_on(&hyper, target)?;
         hidden.eval()?;
         for capture in &captures {
