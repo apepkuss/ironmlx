@@ -12061,8 +12061,21 @@
     if (isLoaded) {
       unloadModel(modelId, btn);
     } else {
-      loadModel(modelId, btn, false);
+      btn.value = preferredModelLoadChoice(modelId);
+      handleModelLoadChoice(modelId, btn);
     }
+  }
+
+  // The main Load button loads the way the model's saved settings ask for,
+  // so loading never turns off an accelerator chosen in Model settings. The
+  // split menu's choices stay explicit and are saved as the new preference.
+  function preferredModelLoadChoice(modelId) {
+    const model = (window.__LOCAL_MODELS__ || {})[modelId] || { id: modelId };
+    const saved = (window.__MODEL_PARAMS__ || {})[modelId] || {};
+    const { canUseMtp, canUseDFlash2 } = modelLoadVariants(model);
+    if (saved.dflash2_enabled && canUseDFlash2) return 'dflash2';
+    if (saved.mtp_enabled && canUseMtp) return 'mtp';
+    return 'normal';
   }
 
   function markModelActionLoading(control, text) {
@@ -16513,11 +16526,17 @@
     }
     const { canUseMtp, canUseDFlash2 } = modelLoadVariants(model);
     const split = canUseMtp || canUseDFlash2;
+    const choice = split ? preferredModelLoadChoice(model.id) : 'normal';
+    const dict = I18N[currentLang] || I18N.en;
+    const choiceTitle = choice === 'mtp' ? dict.action_load_mtp
+      : choice === 'dflash2' ? dict.action_load_dflash2 : dict.action_load_model_only;
     const base = '<button class="action-btn action-load" data-model-primary data-kind="' + (split ? 'load-split' : 'load') + '"'
+      + (split ? ' data-load-choice="' + choice + '" title="' + escapeAttr(choiceTitle) + '"' : '')
       + ' onclick="toggleModelLoad(\'' + escapedSq + '\', this)" data-model="' + escaped + '">' + actionText + '</button>';
     if (!split) return base;
-    // Split button: the main part loads the model only; the arrow lists the
-    // same choices as handleModelLoadChoice (toggleModelLoadChoices).
+    // Split button: the main part loads the way the saved settings ask for
+    // (preferredModelLoadChoice); the arrow lists the same choices as
+    // handleModelLoadChoice (toggleModelLoadChoices).
     const more = escapeAttr((I18N[currentLang] || I18N.en).model_load_split_more);
     return '<span class="ds-split">' + base
       + '<button type="button" class="action-btn action-load ds-split-toggle" aria-haspopup="menu" aria-expanded="false"'
@@ -20920,12 +20939,9 @@
     // The row may have been rebuilt; give the current main button the "Loading…" state.
     const row = modelsPageRow(modelId);
     const button = (row && row.querySelector('[data-model-primary]')) || document.createElement('button');
-    if (failure.variant === 'mtp' || failure.variant === 'dflash2') {
-      button.value = failure.variant;
-      handleModelLoadChoice(modelId, button);
-    } else {
-      toggleModelLoad(modelId, button);
-    }
+    // Retry the way the failed load ran, not the saved preference.
+    button.value = failure.variant === 'mtp' || failure.variant === 'dflash2' ? failure.variant : 'normal';
+    handleModelLoadChoice(modelId, button);
   }
 
   // The split button's list: the same choices as handleModelLoadChoice, in a

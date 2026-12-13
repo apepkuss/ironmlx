@@ -827,6 +827,50 @@ test('retry_acknowledges_then_loads_with_variant', () => {
   assert.equal(q.posted[0].body.mtp_model_id, 'm/mtp');
 });
 
+test('main_load_button_follows_saved_accelerator_preference', () => {
+  const both = { mtp: { status: 'available', candidates: [{ id: 'm/mtp' }] },
+    dflash2: { status: 'available', candidates: [{ id: 'd/draft' }] } };
+  const press = (params, model = both) => {
+    const p = domPage();
+    p.context.window.__MODEL_PARAMS__ = params ? { 'org/m': params } : {};
+    p.scan([local(model)]);
+    const button = p.row('org/m').querySelector('[data-model-primary]');
+    const shown = { choice: button.dataset.loadChoice, title: button.getAttribute('title') };
+    button.click();
+    assert.deepEqual(p.posted.map(m => m.type), ['loadModel']);
+    return Object.assign(shown, p.posted[0].body);
+  };
+  // Nothing saved: the model only, as before.
+  const plain = press(null);
+  assert.equal(plain.choice, 'normal');
+  assert.equal(plain.title, 'Model only');
+  assert.equal(plain.use_mtp, false);
+  assert.equal(plain.use_dflash2, false);
+  // MTP turned on in Model settings: Load keeps it on instead of saving it off.
+  const mtp = press({ mtp_enabled: true, mtp_model_id: 'm/mtp' });
+  assert.equal(mtp.choice, 'mtp');
+  assert.equal(mtp.title, 'Model + MTP');
+  assert.equal(mtp.use_mtp, true);
+  assert.equal(mtp.mtp_model_id, 'm/mtp');
+  // DFlash2 saved on wins over MTP, as the settings panel allows only one.
+  const dflash2 = press({ mtp_enabled: true, dflash2_enabled: true, dflash2_model_id: 'd/draft' });
+  assert.equal(dflash2.choice, 'dflash2');
+  assert.equal(dflash2.use_dflash2, true);
+  assert.equal(dflash2.dflash2_model_id, 'd/draft');
+  // A saved preference this snapshot cannot use falls back to the model only.
+  const unavailable = press({ mtp_enabled: true }, {});
+  assert.equal(unavailable.use_mtp, false);
+  assert.equal(unavailable.use_dflash2, false);
+  // A failed plain load is retried plain even with MTP saved on.
+  const p = domPage();
+  p.context.window.__MODEL_PARAMS__ = { 'org/m': { mtp_enabled: true } };
+  p.scan([local(both)]);
+  p.push(loadAct({ state: 'failed', message: 'boom', cancellable: false }));
+  p.row('org/m').querySelector('[data-model-primary]').click();
+  assert.deepEqual(p.posted.map(m => m.type), ['acknowledgeModelLoadFailure', 'loadModel']);
+  assert.equal(p.posted[1].body.use_mtp, false);
+});
+
 test('retry_does_not_flash_unloaded', () => {
   const p = domPage();
   p.scan([local()]);
