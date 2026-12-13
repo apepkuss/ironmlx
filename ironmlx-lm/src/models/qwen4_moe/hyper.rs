@@ -212,7 +212,50 @@ impl HyperWeights {
                 injection,
             });
         }
+        // A prefill chunk: the residual update and its stream norms in one
+        // dispatch, then the chunk-sized projections.
+        if let Some(inject) = self.inject.as_ref().filter(|_| {
+            self.down_inject.is_some()
+                && self.streams == 4
+                && self.hidden == 2048
+                && matches!(
+                    previous.residual.shape().as_slice(),
+                    [1, 5..=i32::MAX, 8192]
+                )
+                && previous.injection.shape().as_slice().last() == Some(&4)
+                && output.shape().as_slice().last() == Some(&2048)
+                && [&previous.residual, &previous.injection, output]
+                    .iter()
+                    .all(|a| a.dtype() == mlx::Dtype::Bfloat16)
+        }) {
+            let (residual, normed) = math::vector_inject_norm_on(
+                &previous.residual,
+                output,
+                &previous.injection,
+                &self.norm,
+                t,
+            )?;
+            let (input, injection) = self.prefill_projections_on(&normed, inject, t)?;
+            return Ok(HyperBranch {
+                input,
+                residual,
+                injection,
+            });
+        }
         self.branch_on(&previous.combine_on(output, t)?, t)
+    }
+
+    /// A prefill chunk's branch input and injection gates from its stream norms.
+    fn prefill_projections_on(
+        &self,
+        normed: &Array,
+        inject: &Linear,
+        target: StreamOrDevice,
+    ) -> Result<(Array, Array)> {
+        let down = self.down.forward_on(normed, target)?;
+        let mixed = self.mix_on(normed, &down, target)?;
+        let injection = super::qwen4_m5::prefill_injection_on(normed, inject, target)?;
+        Ok((mixed, injection))
     }
 
     pub fn branch_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<HyperBranch> {
@@ -252,11 +295,7 @@ impl HyperWeights {
                 && matches!(hyper.shape().as_slice(), [1, 5..=i32::MAX, 8192])
             {
                 let normed = math::vector_grouped_rms_on(hyper, &self.norm, target)?;
-                let down = self.down.forward_on(&normed, target)?;
-                (
-                    self.mix_on(&normed, &down, target)?,
-                    super::qwen4_m5::prefill_injection_on(&normed, inject, target)?,
-                )
+                self.prefill_projections_on(&normed, inject, target)?
             } else {
                 let (input, normed) = self.project_on(hyper, target)?;
                 let projected = inject.forward_singleton_gather_on(&normed, target)?;
@@ -392,9 +431,11 @@ impl HyperConnection {
         out: &Array,
         t: StreamOrDevice,
     ) -> Result<HyperBranch> {
-        if let (HyperExecution::Compiled { weights, .. }, true) =
-            (&self.inner, Self::small_default(&prev.residual, t))
-        {
+        // Decode-sized rows and prefill chunks have fused residual updates.
+        if let (HyperExecution::Compiled { weights, .. }, true) = (
+            &self.inner,
+            Self::small_default(&prev.residual, t) || Self::chunk_default(&prev.residual, t),
+        ) {
             return weights
                 .lock()
                 .map_err(|_| anyhow::anyhow!("HC weights poisoned"))?
@@ -445,6 +486,12 @@ impl HyperConnection {
                 .map_err(|_| anyhow::anyhow!("Qwen4 HC parameters poisoned"))?
                 .final_mix_on(hyper, target),
         }
+    }
+
+    fn chunk_default(hyper: &Array, target: StreamOrDevice) -> bool {
+        matches!(target, StreamOrDevice::Default)
+            && hyper.dtype() == mlx::Dtype::Bfloat16
+            && matches!(hyper.shape().as_slice(), [1, 5..=i32::MAX, 8192])
     }
 
     fn small_default(hyper: &Array, target: StreamOrDevice) -> bool {

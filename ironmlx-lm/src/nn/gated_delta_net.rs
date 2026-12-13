@@ -75,6 +75,9 @@ pub struct GatedDeltaNet {
     dt_bias: Array, // [num_v_heads]
     cfg: GatedDeltaNetConfig,
     flash_math: bool,
+    /// Prefill chunks take the decode route's single-dispatch preparation
+    /// and gated norm (the op chain's values, bit for bit).
+    prefill_fused: bool,
     /// Flash q/k normalization scalars; set exactly when `flash_math` is.
     flash_qk: Option<crate::models::flash_core::math::DeltaQk>,
     kernel_no_mask: OnceLock<MetalKernel>,
@@ -168,6 +171,11 @@ impl GatedDeltaNet {
             layer.norm.weight().dtype(),
         )?);
         Ok(layer)
+    }
+    /// Run prefill chunks through the single-dispatch preparation and gated
+    /// norm kernels where their layout applies.
+    pub(crate) fn fuse_prefill_stages(&mut self) {
+        self.prefill_fused = true;
     }
     /// Projections applied to activations (fused storage when fused).
     pub(crate) fn activation_projections(&self) -> Vec<&Linear> {
@@ -287,6 +295,7 @@ impl GatedDeltaNet {
             dt_bias,
             cfg,
             flash_math: false,
+            prefill_fused: false,
             flash_qk: None,
             kernel_no_mask: OnceLock::new(),
             kernel_masked: OnceLock::new(),
@@ -329,6 +338,7 @@ impl GatedDeltaNet {
             dt_bias,
             cfg,
             flash_math: false,
+            prefill_fused: false,
             flash_qk: None,
             kernel_no_mask: OnceLock::new(),
             kernel_masked: OnceLock::new(),
@@ -642,6 +652,30 @@ impl GatedDeltaNet {
             {
                 crate::models::qwen4_moe::qwen4_m5::gdn_prep_on(
                     output,
+                    c.conv_state(),
+                    self.conv1d.weight(),
+                    &self.a_log,
+                    &self.dt_bias,
+                    target,
+                )?
+            }
+            // A prefill chunk: the same preparation from the separate
+            // projections, rows in parallel.
+            (None, Some(c))
+                if self.prefill_fused
+                    && self.flash_math
+                    && batch == 1
+                    && seq > 4
+                    && mask.is_none()
+                    && tree.is_none()
+                    && !capture_active
+                    && per_row_lens.is_none()
+                    && self.conv1d.bias().is_none() =>
+            {
+                crate::models::qwen4_moe::qwen4_m5::gdn_prefill_prep_on(
+                    &qkv,
+                    &a,
+                    &b,
                     c.conv_state(),
                     self.conv1d.weight(),
                     &self.a_log,
@@ -1289,7 +1323,16 @@ impl GatedDeltaNet {
                 (batch, seq, self.cfg.num_v_heads, self.cfg.head_v_dim),
                 target,
             )?;
-            let normed = if self.flash_math {
+            let normed = if self.flash_math && self.prefill_fused && batch == 1 && seq > 4 {
+                crate::models::flash_core::math::sigmoid_gated_rms_impl(
+                    &y,
+                    &z_per_head,
+                    self.norm.weight(),
+                    self.norm.eps(),
+                    target,
+                    true,
+                )?
+            } else if self.flash_math {
                 crate::models::flash_core::math::sigmoid_gated_rms_on(
                     &y,
                     &z_per_head,

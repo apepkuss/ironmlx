@@ -290,7 +290,8 @@ pub fn sigmoid_gated_rms_on(
         weight,
         eps,
         target,
-        crate::nn::product_stable_qmm::q1_batch_armed(),
+        crate::nn::product_stable_qmm::q1_batch_armed()
+            && matches!(x.shape().as_slice(), [1, 1..=4, 32, 128]),
     )
 }
 
@@ -307,7 +308,7 @@ pub(crate) fn sigmoid_gated_rms_impl(
         "Flash GDN output gate shape mismatch"
     );
     if vector
-        && matches!(x.shape().as_slice(), [1, 1..=4, 32, 128])
+        && matches!(x.shape().as_slice(), [1, _, 32, 128])
         && weight.shape().as_slice() == [128]
         && [x, gate, weight]
             .iter()

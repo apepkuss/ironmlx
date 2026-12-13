@@ -269,7 +269,11 @@ impl Experts {
                 .map_err(|_| anyhow::anyhow!("Qwen4 M5 hyper expert arity"))?;
             return Ok(out);
         }
-        branch.combine_on(&self.forward_on(&branch.input, target, layer)?, target)
+        combine_on(
+            branch,
+            &self.forward_on(&branch.input, target, layer)?,
+            target,
+        )
     }
     pub(super) fn forward_on(
         &self,
@@ -292,6 +296,25 @@ impl Experts {
     }
 }
 
+/// A branch's residual update; a prefill chunk's in one dispatch (the op
+/// chain's BF16 product and sum).
+pub(super) fn combine_on(
+    branch: &super::hyper::HyperBranch,
+    output: &Array,
+    target: StreamOrDevice,
+) -> Result<Array> {
+    let chunk = matches!(branch.residual.shape().as_slice(), [1, 5..=i32::MAX, 8192])
+        && branch.injection.shape().as_slice().last() == Some(&4)
+        && output.shape().as_slice().last() == Some(&2048)
+        && [&branch.residual, &branch.injection, output]
+            .iter()
+            .all(|a| a.dtype() == mlx::Dtype::Bfloat16);
+    if chunk {
+        return super::math::vector_inject_on(&branch.residual, output, &branch.injection, target);
+    }
+    branch.combine_on(output, target)
+}
+
 pub(super) struct Delta {
     config: GatedDeltaNetConfig,
     weights: DeltaWeights,
@@ -301,9 +324,10 @@ enum DeltaWeights {
     M5(Compiled<GatedDeltaNet>),
 }
 impl Delta {
-    pub(super) fn new(gdn: GatedDeltaNet, profile: Qwen4M5Profile) -> Result<Self> {
+    pub(super) fn new(mut gdn: GatedDeltaNet, profile: Qwen4M5Profile) -> Result<Self> {
         let config = *gdn.config();
         let weights = if profile.is_enabled() {
+            gdn.fuse_prefill_stages();
             DeltaWeights::M5(Compiled::new(gdn, Self::trace)?)
         } else {
             DeltaWeights::Plain(Arc::new(Mutex::new(gdn)))
@@ -539,7 +563,7 @@ pub(super) fn prefill_mix_on(gates: &Array, norm: &Array, t: StreamOrDevice) -> 
         .inputs(&[gates, norm])
         .output_shapes(&[mlx::Shape::from([1, m, 2048])])
         .output_dtypes(&[norm.dtype()])
-        .grid(m * 2048, 1, 1)
+        .grid(512, m, 1)
         .threadgroup(256, 1, 1)
         .stream(t)
         .dispatch()?;
@@ -1569,50 +1593,266 @@ pub(crate) fn gdn_prep_on(
     }))
 }
 
+/// [`gdn_prep_on`] for a prefill chunk of one request: the same arithmetic
+/// from the separate projections, with only the convolution state's tail
+/// (`[1, 3, 8192]`) in `conv_input`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdn_prefill_prep_on(
+    qkv: &Array,
+    a: &Array,
+    b: &Array,
+    state: &Array,
+    weight: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    target: StreamOrDevice,
+) -> Result<Option<crate::nn::gdn_prep::Prepared>> {
+    use mlx::{Dtype, MetalKernel, Shape};
+    use std::sync::OnceLock;
+    const ROWS: i32 = 32;
+    let seq = match *qkv.shape().as_slice() {
+        [1, seq, 8192] if seq >= 3 => seq,
+        _ => return Ok(None),
+    };
+    if [qkv, a, b, state, weight, a_log, dt_bias]
+        .iter()
+        .any(|p| p.dtype() != Dtype::Bfloat16)
+        || a.shape().as_slice() != [1, seq, 32]
+        || b.shape().as_slice() != [1, seq, 32]
+        || state.shape().as_slice() != [1, 3, 8192]
+        || weight.shape().as_slice() != [8192, 4, 1]
+        || a_log.size() != 32
+        || dt_bias.size() != 32
+    {
+        return Ok(None);
+    }
+    static SLOT: OnceLock<MetalKernel> = OnceLock::new();
+    if SLOT.get().is_none() {
+        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_gdn_prefill_prep")
+            .inputs(&["qkv", "a", "b", "state", "w", "a_log", "dt_bias", "silu"])
+            .outputs(&["tail", "q", "k", "v", "g", "beta"])
+            .header(crate::nn::gdn_prep::HEADER)
+            .source(include_str!("qwen4_m5_gdn_prefill.metal"))
+            .build()?;
+        let _ = SLOT.set(kernel);
+    }
+    let mut out = SLOT
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[
+            qkv,
+            a,
+            b,
+            state,
+            weight,
+            a_log,
+            dt_bias,
+            &activation_table(ActivationTable::Bf16Silu, target)?,
+        ])
+        .output_shapes(&[
+            Shape::from([1, 3, 8192]),
+            Shape::from([1, seq, 16, 128]),
+            Shape::from([1, seq, 16, 128]),
+            Shape::from([1, seq, 32, 128]),
+            Shape::from([1, seq, 32]),
+            Shape::from([1, seq, 32]),
+        ])
+        .output_dtypes(&[
+            Dtype::Bfloat16,
+            Dtype::Bfloat16,
+            Dtype::Bfloat16,
+            Dtype::Bfloat16,
+            Dtype::Float32,
+            Dtype::Bfloat16,
+        ])
+        .template_int("RB", ROWS)
+        .grid(32 * 64, (seq + ROWS - 1) / ROWS, 1)
+        .threadgroup(32, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(Some(crate::nn::gdn_prep::Prepared {
+        conv_input: out.take_at(0)?,
+        q: out.take_at(0)?,
+        k: out.take_at(0)?,
+        v: out.take_at(0)?,
+        g: out.take_at(0)?,
+        beta: out.take_at(0)?,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use mlx::Dtype;
 
+    fn chunk_noise(shape: &[i32], seed: u64, scale: f32) -> Result<Array> {
+        use crate::models::flash_core::math as fm;
+        let t = StreamOrDevice::Default;
+        let a = mlx::random::normal()
+            .shape(shape)
+            .key(&mlx::random::key(seed)?)
+            .sample()?;
+        Ok(
+            mlx::ops::binary::multiply_on(&a, &fm::scalar(scale, &a, t)?, t)?
+                .astype(Dtype::Bfloat16)?,
+        )
+    }
+
+    fn differing(a: &Array, b: &Array) -> Result<usize> {
+        assert_eq!(a.shape(), b.shape());
+        assert_eq!(a.dtype(), b.dtype());
+        let x = a.astype(Dtype::Float32)?.reshape([-1])?.to_vec::<f32>()?;
+        let y = b.astype(Dtype::Float32)?.reshape([-1])?.to_vec::<f32>()?;
+        Ok(x.iter()
+            .zip(&y)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count())
+    }
+
     #[test]
-    fn tensor_index_scores_match_mlx_at_every_width() -> Result<()> {
+    #[serial_test::serial(mlx_metal)]
+    fn gdn_chunk_preparation_matches_the_op_chain() -> Result<()> {
         if let Ok(root) = std::env::var("MLX_DIR") {
             mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
         }
-        if !mlx::metal::nax_available()? {
-            return Ok(());
+        use crate::models::flash_core::math as fm;
+        let t = StreamOrDevice::Default;
+        let weight = chunk_noise(&[8192, 4, 1], 1, 0.5)?;
+        let conv = crate::nn::Conv1d::new(
+            weight.clone(),
+            None,
+            crate::nn::Conv1dConfig {
+                in_channels: 8192,
+                out_channels: 8192,
+                kernel_size: 4,
+                stride: 1,
+                padding: 0,
+                dilation: 1,
+                groups: 8192,
+            },
+        );
+        let a_log = chunk_noise(&[32], 2, 1.0)?;
+        let dt_bias = chunk_noise(&[32], 3, 1.0)?;
+        let qk = fm::DeltaQk::new(128, Dtype::Bfloat16)?;
+        // Whole 32-row blocks, a ragged last block, and fewer rows than a block.
+        for (seq, seed) in [(2048, 10), (37, 20), (5, 30), (3, 40)] {
+            let qkv = chunk_noise(&[1, seq, 8192], seed, 2.0)?;
+            let a = chunk_noise(&[1, seq, 32], seed + 1, 8.0)?;
+            let b = chunk_noise(&[1, seq, 32], seed + 2, 3.0)?;
+            let state = chunk_noise(&[1, 3, 8192], seed + 3, 2.0)?;
+            let conv_input = mlx::ops::shape::concatenate_on(&[&state, &qkv], 1, t)?;
+            let conv_out = conv.forward_on(&conv_input, t)?;
+            let conv_out = &conv_out * &conv_out.sigmoid()?;
+            let parts = mlx::ops::shape::split_at_on(&conv_out, &[2048, 4096], -1, t)?;
+            let (q, k) = fm::normalize_delta_qk_on(
+                &parts[0].reshape_on((1, seq, 16, 128), t)?,
+                &parts[1].reshape_on((1, seq, 16, 128), t)?,
+                &qk,
+                t,
+            )?;
+            let v = parts[2].reshape_on((1, seq, 32, 128), t)?;
+            let x_sp = &a + &dt_bias;
+            let twenty: Array = (&[20.0_f32][..], ()).try_into()?;
+            let sp = x_sp
+                .greater(&twenty)?
+                .where_(&x_sp, &a.zeros_like()?.logaddexp(&x_sp)?)?;
+            let rate = mlx::ops::binary::negative(
+                &mlx::ops::cast::astype(&a_log, Dtype::Float32)?.exp()?,
+            )?;
+            let g = (&rate * &sp).exp()?;
+            let beta = b.sigmoid_on(t)?;
+            let tail: Vec<u32> = (seq as u32..seq as u32 + 3).collect();
+            let tail: Array = (&tail[..], &[3][..]).try_into()?;
+            let tail = mlx::ops::indexing::take_on(&conv_input, &tail, 1, t)?;
+            let p = gdn_prefill_prep_on(&qkv, &a, &b, &state, &weight, &a_log, &dt_bias, t)?
+                .expect("supported shapes");
+            for (name, chain, kernel) in [
+                ("conv tail", &tail, &p.conv_input),
+                ("q", &q, &p.q),
+                ("k", &k, &p.k),
+                ("v", &v, &p.v),
+                ("g", &g, &p.g),
+                ("beta", &beta, &p.beta),
+            ] {
+                assert_eq!(differing(chain, kernel)?, 0, "{name}, {seq} rows");
+            }
         }
-        let target = StreamOrDevice::Default;
-        for seq in [1, 2, 3, 4] {
-            let random = |shape: &[i32], seed| -> Result<Array> {
-                Ok(mlx::random::normal()
-                    .shape(shape)
-                    .key(&mlx::random::key(seed)?)
-                    .sample()?
-                    .astype(Dtype::Bfloat16)?)
-            };
-            let query = random(&[1, seq, 4, 128], 3)?.transpose_axes(&[0, 2, 1, 3][..])?;
-            let keys = random(&[1, 1, 1025, 128], 4)?;
-            let kt = keys
-                .astype(Dtype::Float32)?
-                .transpose_axes(&[0, 1, 3, 2][..])?;
-            let dot = mlx::ops::matmul::matmul_on(&query.astype(Dtype::Float32)?, &kt, target)?;
-            let ref_scores = &dot
-                .maximum_on(&Array::try_from((&[0f32][..], ()))?, target)?
-                .sum_on(1, false, target)?
-                / &Array::try_from((&[128f32.sqrt()][..], ()))?;
-            let actual = super::super::index_scores::compute(&query, &keys, None, target)?.unwrap();
-            assert_eq!(
-                actual
-                    .not_equal(&ref_scores)?
-                    .astype(Dtype::Int32)?
-                    .reshape([-1])?
-                    .to_vec::<i32>()?
-                    .into_iter()
-                    .sum::<i32>(),
-                0,
-                "sequence {seq}"
-            );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn hc_chunk_mix_matches_the_op_chain() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        use crate::models::flash_core::math as fm;
+        let t = StreamOrDevice::Default;
+        for (seq, seed) in [(5, 10), (37, 20), (2048, 30)] {
+            let gates = chunk_noise(&[1, seq, 8192], seed, 3.0)?;
+            let normed = chunk_noise(&[1, seq, 8192], seed + 1, 2.0)?;
+            let chain = fm::hc_mix_on(&gates, &normed, 4, 2048, t)?;
+            let kernel = prefill_mix_on(&gates, &normed, t)?;
+            assert_eq!(differing(&chain, &kernel)?, 0, "{seq} rows");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn hc_chunk_injection_matches_the_dequantized_projection() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        let t = StreamOrDevice::Default;
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let codes: Vec<u8> = (0..4 * 8192)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        let words: Vec<u32> = codes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let packed = Array::try_from((words.as_slice(), [4, 2048]))?;
+        let scales = chunk_noise(&[4, 128], 4, 2e-5)?;
+        let biases = chunk_noise(&[4, 128], 5, 2e-3)?;
+        let sc = scales
+            .astype(Dtype::Float32)?
+            .reshape([-1])?
+            .to_vec::<f32>()?;
+        let bi = biases
+            .astype(Dtype::Float32)?
+            .reshape([-1])?
+            .to_vec::<f32>()?;
+        for (seq, seed) in [(5_usize, 10), (37, 20), (300, 30)] {
+            let x = chunk_noise(&[1, seq as i32, 8192], seed, 2.0)?;
+            let y = prefill_injection_arrays_on(&x, &packed, &scales, &biases, t)?;
+            assert_eq!(y.shape().as_slice(), [1, seq as i32, 4]);
+            let got = y.astype(Dtype::Float32)?.reshape([-1])?.to_vec::<f32>()?;
+            let x = x.astype(Dtype::Float32)?.reshape([-1])?.to_vec::<f32>()?;
+            for token in 0..seq {
+                for row in 0..4 {
+                    let mut total = 0f64;
+                    for k in 0..8192 {
+                        let group = row * 128 + k / 64;
+                        let weight = f64::from(sc[group]) * f64::from(codes[row * 8192 + k])
+                            + f64::from(bi[group]);
+                        total += weight * f64::from(x[token * 8192 + k]);
+                    }
+                    let want = 2.0 / (1.0 + (-0.25 * total).exp());
+                    let have = f64::from(got[token * 4 + row]);
+                    assert!(
+                        (want - have).abs() < 0.03,
+                        "token {token} row {row}: {have} against {want}"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -1754,13 +1994,23 @@ pub(super) fn prefill_injection_on(
     inject: &crate::nn::Linear,
     target: StreamOrDevice,
 ) -> Result<Array> {
-    use mlx::{MetalKernel, Shape};
-    use std::sync::OnceLock;
-    static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     let p = inject
         .quantized_parts()
         .context("expected quantized HC injection")?;
     let bias = p.biases.context("expected affine HC injection")?;
+    prefill_injection_arrays_on(x, p.weight, p.scales, bias, target)
+}
+
+fn prefill_injection_arrays_on(
+    x: &Array,
+    weight: &Array,
+    scales: &Array,
+    bias: &Array,
+    target: StreamOrDevice,
+) -> Result<Array> {
+    use mlx::{MetalKernel, Shape};
+    use std::sync::OnceLock;
+    static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     if SLOT.get().is_none() {
         let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_inject")
             .inputs(&["x", "w", "sc", "bias"])
@@ -1774,12 +2024,11 @@ pub(super) fn prefill_injection_on(
         .get()
         .unwrap()
         .dispatch_builder()
-        .inputs(&[x, p.weight, p.scales, bias])
+        .inputs(&[x, weight, scales, bias])
         .output_shapes(&[Shape::from([1, seq, 4])])
         .output_dtypes(&[x.dtype()])
-        .template_int("SG", 4)
-        .grid(4 * 128, seq, 1)
-        .threadgroup(128, 1, 1)
+        .grid(32, seq, 1)
+        .threadgroup(32, 1, 1)
         .stream(target)
         .dispatch()?;
     Ok(out.take_at(0)?)

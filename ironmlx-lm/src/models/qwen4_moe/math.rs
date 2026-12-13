@@ -87,6 +87,48 @@ pub(super) fn vector_inject_norm_on(
     Ok((out.take_at(0)?, out.take_at(0)?))
 }
 
+/// The residual update of [`vector_inject_norm_on`] alone, for any row count.
+pub(super) fn vector_inject_on(
+    x: &Array,
+    branch: &Array,
+    gate: &Array,
+    target: StreamOrDevice,
+) -> Result<Array> {
+    use mlx::{MetalKernel, Shape};
+    use std::sync::OnceLock;
+    static SLOT: OnceLock<MetalKernel> = OnceLock::new();
+    if SLOT.get().is_none() {
+        let kernel = MetalKernel::builder("ironmlx_qwen4_residual_update")
+            .inputs(&["residual", "branch", "gate"])
+            .outputs(&["written"])
+            .source(
+                r#"
+                uint row = thread_position_in_grid.y, col = thread_position_in_grid.x * 4;
+                auto x = *reinterpret_cast<const device bfloat4 *>(residual + row * 2048 + col);
+                auto delta =
+                    *reinterpret_cast<const device bfloat4 *>(branch + (row / 4) * 2048 + col);
+                *reinterpret_cast<device bfloat4 *>(written + row * 2048 + col) =
+                    bfloat4(x + bfloat4(delta * gate[row]));
+            "#,
+            )
+            .build()?;
+        let _ = SLOT.set(kernel);
+    }
+    let seq = x.shape().as_slice()[1];
+    let mut out = SLOT
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[x, branch, gate])
+        .output_shapes(&[Shape::from([1, seq, 8192])])
+        .output_dtypes(&[Dtype::Bfloat16])
+        .grid(512, seq * 4, 1)
+        .threadgroup(512, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(out.take_at(0)?)
+}
+
 /// Normalize a projected head, rotate its first 64 channels and transpose to BHSD.
 pub(super) fn norm_rope_on(
     x: &Array,
@@ -379,6 +421,74 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn noise(shape: &[i32], seed: u64, scale: f32) -> Result<Array> {
+        let t = StreamOrDevice::Default;
+        let a = mlx::random::normal()
+            .shape(shape)
+            .key(&mlx::random::key(seed)?)
+            .sample()?;
+        Ok(
+            mlx::ops::binary::multiply_on(&a, &scalar(scale, &a, t)?, t)?
+                .astype(Dtype::Bfloat16)?,
+        )
+    }
+
+    fn differing(a: &Array, b: &Array) -> Result<usize> {
+        assert_eq!(a.shape(), b.shape());
+        assert_eq!(a.dtype(), b.dtype());
+        let x = a.astype(Dtype::Float32)?.reshape([-1])?.to_vec::<f32>()?;
+        let y = b.astype(Dtype::Float32)?.reshape([-1])?.to_vec::<f32>()?;
+        Ok(x.iter()
+            .zip(&y)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count())
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn chunk_residual_kernels_match_the_op_chain() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        let t = StreamOrDevice::Default;
+        let norm = GroupedRms::new(&noise(&[8192], 1, 0.05)?, 2048, 1e-6)?;
+        for (seq, seed) in [(5, 10), (37, 20), (2048, 30)] {
+            let residual = noise(&[1, seq, 8192], seed, 3.0)?;
+            let branch = noise(&[1, seq, 2048], seed + 1, 1.0)?;
+            let gate = noise(&[1, seq, 4], seed + 2, 1.0)?;
+            let updated = hc_inject_on(&residual, &branch, &gate, t)?;
+            let normed = vector_grouped_rms_on(&updated, &norm, t)?;
+            let alone = vector_inject_on(&residual, &branch, &gate, t)?;
+            let (written, fused) = vector_inject_norm_on(&residual, &branch, &gate, &norm, t)?;
+            assert_eq!(differing(&updated, &alone)?, 0, "update, {seq} rows");
+            assert_eq!(
+                differing(&updated, &written)?,
+                0,
+                "fused update, {seq} rows"
+            );
+            assert_eq!(differing(&normed, &fused)?, 0, "fused norm, {seq} rows");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn chunk_gated_norm_matches_the_op_chain() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        let t = StreamOrDevice::Default;
+        let weight = noise(&[128], 1, 1.0)?;
+        for (seq, seed) in [(5, 10), (37, 20), (2048, 30)] {
+            let y = noise(&[1, seq, 32, 128], seed, 2.0)?;
+            let z = noise(&[1, seq, 32, 128], seed + 1, 2.0)?;
+            let chain = sigmoid_gated_rms_impl(&y, &z, &weight, 1e-6, t, false)?;
+            let kernel = sigmoid_gated_rms_impl(&y, &z, &weight, 1e-6, t, true)?;
+            assert_eq!(differing(&chain, &kernel)?, 0, "{seq} rows");
         }
         Ok(())
     }
