@@ -833,6 +833,18 @@ public struct LocalModelScanner: Sendable {
         return nil
     }
 
+    /// The snapshots `reference` names, loadable or not: the direct path, or
+    /// each provider's referenced snapshot.
+    func activeSnapshots(for reference: String) -> [URL] {
+        let direct = URL(fileURLWithPath: NSString(string: reference).expandingTildeInPath)
+        if FileManager.default.fileExists(atPath: direct.path) {
+            return [direct]
+        }
+        return ModelRepositoryProvider.allCases.compactMap {
+            referencedSnapshot(provider: $0, repoID: reference)
+        }
+    }
+
     /// Every file `resolveModelPath(for:)` and `verifiedModelPath(for:)` can
     /// read for `reference`: the direct path, and each provider's ref and
     /// referenced snapshot. Each ref is stamped before it is read.

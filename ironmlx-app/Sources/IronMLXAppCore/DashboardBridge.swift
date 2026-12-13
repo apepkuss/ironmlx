@@ -3386,12 +3386,18 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     private func sendScannedModels(afterScanJavaScript: String? = nil) {
         Task {
             let state = await self.loadedModelState()
-            let models = self.scanner.scan(
-                loadedModels: state.references,
-                pinnedModels: state.pinnedModels,
-                mtpEnabledModels: state.mtpEnabledModels,
-                dflash2EnabledModels: state.dflash2EnabledModels
-            )
+            let scan = {
+                self.scanner.scan(
+                    loadedModels: state.references,
+                    pinnedModels: state.pinnedModels,
+                    mtpEnabledModels: state.mtpEnabledModels,
+                    dflash2EnabledModels: state.dflash2EnabledModels
+                )
+            }
+            var models = scan()
+            if await DownloadOnlySnapshotPromoter.shared.promote(models, scanner: self.scanner) {
+                models = scan()
+            }
             let config = self.configStore.load()
             let dashboardModels = self.modelsWithEffectiveMaxTokens(
                 models,

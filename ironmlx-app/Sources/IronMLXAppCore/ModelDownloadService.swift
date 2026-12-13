@@ -2450,13 +2450,7 @@ public actor ModelDownloadService {
     private func snapshotIsRunnable(
         _ manifest: ModelSnapshotManifest, as compatibility: ModelMetadataPreflightResult
     ) -> Bool {
-        let paths = Set(manifest.files.map(\.path))
-        guard compatibility.requiredMetadataPaths(availablePaths: paths).allSatisfy(paths.contains) else { return false }
-        let resources = ModelResourcePreflight(
-            weightBytes: manifest.resources.weightBytes, remainingDownloadBytes: 0, availableDiskBytes: nil,
-            physicalMemoryBytes: Int64(clamping: ProcessInfo.processInfo.physicalMemory)
-        )
-        return (try? resources.validate(requireResidentWeights: compatibility.requiresFullWeightResidency)) != nil
+        DownloadOnlySnapshotPromotion.isRunnable(manifest, as: compatibility)
     }
 
     private func snapshotContainsRepositoryWeights(

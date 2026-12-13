@@ -59,7 +59,11 @@ final class ChatEntryController: ChatEntryHandling {
         activation: AppWindowActivation? = nil
     ) {
         self.localModelsProvider = localModelsProvider ?? { loadedIDs in
-            await Task.detached { scanner.scan(loadedModels: loadedIDs) }.value
+            await Task.detached {
+                let models = scanner.scan(loadedModels: loadedIDs)
+                return await DownloadOnlySnapshotPromoter.shared.promote(models, scanner: scanner)
+                    ? scanner.scan(loadedModels: loadedIDs) : models
+            }.value
         }
         self.loadedModelsProvider = loadedModelsProvider ?? {
             let config = configStore.load()
