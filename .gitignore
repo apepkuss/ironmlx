@@ -4,6 +4,7 @@
 .DS_Store
 a.out
 .claude/
+.agents/
 __pycache__/
 *.pyc
 ironmlx/tests/fixtures/qwen35/*.npy
