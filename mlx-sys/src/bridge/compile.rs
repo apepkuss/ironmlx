@@ -121,6 +121,11 @@ pub mod ffi {
         ) -> Result<UniquePtr<CompiledFn>>;
         fn compiled_fn_invoke(cf: &CompiledFn, inputs: &ArrayVec) -> Result<UniquePtr<ArrayVec>>;
 
+        fn compiled_fn_invoke_metal_block(
+            cf: &CompiledFn,
+            inputs: &ArrayVec,
+        ) -> Result<UniquePtr<ArrayVec>>;
+
         // ===== Compile cache control =====
         fn compile_clear_cache();
     }

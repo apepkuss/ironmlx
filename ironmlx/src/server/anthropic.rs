@@ -248,6 +248,18 @@ enum AnthropicEffort {
     Max,
 }
 
+impl AnthropicEffort {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum AnthropicThinkingDisplay {
@@ -881,6 +893,19 @@ impl MessagesRequest {
                         kwargs["reasoning_effort"] =
                             serde_json::to_value(effort).expect("effort enum serializes");
                     }
+                } else if let Some(dialect) = dialect {
+                    // Disabled thinking is the template's `off` whatever the
+                    // requested effort; otherwise the template's own level.
+                    let requested = if thinking.enabled() {
+                        reasoning_effort.map(AnthropicEffort::as_str)
+                    } else {
+                        Some("none")
+                    };
+                    if let Some(level) =
+                        requested.and_then(|requested| dialect.template_effort(requested))
+                    {
+                        kwargs["reasoning_effort"] = level.into();
+                    }
                 }
                 kwargs
             }),
@@ -1040,7 +1065,13 @@ where
         .and_then(|messages| {
             let kwargs =
                 super::openai::tool_template_kwargs(chat_template_kwargs.clone(), prepared)?;
-            super::openai::render_tool_prompt(&state.tokenizer, &messages, &kwargs, prepared)
+            super::openai::render_tool_prompt(
+                &state.tokenizer,
+                &messages,
+                &flat_messages,
+                &kwargs,
+                prepared,
+            )
         })
     } else {
         render_and_encode(
@@ -1060,6 +1091,17 @@ where
     };
     let input_tokens = prompt_ids.len() as u32;
     let prompt_len = prompt_ids.len();
+    let max_tokens = match ironmlx_runtime::core::scheduler::fit_output_budget(
+        prompt_len,
+        max_tokens,
+        state.effective_cap_max,
+    ) {
+        Ok(budget) => budget,
+        Err(error) => {
+            return super::api_error::ApiError::request_token_capacity(&error)
+                .into_response(super::api_error::ApiProtocol::Anthropic)
+        }
+    };
     let scheduler_config = state.scheduler_request_config(prompt_len, max_tokens);
     let stop_token_ids = state.tokenizer.eos_token_ids().to_vec();
     let constraint = match super::openai::compile_output_constraint_with_native(
@@ -1230,7 +1272,13 @@ pub(crate) async fn messages_with_gemma4_drafter_state(
         .and_then(|messages| {
             let kwargs =
                 super::openai::tool_template_kwargs(chat_template_kwargs.clone(), prepared)?;
-            super::openai::render_tool_prompt(&state.base.tokenizer, &messages, &kwargs, prepared)
+            super::openai::render_tool_prompt(
+                &state.base.tokenizer,
+                &messages,
+                &flat_messages,
+                &kwargs,
+                prepared,
+            )
         })
     } else {
         render_and_encode(
@@ -1250,18 +1298,17 @@ pub(crate) async fn messages_with_gemma4_drafter_state(
     };
     let input_tokens = prompt_ids.len() as u32;
     let prompt_len = prompt_ids.len();
-    let total_tokens = prompt_len.saturating_add(max_tokens);
-    if total_tokens > state.base.effective_cap_max {
-        let error = ironmlx_runtime::core::scheduler::SchedulerError::RequestTooLarge {
-            required_total_tokens: total_tokens,
-            input_tokens: prompt_len,
-            requested_max_output_tokens: max_tokens,
-            server_max_context_tokens: state.base.effective_cap_max,
-            max_allowed_output_tokens: state.base.effective_cap_max.saturating_sub(prompt_len),
-        };
-        return super::api_error::ApiError::request_token_capacity(&error)
-            .into_response(super::api_error::ApiProtocol::Anthropic);
-    }
+    let max_tokens = match ironmlx_runtime::core::scheduler::fit_output_budget(
+        prompt_len,
+        max_tokens,
+        state.base.effective_cap_max,
+    ) {
+        Ok(budget) => budget,
+        Err(error) => {
+            return super::api_error::ApiError::request_token_capacity(&error)
+                .into_response(super::api_error::ApiProtocol::Anthropic)
+        }
+    };
     let scheduler_config = state.base.scheduler_request_config(prompt_len, max_tokens);
     let stop_token_ids = state.base.tokenizer.eos_token_ids().to_vec();
     let constraint = match super::openai::compile_output_constraint_with_native(
@@ -2081,6 +2128,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        ..
     } = match admit_request(&state, request).await {
         Ok(reply) => reply,
         Err(response) => return response,
@@ -2210,6 +2258,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        ..
     } = match admit_request(&state, request).await {
         Ok(reply) => reply,
         Err(response) => return response,
@@ -2638,7 +2687,7 @@ mod tests {
         fn content_text(content: &Content) -> Option<&str> {
             match content {
                 Content::Text(text) => Some(text),
-                Content::Parts(_) => None,
+                Content::Parts(_) | Content::Prepared(_) => None,
             }
         }
 
@@ -2680,6 +2729,46 @@ mod tests {
                 disabled.into_chat_request().unwrap().chat_template_kwargs,
                 Some(serde_json::json!({"enable_thinking": false}))
             );
+        }
+
+        #[test]
+        fn qwen4_thinking_maps_onto_template_levels() {
+            let qwen4 = Some(ironmlx_lm::core::native_output::NativeOutputDialect::Qwen4);
+            for (body, level) in [
+                (
+                    serde_json::json!({"thinking": {"type": "disabled"}}),
+                    Some("off"),
+                ),
+                (
+                    serde_json::json!({
+                        "thinking": {"type": "adaptive"},
+                        "output_config": {"effort": "medium"}
+                    }),
+                    Some("high"),
+                ),
+                (
+                    serde_json::json!({
+                        "thinking": {"type": "adaptive"},
+                        "output_config": {"effort": "max"}
+                    }),
+                    Some("xhigh"),
+                ),
+                (serde_json::json!({"thinking": {"type": "adaptive"}}), None),
+            ] {
+                let mut body = body;
+                body["messages"] = serde_json::json!([]);
+                let request: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
+                let kwargs = request
+                    .into_chat_request_for_dialect(qwen4)
+                    .unwrap()
+                    .chat_template_kwargs
+                    .unwrap();
+                assert_eq!(
+                    kwargs.get("reasoning_effort").and_then(|v| v.as_str()),
+                    level,
+                    "{body}"
+                );
+            }
         }
 
         #[test]
@@ -3572,19 +3661,26 @@ mod parity_tests {
 
     #[tokio::test]
     async fn byte_parity_qwen() {
-        run_parity(VisionInputConfig::Qwen {
-            spatial_merge_size: 2,
-            pixel_bounds:
-                ironmlx_lm::models::qwen3_5::image_processor::PixelBounds::PROCESSOR_DEFAULT,
-        })
+        run_parity(VisionInputConfig::image(
+            ironmlx_lm::models::qwen3_5::image_processor::QwenImageInput {
+                spatial_merge_size: 2,
+                pixel_bounds:
+                    ironmlx_lm::models::qwen3_5::image_processor::PixelBounds::PROCESSOR_DEFAULT,
+                rescale: ironmlx_lm::models::qwen3_5::image_processor::Rescale::Float,
+                native_image_parts: false,
+            },
+        ))
         .await;
     }
 
     #[tokio::test]
     async fn byte_parity_minicpmv46() {
-        run_parity(VisionInputConfig::MiniCpmV46 {
-            spatial_merge_size: 4,
-        })
+        run_parity(VisionInputConfig::image(
+            ironmlx_lm::models::minicpmv4_6::MiniCpmV46ImageInput {
+                spatial_merge_size: 4,
+                image_token_id: 248_056,
+            },
+        ))
         .await;
     }
 
@@ -3596,10 +3692,12 @@ mod parity_tests {
         );
         let loader =
             ironmlx_lm::core::loader::Loader::open_multimodal(&dir).expect("open_multimodal");
-        let vc = ironmlx_lm::models::gemma4::Gemma4Config::from_loader(&loader)
-            .expect("Gemma4Config::from_loader")
-            .vision_config
-            .expect("gemma4 vision_config present");
-        run_parity(VisionInputConfig::Gemma4 { vision_config: vc }).await;
+        let vision = ironmlx_lm::models::gemma4::vision_input_config(&loader)
+            .expect("gemma4::vision_input_config");
+        assert!(
+            vision.validate_image_input().is_ok(),
+            "gemma4 vision_config present"
+        );
+        run_parity(vision).await;
     }
 }

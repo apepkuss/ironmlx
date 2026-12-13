@@ -23,6 +23,19 @@ public enum BackendStopIntent: String, Codable, Equatable, Sendable {
     public var isPlanned: Bool {
         self != .unexpected
     }
+
+    /// How long a stop waits for the backend to exit before killing it. On
+    /// SIGTERM the backend first finishes its queued prefix-cache writes (at
+    /// most 15 s, usually none or a second or two), so ordinary stops wait for
+    /// that; cleanup after a failure does not.
+    public var gracePeriod: TimeInterval {
+        switch self {
+        case .userStop, .appQuit, .plannedRestart, .benchmarkExclusive, .schedulerProfileGeneration:
+            16
+        case .startupFailureCleanup, .recoveryFailureCleanup, .unexpected:
+            1
+        }
+    }
 }
 
 public struct BackendProcessTermination: Codable, Equatable, Sendable {
@@ -318,7 +331,8 @@ public final class BackendProcessManager {
 
     public func stop(
         intent: BackendStopIntent,
-        forceAfter gracePeriod: TimeInterval = 1.0
+        noticeAfter: TimeInterval? = nil,
+        onSlow: (@MainActor () -> Void)? = nil
     ) async {
         guard let launch = currentLaunch else {
             transition(to: .stopped)
@@ -331,12 +345,27 @@ public final class BackendProcessManager {
             return
         }
 
-        await terminator.stop(launch.process, forceAfter: gracePeriod)
+        await terminator.stop(
+            launch.process,
+            forceAfter: intent.gracePeriod,
+            noticeAfter: noticeAfter,
+            onSlow: onSlow
+        )
         await waitForTermination(of: launch.launchID)
     }
 
-    public func stopForAppQuit() async {
-        await stop(intent: .appQuit, forceAfter: 0.5)
+    /// `onSlow` runs once if the backend is still finishing its cache writes
+    /// after a second.
+    public func stopForAppQuit(onSlow: (@MainActor () -> Void)? = nil) async {
+        await stop(intent: .appQuit, noticeAfter: 1, onSlow: onSlow)
+    }
+
+    /// Asks a stopping backend to exit without finishing its cache writes.
+    public func hurryStop() {
+        guard state == .stopping, let process = currentLaunch?.process else {
+            return
+        }
+        terminator.hurry(process)
     }
 
     public func transition(to nextState: BackendProcessState, error: String? = nil) {

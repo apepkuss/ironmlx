@@ -24,10 +24,13 @@ fn kernel() -> Result<&'static MetalKernel> {
             "query_ends",
             "scale",
             "k_size",
+            "q_len",
         ])
         .outputs(&["out"])
         .header("#include <metal_simdgroup>\nusing namespace metal;\n")
-        .source(body)
+        // The query length arrives as data, so one compiled kernel serves
+        // every chunk length.
+        .source(["const int Q_LEN = q_len[0];\n", body].concat())
         .build()?;
     let _ = KERNEL.set(kernel);
     Ok(KERNEL.get().expect("initialized QSA kernel"))
@@ -91,14 +94,23 @@ pub fn prefill_on(
     let ends = contiguous(&query_ends.astype_on(Dtype::Int32, target)?)?;
     let scale_array = Array::try_from((&[scale][..], [1]))?;
     let key_length = Array::try_from((&[kd[2]][..], [1]))?;
+    let query_length = Array::try_from((&[dims[2]][..], [1]))?;
     let mut output = kernel()?
         .dispatch_builder()
-        .inputs(&[&q, &k, &v, &selected, &ends, &scale_array, &key_length])
+        .inputs(&[
+            &q,
+            &k,
+            &v,
+            &selected,
+            &ends,
+            &scale_array,
+            &key_length,
+            &query_length,
+        ])
         .output_shapes(&[Shape::from(dims)])
         .output_dtypes(&[q.dtype()])
         .template_dtype("T", q.dtype())
         .template_int("D_SIZE", dims[3])
-        .template_int("Q_LEN", dims[2])
         .template_int("NUM_Q_HEADS", dims[1])
         .template_int("NUM_KV_HEADS", kd[1])
         .template_int("GQA_FACTOR", dims[1] / kd[1])

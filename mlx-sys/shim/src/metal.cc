@@ -1,3 +1,4 @@
+#include "mlx/utils.h"
 #include "cxx_mlx_shim/metal.h"
 
 #include <stdexcept>
@@ -48,6 +49,8 @@ rust::String device_architecture() {
   throw std::runtime_error(
       "mlx::core::device_info(gpu)['architecture'] is not a std::string");
 }
+
+bool tf32_enabled() { return mlx::core::env::enable_tf32(); }
 
 bool nax_available() {
   return mlx::core::metal::is_nax_available();

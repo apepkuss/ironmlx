@@ -4,11 +4,22 @@ use super::{
     cache::FlashLayerCache,
     text_model::{FlashCache, FlashTextModel, LayerSnapshot, LayerState},
 };
-use crate::core::{cache::layer::LayerCache, model::ModelMeta, Model};
+use crate::core::{
+    cache::layer::{LayerCache, LayerCacheSnapshot},
+    model::ModelMeta,
+    Model,
+};
 use crate::models::dflash2::{DFlash2TargetForwardMode, DFlash2TargetOutput};
 use anyhow::{ensure, Result};
 use mlx::{Array, Dtype, StreamOrDevice};
 use std::sync::Arc;
+
+/// Sizes of the fewest groups of at most `max` that split `count` items
+/// as evenly as possible.
+fn balanced_groups(count: usize, max: usize) -> impl Iterator<Item = usize> {
+    let groups = count.div_ceil(max);
+    (0..groups).map(move |g| count / groups + usize::from(g < count % groups))
+}
 
 fn pad_time(array: &Array, length: i32, target: StreamOrDevice) -> Result<Array> {
     let shape = array.shape();
@@ -77,6 +88,99 @@ pub(crate) fn row_lengths(
 }
 
 impl FlashTextModel {
+    pub(super) fn restore_prefix_rows_on(
+        &self,
+        cache: &mut [LayerCache],
+        base: &[LayerCacheSnapshot],
+        accepted: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        ensure!(
+            cache.len() == base.len() && cache.len() == self.config.num_hidden_layers,
+            "Flash commit layer count mismatch"
+        );
+        for (cache, base) in cache.iter().zip(base) {
+            match (cache, base) {
+                (LayerCache::Flash(cache), LayerCacheSnapshot::Flash(base)) => {
+                    cache.validate_prefix_rows(base, accepted)?
+                }
+                _ => anyhow::bail!("Flash commit received foreign cache/snapshot"),
+            }
+        }
+        for (cache, base) in cache.iter_mut().zip(base) {
+            if let (LayerCache::Flash(cache), LayerCacheSnapshot::Flash(base)) = (cache, base) {
+                cache.commit_prefix_rows(base, accepted, target)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode one token for each row with a nonzero length, in balanced
+    /// groups of at most [`FlashTextModel::DECODE_ROWS`].
+    fn decode_rows(
+        &self,
+        tokens: &[u32],
+        lengths: &[i32],
+        rows: &mut [FlashCache],
+        position_ids: Option<&Array>,
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        let batch = rows.len();
+        let width = self.scheduler_hidden_width();
+        let mut hidden = (0..batch)
+            .map(|_| Array::zeros([1, 1, width], Dtype::Bfloat16))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut active: Vec<(usize, &mut FlashCache)> = rows
+            .iter_mut()
+            .enumerate()
+            .filter(|(r, _)| lengths[*r] > 0)
+            .collect();
+        let sizes: Vec<usize> = balanced_groups(active.len(), Self::DECODE_ROWS).collect();
+        let mut rest = &mut active[..];
+        for size in sizes {
+            let (group, tail) = std::mem::take(&mut rest).split_at_mut(size);
+            rest = tail;
+            let owners: Vec<usize> = group.iter().map(|(r, _)| *r).collect();
+            let positions = owners
+                .iter()
+                .map(|&r| {
+                    position_ids
+                        .map(|p| p.slice(&[0, r as i32, 0][..], &[3, r as i32 + 1, 1][..]))
+                        .transpose()
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let group_tokens: Vec<u32> = owners.iter().map(|&r| tokens[r]).collect();
+            let outputs = if let [(_, row)] = group {
+                vec![
+                    self.forward_inputs_on(
+                        &group_tokens,
+                        row,
+                        &[],
+                        positions[0].as_ref(),
+                        None,
+                        target,
+                    )?
+                    .hidden,
+                ]
+            } else {
+                let mut caches: Vec<&mut FlashCache> =
+                    group.iter_mut().map(|(_, row)| &mut **row).collect();
+                self.forward_decode_rows_on(&group_tokens, &mut caches, &positions, target)?
+            };
+            for (r, output) in owners.into_iter().zip(outputs) {
+                hidden[r] = output;
+            }
+        }
+        let hidden =
+            mlx::ops::shape::concatenate_on(&hidden.iter().collect::<Vec<_>>(), 0, target)?;
+        let context_hidden = Array::zeros([batch as i32, 1, 0], Dtype::Bfloat16)?;
+        mlx::transforms::eval(&[&hidden, &context_hidden])?;
+        Ok(DFlash2TargetOutput {
+            hidden,
+            context_hidden,
+        })
+    }
+
     pub(crate) fn last_logits_on(
         &self,
         hidden: &Array,
@@ -94,7 +198,7 @@ impl FlashTextModel {
                 rows.push(self.project_on(
                     &hidden.slice(
                         &[row as i32, length - 1, 0][..],
-                        &[row as i32 + 1, length, self.config.hidden_size][..],
+                        &[row as i32 + 1, length, self.scheduler_hidden_width()][..],
                     )?,
                     target,
                 )?);
@@ -133,6 +237,7 @@ impl FlashTextModel {
         } else {
             crate::core::paging_stats::PagingPhase::Prefill
         });
+        let ids = ids.astype_on(Dtype::Uint32, target)?;
         if let Some(p) = position_ids {
             ensure!(
                 p.shape().as_slice() == [3, dims[0], seq],
@@ -142,13 +247,18 @@ impl FlashTextModel {
                 matches!(p.dtype(), Dtype::Int32 | Dtype::Int64 | Dtype::Uint32),
                 "Flash positions must be integers"
             );
-            let coordinates = p.astype_on(Dtype::Int64, target)?.to_vec::<i64>()?;
-            ensure!(
-                coordinates
-                    .iter()
-                    .all(|&n| n >= 0 && n < self.config.max_position_embeddings as i64),
-                "Flash position exceeds model context"
-            );
+            let cap = i64::from(self.config.max_position_embeddings);
+            let valid = if p.dtype() == Dtype::Int32 {
+                p.to_vec::<i32>()?
+                    .into_iter()
+                    .all(|v| v >= 0 && i64::from(v) < cap)
+            } else {
+                p.astype_on(Dtype::Int64, target)?
+                    .to_vec::<i64>()?
+                    .into_iter()
+                    .all(|v| v >= 0 && v < cap)
+            };
+            ensure!(valid, "Flash position exceeds model context");
         }
         if let Some(e) = embeddings {
             ensure!(
@@ -156,7 +266,7 @@ impl FlashTextModel {
                 "Flash embeddings must be [B,S,H]"
             );
         }
-        let tokens = ids.astype_on(Dtype::Uint32, target)?.to_vec::<u32>()?;
+        let tokens = ids.to_vec::<u32>()?;
         ensure!(
             tokens.iter().all(|&id| id < self.config.vocab_size),
             "invalid Flash token ID"
@@ -239,6 +349,44 @@ impl FlashTextModel {
             for (row, state) in std::mem::take(&mut layer.rows).into_iter().enumerate() {
                 rows[row].layers.push(state);
             }
+        }
+        // One decode token per request with resident experts runs as
+        // batched groups. A failure rolls each row back to its own point;
+        // a full snapshot here would make every QSA append copy its history.
+        if seq == 1
+            && !mode.is_verify()
+            && capture_layers.is_empty()
+            && embeddings.is_none()
+            && self.batched_decode_ready(target)
+            && lengths.iter().filter(|&&n| n > 0).count() > 1
+            && rows
+                .iter()
+                .zip(&lengths)
+                .all(|(row, &n)| n == 0 || row.position > 0)
+        {
+            let points: Vec<_> = rows.iter().map(FlashCache::rollback_point).collect();
+            let result = self.decode_rows(&tokens, &lengths, &mut rows, position_ids, target);
+            if result.is_err() {
+                for (row, point) in rows.iter_mut().zip(&points) {
+                    row.roll_back(point)?;
+                }
+            }
+            for row in rows {
+                for (index, state) in row.layers.into_iter().enumerate() {
+                    let LayerCache::Flash(layer) = &mut cache[index] else {
+                        unreachable!()
+                    };
+                    layer.rows.push(state);
+                }
+            }
+            for layer in cache.iter_mut() {
+                let LayerCache::Flash(layer) = layer else {
+                    unreachable!()
+                };
+                layer.refresh_offsets();
+                layer.prefixes.clear();
+            }
+            return result;
         }
         let bases: Vec<_> = rows.iter().map(FlashCache::snapshot).collect();
         let mut prefixes: Vec<Vec<Vec<LayerSnapshot>>> = (0..cache.len())
@@ -324,7 +472,7 @@ impl FlashTextModel {
             if self.expert_paging_enabled() && batch > 1 {
                 let count = if self.native_batch_unqualified {
                     &self.paging_telemetry.row_fallback_unqualified
-                } else if !self.native_paged_batching {
+                } else if !self.native_paged_batching_enabled() {
                     &self.paging_telemetry.row_fallback_disabled
                 } else {
                     &self.paging_telemetry.row_fallback_verify_order
@@ -337,7 +485,7 @@ impl FlashTextModel {
                 let len = lengths[row];
                 if len == 0 {
                     hidden.push(Array::zeros(
-                        [1, seq, self.config.hidden_size],
+                        [1, seq, self.scheduler_hidden_width()],
                         Dtype::Bfloat16,
                     )?);
                     context.push(Array::zeros(
@@ -484,6 +632,9 @@ impl FlashTextModel {
 }
 
 impl Model for FlashTextModel {
+    fn release_optional_residency(&self) -> Result<usize> {
+        self.release_expert_cache()
+    }
     fn execution_cache_fingerprint(&self) -> Option<String> {
         Some(<Self as crate::models::dflash2::DFlash2Target>::dflash2_execution_fingerprint(self))
     }
@@ -654,7 +805,7 @@ impl Model for FlashTextModel {
         let shape = hidden.shape();
         let dims = shape.as_slice();
         ensure!(
-            dims.len() == 3 && dims[0] > 0 && dims[2] == self.config.hidden_size,
+            dims.len() == 3 && dims[0] > 0 && dims[2] == self.scheduler_hidden_width(),
             "invalid Flash hidden projection"
         );
         let mut rows = Vec::new();
@@ -682,10 +833,13 @@ impl Model for FlashTextModel {
             max_position_embeddings: cfg.max_position_embeddings as i32,
             spatial_merge_size: 2,
             // The same per-token and per-sequence cost the scheduler charges
-            // through `scheduler_cache_cost`.
-            cache_cost: Some(crate::core::model::CacheCost {
-                bytes_per_token: super::load_plan::FLASH_CACHE_BYTES_PER_TOKEN as usize,
-                fixed_bytes_per_sequence: super::load_plan::FLASH_FIXED_BYTES_PER_SEQUENCE as usize,
+            // through `scheduler_resident_cache_cost`.
+            cache_cost: Some({
+                let (per_token, fixed) = self.active_cache_cost();
+                crate::core::model::CacheCost {
+                    bytes_per_token: per_token,
+                    fixed_bytes_per_sequence: fixed,
+                }
             }),
             prefill_peak: None,
         }

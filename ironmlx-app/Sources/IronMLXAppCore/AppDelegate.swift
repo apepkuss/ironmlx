@@ -24,6 +24,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var glance: RuntimeGlanceCoordinator?
     private var updateManager: (any AppUpdateManaging)?
     private var terminationReplyPending = false
+    /// Set on logout, restart or shutdown: the quit then waits for cache
+    /// writes without showing anything.
+    private var systemPoweringOff = false
 
     public override init() {
         let store = AppConfigStore.shared
@@ -79,6 +82,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         IronMLXAppLogger.setMinimumLevel(.saved(configStore.load().logLevel))
         IronMLXAppLogger.startSession()
         IronMLXAppLogger.info("Application did finish launching")
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.systemPoweringOff = true
+            }
+        }
         Task.detached {
             ModelVersionManagementService().purgeTrash()
         }
@@ -244,8 +256,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateLater
         }
         terminationReplyPending = true
+        let backend = backend
+        let notice = QuitCacheFlushNotice(language: configStore.load().language) {
+            backend.hurryStop()
+        }
         Task {
-            await backend.stopForAppQuit()
+            await backend.stopForAppQuit { [weak self] in
+                if self?.systemPoweringOff != true {
+                    notice.show()
+                }
+            }
+            notice.close()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

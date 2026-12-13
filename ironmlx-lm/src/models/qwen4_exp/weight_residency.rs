@@ -1,11 +1,34 @@
 //! Explicit residency of full Flash text weights, independent of process KV.
+use crate::core::residency::{
+    resident_ledger_bytes, ResidentDecision, ResidentModel, ResidentWeightsMode,
+};
 use crate::core::Loader;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
-const GIB: usize = 1 << 30;
-
-fn qualified(full: bool, device: Option<&str>, physical: Option<usize>) -> bool {
-    full && device == Some("Apple M5 Max") && physical.is_some_and(|n| n >= 128 * GIB)
+/// The rule `auto` follows for the text-weight lease. A lease is withdrawn
+/// under memory pressure (by the system's pressure events and by the
+/// process memory governor), so unlike a hard pin it cannot starve the rest
+/// of the machine: the only bound is that everything resident must fit the
+/// device's recommended working set. Whether the weights fit in memory at
+/// all the load plan has already decided: `full` means it kept every expert
+/// resident.
+fn decide(
+    mode: ResidentWeightsMode,
+    weight_bytes: usize,
+    already_resident_bytes: usize,
+    max_recommended_bytes: usize,
+) -> ResidentDecision {
+    match mode {
+        ResidentWeightsMode::Off => ResidentDecision::Off,
+        ResidentWeightsMode::On => ResidentDecision::Resident,
+        ResidentWeightsMode::Auto
+            if max_recommended_bytes > 0
+                && already_resident_bytes.saturating_add(weight_bytes) <= max_recommended_bytes =>
+        {
+            ResidentDecision::Resident
+        }
+        ResidentWeightsMode::Auto => ResidentDecision::TooLarge,
+    }
 }
 
 fn text_weight(key: &str) -> bool {
@@ -21,16 +44,16 @@ fn text_weight(key: &str) -> bool {
         && !key.contains(".mtp.")
 }
 
-pub(super) fn prepare(loader: &Loader, full: bool) -> Result<Option<mlx::memory::WeightResidency>> {
-    let mode = std::env::var("IRONMLX_FLASH_GPU_RESIDENCY").unwrap_or_else(|_| "auto".into());
-    match mode.as_str() {
-        "off" => return Ok(None),
-        "auto" => {}
-        _ => bail!("IRONMLX_FLASH_GPU_RESIDENCY must be auto or off"),
-    }
-    let memory = mlx::memory::snapshot();
-    if !qualified(full, memory.device_name.as_deref(), memory.total_bytes) {
-        return Ok(None);
+/// The lease for the text weights, and what was decided for them; neither
+/// while experts are paged from SSD (`full` false): the paged buffers are
+/// swapped under the paging budget, which a lease would contend with.
+pub(super) fn prepare(
+    loader: &Loader,
+    full: bool,
+    mode: ResidentWeightsMode,
+) -> Result<(Option<mlx::memory::WeightResidency>, Option<ResidentModel>)> {
+    if !full {
+        return Ok((None, None));
     }
     // Allow allocator/page alignment, while bounding
     // the request to the loaded text inventory, not process active memory.
@@ -47,6 +70,25 @@ pub(super) fn prepare(loader: &Loader, full: bool) -> Result<Option<mlx::memory:
                 .and_then(|n| bytes.checked_add(n))
         })
         .context("Flash weight residency size overflow")?;
+    let max_recommended_bytes = mlx::memory::snapshot().max_recommended_bytes.unwrap_or(0);
+    let already_resident_bytes = resident_ledger_bytes();
+    let decision = decide(mode, budget, already_resident_bytes, max_recommended_bytes);
+    let report = |decision, resident_bytes| ResidentModel {
+        decision,
+        weight_bytes: budget,
+        resident_bytes,
+    };
+    if decision != ResidentDecision::Resident {
+        tracing::info!(
+            ?mode,
+            ?decision,
+            weight_bytes = budget,
+            already_resident_bytes,
+            max_recommended_bytes,
+            "Flash text weights not kept GPU-resident"
+        );
+        return Ok((None, Some(report(decision, 0))));
+    }
     let started = std::time::Instant::now();
     match mlx::memory::WeightResidency::new(&weights, budget) {
         Ok(lease) => {
@@ -60,16 +102,19 @@ pub(super) fn prepare(loader: &Loader, full: bool) -> Result<Option<mlx::memory:
             });
             tracing::info!(
                 bytes = lease.bytes(),
+                already_resident_bytes,
+                max_recommended_bytes,
                 request_ms,
                 activate_ms = started.elapsed().as_millis() as u64,
                 activated,
                 "Flash text weight GPU residency prepared"
             );
-            Ok(Some(lease))
+            let resident_bytes = lease.bytes();
+            Ok((Some(lease), Some(report(decision, resident_bytes))))
         }
         Err(error) => {
             tracing::warn!(%error, "Flash GPU residency unavailable; using automatic Metal residency");
-            Ok(None)
+            Ok((None, Some(report(ResidentDecision::Failed, 0))))
         }
     }
 }
@@ -77,23 +122,24 @@ pub(super) fn prepare(loader: &Loader, full: bool) -> Result<Option<mlx::memory:
 #[cfg(test)]
 mod tests {
     use super::*;
+    const GIB: usize = 1 << 30;
     #[test]
-    fn only_qualified_full_weight_hardware_enables_residency() {
-        assert!(qualified(true, Some("Apple M5 Max"), Some(128 * GIB)));
-        for memory in [32, 64] {
-            assert!(!qualified(true, Some("Apple M5 Max"), Some(memory * GIB)));
-        }
-        assert!(!qualified(false, Some("Apple M5 Max"), Some(128 * GIB)));
-        for device in [
-            None,
-            Some("Apple M1 Pro"),
-            Some("Apple M4 Max"),
-            Some("Apple M5 Pro"),
-            Some("Apple M6 Max"),
-        ] {
-            assert!(!qualified(true, device, Some(128 * GIB)));
-        }
-        assert!(!qualified(true, Some("Apple M5 Max"), None));
+    fn auto_follows_working_set_headroom_not_the_device() {
+        use ResidentDecision::{Off, Resident, TooLarge};
+        use ResidentWeightsMode as Mode;
+        // M5 Max 128 GB: the Flash-Next text lease (78.6 GB) fits the
+        // recommended working set (115.4 GB), though not two thirds of it.
+        let max = 115_448_725_504;
+        assert_eq!(decide(Mode::Auto, 78_631_380_504, 0, max), Resident);
+        assert_eq!(decide(Mode::Auto, max, 0, max), Resident);
+        assert_eq!(decide(Mode::Auto, max + 1, 0, max), TooLarge);
+        // What other models keep resident counts against the same bound.
+        assert_eq!(decide(Mode::Auto, 78 * GIB, 30 * GIB, max), TooLarge);
+        assert_eq!(decide(Mode::Auto, 20 * GIB, 30 * GIB, max), Resident);
+        // Unknown working set: nothing is assumed to fit.
+        assert_eq!(decide(Mode::Auto, GIB, 0, 0), TooLarge);
+        assert_eq!(decide(Mode::On, 2 * max, 0, max), Resident);
+        assert_eq!(decide(Mode::Off, GIB, 0, max), Off);
     }
     #[test]
     fn residency_excludes_paged_tables_vision_and_auxiliary_models() {

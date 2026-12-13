@@ -19,12 +19,16 @@ use {
 };
 
 const SCHEMA_VERSION: u32 = 1;
-const BASELINE_SAMPLES: usize = 8;
+/// Ordinary requests that price a regime. Ordinary decode cost per token
+/// barely varies between requests, so two are enough.
+const BASELINE_SAMPLES: usize = 2;
 const PROBE_SAMPLES: usize = 8;
 const MIN_GAIN_BPS: u64 = 300;
 const REJECTED_INITIAL_COOLDOWN_TOKENS: u64 = 512;
 const REJECTED_MAX_COOLDOWN_TOKENS: u64 = 32 * 1_024;
-const REVALIDATE_TOKENS: u64 = 512;
+/// Committed exact tokens between two ordinary re-pricings of a qualified
+/// regime. The rolling exact samples catch drift in between.
+const REVALIDATE_TOKENS: u64 = 256 * 1_024;
 const PROFILE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -150,11 +154,16 @@ struct RegimeState {
 
 #[derive(Debug)]
 enum Phase {
+    /// Ordinary requests pricing the regime. `exact` is the probe they are
+    /// judged against; a revalidation has none and probes next.
     Baseline {
         samples: Vec<u64>,
+        exact: Option<(u64, QualificationCounters)>,
     },
+    /// Exact requests. A regime never seen before starts here without an
+    /// ordinary price and is priced afterwards.
     Probe {
-        baseline_cost_per_token_ns: u64,
+        baseline_cost_per_token_ns: Option<u64>,
         samples: Vec<u64>,
         counters: QualificationCounters,
     },
@@ -437,7 +446,7 @@ impl NeuralExactCostController {
             .or_insert_with(initial_regime_state);
         let mut persist = false;
         match &mut state.phase {
-            Phase::Baseline { samples } if action == NeuralExactAction::Ordinary => {
+            Phase::Baseline { samples, exact } if action == NeuralExactAction::Ordinary => {
                 self.stats.ordinary_cost_samples =
                     self.stats.ordinary_cost_samples.saturating_add(1);
                 self.stats.ordinary_cost_us = self
@@ -446,11 +455,22 @@ impl NeuralExactCostController {
                     .saturating_add(elapsed_ns / 1_000);
                 samples.push(cost_per_token_ns);
                 if samples.len() >= BASELINE_SAMPLES {
-                    state.phase = Phase::Probe {
-                        baseline_cost_per_token_ns: median(samples),
-                        samples: Vec::with_capacity(PROBE_SAMPLES),
-                        counters: QualificationCounters::default(),
-                    };
+                    let baseline = median(samples);
+                    match *exact {
+                        Some((exact, counters)) => {
+                            Self::decide(state, regime, baseline, exact, counters);
+                            self.stats.qualification_changes =
+                                self.stats.qualification_changes.saturating_add(1);
+                            persist = true;
+                        }
+                        None => {
+                            state.phase = Phase::Probe {
+                                baseline_cost_per_token_ns: Some(baseline),
+                                samples: Vec::with_capacity(PROBE_SAMPLES),
+                                counters: QualificationCounters::default(),
+                            };
+                        }
+                    }
                 }
             }
             Phase::Probe {
@@ -464,43 +484,22 @@ impl NeuralExactCostController {
                 samples.push(cost_per_token_ns);
                 counters.accumulate(exact_counters);
                 if samples.len() >= PROBE_SAMPLES {
-                    let baseline = *baseline_cost_per_token_ns;
                     let exact = median(samples);
-                    let decision = decision(baseline, exact);
-                    let cooldown = if decision == Decision::Rejected {
-                        state.next_rejected_cooldown_tokens
-                    } else {
-                        0
-                    };
-                    state.last_evidence = Some(Evidence {
-                        regime,
-                        decision,
-                        baseline_cost_per_token_ns: baseline,
-                        exact_cost_per_token_ns: exact,
-                        estimated_gain_bps: estimated_gain_bps(baseline, exact),
-                        baseline_samples: BASELINE_SAMPLES,
-                        exact_samples: PROBE_SAMPLES,
-                        counters: *counters,
-                        rejected_cooldown_tokens: cooldown,
-                    });
-                    state.phase = if decision == Decision::Qualified {
-                        state.next_rejected_cooldown_tokens = REJECTED_INITIAL_COOLDOWN_TOKENS;
-                        Phase::Qualified {
-                            baseline_cost_per_token_ns: baseline,
-                            rolling_exact_samples: VecDeque::new(),
-                            rolling_counters: VecDeque::new(),
-                            tokens_until_revalidate: REVALIDATE_TOKENS,
+                    let counters = *counters;
+                    match *baseline_cost_per_token_ns {
+                        Some(baseline) => {
+                            Self::decide(state, regime, baseline, exact, counters);
+                            self.stats.qualification_changes =
+                                self.stats.qualification_changes.saturating_add(1);
+                            persist = true;
                         }
-                    } else {
-                        state.next_rejected_cooldown_tokens = next_rejected_cooldown(cooldown);
-                        Phase::Rejected {
-                            ordinary_samples: VecDeque::new(),
-                            cooldown_tokens: cooldown,
+                        None => {
+                            state.phase = Phase::Baseline {
+                                samples: Vec::with_capacity(BASELINE_SAMPLES),
+                                exact: Some((exact, counters)),
+                            };
                         }
-                    };
-                    self.stats.qualification_changes =
-                        self.stats.qualification_changes.saturating_add(1);
-                    persist = true;
+                    }
                 }
             }
             Phase::Qualified {
@@ -558,6 +557,7 @@ impl NeuralExactCostController {
                 } else if *tokens_until_revalidate == 0 {
                     state.phase = Phase::Baseline {
                         samples: Vec::with_capacity(BASELINE_SAMPLES),
+                        exact: None,
                     };
                 }
             }
@@ -578,7 +578,7 @@ impl NeuralExactCostController {
                 *cooldown_tokens = cooldown_tokens.saturating_sub(progress_tokens);
                 if *cooldown_tokens == 0 && ordinary_samples.len() == BASELINE_SAMPLES {
                     state.phase = Phase::Probe {
-                        baseline_cost_per_token_ns: median_deque(ordinary_samples),
+                        baseline_cost_per_token_ns: Some(median_deque(ordinary_samples)),
                         samples: Vec::with_capacity(PROBE_SAMPLES),
                         counters: QualificationCounters::default(),
                     };
@@ -590,6 +590,48 @@ impl NeuralExactCostController {
         if persist {
             self.queue_profile_write();
         }
+    }
+
+    /// Settle a regime whose ordinary price and exact probe are both known.
+    fn decide(
+        state: &mut RegimeState,
+        regime: NeuralExactRegime,
+        baseline: u64,
+        exact: u64,
+        counters: QualificationCounters,
+    ) {
+        let decision = decision(baseline, exact);
+        let cooldown = if decision == Decision::Rejected {
+            state.next_rejected_cooldown_tokens
+        } else {
+            0
+        };
+        state.last_evidence = Some(Evidence {
+            regime,
+            decision,
+            baseline_cost_per_token_ns: baseline,
+            exact_cost_per_token_ns: exact,
+            estimated_gain_bps: estimated_gain_bps(baseline, exact),
+            baseline_samples: BASELINE_SAMPLES,
+            exact_samples: PROBE_SAMPLES,
+            counters,
+            rejected_cooldown_tokens: cooldown,
+        });
+        state.phase = if decision == Decision::Qualified {
+            state.next_rejected_cooldown_tokens = REJECTED_INITIAL_COOLDOWN_TOKENS;
+            Phase::Qualified {
+                baseline_cost_per_token_ns: baseline,
+                rolling_exact_samples: VecDeque::new(),
+                rolling_counters: VecDeque::new(),
+                tokens_until_revalidate: REVALIDATE_TOKENS,
+            }
+        } else {
+            state.next_rejected_cooldown_tokens = next_rejected_cooldown(cooldown);
+            Phase::Rejected {
+                ordinary_samples: VecDeque::new(),
+                cooldown_tokens: cooldown,
+            }
+        };
     }
 
     pub(crate) fn stats(&self) -> NeuralExactQualificationStats {
@@ -633,10 +675,15 @@ impl NeuralExactCostController {
     }
 }
 
+/// A regime nobody has priced runs exact first: where the draft is any good
+/// that is the faster path, and a regime it loses in is rejected after the
+/// probe and its ordinary pricing.
 fn initial_regime_state() -> RegimeState {
     RegimeState {
-        phase: Phase::Baseline {
-            samples: Vec::with_capacity(BASELINE_SAMPLES),
+        phase: Phase::Probe {
+            baseline_cost_per_token_ns: None,
+            samples: Vec::with_capacity(PROBE_SAMPLES),
+            counters: QualificationCounters::default(),
         },
         last_evidence: None,
         next_rejected_cooldown_tokens: REJECTED_INITIAL_COOLDOWN_TOKENS,
@@ -783,11 +830,117 @@ mod tests {
         )
     }
 
+    fn record(
+        controller: &mut NeuralExactCostController,
+        action: NeuralExactAction,
+        samples: usize,
+        elapsed_ns: u64,
+    ) {
+        let regime = regime();
+        for _ in 0..samples {
+            assert_eq!(controller.next_action(regime), action);
+            controller.record_sample(
+                regime,
+                action,
+                elapsed_ns,
+                10,
+                NeuralExactSampleCounters::default(),
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_regime_runs_exact_before_it_is_priced() {
+        let mut controller = NeuralExactCostController::new(runtime("exact-first")).unwrap();
+        record(
+            &mut controller,
+            NeuralExactAction::Exact,
+            PROBE_SAMPLES,
+            80_000,
+        );
+        record(
+            &mut controller,
+            NeuralExactAction::Ordinary,
+            BASELINE_SAMPLES,
+            100_000,
+        );
+        assert_eq!(controller.next_action(regime()), NeuralExactAction::Exact);
+        let stats = controller.stats();
+        assert_eq!(stats.qualified_regimes_current, 1);
+        assert_eq!(stats.qualification_changes, 1);
+    }
+
     #[test]
     fn rejects_a_slower_exact_regime_and_returns_to_ordinary() {
         let mut controller = NeuralExactCostController::new(runtime("reject")).unwrap();
+        record(
+            &mut controller,
+            NeuralExactAction::Exact,
+            PROBE_SAMPLES,
+            170_000,
+        );
+        record(
+            &mut controller,
+            NeuralExactAction::Ordinary,
+            BASELINE_SAMPLES,
+            100_000,
+        );
+        assert_eq!(
+            controller.next_action(regime()),
+            NeuralExactAction::Ordinary
+        );
+        let stats = controller.stats();
+        assert_eq!(stats.rejected_regimes_current, 1);
+        assert_eq!(stats.qualification_changes, 1);
+    }
+
+    #[test]
+    fn qualifies_a_faster_exact_regime_and_rejects_later_drift() {
+        let mut controller = NeuralExactCostController::new(runtime("qualify")).unwrap();
+        record(
+            &mut controller,
+            NeuralExactAction::Exact,
+            PROBE_SAMPLES,
+            80_000,
+        );
+        record(
+            &mut controller,
+            NeuralExactAction::Ordinary,
+            BASELINE_SAMPLES,
+            100_000,
+        );
+        assert_eq!(controller.stats().qualified_regimes_current, 1);
+        record(
+            &mut controller,
+            NeuralExactAction::Exact,
+            PROBE_SAMPLES,
+            140_000,
+        );
+        assert_eq!(
+            controller.next_action(regime()),
+            NeuralExactAction::Ordinary
+        );
+        assert_eq!(controller.stats().rejected_regimes_current, 1);
+    }
+
+    #[test]
+    fn a_rejected_regime_probes_again_after_its_cooldown() {
+        let mut controller = NeuralExactCostController::new(runtime("cooldown")).unwrap();
+        record(
+            &mut controller,
+            NeuralExactAction::Exact,
+            PROBE_SAMPLES,
+            170_000,
+        );
+        record(
+            &mut controller,
+            NeuralExactAction::Ordinary,
+            BASELINE_SAMPLES,
+            100_000,
+        );
         let regime = regime();
-        for _ in 0..BASELINE_SAMPLES {
+        // The cooldown counts committed tokens, 10 a sample here.
+        for _ in 0..REJECTED_INITIAL_COOLDOWN_TOKENS / 10 + 1 {
             assert_eq!(controller.next_action(regime), NeuralExactAction::Ordinary);
             controller.record_sample(
                 regime,
@@ -797,95 +950,83 @@ mod tests {
                 NeuralExactSampleCounters::default(),
             );
         }
-        for _ in 0..PROBE_SAMPLES {
+        record(
+            &mut controller,
+            NeuralExactAction::Exact,
+            PROBE_SAMPLES,
+            80_000,
+        );
+        assert_eq!(controller.next_action(regime), NeuralExactAction::Exact);
+        assert_eq!(controller.stats().qualified_regimes_current, 1);
+    }
+
+    #[test]
+    fn a_qualified_regime_is_priced_again_only_after_many_tokens() {
+        let mut controller = NeuralExactCostController::new(runtime("revalidate")).unwrap();
+        record(
+            &mut controller,
+            NeuralExactAction::Exact,
+            PROBE_SAMPLES,
+            80_000,
+        );
+        record(
+            &mut controller,
+            NeuralExactAction::Ordinary,
+            BASELINE_SAMPLES,
+            100_000,
+        );
+        let regime = regime();
+        let step = 4_096;
+        for _ in 0..REVALIDATE_TOKENS / step {
             assert_eq!(controller.next_action(regime), NeuralExactAction::Exact);
             controller.record_sample(
                 regime,
                 NeuralExactAction::Exact,
-                170_000,
-                10,
-                NeuralExactSampleCounters {
-                    drafted_tokens: 4,
-                    accepted_tokens: 2,
-                    exact_windows: 2,
-                    residual_corrections: 1,
-                },
-            );
-        }
-        assert_eq!(controller.next_action(regime), NeuralExactAction::Ordinary);
-        let stats = controller.stats();
-        assert_eq!(stats.rejected_regimes_current, 1);
-        assert_eq!(stats.qualification_changes, 1);
-    }
-
-    #[test]
-    fn qualifies_a_faster_exact_regime_and_rejects_later_drift() {
-        let mut controller = NeuralExactCostController::new(runtime("qualify")).unwrap();
-        let regime = regime();
-        for _ in 0..BASELINE_SAMPLES {
-            controller.record_sample(
-                regime,
-                NeuralExactAction::Ordinary,
-                100_000,
-                10,
+                80_000 * step / 10,
+                step as usize,
                 NeuralExactSampleCounters::default(),
             );
         }
-        for _ in 0..PROBE_SAMPLES {
-            controller.record_sample(
-                regime,
-                NeuralExactAction::Exact,
-                80_000,
-                10,
-                NeuralExactSampleCounters::default(),
-            );
-        }
+        record(
+            &mut controller,
+            NeuralExactAction::Ordinary,
+            BASELINE_SAMPLES,
+            100_000,
+        );
+        record(
+            &mut controller,
+            NeuralExactAction::Exact,
+            PROBE_SAMPLES,
+            80_000,
+        );
         assert_eq!(controller.next_action(regime), NeuralExactAction::Exact);
         assert_eq!(controller.stats().qualified_regimes_current, 1);
-        for _ in 0..PROBE_SAMPLES {
-            controller.record_sample(
-                regime,
-                NeuralExactAction::Exact,
-                140_000,
-                10,
-                NeuralExactSampleCounters::default(),
-            );
-        }
-        assert_eq!(controller.next_action(regime), NeuralExactAction::Ordinary);
-        assert_eq!(controller.stats().rejected_regimes_current, 1);
     }
 
     #[test]
     fn persists_and_reloads_a_rejected_regime() {
         let runtime = runtime("reload");
         let profile_path = runtime.profile_path.clone();
-        let regime = regime();
         {
             let mut controller = NeuralExactCostController::new(runtime.clone()).unwrap();
-            for _ in 0..BASELINE_SAMPLES {
-                controller.record_sample(
-                    regime,
-                    NeuralExactAction::Ordinary,
-                    100_000,
-                    10,
-                    NeuralExactSampleCounters::default(),
-                );
-            }
-            for _ in 0..PROBE_SAMPLES {
-                controller.record_sample(
-                    regime,
-                    NeuralExactAction::Exact,
-                    170_000,
-                    10,
-                    NeuralExactSampleCounters::default(),
-                );
-            }
+            record(
+                &mut controller,
+                NeuralExactAction::Exact,
+                PROBE_SAMPLES,
+                170_000,
+            );
+            record(
+                &mut controller,
+                NeuralExactAction::Ordinary,
+                BASELINE_SAMPLES,
+                100_000,
+            );
         }
 
         let mut reloaded = NeuralExactCostController::new(runtime).unwrap();
         assert_eq!(reloaded.stats().profile_loads, 1);
         assert_eq!(reloaded.stats().rejected_regimes_current, 1);
-        assert_eq!(reloaded.next_action(regime), NeuralExactAction::Ordinary);
+        assert_eq!(reloaded.next_action(regime()), NeuralExactAction::Ordinary);
         std::fs::remove_file(profile_path).ok();
     }
 

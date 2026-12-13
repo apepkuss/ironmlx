@@ -46,5 +46,6 @@ rust::String device_architecture();
 // dims 64, 96 and 128. Throws if the Metal backend isn't available.
 
 bool nax_available();
+bool tf32_enabled();
 
 }  // namespace cxx_mlx

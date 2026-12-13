@@ -19,6 +19,7 @@ const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
 const PARAMETER_OPEN: &str = "<parameter=";
 const PARAMETER_CLOSE: &str = "</parameter>";
+const QWEN4_PARAMETER_CLOSE: &str = "\n</parameter>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 const GLM_ARGUMENT_KEY_OPEN: &str = "<arg_key>";
 const GLM_ARGUMENT_KEY_CLOSE: &str = "</arg_key>";
@@ -42,6 +43,10 @@ const MAX_ARGUMENT_BYTES: usize = 1 << 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolDialect {
     Qwen35,
+    /// Qwen4 MoE: the Qwen XML call syntax, but a parameter value ends only
+    /// at `\n</parameter>` (its official parser), so a value may contain
+    /// the bare closing tag.
+    Qwen4,
     Gemma,
     Glm,
     Llama,
@@ -54,7 +59,7 @@ impl ToolDialect {
     pub(crate) fn ordinary_constraint_tokens(self) -> &'static [&'static str] {
         match self {
             // Inkling grammars name its channel markers as special tokens.
-            Self::Qwen35 | Self::Llama | Self::MiniCpmV46 | Self::Inkling2 => &[],
+            Self::Qwen35 | Self::Qwen4 | Self::Llama | Self::MiniCpmV46 | Self::Inkling2 => &[],
             Self::MiniCpm5 => &["<function", "</function>", "<param", "</param>"],
             Self::Glm => &[
                 TOOL_CALL_OPEN,
@@ -782,6 +787,11 @@ impl ToolCallParser {
                 tools,
             )?)),
             ToolDialect::Qwen35 => Ok(Self::Qwen(QwenToolCallParser::new(response_id, tools)?)),
+            ToolDialect::Qwen4 => Ok(Self::Qwen(QwenToolCallParser::new_for_dialect(
+                response_id,
+                tools,
+                ToolDialect::Qwen4,
+            )?)),
             ToolDialect::Gemma => Ok(Self::Gemma(GemmaToolCallParser::new(response_id, tools)?)),
             ToolDialect::Glm => Ok(Self::Glm(GlmToolCallParser::new(response_id, tools)?)),
             ToolDialect::Llama => Ok(Self::Llama(LlamaToolCallParser::new_with_output_schema(
@@ -1028,6 +1038,7 @@ enum ParseState {
 /// syntax. It never treats malformed native syntax as ordinary assistant text.
 pub struct QwenToolCallParser {
     definitions: HashMap<String, ToolDefinition>,
+    parameter_close: &'static str,
     response_id: String,
     pending: String,
     state: ParseState,
@@ -1037,6 +1048,14 @@ pub struct QwenToolCallParser {
 
 impl QwenToolCallParser {
     pub fn new(response_id: impl Into<String>, tools: &[ToolDefinition]) -> anyhow::Result<Self> {
+        Self::new_for_dialect(response_id, tools, ToolDialect::Qwen35)
+    }
+
+    pub fn new_for_dialect(
+        response_id: impl Into<String>,
+        tools: &[ToolDefinition],
+        dialect: ToolDialect,
+    ) -> anyhow::Result<Self> {
         let normalized = crate::core::constrained::normalize_tool_schemas(tools)?;
         let tools = normalized.as_slice();
         validate_tool_definitions(tools)?;
@@ -1047,6 +1066,7 @@ impl QwenToolCallParser {
             .collect();
         Ok(Self {
             definitions,
+            parameter_close: qwen_parameter_close(dialect),
             response_id: response_id.into(),
             pending: String::new(),
             state: ParseState::Text,
@@ -1212,16 +1232,24 @@ impl QwenToolCallParser {
                     parameter_name,
                     mut value,
                 } => {
-                    if let Some(pos) = self.pending.find(PARAMETER_CLOSE) {
+                    if let Some(pos) = self.pending.find(self.parameter_close) {
                         value.push_str(&self.pending[..pos]);
                         if value.len() > MAX_ARGUMENT_BYTES {
                             bail!("native tool argument exceeds {MAX_ARGUMENT_BYTES} bytes");
                         }
-                        self.pending.drain(..pos + PARAMETER_CLOSE.len());
+                        self.pending.drain(..pos + self.parameter_close.len());
+                        // A newline-led close already took the value's last
+                        // line break; only the one after the open tag remains.
+                        let trimmed = if self.parameter_close.starts_with('\n') {
+                            let value = strip_leading_native_newline(&value);
+                            value.strip_suffix('\r').unwrap_or(value)
+                        } else {
+                            strip_native_value_newlines(&value)
+                        };
                         let value = parse_argument(
                             &self.definitions[&function_name],
                             &parameter_name,
-                            strip_native_value_newlines(&value),
+                            trimmed,
                         )?;
                         arguments.insert(parameter_name, value);
                         self.state = ParseState::FunctionBody {
@@ -1233,7 +1261,7 @@ impl QwenToolCallParser {
                     if eof {
                         bail!("unterminated parameter value for tool `{function_name}`");
                     }
-                    let keep = partial_marker_suffix_len(&self.pending, PARAMETER_CLOSE);
+                    let keep = partial_marker_suffix_len(&self.pending, self.parameter_close);
                     let consume = self.pending.len().saturating_sub(keep);
                     value.push_str(&self.pending[..consume]);
                     if value.len() > MAX_ARGUMENT_BYTES {
@@ -2590,6 +2618,21 @@ fn trim_native_whitespace(value: &mut String) {
     value.drain(..bytes);
 }
 
+/// Where a Qwen-syntax parameter value ends for `dialect`.
+pub(crate) fn qwen_parameter_close(dialect: ToolDialect) -> &'static str {
+    match dialect {
+        ToolDialect::Qwen4 => QWEN4_PARAMETER_CLOSE,
+        _ => PARAMETER_CLOSE,
+    }
+}
+
+fn strip_leading_native_newline(value: &str) -> &str {
+    value
+        .strip_prefix("\r\n")
+        .or_else(|| value.strip_prefix('\n'))
+        .unwrap_or(value)
+}
+
 fn strip_native_value_newlines(mut value: &str) -> &str {
     value = value
         .strip_prefix("\r\n")
@@ -2757,6 +2800,55 @@ mod tests {
                 arguments: serde_json::json!({"city": "东京", "days": 3}),
             })]
         );
+    }
+
+    #[test]
+    fn qwen4_parameter_values_end_only_at_newline_close() {
+        let tool: ToolDefinition = serde_json::from_value(serde_json::json!({
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "lines": {"type": "integer"}
+                },
+                "required": ["content"]
+            }
+        }))
+        .unwrap();
+        let native = concat!(
+            "<tool_call>\n<function=write_file>\n<parameter=content>\n",
+            "a</parameter>b\n\nlast\n\n</parameter>\n",
+            "<parameter=lines>\r\n4\r\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
+        // Byte-sized chunks exercise every partial `\n</parameter>` prefix.
+        let mut parser =
+            ToolCallParser::new(ToolDialect::Qwen4, "q4", std::slice::from_ref(&tool)).unwrap();
+        let mut events = Vec::new();
+        for ch in native.chars() {
+            events.extend(parser.push(&ch.to_string()).unwrap());
+        }
+        let (tail, saw_tool_call) = parser.finish().unwrap();
+        events.extend(tail);
+        assert!(saw_tool_call);
+        assert_eq!(
+            events,
+            vec![GeneratedOutputEvent::ToolCall(ToolCall {
+                id: "call_q4_0".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({"content": "a</parameter>b\n\nlast\n", "lines": 4}),
+            })]
+        );
+
+        // Qwen3.x keeps closing at the first bare `</parameter>`.
+        let mut qwen35 =
+            ToolCallParser::new(ToolDialect::Qwen35, "q35", std::slice::from_ref(&tool)).unwrap();
+        let rejected = match qwen35.push(native) {
+            Err(_) => true,
+            Ok(_) => qwen35.finish().is_err(),
+        };
+        assert!(rejected);
     }
 
     #[test]

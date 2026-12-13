@@ -40,7 +40,12 @@ fn flash_paging_scan_and_replay_controls() {
             .unwrap();
     let plan = FlashLoadPlan::inspect(Path::new(&path), &request).unwrap();
     let loader = plan.open_loader(Path::new(&path)).unwrap();
-    let model = plan.build_model(&loader).unwrap();
+    let model = plan
+        .build_model(
+            &loader,
+            ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
+        )
+        .unwrap();
     drop(loader);
     let mut row = model.new_cache(4096).unwrap();
     let seed: Vec<_> = (0..63).map(|n| 1000 + n * 13).collect();

@@ -291,7 +291,9 @@ import WebKit
     let data = try #require(payload.data(using: .utf8))
     let models = try #require(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
     let model = try #require(models.first)
-    #expect(model["effective_max_tokens"] as? Int == 32768)
+    // A context longer than the backend default is left to the backend: the
+    // settings field stays blank (Auto).
+    #expect(model["effective_max_tokens"] == nil)
     withExtendedLifetime(bridge) {}
 }
 
@@ -776,7 +778,7 @@ private actor CountingDFlash2HealthClient: DashboardModelStatusFetching {
     #expect(html.contains(#"class="modal-row model-params-setting-row model-params-reasoning-row" id="modal-reasoning-metadata-row" hidden"#))
     #expect(html.contains(#"<div class="model-params-output-section">"#))
     #expect(html.contains(#"class="modal-row model-params-setting-row model-params-capacity-row""#))
-    #expect(html.contains(#"class="modal-row model-params-setting-row" id="modal-causal-sampling-row""#))
+    #expect(html.contains(#"class="modal-row model-params-setting-row model-params-sampling-row" id="modal-causal-sampling-row""#))
     #expect(html.contains(".model-params-modal {\n    width: 640px;\n    max-width: calc(100vw - 32px);"))
     #expect(html.contains(".model-params-output-section {\n    border-top: 0.5px solid var(--border);"))
     #expect(html.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"))

@@ -42,13 +42,11 @@ impl FlashLoadRequest {
             draft_bytes,
             active_pages: None,
             expert_residency: ExpertResidency::Auto,
-            expert_cache_limit_bytes: if usable_bytes <= 24 * GIB {
-                4 * GIB
-            } else if usable_bytes <= 56 * GIB {
-                8 * GIB
-            } else {
-                16 * GIB
-            },
+            // SSD-paged experts take whatever the plan leaves: the hit rate
+            // decode reads at keeps rising with the cache, and under hard
+            // memory pressure the cache shrinks back to
+            // `FlashTextModel::RELEASED_EXPERT_CACHE_BYTES`.
+            expert_cache_limit_bytes: u64::MAX,
             execution: FlashExecutionOptions::default(),
         }
     }
@@ -113,59 +111,66 @@ pub struct FlashLoadPlan {
     #[serde(skip)]
     pub execution: FlashExecutionOptions,
 }
+/// Validate the checkpoint geometry before admitting weight downloads or loads.
+pub(crate) fn validate_checkpoint(root: &serde_json::Value, cfg: &FlashTextConfig) -> Result<()> {
+    let (width, group) = (2560, 32);
+    ensure!(
+        cfg.hidden_size == width
+            && cfg.num_hidden_layers == 48
+            && cfg.hc_count == 4
+            && cfg.num_attention_heads == 24
+            && cfg.num_key_value_heads == 2
+            && cfg.head_dim == 256
+            && cfg.linear_num_value_heads == 48
+            && cfg.linear_key_head_dim == 128
+            && cfg.linear_value_head_dim == 128
+            && cfg.linear_num_key_heads == 16
+            && cfg.linear_conv_kernel_dim == 4
+            && cfg.num_experts == 512
+            && cfg.num_experts_per_tok == 10
+            && cfg.moe_intermediate_size == 640,
+        "unsupported {} serving geometry",
+        root["model_type"]
+    );
+    if let Some(value) = root.get("vision_config").filter(|v| !v.is_null()) {
+        let vision: crate::models::qwen3_5::VisionConfig = serde_json::from_value(value.clone())?;
+        ensure!(
+            vision.depth == 27
+                && vision.hidden_size == 1152
+                && vision.num_heads == 16
+                && vision.intermediate_size == 4304
+                && vision.out_hidden_size == width
+                && vision.patch_size == 16
+                && vision.temporal_patch_size == 2
+                && vision.spatial_merge_size == 2
+                && vision.in_channels == 3
+                && vision.num_position_embeddings == 2304
+                && vision.deepstack_visual_indexes.is_empty(),
+            "unsupported {} vision geometry",
+            root["model_type"]
+        );
+    }
+    let quant = &root["quantization"];
+    ensure!(
+        quant["bits"] == 4
+            && quant["group_size"] == group
+            && quant
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("affine")
+                == "affine",
+        "{} requires affine 4-bit group-{group} base quantization",
+        root["model_type"]
+    );
+    Ok(())
+}
+
 impl FlashLoadPlan {
     pub fn inspect(path: &Path, request: &FlashLoadRequest) -> Result<Self> {
         let root: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
-        let cfg = FlashTextConfig::from_root(&root)?;
-        // Initial serving scope is the qualified Flash-Next recipe. Broader
-        // qwen4_exp geometries need independent kernels and memory qualification.
-        ensure!(
-            cfg.hidden_size == 2560
-                && cfg.num_hidden_layers == 48
-                && cfg.hc_count == 4
-                && cfg.num_attention_heads == 24
-                && cfg.num_key_value_heads == 2
-                && cfg.head_dim == 256
-                && cfg.linear_num_value_heads == 48
-                && cfg.linear_key_head_dim == 128
-                && cfg.linear_value_head_dim == 128
-                && cfg.linear_num_key_heads == 16
-                && cfg.linear_conv_kernel_dim == 4
-                && cfg.num_experts == 512
-                && cfg.num_experts_per_tok == 10
-                && cfg.moe_intermediate_size == 640,
-            "Flash serving currently requires the qualified Qwen3.8-Flash-Next geometry"
-        );
-        if let Some(value) = root.get("vision_config").filter(|v| !v.is_null()) {
-            let vision: crate::models::qwen3_5::VisionConfig =
-                serde_json::from_value(value.clone())?;
-            ensure!(
-                vision.depth == 27
-                    && vision.hidden_size == 1152
-                    && vision.num_heads == 16
-                    && vision.intermediate_size == 4304
-                    && vision.out_hidden_size == 2560
-                    && vision.patch_size == 16
-                    && vision.temporal_patch_size == 2
-                    && vision.spatial_merge_size == 2
-                    && vision.in_channels == 3
-                    && vision.num_position_embeddings == 2304
-                    && vision.deepstack_visual_indexes.is_empty(),
-                "Flash serving requires the qualified Qwen3.8 vision geometry"
-            );
-        }
-        let quant = &root["quantization"];
-        ensure!(
-            quant["bits"] == 4
-                && quant["group_size"] == 32
-                && quant
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("affine")
-                    == "affine",
-            "Flash serving requires affine 4-bit group-32 weights"
-        );
+        let cfg = super::config::from_root(&root)?;
+        validate_checkpoint(&root, &cfg)?;
         ensure!(
             request.max_sequences > 0
                 && request.max_cache_cap > 0
@@ -176,6 +181,7 @@ impl FlashLoadPlan {
         let mut fixed = 0u64;
         let mut experts = 0u64;
         let mut vision = 0u64;
+        let mut ple_tables = 0u64;
         for (name, info) in files.tensors() {
             if name.starts_with("vision_tower.") || name.starts_with("visual.") {
                 vision = vision
@@ -183,7 +189,13 @@ impl FlashLoadPlan {
                     .context("Flash vision bytes overflow")?;
                 continue;
             }
-            if name.contains(".ngram_embedding.") || name.contains(".mtp.") {
+            if name.contains(".ngram_embedding.") {
+                ple_tables = ple_tables
+                    .checked_add(info.bytes())
+                    .context("PLE table size overflow")?;
+                continue;
+            }
+            if name.starts_with("mtp.") || name.contains(".mtp.") {
                 continue;
             }
             if name.contains(".mlp.switch_mlp.") {
@@ -243,32 +255,31 @@ impl FlashLoadPlan {
             ensure!(disk <= config.disk_bytes, "Flash active-state disk quota cannot fit configured context/concurrency: required={disk}, quota={}", config.disk_bytes);
         }
         let (per_token, fixed_per_sequence) = flash_cache_cost(request.active_pages.is_some());
-        let cache_bytes = (request.max_sequences as u64)
-            .checked_mul(
-                (request.max_cache_cap as u64)
-                    .checked_mul(per_token)
-                    .and_then(|n| n.checked_add(fixed_per_sequence))
-                    .context("Flash cache envelope overflow")?,
-            )
-            .context("Flash batch memory overflow")?;
+        let sequence_bytes = (request.max_cache_cap as u64)
+            .checked_mul(per_token)
+            .and_then(|n| n.checked_add(fixed_per_sequence))
+            .context("Flash cache envelope overflow")?;
         let temporary = scratch
             .checked_add(4 * GIB + 32 * MIB)
             .context("Flash temporary bytes overflow")?;
-        let residency = ResidencyRequest {
+        let budget = ResidencyRequest {
             mode: request.expert_residency,
             usable_bytes: request.usable_bytes,
             fixed_weight_bytes: fixed
                 .checked_add(vision)
                 .context("Flash fixed bytes overflow")?,
             expert_weight_bytes: experts,
-            minimum_expert_bytes: experts / (48 * 512) * 10 + 10 * 2048,
+            minimum_expert_bytes: experts / (cfg.num_hidden_layers as u64 * cfg.num_experts as u64)
+                * cfg.num_experts_per_tok as u64
+                + cfg.num_experts_per_tok as u64 * 2048,
             expert_cache_limit_bytes: Some(request.expert_cache_limit_bytes),
             ple_cache_bytes: ple_cache * cfg.ple_layer_ids.len() as u64,
             draft_bytes: request.draft_bytes,
-            kv_and_recurrent_bytes: cache_bytes,
+            sequences: request.max_sequences,
+            sequence_bytes,
             temporary_bytes: temporary,
-        }
-        .plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
+        };
+        let residency=budget.plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
         let paging = (residency.mode == ExpertResidency::Ssd).then_some(ExpertPagingOptions {
             cache_bytes: usize::try_from(residency.resident_expert_bytes)?,
             staging_bytes: 16 * MIB as usize,
@@ -289,6 +300,13 @@ impl FlashLoadPlan {
             execution: request.execution,
         })
     }
+    /// Orders plans for the same request by what they keep: resident experts
+    /// rank above SSD paging. Admission waits for a recovering host rather
+    /// than adopt a lower rank.
+    pub fn capability_rank(&self) -> u8 {
+        u8::from(self.residency.mode != ExpertResidency::Ssd) * 8
+    }
+
     pub fn open_loader(&self, path: &Path) -> Result<Loader> {
         self.open_loader_with(path, &crate::core::LoadObserver::noop())
     }
@@ -310,7 +328,13 @@ impl FlashLoadPlan {
             )
         }
     }
-    pub fn build_model(&self, loader: &Loader) -> Result<FlashTextModel> {
+    /// `resident_weights`: the user's `--resident-weights`, which the
+    /// model's text-weight lease follows.
+    pub fn build_model(
+        &self,
+        loader: &Loader,
+        resident_weights: crate::core::residency::ResidentWeightsMode,
+    ) -> Result<FlashTextModel> {
         let mut model = FlashTextModel::from_loader_with_paging(
             loader,
             Arc::new(ModelTensorFiles::open(loader.model_dir())?),
@@ -319,6 +343,7 @@ impl FlashLoadPlan {
             self.qsa_scratch_bytes,
             self.paging,
             self.execution,
+            resident_weights,
         )?;
         if let Some(config) = &self.active_pages {
             model = model.with_active_state(config.clone())?;
@@ -329,13 +354,23 @@ impl FlashLoadPlan {
             .and_then(|n| n.checked_add(self.qsa_scratch_bytes))
             .and_then(|n| n.checked_add((4 * GIB + 32 * MIB) as usize))
             .context("Flash runtime reservation overflow")?;
-        tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,usable_bytes=self.residency.usable_bytes,"Flash memory plan admitted");
+        tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,usable_bytes=self.residency.usable_bytes,max_sequences=self.residency.sequences,"Flash memory plan admitted");
+        self.residency.warn_sequence_limit();
         Ok(model)
     }
 }
-// Deliberately conservative vs measured persistent cost (28,416 B/token,
-// about 116 MB recurrent state). Covers KV copy-on-write and Q8 snapshots.
-pub const FLASH_CACHE_BYTES_PER_TOKEN: u64 = 196_608;
+/// Persistent attention history Flash-Next keeps per token, beside about
+/// 116 MB of recurrent state per sequence.
+pub const FLASH_PERSISTENT_BYTES_PER_TOKEN: u64 = 28_416;
+/// Request reservation per token: the persistent history plus one and a half
+/// copies of it for the copy-on-write appends and snapshots that coexist with
+/// it. On M5 Max one request's peak grows about 70.5 KB per context token
+/// (15.5K to 31.5K); the fixed per-sequence and temporary envelopes cover the
+/// rest. Hot prefix snapshots are not charged here: the prefix cache has its
+/// own limit and the memory governor reclaims it under pressure, so charging
+/// it to every sequence at full context sent four 32K requests' experts to
+/// SSD on 128 GB.
+pub const FLASH_CACHE_BYTES_PER_TOKEN: u64 = FLASH_PERSISTENT_BYTES_PER_TOKEN * 5 / 2;
 // Indexer history, pooled summaries, metadata and transactional copies remain
 // proportional to logical context. Selected KV gathers are separately bounded.
 pub const FLASH_TIERED_CACHE_BYTES_PER_TOKEN: u64 = 16_384;
@@ -380,18 +415,43 @@ pub fn flash_cache_cost(tiered: bool) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn flash_root() -> serde_json::Value {
+        let mut root: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen38_flash_next/config.json"
+        ))
+        .unwrap();
+        // The Flash-Next fixture omits the checkpoint's base quantization.
+        root["quantization"] = serde_json::json!({"bits": 4, "group_size": 32, "mode": "affine"});
+        root
+    }
+
+    fn checkpoint_accepts(root: &serde_json::Value) -> bool {
+        let cfg = super::super::config::from_root(root).unwrap();
+        validate_checkpoint(root, &cfg).is_ok()
+    }
+
     #[test]
-    fn low_memory_defaults_bound_cache_without_relaxing_state_cost() {
-        let low = FlashLoadRequest::new(24 * GIB, 1, 4096, 512, 0);
-        assert_eq!(low.expert_cache_limit_bytes, 4 * GIB);
-        assert_eq!(
-            FlashLoadRequest::new(56 * GIB, 2, 8192, 512, 0).expert_cache_limit_bytes,
-            8 * GIB
-        );
-        assert_eq!(
-            FlashLoadRequest::new(100 * GIB, 4, 32768, 2048, 0).expert_cache_limit_bytes,
-            16 * GIB
-        );
-        assert_eq!(FLASH_CACHE_BYTES_PER_TOKEN, 196_608);
+    fn expert_cache_defaults_to_the_plan_headroom_without_relaxing_state_cost() {
+        for usable in [24 * GIB, 56 * GIB, 100 * GIB] {
+            assert_eq!(
+                FlashLoadRequest::new(usable, 1, 4096, 512, 0).expert_cache_limit_bytes,
+                u64::MAX
+            );
+        }
+        assert_eq!(FLASH_CACHE_BYTES_PER_TOKEN, 71_040);
+        assert_eq!(flash_cache_cost(false).0, 71_040);
+        assert_eq!(flash_cache_cost(true).0, 16_384);
+    }
+
+    #[test]
+    fn checkpoint_geometry_is_flash_next_only() {
+        assert!(checkpoint_accepts(&flash_root()));
+        let mut qwen4_heads = flash_root();
+        qwen4_heads["text_config"]["num_attention_heads"] = 16.into();
+        assert!(!checkpoint_accepts(&qwen4_heads));
+        let mut qwen4_quant_group = flash_root();
+        qwen4_quant_group["quantization"]["group_size"] = 64.into();
+        assert!(!checkpoint_accepts(&qwen4_quant_group));
     }
 }

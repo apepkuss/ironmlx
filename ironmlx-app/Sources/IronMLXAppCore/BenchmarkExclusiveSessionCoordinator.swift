@@ -38,6 +38,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
         client: BackendModelManaging,
         targetModel: String,
         targetModelPath: String,
+        targetNgramTable: String? = nil,
         validateModelPath: BenchmarkModelPathValidator? = nil,
         audioResources: (@Sendable (String) throws -> BackendAudioResources?)? = nil,
         loadActivity: ModelLoadActivityCenter? = nil
@@ -93,6 +94,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
                 setDefault: true,
                 pinned: targetWasPinned,
                 promptLookup: targetPromptLookup,
+                ngramTable: targetNgramTable,
                 audio: try audioResources?(targetModel),
                 decision: nil
             )
@@ -125,6 +127,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
         setDefault: Bool,
         pinned: Bool,
         promptLookup: BackendPromptLookupConfig?,
+        ngramTable: String?,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse {
@@ -136,6 +139,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
                 maxCacheCap: nil,
                 pinned: pinned,
                 promptLookup: promptLookup,
+                ngramTable: ngramTable,
                 audio: audio,
                 decision: decision
             )
@@ -148,6 +152,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
                 maxCacheCap: nil,
                 pinned: pinned,
                 promptLookup: promptLookup,
+                ngramTable: ngramTable,
                 audio: audio,
                 decision: decision
             )
@@ -217,6 +222,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
                     setDefault: false,
                     pinned: model.pinned,
                     promptLookup: model.promptLookup,
+                    ngramTable: model.ngramTable,
                     audio: model.audio,
                     decision: model.decision
                 )
@@ -360,6 +366,9 @@ private struct BenchmarkLoadedModelSnapshot: Equatable, Sendable {
     var pinned: Bool
     var maxPositionEmbeddings: Int
     var promptLookup: BackendPromptLookupConfig?
+    /// The n-gram table mode the model was loaded with, so a restore asks
+    /// for the same mode instead of the default.
+    var ngramTable: String?
 
     var decision: BackendDecisionSettings?
     var audio: BackendAudioResources?
@@ -375,6 +384,7 @@ private struct BenchmarkLoadedModelSnapshot: Equatable, Sendable {
         self.pinned = model.pinned
         self.maxPositionEmbeddings = model.maxPositionEmbeddings
         self.promptLookup = model.promptLookup
+        self.ngramTable = model.ngramTable?.requested
     }
 
     func backendInfo(isDefault: Bool) -> BackendLoadedModelInfo {

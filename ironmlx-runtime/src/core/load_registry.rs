@@ -595,6 +595,14 @@ impl LoadTracker {
         });
     }
 
+    /// Report `warning` with the result once the model loads, unless the
+    /// load already has one.
+    pub fn add_warning(&self, warning: LoadWarning) {
+        self.shared.with_entry(&self.load_id, |entry, _| {
+            entry.warning.get_or_insert(warning);
+        });
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.observer.is_cancelled()
     }

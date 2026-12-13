@@ -1217,6 +1217,25 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     #expect(scanner.scan().first?.readiness?.isLoadable == false)
 }
 
+@Test func localModelScannerOffersQwen4EffortsAClientCanRequest() throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    _ = try writeVerifiedTestSnapshot(
+        root: root, repoID: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        files: [
+            "config.json": Data(#"{"model_type":"qwen4_moe"}"#.utf8),
+            "tokenizer_config.json": Data("{}".utf8),
+            "model.safetensors": Data("weights".utf8),
+        ]
+    )
+    let reasoning = try #require(LocalModelScanner(rootURL: root).scan().first?.reasoning)
+    // Agent configurations send each of these as `reasoning_effort`; the
+    // template's own `off` is reached by turning thinking off instead.
+    #expect(reasoning.nativeEfforts == ["low", "high", "xhigh"])
+    #expect(reasoning.defaultEffort == "high")
+    #expect(reasoning.supportsDisable)
+}
+
 @Test func localModelScannerReadsInklingVisionContextAndReasoning() throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1316,8 +1335,10 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     #expect(model.capabilities?.supportsVision == vision)
     #expect(model.capabilities?.supportsMtp == false)
     #expect(scanner.supportsActiveKvOffload(for: targetID) == false)
+    // KV offload does not extend Flash's context: the load leaves the cap to
+    // the backend, which keeps its default for Flash-Next.
     let parameters = ModelParameterStore(url: root.appendingPathComponent("parameters.json"))
     #expect(
         ModelLoadParameters.maxCacheCap(
-            for: targetID, scanner: scanner, parameterStore: parameters, activeKvOffloadEnabled: true) == 32768)
+            for: targetID, scanner: scanner, parameterStore: parameters, activeKvOffloadEnabled: true) == nil)
 }

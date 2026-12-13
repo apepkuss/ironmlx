@@ -529,6 +529,8 @@
   .ds-progress-track { flex: 1; min-width: 0; height: 4px; overflow: hidden; border-radius: 2px; background: var(--ds-surface-2); }
   .ds-progress-fill { display: block; width: 0; height: 100%; border-radius: inherit; background: var(--ds-blue); transition: width 0.3s ease; }
   .ds-progress-pct { flex: none; font-variant-numeric: tabular-nums; }
+  /* Work whose length is unknown: a sliding segment instead of a fill at 0%. */
+  .ds-progress.is-indeterminate .ds-progress-fill { width: 34%; transition: none; animation: model-load-slide 1.4s ease-in-out infinite; }
   /* Split button: the main part loads as usual, the arrow lists the other ways. */
   .ds-split { display: inline-flex; }
   .ds-split > .action-btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
@@ -546,6 +548,7 @@
   .ds-split .action-btn:focus-visible { outline: 2px solid var(--ds-blue); outline-offset: 1px; }
   @media (prefers-reduced-motion: reduce) {
     .ds-progress-fill { transition: none; }
+    .ds-progress.is-indeterminate .ds-progress-fill { animation: none; }
     .ds-model-row.model-just-imported,
     .ds-model-row.model-load-focus { animation: none; }
   }
@@ -3097,6 +3100,10 @@
     min-width: 0;
   }
 
+  .model-params-sampling-row {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
   .model-params-setting-row .modal-field > label,
   .model-params-setting-row .field-label-with-help {
     display: flex;
@@ -3150,14 +3157,16 @@
   }
 
   @media (max-width: 620px) {
-    .model-params-setting-row {
+    .model-params-setting-row,
+    .model-params-sampling-row {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
 
   @media (max-width: 420px) {
     .decision-metadata-row .modal-field:last-child { grid-column: auto; }
-    .model-params-setting-row {
+    .model-params-setting-row,
+    .model-params-sampling-row {
       grid-template-columns: minmax(0, 1fr);
     }
     #tts-details-modal .model-params-setting-row {
@@ -6031,8 +6040,8 @@
         <div class="settings-row-right"><div class="slider-row"><input type="range" min="1" max="10" value="10" id="cfg-cold-cache"><span class="slider-value">10GB</span></div></div>
       </div>
       <div class="settings-row ds-sub-row" id="prefix-save-mode-row">
-        <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="prefix_save_mode">Flash prefix saving</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="prefix_save_help">Adaptive copies a budgeted snapshot and saves it in the background; it may skip saving. Sync waits until the save is durable. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache. Sync stays the default until more hardware is validated.</div><div class="settings-row-desc" id="prefix-persistence-status" aria-live="polite"></div></div>
-        <div class="settings-row-right"><select id="cfg-prefix-save-mode" style="min-width:160px;"><option value="sync" data-i18n="prefix_save_sync">Sync (fallback)</option><option value="auto" data-i18n="prefix_save_auto">Adaptive</option></select></div>
+        <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="prefix_save_mode">Flash prefix saving</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="prefix_save_help">Adaptive (default) writes to disk in the background, so replies do not wait for the save; under memory pressure it may skip one. Sync waits until each save is on disk. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache.</div><div class="settings-row-desc" id="prefix-persistence-status" aria-live="polite"></div></div>
+        <div class="settings-row-right"><select id="cfg-prefix-save-mode" style="min-width:160px;"><option value="auto" data-i18n="prefix_save_auto">Adaptive</option><option value="sync" data-i18n="prefix_save_sync">Sync (fallback)</option></select></div>
       </div>
       <div class="settings-row">
         <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="kv_quant">KV cache compression</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="kv_quant_desc">Use TurboQuant to reduce runtime KV Cache memory usage for long contexts. K3V3 saves more memory, K4V4 is more conservative, and K3V4 is the recommended balanced option. Compression is lossy, so output for the same prompt can differ from running without it. DFlash2 mode does not use this compression.</div></div>
@@ -6492,12 +6501,13 @@
       <div class="modal-row model-params-setting-row model-params-capacity-row">
         <div class="modal-field"><div class="field-label-with-help"><label for="modal-max-tokens" data-i18n="max_context_tokens">MAX CONTEXT TOKENS</label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About max context tokens" data-i18n-aria-label="max_context_tokens_help_label" aria-describedby="max-context-tokens-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="max-context-tokens-help" role="tooltip" data-i18n="max_context_tokens_help">Runtime KV cache limit for one sequence. Input and generated tokens share this context; this is not the output limit.</span></span></div><input type="text" placeholder="--" id="modal-max-tokens"></div>
         <div class="modal-field"><div class="field-label-with-help"><label for="modal-max-output-tokens" data-i18n="default_max_output_tokens">MAX OUTPUT TOKENS</label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About max output tokens" data-i18n-aria-label="default_max_output_tokens_help_label" aria-describedby="max-output-tokens-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="max-output-tokens-help" role="tooltip"><span class="profile-help-tooltip-title" data-i18n="default_max_output_tokens">MAX OUTPUT TOKENS</span><span class="profile-help-tooltip-body" data-i18n="default_max_output_tokens_help">Default token budget for a Chat Completions or Responses reply when the request omits its output budget.</span><span class="profile-help-tooltip-flow" data-i18n="default_max_output_tokens_help_budget">Reasoning and visible answer tokens share this budget. If it runs out, the answer may be cut off or may not appear at all.</span><span class="profile-help-tooltip-flow" data-i18n="default_max_output_tokens_help_priority">An explicit request value takes precedence. Leave this field empty to use the server default of 256.</span><span class="profile-help-tooltip-flow" data-i18n="default_max_output_tokens_help_scope">This is not the model's fixed output capability and does not change its context or KV cache size. The remaining context also limits usable output.</span></span></span></div><input type="text" inputmode="numeric" placeholder="256" id="modal-max-output-tokens"></div>
-        <div class="modal-field"><label for="modal-temperature">TEMPERATURE</label><input type="text" placeholder="0" id="modal-temperature"></div>
+        <div class="modal-field" id="modal-max-sequences-field"><div class="field-label-with-help"><label for="modal-max-sequences" data-i18n="model_max_sequences">CONCURRENT REQUESTS</label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About concurrent requests" data-i18n-aria-label="model_max_sequences_help_label" aria-describedby="model-max-sequences-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="model-max-sequences-help" role="tooltip"><span class="profile-help-tooltip-title" data-i18n="model_max_sequences">CONCURRENT REQUESTS</span><span class="profile-help-tooltip-body" data-i18n="model_max_sequences_help">How many requests this model processes at the same time. More requests raise total throughput, and each one reserves KV cache memory.</span><span class="profile-help-tooltip-flow" data-i18n="model_max_sequences_help_default">Shows “Concurrent requests” from Settings by default. Keep that value or leave the field empty to follow the setting when it changes.</span><span class="profile-help-tooltip-flow" data-i18n="model_max_sequences_help_apply">A change takes effect when the model reloads; a loaded model reloads after you save.</span><span class="profile-help-tooltip-flow" data-i18n="model_max_sequences_help_mtp">With MTP on, some models process only a few requests together and refuse a larger value.</span></span></span></div><input type="text" inputmode="numeric" id="modal-max-sequences"></div>
       </div>
-      <div class="modal-row model-params-setting-row" id="modal-causal-sampling-row">
-        <div class="modal-field"><label for="modal-top-p">TOP P</label><input type="text" placeholder="1.0" id="modal-top-p"></div>
-        <div class="modal-field"><label for="modal-top-k">TOP K</label><input type="text" placeholder="-1" id="modal-top-k"></div>
-        <div class="modal-field"><label for="modal-repeat-penalty">REPEAT PENALTY</label><input type="text" placeholder="1.0" id="modal-repeat-penalty"></div>
+      <div class="modal-row model-params-setting-row model-params-sampling-row" id="modal-causal-sampling-row">
+        <div class="modal-field"><label for="modal-temperature">TEMPERATURE</label><input type="text" placeholder="0" id="modal-temperature"></div>
+        <div class="modal-field" data-causal-sampling><label for="modal-top-p">TOP P</label><input type="text" placeholder="1.0" id="modal-top-p"></div>
+        <div class="modal-field" data-causal-sampling><label for="modal-top-k">TOP K</label><input type="text" placeholder="-1" id="modal-top-k"></div>
+        <div class="modal-field" data-causal-sampling><label for="modal-repeat-penalty">REPEAT PENALTY</label><input type="text" placeholder="1.0" id="modal-repeat-penalty"></div>
       </div>
       </div>
       <div id="modal-mtp-section" style="margin-top:2px;border-top:0.5px solid var(--border);padding-top:14px;">
@@ -6614,6 +6624,18 @@
             </span>
           </div>
           <button class="btn-cancel prompt-lookup-clear" type="button" onclick="clearSharedPromptLookup()" data-i18n="prompt_lookup_clear">Clear Reuse History</button>
+        </div>
+      </div>
+      <div id="modal-ngram-table-section" style="display:none;margin-top:14px;border-top:0.5px solid var(--border);padding-top:14px;">
+        <div class="modal-row">
+          <div class="modal-field">
+            <div class="field-label-with-help"><label for="modal-ngram-table"><span data-i18n="ngram_table_mode">N-GRAM TABLE</span> <span id="modal-ngram-table-size"></span></label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About the n-gram table" data-i18n-aria-label="ngram_table_help_label" aria-describedby="ngram-table-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="ngram-table-help" role="tooltip" data-i18n="ngram_table_help">This model looks up an n-gram table for every token. Keeping it in memory processes prompts faster; reading it from disk saves that memory. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.</span></span></div>
+            <select id="modal-ngram-table">
+              <option value="resident" data-i18n="ngram_table_resident">Keep in memory</option>
+              <option value="stream" data-i18n="ngram_table_stream">Read from disk</option>
+            </select>
+            <div class="model-params-scheduler-profile" id="modal-ngram-table-status" hidden></div>
+          </div>
         </div>
       </div>
     </div>
@@ -6779,6 +6801,7 @@
       catalog_assistant: "Acceleration assistants",
       catalog_reasoning: "Reasoning",
       catalog_tools: "Tool calls",
+      catalog_mtp: "Embedded MTP",
       catalog_verified: "Runtime verified",
       catalog_compatible: "Architecture compatible · Runtime unverified",
       catalog_help_label: "About the supported models",
@@ -7189,9 +7212,12 @@
       model_show_files: "Show model files",
       err_download_only_not_allowed: "This task cannot be continued as a file-only download. Resolve the download error first.",
       download_status_incompatible: "Incompatible model",
+      download_status_starting: "Starting…",
       download_view_supported: "View supported models",
       err_unsupported_model_architecture: "This version of IronMLX does not support the {model_type} architecture. Choose a model from Supported Models.",
       err_unsupported_model_metadata: "This model has an unsupported architecture, quantization format, or configuration. Choose a model from Supported Models.",
+      err_repo_missing_metadata: "This version of IronMLX does not support this model.",
+      err_insufficient_memory: "This Mac does not have enough memory to run this model (about {required} needed, {available} available).",
       download_generic_failed: "Download failed.",
       err_download_tls_failed: "The secure connection to the model download server failed. Check your network or proxy settings, then retry. Downloaded data is retained.",
       err_download_network_timeout: "The model download connection timed out. Check your network or proxy settings, then retry. Downloaded data is retained.",
@@ -7286,6 +7312,16 @@
       warn_scheduler_profile_hardware_mismatch: "This model's scheduler profile was generated on different hardware, so the default scheduler configuration is used this time. Tune it again on this Mac to get scheduling suited to this machine.",
       warn_scheduler_profile_unusable: "This model's scheduler profile can't be used (the file is damaged or no longer valid), so the default scheduler configuration is used this time. Tune it again in Models → Tuning.",
       warn_model_reload_deferred: "The model is processing requests. New parameters will be applied automatically after the model becomes idle.",
+      ngram_table_mode: "N-GRAM TABLE",
+      ngram_table_help_label: "About the n-gram table",
+      ngram_table_help: "This model looks up an n-gram table for every token. Keeping it in memory processes prompts faster; reading it from disk saves that memory. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.",
+      ngram_table_resident: "Keep in memory",
+      ngram_table_stream: "Read from disk",
+      ngram_table_now_resident: "Loaded now: kept in memory",
+      ngram_table_now_stream: "Loaded now: read from disk",
+      ngram_table_now_fallback: "Loaded now: read from disk. Keeping it in memory needs {required} GB, but only {available} GB was left",
+      warn_max_sequences_lowered: "This load runs {effective} requests at a time instead of the {requested} set in “Concurrent requests”: that is the most that fits beside the model's experts in memory, which keeps it fast. Your setting is unchanged.",
+      warn_ngram_table_streamed: "The n-gram table needs {required} GB to stay in memory, but only {available} GB was left beside the rest of the model. This load reads it from disk; your setting is unchanged.",
       err_benchmark_oom: "Insufficient GPU memory for {batch_size}x batch (pp{pp}). Estimated need: {need_mb}MB, available: {avail_mb}MB. Try reducing batch size or prompt length.",
       err_benchmark_active_requests: "Benchmark cannot start while requests are running or queued. Active: {active_requests}, queued: {queued_requests}.",
       err_benchmark_already_running: "A benchmark session is already running.",
@@ -7302,7 +7338,7 @@
       max_context_tokens: "MAX CONTEXT TOKENS",
       default_max_output_tokens: "MAX OUTPUT TOKENS",
       context_size_help_label: "About context size", context_size_help: "Read-only model context window from its configuration. It does not set the runtime context limit.",
-      max_context_tokens_help_label: "About max context tokens", max_context_tokens_help: "Runtime KV cache limit per sequence. Input and generated tokens share this context; this is not the output limit.",
+      max_context_tokens_help_label: "About max context tokens", max_context_tokens_help: "Runtime KV cache limit per sequence. Input and generated tokens share this context; this is not the output limit. Leave blank for Auto: IronMLX picks what this model can hold on this Mac.",
       default_max_output_tokens_help_label: "About max output tokens", default_max_output_tokens_help: "Used as this model's per-reply output budget when Chat Completions or Responses requests omit their output budget.",
       default_max_output_tokens_help_budget: "Reasoning and visible answer tokens share the budget. If it runs out, the answer may be incomplete or may not begin at all.",
       default_max_output_tokens_help_priority: "Chat requests prefer max_completion_tokens, then max_tokens; Responses uses max_output_tokens. Explicit request values take precedence. Leave blank to use 256.",
@@ -7367,7 +7403,7 @@
       hot_cache: "Memory cache limit", hot_cache_desc: "In-memory prefix cache for frequent requests.", hot_cache_help_title: "How the memory cache works", hot_cache_help_body: "Keeps frequently used prompt prefixes in memory. Auto sizes the limit from system unified memory, up to 8GB; turn Auto off to set your own limit.",
       cold_cache: "SSD cache limit", cold_cache_desc: "Limits SSD Prefix Cache disk usage.", cold_cache_help_title: "How SSD cache works", cold_cache_help_body: "Keeps prefix cache data on local SSD so repeated long prompts skip prefill. The default and the maximum follow the free disk space.",
       prefix_save_mode: "Flash prefix saving",
-      prefix_save_help: "Adaptive copies a budgeted snapshot and saves it in the background; it may skip saving. Sync waits until the save is durable. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache. Sync stays the default until more hardware is validated.",
+      prefix_save_help: "Adaptive (default) writes to disk in the background, so replies do not wait for the save; under memory pressure it may skip one. Sync waits until each save is on disk. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache.",
       prefix_save_sync: "Sync (fallback)",
       prefix_save_auto: "Adaptive",
       prefix_save_status: "Process: {status} · pending {pending} · committed {committed} · peak reserved {reserved}/{budget} · RAM / pending / SSD hits: {hits}",
@@ -7430,9 +7466,18 @@
       params_saved: "Model parameters saved.",
       params_reloaded: "Model parameters applied. The model has been reloaded.",
       params_reload_deferred: "Model parameters saved. The model is processing requests and will reload automatically when it becomes idle.",
-      params_invalid_max_tokens: "MAX CONTEXT TOKENS must be a positive integer.",
+      params_invalid_max_tokens: "MAX CONTEXT TOKENS must be a positive integer, or empty for Auto.",
       params_max_tokens_exceeds_context: "MAX CONTEXT TOKENS cannot exceed the model context window ({context}).",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens must be a positive integer, or empty for Auto.",
+      model_max_sequences: "CONCURRENT REQUESTS",
+      model_max_sequences_help_label: "About concurrent requests",
+      model_max_sequences_help: "How many requests this model processes at the same time. More requests raise total throughput, and each one reserves KV cache memory.",
+      model_max_sequences_help_default: "Shows “Concurrent requests” from Settings by default. Keep that value or leave the field empty to follow the setting when it changes.",
+      model_max_sequences_help_apply: "A change takes effect when the model reloads; a loaded model reloads after you save.",
+      model_max_sequences_help_mtp: "With MTP on, some models process only a few requests together and refuse a larger value.",
+      params_invalid_max_sequences: "CONCURRENT REQUESTS must be a positive integer, or empty to follow the global setting.",
+      err_mtp_max_sequences_exceeded: "With MTP on, this model processes at most {limit} requests together. Set its CONCURRENT REQUESTS to {limit} or fewer, or turn off MTP.",
+      err_invalid_max_sequences: "CONCURRENT REQUESTS must be a positive integer.",
       restart_confirm: "Some settings require a server restart to take effect. Restart now?",
       server_restarted: "Server has been restarted successfully.",
       server_restarted_model_loaded: "Server has been restarted and the default model is loaded.",
@@ -7652,6 +7697,7 @@
       catalog_assistant: "加速辅助模型",
       catalog_reasoning: "推理内容",
       catalog_tools: "工具调用",
+      catalog_mtp: "内嵌 MTP",
       catalog_verified: "已有运行验证",
       catalog_compatible: "架构兼容 · 待运行验证",
       catalog_help_label: "关于支持的模型",
@@ -8062,9 +8108,12 @@
       model_show_files: "查看模型文件",
       err_download_only_not_allowed: "该任务不能以仅下载方式继续，请先解决下载错误。",
       download_status_incompatible: "模型不兼容",
+      download_status_starting: "正在开始…",
       download_view_supported: "查看支持模型",
       err_unsupported_model_architecture: "当前版本的 IronMLX 不支持 {model_type} 架构，请从“支持模型”中选择其他模型。",
       err_unsupported_model_metadata: "该模型的架构、量化格式或配置不受当前版本支持，请从“支持模型”中选择其他模型。",
+      err_repo_missing_metadata: "当前版本的 IronMLX 不支持该模型。",
+      err_insufficient_memory: "这台 Mac 的内存不足以运行该模型（约需 {required}，可用 {available}）。",
       download_generic_failed: "下载失败。",
       err_download_tls_failed: "无法与模型下载服务器建立安全连接，请检查网络或代理设置后重试。已下载的数据会保留。",
       err_download_network_timeout: "连接模型下载服务器超时，请检查网络或代理设置后重试。已下载的数据会保留。",
@@ -8110,7 +8159,7 @@
       err_backend_load_error: "后端拒绝加载模型：{detail}",
       err_model_required: "请先选择一个模型。",
       err_model_directory_not_found: "模型目录不存在。请重新下载模型，或选择有效的本地模型。",
-      err_invalid_max_cache_cap: "MAX CONTEXT TOKENS 必须大于或等于 1。",
+      err_invalid_max_cache_cap: "「最大上下文 Token 数」必须大于或等于 1。",
       err_model_not_loaded: "该模型尚未加载。请先加载模型后再重试。",
       err_model_not_registered: "该模型尚未注册。请先确认模型已下载，并已出现在模型管理列表中。",
       err_all_models_pinned: "所有已加载的模型都被固定，无法自动释放空间。请先取消固定后再加载。",
@@ -8123,7 +8172,7 @@
       err_model_reload_busy: "模型正在处理请求，请等待模型空闲后再切换版本。",
       err_model_memory_limit_exceeded: "已达到模型内存限制，无法加载新模型。请先卸载暂不使用的已加载模型，或在【设置】中调高「模型内存上限」/切换为自动后重试。",
       err_total_memory_limit_exceeded: "已达到总内存限制，无法加载新模型。请先卸载暂不使用的已加载模型，或在【设置】中调高「总内存上限」/切换为自动后重试。",
-      err_kv_memory_budget_exceeded: "KV cache 内存预算不足。长上下文模型请在开启【前缀缓存】的同时开启【活跃 KV Cache 分层卸载】，或调低「并发请求数」/ MAX CONTEXT TOKENS 后重试。",
+      err_kv_memory_budget_exceeded: "KV cache 内存预算不足。长上下文模型请在开启【前缀缓存】的同时开启【活跃 KV Cache 分层卸载】，或调低「并发请求数」/「最大上下文 Token 数」后重试。",
       err_mtp_model_dir_required: "请先选择本地 MTP 权重，再启用 MTP 加速。",
       err_mtp_base_model_not_found: "基础模型目录不存在。请重新下载模型后再试。",
       err_mtp_model_not_found: "选择的 MTP 权重在本地不可用。请重新下载 MTP 权重，或选择其他权重。",
@@ -8132,7 +8181,7 @@
       err_mtp_invalid_config: "MTP 权重的配置文件无效。请重新下载权重，或选择其他权重。",
       err_mtp_invalid_draft_tokens: "MTP Draft Tokens 必须是有效的正数。",
       err_mtp_incompatible: "选择的 MTP 权重与当前基础模型不兼容。请选择匹配的 MTP 权重后重试。",
-      err_memory_budget_exceeded: "KV cache 内存预算不足。当前「并发请求数」设置（{max_sequences}）和该模型的逻辑 MAX CONTEXT TOKENS（{max_cache_cap}）会超过驻留预算。长上下文请在开启【前缀缓存】的同时开启【活跃 KV Cache 分层卸载】，或调低「并发请求数」/ MAX CONTEXT TOKENS 后重试。",
+      err_memory_budget_exceeded: "KV cache 内存预算不足。当前「并发请求数」设置（{max_sequences}）和该模型的逻辑「最大上下文 Token 数」（{max_cache_cap}）会超过驻留预算。长上下文请在开启【前缀缓存】的同时开启【活跃 KV Cache 分层卸载】，或调低「并发请求数」/「最大上下文 Token 数」后重试。",
       err_cache_init_failed: "本地 KV 缓存初始化失败：{detail}",
       err_model_path_not_found: "本地找不到模型 \"{name}\"，请先从 HuggingFace 或 ModelScope 下载，或检查 Repo ID 是否正确。",
       err_hf_api_init_failed: "HuggingFace 下载器初始化失败：{detail}",
@@ -8159,6 +8208,16 @@
       warn_scheduler_profile_hardware_mismatch: "该模型的 scheduler profile 是在其他硬件上生成的，本次使用默认调度配置。在本机重新调优即可获得适合本机的调度。",
       warn_scheduler_profile_unusable: "该模型的 scheduler profile 无法使用（文件损坏或已失效），本次使用默认调度配置。请在「模型 → 性能调优」中重新调优。",
       warn_model_reload_deferred: "模型正在处理请求，新参数将在该模型空闲后自动重新加载。",
+      ngram_table_mode: "N-GRAM 表",
+      ngram_table_help_label: "了解 n-gram 表",
+      ngram_table_help: "该模型每个 token 都要查 n-gram 表。常驻内存时提示词处理更快；从磁盘读取可省下这部分内存。若加载时内存放不下，本次加载会改为从磁盘读取并提示你。",
+      ngram_table_resident: "常驻内存",
+      ngram_table_stream: "从磁盘读取",
+      ngram_table_now_resident: "当前加载：常驻内存",
+      ngram_table_now_stream: "当前加载：从磁盘读取",
+      ngram_table_now_fallback: "当前加载：从磁盘读取。常驻需要 {required} GB，但只剩 {available} GB",
+      warn_max_sequences_lowered: "本次加载同时运行 {effective} 个请求，而不是「并发请求数」设置的 {requested} 个：这是专家权重常驻内存时最多能容纳的数量，可以保持速度。你的设置保持不变。",
+      warn_ngram_table_streamed: "n-gram 表常驻需要 {required} GB，但模型其余部分之外只剩 {available} GB。本次加载改为从磁盘读取，你的设置保持不变。",
       err_benchmark_oom: "GPU 显存不足以跑 {batch_size}x batch (pp{pp})。预估需要 {need_mb}MB，可用 {avail_mb}MB。请减小批大小或 prompt 长度。",
       err_benchmark_active_requests: "当前仍有推理请求正在执行或排队，无法启动基准测试。活跃：{active_requests}，排队：{queued_requests}。",
       err_benchmark_already_running: "已有一个基准测试会话正在运行。",
@@ -8171,19 +8230,19 @@
       dl_from_hf: "从 HuggingFace 下载", repo_id: "仓库 ID", optional: "（可选）", download: "下载",
       dl_from_ms: "从 ModelScope 下载", ms_repo_id: "仓库 ID", ms_browse: "浏览模型",
       search_hf: "搜索 HuggingFace", hf_model_query: "模型名称或仓库 ID", search_hf_placeholder: "输入模型名称或组织/模型", sort_by: "排序方式", trending: "热门趋势", most_downloads: "下载最多", recently_created: "最近创建", recently_updated: "最近更新", most_params: "参数最多", least_params: "参数最少", search: "搜索",
-      model_param_settings: "模型参数设置", context_size: "CONTEXT SIZE",
-      max_context_tokens: "MAX CONTEXT TOKENS",
-      default_max_output_tokens: "MAX OUTPUT TOKENS",
+      model_param_settings: "模型参数设置", context_size: "上下文窗口",
+      max_context_tokens: "最大上下文 Token 数",
+      default_max_output_tokens: "最大输出 Token 数",
       context_size_help_label: "关于上下文长度", context_size_help: "只读：从模型配置读取的上下文长度，不用于设置运行时上限。",
-      max_context_tokens_help_label: "关于最大上下文 Token 数", max_context_tokens_help: "每条序列的运行时 KV Cache 上限。输入与生成内容共享该容量；这不是输出上限。",
-      default_max_output_tokens_help_label: "关于 MAX OUTPUT TOKENS", default_max_output_tokens_help: "Chat Completions 或 Responses 请求未指定输出预算时，此值作为该模型每次回答的默认输出预算。",
+      max_context_tokens_help_label: "关于最大上下文 Token 数", max_context_tokens_help: "每条序列的运行时 KV Cache 上限。输入与生成内容共享该容量；这不是输出上限。留空表示自动：IronMLX 按这台 Mac 能为该模型容纳的容量选择。",
+      default_max_output_tokens_help_label: "关于最大输出 Token 数", default_max_output_tokens_help: "Chat Completions 或 Responses 请求未指定输出预算时，此值作为该模型每次回答的默认输出预算。",
       default_max_output_tokens_help_budget: "推理过程（reasoning）与可见正文共同消耗预算；耗尽时，正文可能不完整，甚至还未开始输出。",
       default_max_output_tokens_help_priority: "Chat 请求优先使用 max_completion_tokens，其次为 max_tokens；Responses 使用 max_output_tokens。请求值优先；此处留空则默认 256。",
-      default_max_output_tokens_help_scope: "这不是模型固定的输出能力上限，也不修改 CONTEXT SIZE 或 MAX CONTEXT TOKENS；剩余上下文空间还会限制实际可输出长度。",
+      default_max_output_tokens_help_scope: "这不是模型固定的输出能力上限，也不修改「上下文窗口」或「最大上下文 Token 数」；剩余上下文空间还会限制实际可输出长度。",
       reasoning_capability: "推理能力", reasoning_native_efforts: "原生推理等级", reasoning_default_effort: "默认推理等级",
       reasoning_supported_disable: "支持 · 可关闭", reasoning_supported: "支持",
       reasoning_metadata_help_label: "关于推理能力", reasoning_metadata_help: "基于已验证的 Chat Template 契约检测。关闭推理使用 enable_thinking=false；off 不是模型的原生推理等级。",
-      params_invalid_max_output_tokens: "MAX OUTPUT TOKENS 必须是正整数，或留空。",
+      params_invalid_max_output_tokens: "「最大输出 Token 数」必须是正整数，或留空。",
       model_alias: "模型别名", model_type: "模型类型", auto_detect: "自动检测",
       max_token_count: "最大 Token 数", temperature: "温度", repeat_penalty: "重复惩罚", ttl_seconds: "TTL（秒）",
       load_defaults: "加载默认值", default_hint: "留空则使用全局默认值",
@@ -8240,7 +8299,7 @@
       hot_cache: "内存缓存上限", hot_cache_desc: "用于频繁访问的前缀缓存。", hot_cache_help_title: "内存缓存的作用", hot_cache_help_body: "把常用的提示词前缀保存在内存中。自动模式按系统统一内存估算，上限为 8GB；关闭【自动】可自行设定。",
       cold_cache: "SSD 缓存上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁盘占用。", cold_cache_help_title: "SSD 缓存的作用", cold_cache_help_body: "把前缀缓存数据保存到本地 SSD，重复的长提示词可省去预填充。默认值和最大值随磁盘可用空间调整。",
       prefix_save_mode: "Flash 前缀保存",
-      prefix_save_help: "自适应模式按预算复制快照并在后台写入，条件不足时跳过保存；同步模式等待持久化完成。适用于 Flash 普通和 DFlash2 路径，受“前缀缓存”开关控制。更多机型验证完成前默认保持同步。",
+      prefix_save_help: "自适应（默认）在后台写盘，回复不必等待保存完成；内存紧张时可能跳过个别保存。同步模式等每次保存写入磁盘后再继续。适用于 Flash 普通和 DFlash2 路径，受“前缀缓存”开关控制。",
       prefix_save_sync: "同步（回退）",
       prefix_save_auto: "自适应",
       prefix_save_status: "进程：{status} · 待完成 {pending} · 已提交 {committed} · 峰值预留 {reserved}/{budget} · 内存／待写快照／SSD 命中：{hits}",
@@ -8303,9 +8362,18 @@
       params_saved: "模型参数已保存。",
       params_reloaded: "模型参数已生效，模型已重新加载。",
       params_reload_deferred: "模型参数已保存。该模型正在处理请求，将在空闲后自动重新加载。",
-      params_invalid_max_tokens: "MAX CONTEXT TOKENS 必须是正整数。",
-      params_max_tokens_exceeds_context: "MAX CONTEXT TOKENS 不能超过模型上下文窗口（{context}）。",
+      params_invalid_max_tokens: "「最大上下文 Token 数」必须是正整数，或留空表示自动。",
+      params_max_tokens_exceeds_context: "「最大上下文 Token 数」不能超过模型上下文窗口（{context}）。",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens 必须是正整数；留空则使用自动值。",
+      model_max_sequences: "并发请求数",
+      model_max_sequences_help_label: "关于并发请求数",
+      model_max_sequences_help: "该模型同时处理的请求数。数值越大总吞吐越高，每个请求都会占用一份 KV Cache 内存。",
+      model_max_sequences_help_default: "默认显示设置中的「并发请求数」；保持该值或留空，模型会随该设置变化。",
+      model_max_sequences_help_apply: "修改在模型重新加载后生效；已加载的模型保存后会自动重新加载。",
+      model_max_sequences_help_mtp: "开启 MTP 时，部分模型一次只能同时处理少量请求，超出会被拒绝。",
+      params_invalid_max_sequences: "「并发请求数」必须是正整数；留空则跟随全局设置。",
+      err_mtp_max_sequences_exceeded: "开启 MTP 时，该模型最多同时处理 {limit} 个请求。请把「并发请求数」设为 {limit} 或更小，或关闭 MTP。",
+      err_invalid_max_sequences: "「并发请求数」必须是正整数。",
       restart_confirm: "部分设置需要重启服务才能生效。是否立即重启？",
       server_restarted: "服务已重启成功。",
       server_restarted_model_loaded: "服务已重启，默认模型已加载。",
@@ -8525,6 +8593,7 @@
       catalog_assistant: "加速輔助模型",
       catalog_reasoning: "推理內容",
       catalog_tools: "工具呼叫",
+      catalog_mtp: "內嵌 MTP",
       catalog_verified: "已有執行驗證",
       catalog_compatible: "架構相容 · 待執行驗證",
       catalog_help_label: "關於支援的模型",
@@ -8935,9 +9004,12 @@
       model_show_files: "查看模型檔案",
       err_download_only_not_allowed: "此任務無法以僅下載方式繼續，請先解決下載錯誤。",
       download_status_incompatible: "模型不相容",
+      download_status_starting: "正在開始…",
       download_view_supported: "查看支援模型",
       err_unsupported_model_architecture: "目前版本的 IronMLX 不支援 {model_type} 架構，請從「支援模型」中選擇其他模型。",
       err_unsupported_model_metadata: "此模型的架構、量化格式或設定不受目前版本支援，請從「支援模型」中選擇其他模型。",
+      err_repo_missing_metadata: "目前版本的 IronMLX 不支援此模型。",
+      err_insufficient_memory: "這台 Mac 的記憶體不足以執行此模型（約需 {required}，可用 {available}）。",
       download_generic_failed: "下載失敗。",
       err_download_tls_failed: "無法與模型下載伺服器建立安全連線，請檢查網路或代理設定後重試。已下載的資料會保留。",
       err_download_network_timeout: "連線模型下載伺服器逾時，請檢查網路或代理設定後重試。已下載的資料會保留。",
@@ -8991,7 +9063,7 @@
       err_backend_load_error: "後端拒絕載入模型：{detail}",
       err_model_required: "請先選擇一個模型。",
       err_model_directory_not_found: "模型目錄不存在。請重新下載模型，或選擇有效的本地模型。",
-      err_invalid_max_cache_cap: "MAX CONTEXT TOKENS 必須大於或等於 1。",
+      err_invalid_max_cache_cap: "「最大上下文 Token 數」必須大於或等於 1。",
       err_model_not_loaded: "該模型尚未載入。請先載入模型後再重試。",
       err_model_not_registered: "該模型尚未註冊。請先確認模型已下載，並已出現在模型管理列表中。",
       err_all_models_pinned: "所有已載入的模型都被釘選，無法自動釋出空間。請先取消釘選後再載入。",
@@ -9004,7 +9076,7 @@
       err_model_reload_busy: "模型正在處理請求，請等待模型閒置後再切換版本。",
       err_model_memory_limit_exceeded: "已達到模型記憶體限制，無法載入新模型。請先卸載暫不使用的已載入模型，或在【設定】中調高「模型記憶體上限」/切換為自動後重試。",
       err_total_memory_limit_exceeded: "已達到總記憶體限制，無法載入新模型。請先卸載暫不使用的已載入模型，或在【設定】中調高「總記憶體上限」/切換為自動後重試。",
-      err_kv_memory_budget_exceeded: "KV cache 記憶體預算不足。長上下文模型請在開啟【前綴快取】的同時開啟【活躍 KV Cache 分層卸載】，或調低「並行請求數」/ MAX CONTEXT TOKENS 後重試。",
+      err_kv_memory_budget_exceeded: "KV cache 記憶體預算不足。長上下文模型請在開啟【前綴快取】的同時開啟【活躍 KV Cache 分層卸載】，或調低「並行請求數」/「最大上下文 Token 數」後重試。",
       err_mtp_model_dir_required: "請先選擇本機 MTP 權重，再啟用 MTP 加速。",
       err_mtp_base_model_not_found: "基礎模型目錄不存在。請重新下載模型後再試。",
       err_mtp_model_not_found: "選擇的 MTP 權重在本機不可用。請重新下載 MTP 權重，或選擇其他權重。",
@@ -9013,7 +9085,7 @@
       err_mtp_invalid_config: "MTP 權重的設定檔無效。請重新下載權重，或選擇其他權重。",
       err_mtp_invalid_draft_tokens: "MTP Draft Tokens 必須是有效的正數。",
       err_mtp_incompatible: "選擇的 MTP 權重與目前基礎模型不相容。請選擇匹配的 MTP 權重後重試。",
-      err_memory_budget_exceeded: "KV cache 記憶體預算不足。目前「並行請求數」設定（{max_sequences}）和此模型的邏輯 MAX CONTEXT TOKENS（{max_cache_cap}）會超過駐留預算。長上下文請在開啟【前綴快取】的同時開啟【活躍 KV Cache 分層卸載】，或調低「並行請求數」/ MAX CONTEXT TOKENS 後重試。",
+      err_memory_budget_exceeded: "KV cache 記憶體預算不足。目前「並行請求數」設定（{max_sequences}）和此模型的邏輯「最大上下文 Token 數」（{max_cache_cap}）會超過駐留預算。長上下文請在開啟【前綴快取】的同時開啟【活躍 KV Cache 分層卸載】，或調低「並行請求數」/「最大上下文 Token 數」後重試。",
       err_cache_init_failed: "本地 KV 快取初始化失敗：{detail}",
       err_model_path_not_found: "本地找不到模型 \"{name}\"，請先從 HuggingFace 或 ModelScope 下載，或檢查 Repo ID 是否正確。",
       err_hf_api_init_failed: "HuggingFace 下載器初始化失敗：{detail}",
@@ -9040,6 +9112,16 @@
       warn_scheduler_profile_hardware_mismatch: "此模型的 scheduler profile 是在其他硬體上產生的，本次使用預設調度設定。在本機重新調校即可取得適合本機的調度。",
       warn_scheduler_profile_unusable: "此模型的 scheduler profile 無法使用（檔案損壞或已失效），本次使用預設調度設定。請在「模型 → 效能調校」中重新調校。",
       warn_model_reload_deferred: "模型正在處理請求，新參數將在該模型閒置後自動重新載入。",
+      ngram_table_mode: "N-GRAM 表",
+      ngram_table_help_label: "瞭解 n-gram 表",
+      ngram_table_help: "此模型每個 token 都要查 n-gram 表。常駐記憶體時提示詞處理更快；從磁碟讀取可省下這部分記憶體。若載入時記憶體放不下，本次載入會改為從磁碟讀取並提示你。",
+      ngram_table_resident: "常駐記憶體",
+      ngram_table_stream: "從磁碟讀取",
+      ngram_table_now_resident: "目前載入：常駐記憶體",
+      ngram_table_now_stream: "目前載入：從磁碟讀取",
+      ngram_table_now_fallback: "目前載入：從磁碟讀取。常駐需要 {required} GB，但只剩 {available} GB",
+      warn_max_sequences_lowered: "本次載入同時執行 {effective} 個請求，而不是「並行請求數」設定的 {requested} 個：這是專家權重常駐記憶體時最多能容納的數量，可以保持速度。你的設定保持不變。",
+      warn_ngram_table_streamed: "n-gram 表常駐需要 {required} GB，但模型其餘部分之外只剩 {available} GB。本次載入改為從磁碟讀取，你的設定保持不變。",
       err_benchmark_oom: "GPU 記憶體不足以執行 {batch_size}x batch (pp{pp})。預估需要 {need_mb}MB，可用 {avail_mb}MB。請減少批次大小或 prompt 長度。",
       bench_server_unavailable: "伺服器不可用，可能正在重新啟動，請稍後再試。",
       model_deleted: "模型已成功刪除。",
@@ -9047,19 +9129,19 @@
       dl_from_hf: "從 HuggingFace 下載", repo_id: "倉庫 ID", optional: "（可選）", download: "下載",
       dl_from_ms: "從 ModelScope 下載", ms_repo_id: "倉庫 ID", ms_browse: "瀏覽模型",
       search_hf: "搜尋 HuggingFace", hf_model_query: "模型名稱或儲存庫 ID", search_hf_placeholder: "輸入模型名稱或組織/模型", sort_by: "排序方式", trending: "熱門趨勢", most_downloads: "下載最多", recently_created: "最近建立", recently_updated: "最近更新", most_params: "參數最多", least_params: "參數最少", search: "搜尋",
-      max_context_tokens: "MAX CONTEXT TOKENS",
-      default_max_output_tokens: "MAX OUTPUT TOKENS",
+      max_context_tokens: "最大上下文 Token 數",
+      default_max_output_tokens: "最大輸出 Token 數",
       context_size_help_label: "關於上下文長度", context_size_help: "唯讀：從模型設定讀取的上下文長度，不用於設定執行時上限。",
-      max_context_tokens_help_label: "關於最大上下文 Token 數", max_context_tokens_help: "每條序列的執行時 KV Cache 上限。輸入與生成內容共用此容量；這不是輸出上限。",
-      default_max_output_tokens_help_label: "關於 MAX OUTPUT TOKENS", default_max_output_tokens_help: "Chat Completions 或 Responses 請求未指定輸出預算時，此值作為該模型每次回答的預設輸出預算。",
+      max_context_tokens_help_label: "關於最大上下文 Token 數", max_context_tokens_help: "每條序列的執行時 KV Cache 上限。輸入與生成內容共用此容量；這不是輸出上限。留空表示自動：IronMLX 依這台 Mac 能為該模型容納的容量選擇。",
+      default_max_output_tokens_help_label: "關於最大輸出 Token 數", default_max_output_tokens_help: "Chat Completions 或 Responses 請求未指定輸出預算時，此值作為該模型每次回答的預設輸出預算。",
       default_max_output_tokens_help_budget: "推理過程（reasoning）與可見正文共同消耗預算；耗盡時，正文可能不完整，甚至尚未開始輸出。",
       default_max_output_tokens_help_priority: "Chat 請求優先使用 max_completion_tokens，其次為 max_tokens；Responses 使用 max_output_tokens。請求值優先；此處留空則預設 256。",
-      default_max_output_tokens_help_scope: "這不是模型固定的輸出能力上限，也不修改 CONTEXT SIZE 或 MAX CONTEXT TOKENS；剩餘上下文空間還會限制實際可輸出長度。",
+      default_max_output_tokens_help_scope: "這不是模型固定的輸出能力上限，也不修改「上下文視窗」或「最大上下文 Token 數」；剩餘上下文空間還會限制實際可輸出長度。",
       reasoning_capability: "推理能力", reasoning_native_efforts: "原生推理等級", reasoning_default_effort: "預設推理等級",
       reasoning_supported_disable: "支援 · 可關閉", reasoning_supported: "支援",
       reasoning_metadata_help_label: "關於推理能力", reasoning_metadata_help: "依據已驗證的 Chat Template 契約偵測。關閉推理使用 enable_thinking=false；off 不是模型的原生推理等級。",
-      params_invalid_max_output_tokens: "MAX OUTPUT TOKENS 必須是正整數，或留空。",
-      model_param_settings: "模型參數設定", context_size: "CONTEXT SIZE",
+      params_invalid_max_output_tokens: "「最大輸出 Token 數」必須是正整數，或留空。",
+      model_param_settings: "模型參數設定", context_size: "上下文視窗",
       model_alias: "模型別名", model_type: "模型類型", auto_detect: "自動偵測",
       max_token_count: "最大 Token 數", temperature: "溫度", repeat_penalty: "重複懲罰", ttl_seconds: "TTL（秒）",
       load_defaults: "載入預設值", default_hint: "留空則使用全域預設值",
@@ -9116,7 +9198,7 @@
       hot_cache: "記憶體快取上限", hot_cache_desc: "用於頻繁存取的前綴快取。", hot_cache_help_title: "記憶體快取的作用", hot_cache_help_body: "把常用的提示詞前綴保存在記憶體中。自動模式依系統統一記憶體估算，上限為 8GB；關閉「自動」可自行設定。",
       cold_cache: "SSD 快取上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁碟占用。", cold_cache_help_title: "SSD 快取的作用", cold_cache_help_body: "把前綴快取資料保存到本機 SSD，重複的長提示詞可省去預填充。預設值和最大值隨磁碟可用空間調整。",
       prefix_save_mode: "Flash 前綴儲存",
-      prefix_save_help: "自適應模式按預算複製快照並於背景寫入，條件不足時略過儲存；同步模式等待持久化完成。適用於 Flash 一般與 DFlash2 路徑，受「前綴快取」開關控制。更多機型驗證完成前預設保持同步。",
+      prefix_save_help: "自適應（預設）於背景寫入磁碟，回覆不必等待儲存完成；記憶體吃緊時可能略過個別儲存。同步模式等每次儲存寫入磁碟後再繼續。適用於 Flash 一般與 DFlash2 路徑，受「前綴快取」開關控制。",
       prefix_save_sync: "同步（回退）",
       prefix_save_auto: "自適應",
       prefix_save_status: "程序：{status} · 待完成 {pending} · 已提交 {committed} · 峰值預留 {reserved}/{budget} · 記憶體／待寫快照／SSD 命中：{hits}",
@@ -9179,9 +9261,18 @@
       params_saved: "模型參數已儲存。",
       params_reloaded: "模型參數已生效，模型已重新載入。",
       params_reload_deferred: "模型參數已儲存。該模型正在處理請求，將在空閒後自動重新載入。",
-      params_invalid_max_tokens: "MAX CONTEXT TOKENS 必須是正整數。",
-      params_max_tokens_exceeds_context: "MAX CONTEXT TOKENS 不能超過模型上下文視窗（{context}）。",
+      params_invalid_max_tokens: "「最大上下文 Token 數」必須是正整數，或留空表示自動。",
+      params_max_tokens_exceeds_context: "「最大上下文 Token 數」不能超過模型上下文視窗（{context}）。",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens 必須是正整數；留空則使用自動值。",
+      model_max_sequences: "並行請求數",
+      model_max_sequences_help_label: "關於並行請求數",
+      model_max_sequences_help: "此模型同時處理的請求數。數值越大總吞吐越高，每個請求都會佔用一份 KV Cache 記憶體。",
+      model_max_sequences_help_default: "預設顯示設定中的「並行請求數」；保持該值或留空，模型會隨該設定變化。",
+      model_max_sequences_help_apply: "修改在模型重新載入後生效；已載入的模型儲存後會自動重新載入。",
+      model_max_sequences_help_mtp: "開啟 MTP 時，部分模型一次只能同時處理少量請求，超出會被拒絕。",
+      params_invalid_max_sequences: "「並行請求數」必須是正整數；留空則跟隨全域設定。",
+      err_mtp_max_sequences_exceeded: "開啟 MTP 時，此模型最多同時處理 {limit} 個請求。請把「並行請求數」設為 {limit} 或更小，或關閉 MTP。",
+      err_invalid_max_sequences: "「並行請求數」必須是正整數。",
       restart_confirm: "部分設定需要重啟服務才能生效。是否立即重啟？",
       server_restarted: "服務已重啟成功。",
       server_restarted_model_loaded: "服務已重啟，預設模型已載入。",
@@ -9401,6 +9492,7 @@
       catalog_assistant: "生成高速化の補助モデル",
       catalog_reasoning: "推論内容",
       catalog_tools: "ツール呼び出し",
+      catalog_mtp: "内蔵 MTP",
       catalog_verified: "動作検証済み",
       catalog_compatible: "アーキテクチャ対応・動作未検証",
       catalog_help_label: "対応モデルについて",
@@ -9811,9 +9903,12 @@
       model_show_files: "モデルファイルを表示",
       err_download_only_not_allowed: "このタスクはファイルのダウンロードとして続行できません。まずダウンロードエラーを解決してください。",
       download_status_incompatible: "互換性のないモデル",
+      download_status_starting: "開始しています…",
       download_view_supported: "対応モデルを見る",
       err_unsupported_model_architecture: "このバージョンの IronMLX は {model_type} アーキテクチャに対応していません。「対応モデル」から別のモデルを選択してください。",
       err_unsupported_model_metadata: "このモデルのアーキテクチャ、量子化形式、または設定は現在のバージョンに対応していません。「対応モデル」から別のモデルを選択してください。",
+      err_repo_missing_metadata: "このバージョンの IronMLX はこのモデルに対応していません。",
+      err_insufficient_memory: "この Mac にはこのモデルを実行するためのメモリが足りません（約 {required} 必要、利用可能 {available}）。",
       download_generic_failed: "ダウンロードに失敗しました。",
       err_download_tls_failed: "モデル配信サーバーへの安全な接続に失敗しました。ネットワークやプロキシの設定を確認して再試行してください。取得済みのデータは保持されます。",
       err_download_network_timeout: "モデル配信サーバーへの接続がタイムアウトしました。ネットワークやプロキシの設定を確認して再試行してください。取得済みのデータは保持されます。",
@@ -9867,7 +9962,7 @@
       err_backend_load_error: "バックエンドがモデルの読み込みを拒否しました：{detail}",
       err_model_required: "先にモデルを選択してください。",
       err_model_directory_not_found: "モデルディレクトリが存在しません。モデルを再ダウンロードするか、有効なローカルモデルを選択してください。",
-      err_invalid_max_cache_cap: "MAX CONTEXT TOKENS は 1 以上にしてください。",
+      err_invalid_max_cache_cap: "「最大コンテキストトークン数」は 1 以上にしてください。",
       err_model_not_loaded: "このモデルは読み込まれていません。先に読み込んでから再試行してください。",
       err_model_not_registered: "このモデルは登録されていません。ダウンロード済みで、モデル管理一覧に表示されていることを確認してください。",
       err_all_models_pinned: "読み込み済みのモデルがすべてピン留めされており、自動で空きを確保できません。先にピンを解除してください。",
@@ -9880,7 +9975,7 @@
       err_model_reload_busy: "モデルはリクエストを処理中です。アイドル状態になってからバージョンを切り替えてください。",
       err_model_memory_limit_exceeded: "モデルメモリ制限に達しました。新しいモデルは読み込めません。使用していない読み込み済みモデルをアンロードするか、設定で「モデルメモリ上限」を上げる/Auto にしてから再試行してください。",
       err_total_memory_limit_exceeded: "総メモリ制限に達しました。新しいモデルは読み込めません。使用していない読み込み済みモデルをアンロードするか、設定で「合計メモリ上限」を上げる/Auto にしてから再試行してください。",
-      err_kv_memory_budget_exceeded: "KV cache のメモリ予算が不足しています。長いコンテキストのモデルでは、「プレフィックスキャッシュ」を有効にしたうえで 「アクティブ KV キャッシュのオフロード」を有効にするか、同時リクエスト数 / MAX CONTEXT TOKENS を下げて再試行してください。",
+      err_kv_memory_budget_exceeded: "KV cache のメモリ予算が不足しています。長いコンテキストのモデルでは、「プレフィックスキャッシュ」を有効にしたうえで 「アクティブ KV キャッシュのオフロード」を有効にするか、「同時リクエスト数」/「最大コンテキストトークン数」を下げて再試行してください。",
       err_mtp_model_dir_required: "MTP アクセラレーションを有効にする前に、ローカル MTP ウェイトを選択してください。",
       err_mtp_base_model_not_found: "ベースモデルのディレクトリが存在しません。モデルを再ダウンロードしてから再試行してください。",
       err_mtp_model_not_found: "選択した MTP ウェイトはローカルで利用できません。MTP ウェイトを再ダウンロードするか、別のウェイトを選択してください。",
@@ -9889,7 +9984,7 @@
       err_mtp_invalid_config: "MTP ウェイトの config が無効です。再ダウンロードするか、別のウェイトを選択してください。",
       err_mtp_invalid_draft_tokens: "MTP Draft Tokens は有効な正の値にしてください。",
       err_mtp_incompatible: "選択した MTP ウェイトはこのベースモデルと互換性がありません。対応する MTP ウェイトを選択してから再試行してください。",
-      err_memory_budget_exceeded: "KV cache のメモリ予算が不足しています。現在の「同時リクエスト数」設定（{max_sequences}）とこのモデルの論理 MAX CONTEXT TOKENS（{max_cache_cap}）が常駐予算を超えます。長いコンテキストでは、「プレフィックスキャッシュ」を有効にしたうえで 「アクティブ KV キャッシュのオフロード」を有効にするか、同時リクエスト数 / MAX CONTEXT TOKENS を下げて再試行してください。",
+      err_memory_budget_exceeded: "KV cache のメモリ予算が不足しています。現在の「同時リクエスト数」設定（{max_sequences}）とこのモデルの論理「最大コンテキストトークン数」（{max_cache_cap}）が常駐予算を超えます。長いコンテキストでは、「プレフィックスキャッシュ」を有効にしたうえで 「アクティブ KV キャッシュのオフロード」を有効にするか、「同時リクエスト数」/「最大コンテキストトークン数」を下げて再試行してください。",
       err_cache_init_failed: "ローカル KV キャッシュの初期化に失敗しました：{detail}",
       err_model_path_not_found: "モデル \"{name}\" が見つかりません。HuggingFace または ModelScope からダウンロードするか、Repo ID を確認してください。",
       err_hf_api_init_failed: "HuggingFace ダウンローダーの初期化に失敗しました：{detail}",
@@ -9916,6 +10011,16 @@
       warn_scheduler_profile_hardware_mismatch: "このモデルの scheduler profile は別のハードウェアで生成されたため、今回はデフォルトのスケジューラ設定を使用します。この Mac で再度チューニングすると、このマシンに合ったスケジューリングになります。",
       warn_scheduler_profile_unusable: "このモデルの scheduler profile は使用できません（ファイルが破損しているか、無効になっています）。今回はデフォルトのスケジューラ設定を使用します。「モデル → 性能チューニング」で再度チューニングしてください。",
       warn_model_reload_deferred: "モデルはリクエストを処理中です。新しいパラメータはモデルがアイドル状態になった後に自動で適用されます。",
+      ngram_table_mode: "N-GRAM テーブル",
+      ngram_table_help_label: "n-gram テーブルについて",
+      ngram_table_help: "このモデルはトークンごとに n-gram テーブルを参照します。メモリに常駐させるとプロンプト処理が速くなり、ディスクから読み込むとその分のメモリを節約できます。読み込み時にメモリに収まらない場合は、その読み込みではディスクから読み込み、お知らせします。",
+      ngram_table_resident: "メモリに常駐",
+      ngram_table_stream: "ディスクから読み込む",
+      ngram_table_now_resident: "現在の読み込み：メモリに常駐",
+      ngram_table_now_stream: "現在の読み込み：ディスクから読み込み",
+      ngram_table_now_fallback: "現在の読み込み：ディスクから読み込み。常駐には {required} GB 必要ですが、残りは {available} GB でした",
+      warn_max_sequences_lowered: "今回の読み込みでは「同時リクエスト数」の設定 {requested} 件ではなく、{effective} 件ずつ実行します。エキスパートをメモリに常駐させたまま収まる最大数で、速度を保てます。設定は変更されません。",
+      warn_ngram_table_streamed: "n-gram テーブルの常駐には {required} GB 必要ですが、モデルの他の部分を除くと {available} GB しか残っていません。今回の読み込みではディスクから読み込みます。設定は変更されません。",
       err_benchmark_oom: "{batch_size}x batch (pp{pp}) を実行するための GPU メモリが不足しています。必要：約 {need_mb}MB、利用可能：{avail_mb}MB。バッチサイズまたは prompt 長を減らしてください。",
       bench_server_unavailable: "サーバーが利用できません。再起動中の可能性があります。しばらくしてから再試行してください。",
       model_deleted: "モデルが正常に削除されました。",
@@ -9923,19 +10028,19 @@
       dl_from_hf: "HuggingFace からダウンロード", repo_id: "リポジトリ ID", optional: "（任意）", download: "ダウンロード",
       dl_from_ms: "ModelScope からダウンロード", ms_repo_id: "リポジトリ ID", ms_browse: "モデルを閲覧",
       search_hf: "HuggingFace を検索", hf_model_query: "モデル名またはリポジトリ ID", search_hf_placeholder: "モデル名または組織/モデルを入力", sort_by: "並び順", trending: "トレンド", most_downloads: "ダウンロード数順", recently_created: "最近作成順", recently_updated: "最近更新順", most_params: "パラメータ数順(多)", least_params: "パラメータ数順(少)", search: "検索",
-      max_context_tokens: "MAX CONTEXT TOKENS",
-      default_max_output_tokens: "MAX OUTPUT TOKENS",
+      max_context_tokens: "最大コンテキストトークン数",
+      default_max_output_tokens: "最大出力トークン数",
       context_size_help_label: "コンテキスト長について", context_size_help: "読み取り専用。モデル設定に記載されたコンテキスト長で、実行時の上限設定ではありません。",
-      max_context_tokens_help_label: "最大コンテキストトークン数について", max_context_tokens_help: "シーケンスごとの実行時 KV Cache 上限です。入力と生成トークンで共有し、出力上限とは異なります。",
-      default_max_output_tokens_help_label: "MAX OUTPUT TOKENS について", default_max_output_tokens_help: "Chat Completions または Responses リクエストで出力予算が省略された場合、このモデルの回答ごとの既定値として使います。",
+      max_context_tokens_help_label: "最大コンテキストトークン数について", max_context_tokens_help: "シーケンスごとの実行時 KV Cache 上限です。入力と生成トークンで共有し、出力上限とは異なります。空欄なら自動で、この Mac がこのモデルに確保できる容量を IronMLX が選びます。",
+      default_max_output_tokens_help_label: "最大出力トークン数について", default_max_output_tokens_help: "Chat Completions または Responses リクエストで出力予算が省略された場合、このモデルの回答ごとの既定値として使います。",
       default_max_output_tokens_help_budget: "推論（reasoning）と表示される回答は同じ予算を消費します。使い切ると回答が途中で終わるか、本文を出せない場合があります。",
       default_max_output_tokens_help_priority: "Chat は max_completion_tokens、次に max_tokens を優先し、Responses は max_output_tokens を使います。リクエスト値が優先され、空欄なら既定値は 256 です。",
-      default_max_output_tokens_help_scope: "モデル固有の出力能力の上限ではなく、CONTEXT SIZE や MAX CONTEXT TOKENS も変更しません。残りのコンテキスト量によって実際の出力はさらに制限されます。",
+      default_max_output_tokens_help_scope: "モデル固有の出力能力の上限ではなく、「コンテキスト長」や「最大コンテキストトークン数」も変更しません。残りのコンテキスト量によって実際の出力はさらに制限されます。",
       reasoning_capability: "推論機能", reasoning_native_efforts: "ネイティブ推論レベル", reasoning_default_effort: "既定の推論レベル",
       reasoning_supported_disable: "対応 · 無効化可能", reasoning_supported: "対応",
       reasoning_metadata_help_label: "推論機能について", reasoning_metadata_help: "検証済みの Chat Template 契約から検出します。推論の無効化には enable_thinking=false を使い、off はモデルのネイティブ推論レベルではありません。",
-      params_invalid_max_output_tokens: "MAX OUTPUT TOKENS には正の整数を入力するか、空欄にしてください。",
-      model_param_settings: "モデルパラメータ設定", context_size: "CONTEXT SIZE",
+      params_invalid_max_output_tokens: "「最大出力トークン数」には正の整数を入力するか、空欄にしてください。",
+      model_param_settings: "モデルパラメータ設定", context_size: "コンテキスト長",
       model_alias: "モデルエイリアス", model_type: "モデルタイプ", auto_detect: "自動検出",
       max_token_count: "最大トークン数", temperature: "温度", repeat_penalty: "繰り返しペナルティ", ttl_seconds: "TTL（秒）",
       load_defaults: "デフォルトを読み込む", default_hint: "空欄の場合はグローバルデフォルトを使用",
@@ -9992,7 +10097,7 @@
       hot_cache: "メモリキャッシュ上限", hot_cache_desc: "頻繁に利用されるプレフィックスキャッシュです。", hot_cache_help_title: "メモリキャッシュの役割", hot_cache_help_body: "よく使うプロンプトの先頭部分をメモリに保持します。自動ではシステム統合メモリから上限を見積もり、最大 8GB です。「自動」をオフにすると自分で設定できます。",
       cold_cache: "SSDキャッシュ上限", cold_cache_desc: "SSD Prefix Cache の最大ディスク使用量です。", cold_cache_help_title: "SSD キャッシュの役割", cold_cache_help_body: "プレフィックスキャッシュのデータをローカル SSD に保存し、繰り返される長いプロンプトのプレフィルを省きます。既定値と最大値はディスクの空き容量に応じて調整されます。",
       prefix_save_mode: "Flash プレフィックス保存",
-      prefix_save_help: "自動調整は予算内でコピーして背景保存し、条件次第で保存を見送ります。同期は永続化の完了を待ちます。Flash の通常／DFlash2 経路に適用し、「プレフィックスキャッシュ」の設定に従います。他機種の検証までは同期が既定です。",
+      prefix_save_help: "自動調整（既定）はバックグラウンドでディスクに保存するため、応答は保存の完了を待ちません。メモリが逼迫しているときは保存を見送ることがあります。同期は保存がディスクに書き込まれるまで待ちます。Flash の通常／DFlash2 経路に適用し、「プレフィックスキャッシュ」の設定に従います。",
       prefix_save_sync: "同期（フォールバック）",
       prefix_save_auto: "自動調整",
       prefix_save_status: "プロセス: {status} · 保留 {pending} · 確定 {committed} · 最大予約 {reserved}/{budget} · RAM / 保留 / SSD ヒット: {hits}",
@@ -10055,9 +10160,18 @@
       params_saved: "モデルパラメータが保存されました。",
       params_reloaded: "モデルパラメータが適用され、モデルを再読み込みしました。",
       params_reload_deferred: "モデルパラメータを保存しました。モデルはリクエスト処理中のため、アイドル状態になった後に自動で再読み込みします。",
-      params_invalid_max_tokens: "MAX CONTEXT TOKENS は正の整数にしてください。",
-      params_max_tokens_exceeds_context: "MAX CONTEXT TOKENS はモデルのコンテキスト長（{context}）を超えられません。",
+      params_invalid_max_tokens: "「最大コンテキストトークン数」は正の整数にするか、空欄で自動にしてください。",
+      params_max_tokens_exceeds_context: "「最大コンテキストトークン数」はモデルのコンテキスト長（{context}）を超えられません。",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens は正の整数にしてください。空欄の場合は自動値を使用します。",
+      model_max_sequences: "同時リクエスト数",
+      model_max_sequences_help_label: "同時リクエスト数について",
+      model_max_sequences_help: "このモデルが同時に処理するリクエスト数です。多いほど全体のスループットは上がり、リクエストごとに KV Cache メモリを確保します。",
+      model_max_sequences_help_default: "初期値は設定の「同時リクエスト数」です。その値のまま、または空欄にすると、設定の変更に追従します。",
+      model_max_sequences_help_apply: "変更はモデルの再読み込み後に反映されます。読み込み済みのモデルは保存後に再読み込みされます。",
+      model_max_sequences_help_mtp: "MTP がオンの場合、少数のリクエストしか同時に処理できないモデルがあり、それを超える値は拒否されます。",
+      params_invalid_max_sequences: "「同時リクエスト数」は正の整数にしてください。空欄の場合は全体設定に従います。",
+      err_mtp_max_sequences_exceeded: "MTP がオンの場合、このモデルが同時に処理できるリクエストは最大 {limit} 件です。「同時リクエスト数」を {limit} 以下にするか、MTP をオフにしてください。",
+      err_invalid_max_sequences: "「同時リクエスト数」は正の整数にしてください。",
       restart_confirm: "一部の設定はサーバーの再起動が必要です。今すぐ再起動しますか？",
       server_restarted: "サーバーが正常に再起動されました。",
       server_restarted_model_loaded: "サーバーが再起動され、デフォルトモデルが読み込まれました。",
@@ -10277,6 +10391,7 @@
       catalog_assistant: "생성 가속 보조 모델",
       catalog_reasoning: "추론 내용",
       catalog_tools: "도구 호출",
+      catalog_mtp: "내장 MTP",
       catalog_verified: "실행 검증됨",
       catalog_compatible: "아키텍처 호환 · 실행 미검증",
       catalog_help_label: "지원 모델 정보",
@@ -10687,9 +10802,12 @@
       model_show_files: "모델 파일 보기",
       err_download_only_not_allowed: "이 작업은 파일 다운로드로 계속할 수 없습니다. 먼저 다운로드 오류를 해결하세요.",
       download_status_incompatible: "호환되지 않는 모델",
+      download_status_starting: "시작하는 중…",
       download_view_supported: "지원 모델 보기",
       err_unsupported_model_architecture: "현재 IronMLX 버전은 {model_type} 아키텍처를 지원하지 않습니다. 지원 모델에서 다른 모델을 선택하세요.",
       err_unsupported_model_metadata: "이 모델의 아키텍처, 양자화 형식 또는 설정은 현재 버전에서 지원되지 않습니다. 지원 모델에서 다른 모델을 선택하세요.",
+      err_repo_missing_metadata: "현재 IronMLX 버전은 이 모델을 지원하지 않습니다.",
+      err_insufficient_memory: "이 Mac의 메모리가 이 모델을 실행하기에 부족합니다(약 {required} 필요, {available} 사용 가능).",
       download_generic_failed: "다운로드에 실패했습니다.",
       err_download_tls_failed: "모델 다운로드 서버와 보안 연결을 맺지 못했습니다. 네트워크나 프록시 설정을 확인한 후 다시 시도하세요. 다운로드한 데이터는 유지됩니다.",
       err_download_network_timeout: "모델 다운로드 서버 연결 시간이 초과되었습니다. 네트워크나 프록시 설정을 확인한 후 다시 시도하세요. 다운로드한 데이터는 유지됩니다.",
@@ -10743,7 +10861,7 @@
       err_backend_load_error: "백엔드가 모델 로드를 거부했습니다: {detail}",
       err_model_required: "먼저 모델을 선택하세요.",
       err_model_directory_not_found: "모델 디렉터리가 존재하지 않습니다. 모델을 다시 다운로드하거나 유효한 로컬 모델을 선택하세요.",
-      err_invalid_max_cache_cap: "MAX CONTEXT TOKENS는 1 이상이어야 합니다.",
+      err_invalid_max_cache_cap: "'최대 컨텍스트 토큰 수'는 1 이상이어야 합니다.",
       err_model_not_loaded: "이 모델은 로드되어 있지 않습니다. 먼저 로드한 뒤 다시 시도하세요.",
       err_model_not_registered: "이 모델은 등록되어 있지 않습니다. 모델이 다운로드되어 있고 모델 관리 목록에 표시되는지 확인하세요.",
       err_all_models_pinned: "로드된 모든 모델이 고정되어 자동으로 공간을 확보할 수 없습니다. 먼저 고정을 해제해 주세요.",
@@ -10756,7 +10874,7 @@
       err_model_reload_busy: "모델이 요청을 처리 중입니다. 유휴 상태가 된 후 버전을 전환하세요.",
       err_model_memory_limit_exceeded: "모델 메모리 제한에 도달했습니다. 새 모델을 로드할 수 없습니다. 사용하지 않는 로드된 모델을 언로드하거나 설정에서 '모델 메모리 상한'을 높이거나 Auto로 전환한 뒤 다시 시도하세요.",
       err_total_memory_limit_exceeded: "총 메모리 제한에 도달했습니다. 새 모델을 로드할 수 없습니다. 사용하지 않는 로드된 모델을 언로드하거나 설정에서 '전체 메모리 상한'을 높이거나 Auto로 전환한 뒤 다시 시도하세요.",
-      err_kv_memory_budget_exceeded: "KV cache 메모리 예산이 부족합니다. 긴 컨텍스트 모델은 '프리픽스 캐시'를 켠 상태에서 '활성 KV 캐시 오프로드'를 활성화하거나 동시 요청 수 / MAX CONTEXT TOKENS를 낮춘 뒤 다시 시도하세요.",
+      err_kv_memory_budget_exceeded: "KV cache 메모리 예산이 부족합니다. 긴 컨텍스트 모델은 '프리픽스 캐시'를 켠 상태에서 '활성 KV 캐시 오프로드'를 활성화하거나 '동시 요청 수' / '최대 컨텍스트 토큰 수'를 낮춘 뒤 다시 시도하세요.",
       err_mtp_model_dir_required: "MTP 가속을 켜기 전에 로컬 MTP 가중치를 선택하세요.",
       err_mtp_base_model_not_found: "기본 모델 디렉터리가 존재하지 않습니다. 모델을 다시 다운로드한 뒤 시도하세요.",
       err_mtp_model_not_found: "선택한 MTP 가중치를 로컬에서 사용할 수 없습니다. MTP 가중치를 다시 다운로드하거나 다른 가중치를 선택하세요.",
@@ -10765,7 +10883,7 @@
       err_mtp_invalid_config: "MTP 가중치 config가 유효하지 않습니다. 다시 다운로드하거나 다른 가중치를 선택하세요.",
       err_mtp_invalid_draft_tokens: "MTP Draft Tokens는 유효한 양수여야 합니다.",
       err_mtp_incompatible: "선택한 MTP 가중치는 이 기본 모델과 호환되지 않습니다. 일치하는 MTP 가중치를 선택한 뒤 다시 시도하세요.",
-      err_memory_budget_exceeded: "KV cache 메모리 예산이 부족합니다. 현재 '동시 요청 수' 설정({max_sequences})과 이 모델의 논리 MAX CONTEXT TOKENS({max_cache_cap})가 상주 예산을 초과합니다. 긴 컨텍스트에서는 '프리픽스 캐시'를 켠 상태에서 '활성 KV 캐시 오프로드'를 활성화하거나 동시 요청 수 / MAX CONTEXT TOKENS를 낮춘 뒤 다시 시도하세요.",
+      err_memory_budget_exceeded: "KV cache 메모리 예산이 부족합니다. 현재 '동시 요청 수' 설정({max_sequences})과 이 모델의 논리 '최대 컨텍스트 토큰 수'({max_cache_cap})가 상주 예산을 초과합니다. 긴 컨텍스트에서는 '프리픽스 캐시'를 켠 상태에서 '활성 KV 캐시 오프로드'를 활성화하거나 '동시 요청 수' / '최대 컨텍스트 토큰 수'를 낮춘 뒤 다시 시도하세요.",
       err_cache_init_failed: "로컬 KV 캐시 초기화에 실패했습니다: {detail}",
       err_model_path_not_found: "모델 \"{name}\"을 찾을 수 없습니다. HuggingFace 또는 ModelScope에서 먼저 다운로드하거나 Repo ID를 확인하세요.",
       err_hf_api_init_failed: "HuggingFace 다운로더 초기화에 실패했습니다: {detail}",
@@ -10792,6 +10910,16 @@
       warn_scheduler_profile_hardware_mismatch: "이 모델의 scheduler profile은 다른 하드웨어에서 생성되어 이번에는 기본 스케줄러 설정을 사용합니다. 이 Mac에서 다시 튜닝하면 이 기기에 맞는 스케줄링을 사용할 수 있습니다.",
       warn_scheduler_profile_unusable: "이 모델의 scheduler profile을 사용할 수 없어(파일 손상 또는 만료) 이번에는 기본 스케줄러 설정을 사용합니다. '모델 → 성능 튜닝'에서 다시 튜닝하세요.",
       warn_model_reload_deferred: "모델이 요청을 처리 중입니다. 새 파라미터는 모델이 유휴 상태가 된 뒤 자동으로 적용됩니다.",
+      ngram_table_mode: "N-GRAM 테이블",
+      ngram_table_help_label: "n-gram 테이블 정보",
+      ngram_table_help: "이 모델은 토큰마다 n-gram 테이블을 조회합니다. 메모리에 상주시키면 프롬프트 처리가 빨라지고, 디스크에서 읽으면 그만큼 메모리를 절약합니다. 로드할 때 메모리에 들어가지 않으면 그 로드에서는 디스크에서 읽고 알려 드립니다.",
+      ngram_table_resident: "메모리에 상주",
+      ngram_table_stream: "디스크에서 읽기",
+      ngram_table_now_resident: "현재 로드: 메모리에 상주",
+      ngram_table_now_stream: "현재 로드: 디스크에서 읽기",
+      ngram_table_now_fallback: "현재 로드: 디스크에서 읽기. 상주하려면 {required} GB가 필요하지만 {available} GB만 남아 있었습니다",
+      warn_max_sequences_lowered: "이번 로드는 「동시 요청 수」 설정의 {requested}개 대신 {effective}개씩 실행합니다. 전문가 가중치를 메모리에 상주시킨 채 들어가는 최대 수로, 속도를 유지합니다. 설정은 바뀌지 않습니다.",
+      warn_ngram_table_streamed: "n-gram 테이블을 메모리에 상주시키려면 {required} GB가 필요하지만 모델의 나머지 부분 외에 {available} GB만 남아 있습니다. 이번 로드에서는 디스크에서 읽으며 설정은 바뀌지 않습니다.",
       err_benchmark_oom: "{batch_size}x batch (pp{pp})를 실행하기에 GPU 메모리가 부족합니다. 예상: {need_mb}MB, 가용: {avail_mb}MB. 배치 크기 또는 prompt 길이를 줄여 주세요.",
       bench_server_unavailable: "서버를 사용할 수 없습니다. 재시작 중일 수 있습니다. 잠시 후 다시 시도하세요.",
       model_deleted: "모델이 성공적으로 삭제되었습니다.",
@@ -10799,19 +10927,19 @@
       dl_from_hf: "HuggingFace에서 다운로드", repo_id: "저장소 ID", optional: "(선택 사항)", download: "다운로드",
       dl_from_ms: "ModelScope에서 다운로드", ms_repo_id: "저장소 ID", ms_browse: "모델 찾아보기",
       search_hf: "HuggingFace 검색", hf_model_query: "모델 이름 또는 저장소 ID", search_hf_placeholder: "모델 이름 또는 조직/모델 입력", sort_by: "정렬 방식", trending: "인기 트렌드", most_downloads: "다운로드순", recently_created: "최근 생성순", recently_updated: "최근 업데이트순", most_params: "매개변수 많은순", least_params: "매개변수 적은순", search: "검색",
-      max_context_tokens: "MAX CONTEXT TOKENS",
-      default_max_output_tokens: "MAX OUTPUT TOKENS",
+      max_context_tokens: "최대 컨텍스트 토큰 수",
+      default_max_output_tokens: "최대 출력 토큰 수",
       context_size_help_label: "컨텍스트 크기 정보", context_size_help: "읽기 전용입니다. 모델 설정의 컨텍스트 길이를 표시하며 실행 시 상한을 설정하지 않습니다.",
-      max_context_tokens_help_label: "최대 컨텍스트 토큰 정보", max_context_tokens_help: "시퀀스별 실행 시 KV Cache 상한입니다. 입력과 생성 토큰이 이 용량을 공유하며 출력 상한은 아닙니다.",
-      default_max_output_tokens_help_label: "MAX OUTPUT TOKENS 정보", default_max_output_tokens_help: "Chat Completions 또는 Responses 요청에서 출력 예산을 생략하면 이 모델의 응답당 기본값으로 사용합니다.",
+      max_context_tokens_help_label: "최대 컨텍스트 토큰 정보", max_context_tokens_help: "시퀀스별 실행 시 KV Cache 상한입니다. 입력과 생성 토큰이 이 용량을 공유하며 출력 상한은 아닙니다. 비워 두면 자동이며, 이 Mac이 이 모델에 확보할 수 있는 용량을 IronMLX가 선택합니다.",
+      default_max_output_tokens_help_label: "최대 출력 토큰 수 정보", default_max_output_tokens_help: "Chat Completions 또는 Responses 요청에서 출력 예산을 생략하면 이 모델의 응답당 기본값으로 사용합니다.",
       default_max_output_tokens_help_budget: "추론(reasoning)과 표시되는 답변이 같은 예산을 사용합니다. 예산이 소진되면 답변이 중간에 끊기거나 본문이 시작되지 않을 수 있습니다.",
       default_max_output_tokens_help_priority: "Chat은 max_completion_tokens, 다음으로 max_tokens를 사용하며 Responses는 max_output_tokens를 사용합니다. 요청 값이 우선하며 비워 두면 기본값은 256입니다.",
-      default_max_output_tokens_help_scope: "모델 고유의 출력 능력 상한이 아니며 CONTEXT SIZE 또는 MAX CONTEXT TOKENS를 바꾸지 않습니다. 남은 컨텍스트에 따라 실제 출력 길이는 더 제한될 수 있습니다.",
+      default_max_output_tokens_help_scope: "모델 고유의 출력 능력 상한이 아니며 '컨텍스트 창' 또는 '최대 컨텍스트 토큰 수'를 바꾸지 않습니다. 남은 컨텍스트에 따라 실제 출력 길이는 더 제한될 수 있습니다.",
       reasoning_capability: "추론 기능", reasoning_native_efforts: "네이티브 추론 수준", reasoning_default_effort: "기본 추론 수준",
       reasoning_supported_disable: "지원 · 비활성화 가능", reasoning_supported: "지원",
       reasoning_metadata_help_label: "추론 기능 정보", reasoning_metadata_help: "검증된 Chat Template 계약에서 감지합니다. 추론 비활성화에는 enable_thinking=false를 사용하며 off는 모델의 네이티브 추론 수준이 아닙니다.",
-      params_invalid_max_output_tokens: "MAX OUTPUT TOKENS에는 양의 정수를 입력하거나 비워 두세요.",
-      model_param_settings: "모델 매개변수 설정", context_size: "CONTEXT SIZE",
+      params_invalid_max_output_tokens: "'최대 출력 토큰 수'에는 양의 정수를 입력하거나 비워 두세요.",
+      model_param_settings: "모델 매개변수 설정", context_size: "컨텍스트 창",
       model_alias: "모델 별칭", model_type: "모델 유형", auto_detect: "자동 감지",
       max_token_count: "최대 토큰 수", temperature: "온도", repeat_penalty: "반복 페널티", ttl_seconds: "TTL (초)",
       load_defaults: "기본값 로드", default_hint: "비워두면 전역 기본값 사용",
@@ -10868,7 +10996,7 @@
       hot_cache: "메모리 캐시 한도", hot_cache_desc: "자주 사용하는 프리픽스 캐시입니다.", hot_cache_help_title: "메모리 캐시 역할", hot_cache_help_body: "자주 쓰는 프롬프트 앞부분을 메모리에 보관합니다. 자동은 시스템 통합 메모리를 기준으로 한도를 정하며 최대 8GB입니다. '자동'을 끄면 직접 설정할 수 있습니다.",
       cold_cache: "SSD 캐시 한도", cold_cache_desc: "SSD Prefix Cache의 최대 디스크 사용량입니다.", cold_cache_help_title: "SSD 캐시 역할", cold_cache_help_body: "프리픽스 캐시 데이터를 로컬 SSD에 저장해 반복되는 긴 프롬프트의 프리필을 줄입니다. 기본값과 최대값은 디스크 여유 공간에 맞춰 조정됩니다.",
       prefix_save_mode: "Flash 프리픽스 저장",
-      prefix_save_help: "적응형은 예산 내에서 복사하고 백그라운드에서 저장하며 조건이 부족하면 건너뜁니다. 동기는 영구 저장 완료를 기다립니다. Flash 일반 및 DFlash2 경로에 적용되며 '프리픽스 캐시' 설정을 따릅니다. 추가 실기 검증 전까지 기본값은 동기입니다.",
+      prefix_save_help: "적응형(기본값)은 백그라운드에서 디스크에 저장하므로 응답이 저장 완료를 기다리지 않습니다. 메모리가 부족하면 일부 저장을 건너뛸 수 있습니다. 동기는 저장이 디스크에 기록될 때까지 기다립니다. Flash 일반 및 DFlash2 경로에 적용되며 '프리픽스 캐시' 설정을 따릅니다.",
       prefix_save_sync: "동기 (대체)",
       prefix_save_auto: "적응형",
       prefix_save_status: "프로세스: {status} · 대기 {pending} · 완료 {committed} · 최대 예약 {reserved}/{budget} · RAM / 대기 / SSD 적중: {hits}",
@@ -10931,9 +11059,18 @@
       params_saved: "모델 매개변수가 저장되었습니다.",
       params_reloaded: "모델 매개변수가 적용되었고 모델을 다시 로드했습니다.",
       params_reload_deferred: "모델 매개변수가 저장되었습니다. 모델이 요청을 처리 중이므로 유휴 상태가 되면 자동으로 다시 로드됩니다.",
-      params_invalid_max_tokens: "MAX CONTEXT TOKENS는 양의 정수여야 합니다.",
-      params_max_tokens_exceeds_context: "MAX CONTEXT TOKENS는 모델 컨텍스트 창({context})을 초과할 수 없습니다.",
+      params_invalid_max_tokens: "'최대 컨텍스트 토큰 수'는 양의 정수이거나 비워 두어 자동으로 설정해야 합니다.",
+      params_max_tokens_exceeds_context: "'최대 컨텍스트 토큰 수'는 모델 컨텍스트 창({context})을 초과할 수 없습니다.",
       params_invalid_mtp_draft_tokens: "MTP Draft Tokens는 양의 정수여야 합니다. 비워 두면 자동값을 사용합니다.",
+      model_max_sequences: "동시 요청 수",
+      model_max_sequences_help_label: "동시 요청 수 정보",
+      model_max_sequences_help: "이 모델이 동시에 처리하는 요청 수입니다. 값이 클수록 전체 처리량이 늘고, 요청마다 KV Cache 메모리를 확보합니다.",
+      model_max_sequences_help_default: "기본값은 설정의 '동시 요청 수'입니다. 그 값을 유지하거나 비워 두면 설정 변경을 따릅니다.",
+      model_max_sequences_help_apply: "변경 사항은 모델을 다시 로드하면 적용되며, 로드된 모델은 저장 후 다시 로드됩니다.",
+      model_max_sequences_help_mtp: "MTP를 켜면 일부 모델은 소수의 요청만 함께 처리할 수 있으며, 그보다 큰 값은 거부됩니다.",
+      params_invalid_max_sequences: "'동시 요청 수'는 양의 정수여야 합니다. 비워 두면 전역 설정을 따릅니다.",
+      err_mtp_max_sequences_exceeded: "MTP를 켜면 이 모델은 최대 {limit}개의 요청만 함께 처리합니다. '동시 요청 수'를 {limit} 이하로 설정하거나 MTP를 끄세요.",
+      err_invalid_max_sequences: "'동시 요청 수'는 양의 정수여야 합니다.",
       restart_confirm: "일부 설정은 서버를 다시 시작해야 적용됩니다. 지금 다시 시작하시겠습니까?",
       server_restarted: "서버가 성공적으로 다시 시작되었습니다.",
       server_restarted_model_loaded: "서버가 다시 시작되었고 기본 모델이 로드되었습니다.",
@@ -12104,11 +12241,24 @@
         ? dict.err_unsupported_model_architecture.replace('{model_type}', modelType)
         : dict.err_unsupported_model_metadata;
     }
+    if (result.code === 'insufficient_memory') {
+      const bytes = rawError.match(/require (\d+) bytes, exceeding the (\d+)-byte/);
+      return bytes
+        ? dict.err_insufficient_memory.replace('{required}', formatVersionBytes(Number(bytes[1])))
+          .replace('{available}', formatVersionBytes(Number(bytes[2])))
+        : localizeBackendErrorMessage(rawError, fallbackKey);
+    }
     if (result.code === 'download_failed' && /tls handshake|SSL_connect|secure connection/i.test(rawError)) {
       return dict.err_download_tls_failed;
     }
     if (/^memory budget exceeded\b/i.test(rawError)) {
       return localizeBackendErrorMessage(rawError, fallbackKey);
+    }
+    if (result.code === 'mtp_max_sequences_exceeded') {
+      const limit = (rawError.match(/at most (\d+)/) || [])[1] || '--';
+      return (dict.err_mtp_max_sequences_exceeded
+        || 'With MTP on, this model processes at most {limit} requests together. Set its CONCURRENT REQUESTS to {limit} or fewer, or turn off MTP.')
+        .replace(/\{limit\}/g, limit);
     }
     if (result.code) {
       const key = 'err_' + result.code;
@@ -12141,11 +12291,25 @@
     if (result.warning_code) {
       const key = 'warn_' + result.warning_code;
       if (dict[key]) {
-        return dict[key].replace(/\{(\w+)\}/g, (m, k) => (k in result) ? result[k] : m);
+        const fields = Object.assign({}, warningFields(result), result);
+        return dict[key].replace(/\{(\w+)\}/g, (m, k) => (k in fields) ? fields[k] : m);
       }
     }
     if (result.warning) console.warn('IronMLX operation completed with warnings:', result.warning);
     return dict.warning_operation_completed || 'The operation completed with warnings.';
+  }
+
+  // Figures a warning carries only in its English message.
+  function warningFields(result) {
+    if (result.warning_code === 'max_sequences_lowered') {
+      const match = String(result.warning || '').match(/run (\d+) at a time instead of (\d+)/);
+      return match ? { effective: match[1], requested: match[2] } : { effective: '--', requested: '--' };
+    }
+    if (result.warning_code === 'ngram_table_streamed') {
+      const match = String(result.warning || '').match(/needs ([\d.]+) GB .* only ([\d.]+) GB/);
+      return match ? { required: match[1], available: match[2] } : { required: '--', available: '--' };
+    }
+    return {};
   }
 
   function localizeBackendErrorMessage(message, fallbackKey) {
@@ -13129,6 +13293,17 @@
     closeDecisionDetails();
   }
 
+  // A blank context field means the backend's choice for this Mac: show it
+  // once /v1/models has reported it.
+  function renderAutoContextPlaceholder() {
+    const input = document.getElementById('modal-max-tokens');
+    if (!input) return;
+    const dict = I18N[currentLang] || I18N.en;
+    const auto = dict.auto || 'Auto';
+    const context = dshModelCapacities.get(input.dataset.modelId || '')?.contextWindow;
+    input.placeholder = context ? auto + ' · ' + context : auto;
+  }
+
   function openParamsModal(modelId) {
     const model = window.__LOCAL_MODELS__[modelId];
     if (model && model.type === 'decision') { openDecisionDetails(model); return; }
@@ -13170,8 +13345,21 @@
       || local.type === 'block_diffusion_vlm';
     const contextWindow = local.max_position_embeddings || saved.context_size || '';
     document.getElementById('modal-context-size').value = contextWindow || '--';
-    document.getElementById('modal-max-tokens').value = local.effective_max_tokens || saved.max_tokens || contextWindow || '';
+    // Without a saved or App-chosen cap the backend picks the context for
+    // this Mac; the field stays blank and shows what the backend reports.
+    const maxTokensInput = document.getElementById('modal-max-tokens');
+    maxTokensInput.value = local.effective_max_tokens || saved.max_tokens || '';
+    maxTokensInput.dataset.modelId = modelId;
+    renderAutoContextPlaceholder();
+    if (!maxTokensInput.value) apiFetch('/v1/models');
     document.getElementById('modal-max-output-tokens').value = saved.max_output_tokens || '';
+    // Shows the value in effect: the model's own, else the global setting.
+    // Saving the global value stores nothing, so the model keeps following it.
+    const globalMaxSequences = String((window.__IRONMLX_APP_CONFIG__ || {}).max_sequences || 1);
+    const maxSequencesInput = document.getElementById('modal-max-sequences');
+    maxSequencesInput.dataset.globalValue = globalMaxSequences;
+    maxSequencesInput.placeholder = globalMaxSequences;
+    maxSequencesInput.value = String(saved.max_sequences || '').trim() || globalMaxSequences;
     // Sampling fields show the value in effect: a saved override, else the
     // checkpoint's generation_config.json, else what the backend does without
     // one (greedy, temperature 0). Saving a value equal to the model's stores
@@ -13199,8 +13387,13 @@
       document.getElementById(id).closest('.modal-field').style.display =
         ['embedding', 'asr', 'alignment', 'diarization'].includes(capabilities.runtime_kind) ? 'none' : '';
     });
-    document.getElementById('modal-causal-sampling-row').style.display =
-      (isBlockDiffusion || ['embedding', 'asr', 'alignment', 'diarization'].includes(capabilities.runtime_kind)) ? 'none' : '';
+    const nonCausal = ['embedding', 'asr', 'alignment', 'diarization'].includes(capabilities.runtime_kind);
+    document.getElementById('modal-causal-sampling-row').style.display = nonCausal ? 'none' : '';
+    document.querySelectorAll('#modal-causal-sampling-row [data-causal-sampling]').forEach(field => {
+      field.style.display = isBlockDiffusion ? 'none' : '';
+    });
+    document.getElementById('modal-max-sequences-field').style.display =
+      (nonCausal || isBlockDiffusion || capabilities.supports_kv_cache === false) ? 'none' : '';
     document.getElementById('modal-mtp-section').style.display =
       capabilities.supports_mtp === false ? 'none' : '';
     document.getElementById('modal-dflash2-section').style.display =
@@ -13211,6 +13404,7 @@
     renderDFlash2Params(local, saved);
     renderPromptLookupParams(saved);
     renderParamsSchedulerProfile(name);
+    resetNgramTableParams(name);
     document.getElementById('modal-params-unsaved-hint').hidden = true;
     document.getElementById('model-params-modal').classList.add('open');
     document.querySelector('#model-params-modal .model-params-modal').scrollTop = 0;
@@ -13239,7 +13433,67 @@
     const modal = document.getElementById('model-params-modal');
     if (modal && modal.classList.contains('open')) {
       renderParamsSchedulerProfile(window.__CURRENT_PARAM_MODEL__);
+      renderNgramTableStatus(window.__CURRENT_PARAM_MODEL__);
     }
+  }
+
+  // The n-gram table option appears only when the backend reports the model
+  // has a table it can hold in memory or read from disk.
+  function resetNgramTableParams(modelId) {
+    document.getElementById('modal-ngram-table-section').style.display = 'none';
+    window.__NGRAM_TABLE_OPTION__ = null;
+    apiPost('/admin/api/models/options', { model: modelId });
+  }
+
+  function formatNgramTableGB(bytes) {
+    return (Number(bytes || 0) / 1e9).toFixed(1);
+  }
+
+  function onModelOptionsResult(result) {
+    const modal = document.getElementById('model-params-modal');
+    const modelId = window.__CURRENT_PARAM_MODEL__;
+    if (!result || !result.success || result.model !== modelId
+        || !modal.classList.contains('open')) return;
+    const components = Array.isArray(result.options?.resident_components)
+      ? result.options.resident_components : [];
+    const option = components.find(item => item && item.id === 'ngram_table');
+    if (!option) return;
+    // Filling the field is not an edit: keep the dialog unchanged when it was.
+    const untouched = paramsModalFormState() === window.__PARAMS_MODAL_OPENED_STATE__;
+    window.__NGRAM_TABLE_OPTION__ = option;
+    const saved = (window.__MODEL_PARAMS__ || {})[modelId] || {};
+    const select = document.getElementById('modal-ngram-table');
+    select.value = ['resident', 'stream'].includes(saved.ngram_table)
+      ? saved.ngram_table : option.default;
+    document.getElementById('modal-ngram-table-size').textContent =
+      '(' + formatNgramTableGB(option.bytes) + ' GB)';
+    document.getElementById('modal-ngram-table-section').style.display = '';
+    renderNgramTableStatus(modelId);
+    if (untouched) window.__PARAMS_MODAL_OPENED_STATE__ = paramsModalFormState();
+  }
+
+  // How the loaded model holds its table now, including a resident request
+  // this load had to read from disk.
+  function renderNgramTableStatus(modelId) {
+    const line = document.getElementById('modal-ngram-table-status');
+    if (!line) return;
+    const dict = I18N[currentLang] || I18N.en;
+    const runtime = (window.__RUNTIME_MODELS__ || [])
+      .find(item => item && (item.id || item.model) === modelId);
+    const report = runtime?.ngram_table;
+    if (!window.__NGRAM_TABLE_OPTION__ || !report) {
+      line.hidden = true;
+      line.textContent = '';
+      return;
+    }
+    const fellBack = report.requested === 'resident' && report.mode === 'stream';
+    const text = fellBack
+      ? dict.ngram_table_now_fallback
+        .replace('{required}', formatNgramTableGB(report.table_bytes))
+        .replace('{available}', formatNgramTableGB(report.available_bytes))
+      : (report.mode === 'resident' ? dict.ngram_table_now_resident : dict.ngram_table_now_stream);
+    line.hidden = false;
+    line.textContent = text;
   }
 
   function renderDFlash2Params(local, saved) {
@@ -13452,19 +13706,20 @@
     const isBlockDiffusion = capabilities.runtime_kind === 'block_diffusion'
       || local.type === 'block_diffusion_vlm';
     const contextText = document.getElementById('modal-context-size').value;
-    const maxTokensText = document.getElementById('modal-max-tokens').value;
-    const maxTokens = parsePositiveInteger(maxTokensText);
+    // Blank keeps the backend's choice for this Mac.
+    const maxTokensText = document.getElementById('modal-max-tokens').value.trim();
+    const maxTokens = maxTokensText ? parsePositiveInteger(maxTokensText) : null;
     const maxOutputTokensText = document.getElementById('modal-max-output-tokens').value.trim();
     if (maxOutputTokensText && !parsePositiveInteger(maxOutputTokensText)) {
       showToast(t('params_invalid_max_output_tokens'), 'warn');
       return;
     }
-    if (!maxTokens) {
-      showToast(dict.params_invalid_max_tokens || 'MAX CONTEXT TOKENS must be a positive integer.', 'warn');
+    if (maxTokensText && !maxTokens) {
+      showToast(dict.params_invalid_max_tokens || 'MAX CONTEXT TOKENS must be a positive integer, or empty for Auto.', 'warn');
       return;
     }
     const contextWindow = parsePositiveInteger(contextText);
-    if (!isBlockDiffusion && contextWindow && maxTokens > contextWindow) {
+    if (maxTokens && !isBlockDiffusion && contextWindow && maxTokens > contextWindow) {
       showToast(
         (dict.params_max_tokens_exceeds_context || 'MAX CONTEXT TOKENS cannot exceed the model context window ({context}).')
           .replace('{context}', contextWindow),
@@ -13472,6 +13727,15 @@
       );
       return;
     }
+    const maxSequencesInput = document.getElementById('modal-max-sequences');
+    const maxSequencesEntered = maxSequencesInput.value.trim();
+    if (maxSequencesEntered && !parsePositiveInteger(maxSequencesEntered)) {
+      showToast(dict.params_invalid_max_sequences || 'CONCURRENT REQUESTS must be a positive integer, or empty to follow the global setting.', 'warn');
+      return;
+    }
+    const maxSequencesText = maxSequencesEntered
+      && parsePositiveInteger(maxSequencesEntered) !== parsePositiveInteger(maxSequencesInput.dataset.globalValue)
+      ? String(parsePositiveInteger(maxSequencesEntered)) : '';
     const mtpDraftTokensText = document.getElementById('modal-mtp-draft-tokens').value;
     if (capabilities.supports_mtp !== false
         && mtpDraftTokensText.trim()
@@ -13494,7 +13758,9 @@
       model_id: modelId,
       alias: document.getElementById('modal-alias-input').value,
       context_size: contextWindow ? String(contextWindow) : '',
-      max_tokens: String(maxTokens),
+      max_tokens: maxTokens ? String(maxTokens) : '',
+      max_sequences: isBlockDiffusion || capabilities.supports_kv_cache === false
+        ? '' : maxSequencesText,
       max_output_tokens: maxOutputTokensText,
       temperature: samplingOverride('modal-temperature'),
       top_p: isBlockDiffusion ? '' : samplingOverride('modal-top-p'),
@@ -13517,7 +13783,8 @@
       prompt_lookup_enabled: capabilities.supports_prompt_lookup !== false
         && document.getElementById('modal-prompt-lookup-enabled').checked,
       prompt_lookup_cross_request: capabilities.supports_prompt_lookup !== false
-        && document.getElementById('modal-prompt-lookup-cross-request').checked
+        && document.getElementById('modal-prompt-lookup-cross-request').checked,
+      ngram_table: ngramTableParam(modelId)
     };
     // Persist first. Swift sends the authoritative model parameter map back only
     // after the versioned configuration transaction commits successfully.
@@ -13525,6 +13792,16 @@
       window.webkit.messageHandlers.saveModelParams.postMessage(JSON.stringify(params));
     }
     closeParamsModal();
+  }
+
+  // The model's default is not stored, so the model keeps following it;
+  // without the backend's answer yet the saved choice is kept.
+  function ngramTableParam(modelId) {
+    const option = window.__NGRAM_TABLE_OPTION__;
+    const saved = ((window.__MODEL_PARAMS__ || {})[modelId] || {}).ngram_table || '';
+    if (!option) return saved;
+    const value = document.getElementById('modal-ngram-table').value;
+    return value === option.default ? '' : value;
   }
 
   function onModelParamsSaved(jsonStr) {
@@ -13648,7 +13925,7 @@
   function downloadStatusLabel(task) {
     const dict = I18N[currentLang] || I18N.en;
     if (task.status === 'completed' && task.download_only) return dict.download_status_download_only;
-    if (task.status === 'rejected' && task.error_code === 'unsupported_model_metadata') {
+    if (task.status === 'rejected' && ['unsupported_model_metadata', 'repo_missing_metadata'].includes(task.error_code)) {
       return dict.download_status_incompatible;
     }
     if (task.status === 'queued' && task.queue_position) {
@@ -13656,6 +13933,21 @@
         .replace('{position}', task.queue_position);
     }
     return dict['download_status_' + task.status] || task.status;
+  }
+
+  // The queue is redrawn on every poll. Localize a task's failure once per
+  // distinct failure, so an unrecognized one is logged once and not per poll.
+  const downloadFailureReasons = new Map();
+  function downloadFailureReason(task) {
+    const key = task.provider + ':' + task.repo_id;
+    const signature = [currentLang, task.status, task.error_code, task.error].join('\n');
+    const cached = downloadFailureReasons.get(key);
+    if (cached && cached.signature === signature) return cached.text;
+    const text = localizeErrorResult({
+      code: task.error_code, error: task.error, repo_id: task.repo_id
+    }, 'download_generic_failed');
+    downloadFailureReasons.set(key, { signature: signature, text: text });
+    return text;
   }
 
   const DOWNLOAD_TASK_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none"><path d="M8 2.5v8M4.8 7.6 8 10.8l3.2-3.2M3 13h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -13680,13 +13972,18 @@
     if (typeof renderModelsDownloadBadge === 'function') renderModelsDownloadBadge(downloadQueueSnapshot);
     document.getElementById('download-clear-finished').style.display = tasks.some(task => !isActiveDownload(task) && task.status !== 'paused')
       ? '' : 'none';
-    list.innerHTML = tasks.map(task => {
+    const markup = tasks.map(task => {
       const active = isActiveDownload(task);
-      const failed = ['failed', 'rejected', 'interrupted', 'corrupt'].includes(task.status);
+      const taskKey = task.provider + ':' + task.repo_id;
+      // From the click until the queue reports the task again, and while the
+      // repository is resolved and checked, there are no bytes to count yet.
+      const starting = !active && task.status !== 'completed'
+        && ['resume', 'continue'].includes(downloadTaskActionsPending.get(taskKey));
+      const preparing = starting || ['resolving', 'preflighting'].includes(task.status);
+      const failed = !starting && ['failed', 'rejected', 'interrupted', 'corrupt'].includes(task.status);
       const pct = Math.max(0, Math.min(100, Number(task.progress_pct || 0)));
       const statusClass = failed ? 'failed' : (active ? '' : 'terminal');
       const remaining = Number(task.remaining_bytes || 0);
-      const taskKey = task.provider + ':' + task.repo_id;
       const disabled = downloadTaskActionsPending.has(taskKey) || task.status === 'pausing';
       const actionButton = function(action, label) {
         return '<button class="btn-secondary download-task-action' + (action === 'delete' && task.status !== 'completed' ? ' download-task-delete' : '')
@@ -13703,45 +14000,53 @@
             : actionButton('resume', t(['paused', 'cancelled'].includes(task.status) ? 'download_resume' : 'download_retry')))
             + (canContinue ? actionButton('continue', t('download_anyway')) : '')
             + actionButton('delete', t('download_delete_task'));
-      const failureReason = task.status === 'completed' && task.download_only ? t('download_only_completed_note') : failed ? localizeErrorResult({
-        code: task.error_code, error: task.error, repo_id: task.repo_id
-      }, 'download_generic_failed') : '';
-      const continuationNote = canContinue ? t('download_only_note') : '';
+      const failureReason = task.status === 'completed' && task.download_only ? t('download_only_completed_note')
+        : failed ? downloadFailureReason(task) : '';
+      const continuationNote = canContinue && !starting ? t('download_only_note') : '';
       const total = Number(task.total_bytes || 0);
       const detail = total > 0 && remaining >= 0 && remaining <= total
         ? formatVersionBytes(total - remaining) + ' / ' + formatVersionBytes(total)
         : remaining > 0
           ? (dict.download_remaining || '{size} remaining').replace('{size}', formatVersionBytes(remaining))
           : (task.current_file || '');
-      const showProgress = active || (!failed && task.status !== 'completed') || pct > 0;
+      const showProgress = preparing || active || (!failed && task.status !== 'completed') || pct > 0;
       return '<div class="download-task ds-task' + (failed ? ' is-failed' : '') + '">'
         + '<span class="ds-task-icon" aria-hidden="true">' + (task.status === 'completed' ? DOWNLOAD_TASK_ICON_DONE : DOWNLOAD_TASK_ICON) + '</span>'
         + '<div class="download-task-identity">'
         + '<div class="download-task-name" title="' + escapeAttr(task.repo_id || '') + '">' + escapeAttr(task.repo_id || '') + '</div>'
-        + '<div class="download-task-meta"><span class="download-task-status ' + statusClass + '">' + escapeAttr(downloadStatusLabel(task)) + '</span>'
+        + '<div class="download-task-meta"><span class="download-task-status ' + statusClass + '">'
+        + escapeAttr(starting ? t('download_status_starting') : downloadStatusLabel(task)) + '</span>'
         + '<span class="download-provider">'
         + escapeAttr(task.provider === 'modelscope' ? 'ModelScope' : task.use_hf_mirror ? 'Hugging Face · hf-mirror' : 'Hugging Face') + '</span>'
         + (detail ? '<span class="download-task-detail">' + escapeAttr(detail) + '</span>' : '')
         + '</div>'
         + (failureReason ? '<div class="download-task-error">' + escapeAttr(failureReason) + '</div>' : '')
         + (continuationNote ? '<div class="download-task-error">' + escapeAttr(continuationNote) + '</div>' : '')
-        + (showProgress ? '<span class="ds-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(pct) + '">'
+        + (preparing ? '<span class="ds-progress is-indeterminate" role="progressbar" aria-busy="true">'
+          + '<span class="ds-progress-track"><i class="ds-progress-fill"></i></span></span>'
+          : showProgress ? '<span class="ds-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(pct) + '">'
           + '<span class="ds-progress-track"><i class="ds-progress-fill" style="width:' + pct + '%"></i></span>'
           + '<span class="ds-progress-pct">' + Math.round(pct) + '%</span></span>' : '')
         + '</div>'
         + '<div class="download-task-actions">' + actions + '</div>'
         + '</div>';
     }).join('');
-    list.querySelectorAll('.download-task-action').forEach(function(button) {
-      button.addEventListener('click', function() {
-        const provider = button.dataset.provider;
-        const repoId = button.dataset.repoId;
-        const action = button.dataset.downloadAction;
-        if (action === 'catalog') switchDlSource('catalog');
-        else if (action === 'delete') deleteDownloadTask(provider, repoId);
-        else performDownloadTaskAction(provider, repoId, action);
+    // Redrawing identical markup on every poll would restart the sliding
+    // progress animation and re-announce the list to assistive technology.
+    if (list.renderedMarkup !== markup) {
+      list.renderedMarkup = markup;
+      list.innerHTML = markup;
+      list.querySelectorAll('.download-task-action').forEach(function(button) {
+        button.addEventListener('click', function() {
+          const provider = button.dataset.provider;
+          const repoId = button.dataset.repoId;
+          const action = button.dataset.downloadAction;
+          if (action === 'catalog') switchDlSource('catalog');
+          else if (action === 'delete') deleteDownloadTask(provider, repoId);
+          else performDownloadTaskAction(provider, repoId, action);
+        });
       });
-    });
+    }
     renderDownloadRecovery(downloadQueueSnapshot.recovery_reminders || []);
     refreshSearchResultDownloadStates();
     refreshSupportedModelActions();
@@ -13856,6 +14161,14 @@
       if (action === 'resume') {
         downloadQueueManagedCompletions.add(key);
         if (downloadResumeCredentialTarget === key) downloadResumeCredentialTarget = null;
+        // The queue is read again below; until that answer arrives, show the
+        // accepted task as running instead of falling back to its old failure.
+        const task = downloadTask(result.provider, result.repo_id);
+        if (task) {
+          task.status = ACTIVE_DOWNLOAD_PHASES.has(result.status) ? result.status : 'queued';
+          task.error = task.error_code = null;
+          task.can_continue_download = false;
+        }
       }
     }
     renderDownloadQueue(downloadQueueSnapshot);
@@ -18011,7 +18324,7 @@
     const coldCacheDefault = coldCacheCapacity().default_gb;
     setNumberInput('cfg-cold-cache', clampColdCacheLimit(appConfig.cold_cache && appConfig.cold_cache > 0 ? appConfig.cold_cache : coldCacheDefault), coldCacheDefault);
     setCheckboxInput('cfg-cache-enable', appConfig.cache_enable, true);
-    setSelectInput('cfg-prefix-save-mode', appConfig.prefix_save_mode, 'sync');
+    setSelectInput('cfg-prefix-save-mode', appConfig.prefix_save_mode, 'auto');
     setTextInput('cfg-cache-dir', appConfig.cache_dir, window.__IRONMLX_DEFAULT_CACHE_DIR__ || '~/.ironmlx/cache/paged_prefix_cache');
     setCheckboxInput('cfg-active-kv-offload', appConfig.active_kv_offload, false);
     setCheckboxInput('cfg-m5-dflash2-profile', appConfig.m5_dflash2_profile, true);
@@ -18173,7 +18486,7 @@
       mem_model: manualNumberInputValue('cfg-mem-model', 0),
       hot_cache: checkedInputValue('cfg-hot-cache-auto', true) ? 0 : numberInputValue('cfg-hot-cache', 0),
       cold_cache: coldCacheChosen ? coldCache : undefined,
-      prefix_save_mode: (document.getElementById('cfg-prefix-save-mode') || {}).value === 'auto' ? 'auto' : 'sync',
+      prefix_save_mode: (document.getElementById('cfg-prefix-save-mode') || {}).value === 'sync' ? 'sync' : 'auto',
       cache_enable: checkedInputValue('cfg-cache-enable', true),
       cache_dir: document.getElementById('cfg-cache-dir').value,
       active_kv_offload: checkedInputValue('cfg-active-kv-offload', false),
@@ -21243,6 +21556,7 @@
           });
         }
         renderAgentGuideConfiguration();
+        renderAutoContextPlaceholder();
       } else if (path === '/admin/api/audio/voices') {
         const result = JSON.parse(jsonStr || '{}');
         if (result && result.success === false) showToast(localizeErrorResult(result), 'warn');
@@ -21369,6 +21683,8 @@
       } else if (path === '/admin/api/models/download/cancel'
           || path === '/admin/api/models/download/reminders/dismiss') {
         refreshDownloadQueue();
+      } else if (path === '/admin/api/models/options') {
+        onModelOptionsResult(JSON.parse(jsonStr || 'null'));
       } else if (path === '/admin/api/prompt-lookup/clear') {
         const result = JSON.parse(jsonStr || '{}');
         if (result.success) {

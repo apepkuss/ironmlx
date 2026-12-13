@@ -85,7 +85,7 @@ public struct BackendLaunchOptions: Equatable {
         self.pagedPrefixCacheDir = Self.normalizedPath(pagedPrefixCacheDir)
         self.prefixLruCacheMaxBytes = prefixLruCacheMaxBytes
         self.ssdPrefixCacheMaxGB = ssdPrefixCacheMaxGB
-        self.prefixSaveMode = prefixSaveMode == "auto" ? "auto" : "sync"
+        self.prefixSaveMode = prefixSaveMode == "sync" ? "sync" : "auto"
         self.activeKvOffload = activeKvOffload
         self.m5DFlash2Profile = m5DFlash2Profile
         self.ane = ane
@@ -315,7 +315,7 @@ public struct BackendLaunchConfiguration: Equatable {
             if let pagedPrefixCacheDir = options.pagedPrefixCacheDir, options.prefixLruCacheMaxBytes != nil {
                 arguments += ["--paged-prefix-cache-dir", pagedPrefixCacheDir]
                 appendIntegerFlag("--ssd-prefix-cache-max-gb", options.ssdPrefixCacheMaxGB, to: &arguments)
-                if options.pagedPrefixCacheDir != nil { arguments += ["--prefix-save-mode", options.prefixSaveMode ?? "sync"] }
+                if options.pagedPrefixCacheDir != nil { arguments += ["--prefix-save-mode", options.prefixSaveMode ?? "auto"] }
             }
             if !options.m5DFlash2Profile {
                 arguments += ["--m5-dflash2-profile", "off"]
@@ -340,7 +340,7 @@ public struct BackendLaunchConfiguration: Equatable {
         }
         appendIntegerFlag("--prefix-lru-cache-max-bytes", options.prefixLruCacheMaxBytes, to: &arguments)
         appendIntegerFlag("--ssd-prefix-cache-max-gb", options.ssdPrefixCacheMaxGB, to: &arguments)
-        if options.pagedPrefixCacheDir != nil { arguments += ["--prefix-save-mode", options.prefixSaveMode ?? "sync"] }
+        if options.pagedPrefixCacheDir != nil { arguments += ["--prefix-save-mode", options.prefixSaveMode ?? "auto"] }
         appendIntegerFlag("--max-loaded-models", options.maxLoadedModels, to: &arguments)
         appendIntegerFlag("--model-ttl-minutes", options.modelTtlMinutes, to: &arguments)
         appendIntegerFlag("--memory-limit-total-gb", options.memoryLimitTotalGB, to: &arguments)

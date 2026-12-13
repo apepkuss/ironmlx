@@ -477,12 +477,16 @@ public enum LocalModelBackendRegistrar {
                     activeKvOffloadEnabled: activeKvOffloadEnabled
                 )
                 : nil,
+            maxSequences: capabilities?.supportsKvCache != false
+                ? parameters?.maxSequencesValue
+                : nil,
             pinned: model.pinned,
             mtpModelDir: mtpRuntime?.modelDir,
             mtpDraftTokens: mtpRuntime?.draftTokens,
             promptLookup: capabilities?.supportsPromptLookup != false
                 ? parameters?.promptLookupConfig
                 : nil,
+            ngramTable: parameters?.ngramTableValue,
             samplingDefaults: (parameters?.samplingDefaults ?? .empty)
                 .filtered(for: capabilities),
             // `audioResources` is nil for every type but TTS; the caller's
@@ -506,10 +510,12 @@ public enum LocalModelBackendRegistrar {
             modelDir: registration.modelDir,
             setDefault: registration.setDefault,
             maxCacheCap: registration.maxCacheCap,
+            maxSequences: registration.maxSequences,
             pinned: registration.pinned,
             mtpModelDir: registration.mtpModelDir,
             mtpDraftTokens: registration.mtpDraftTokens,
             promptLookup: registration.promptLookup,
+            ngramTable: registration.ngramTable,
             samplingDefaults: registration.samplingDefaults,
             audio: registration.audio,
             decision: registration.decision

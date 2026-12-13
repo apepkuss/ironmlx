@@ -29,7 +29,8 @@ private func writeImportSource(in root: URL, config: String = #"{"model_type":"q
 @Test(arguments: ["Error: unsupported model_type: qwen4_exp (expected 'llama')",
                   "Error: unsupported quantization.mode: future_mode",
                   "Error: unsupported quantization.bits: 3",
-                  "Error: unsupported quantization.group_size: 16"])
+                  "Error: unsupported quantization.group_size: 16",
+                  "Invalid config.json", "Error: DFlash2 config missing integer num_target_layers"])
 func unsupportedLocalModelsImportOnlyAfterExplicitConfirmation(message: String) async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -56,18 +57,6 @@ func unsupportedLocalModelsImportOnlyAfterExplicitConfirmation(message: String) 
     #expect(scanner.resolveModelPath(for: result.snapshot.path) == nil)
     #expect(try await ModelIntegrityVerificationService(rootURL: managed).verify(repoID: result.repoID).state == "verified")
     #expect(try Data(contentsOf: source.appendingPathComponent("model.safetensors")) == Data("weights".utf8))
-}
-
-@Test(arguments: ["Invalid config.json", "Missing tokenizer", "unsupported architecture",
-                  "Error: DFlash2 config missing integer num_target_layers",
-                  "Error: DFlash2 target_layer_ids must be unique and strictly increasing"])
-func localImportDoesNotOverrideMalformedOrUnclassifiedMetadata(message: String) async throws {
-    let root = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let source = try writeImportSource(in: root)
-    let service = ModelImportService(rootURL: root.appendingPathComponent("managed"),
-                                     preflight: RejectingImportPreflight(message: message))
-    await #expect(throws: ModelMetadataPreflightError.self) { try await service.inspect(source) }
 }
 
 @Test(arguments: ["tokenizer", "weights", "shard", "index", "config"])

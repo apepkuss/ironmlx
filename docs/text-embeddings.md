@@ -62,10 +62,10 @@ print(json.load(urllib.request.urlopen(request)))
 ```
 
 Images must be JPEG, PNG or WebP data URLs; remote URLs and server file paths are
-rejected. Each request allows at most 8 images, 10 MiB per encoded image file,
+rejected. Each request allows at most 32 images, 10 MiB per encoded image file,
 24 MiB of image file bytes after base64 decoding in total, and a 32 MiB JSON body.
 Image dimensions are limited to 8192 pixels per side, 16,777,216 pixels per image
-and 33,554,432 pixels per request. Each sample allows up to 64 parts and 128 KiB
+and 134,217,728 pixels per request. Each sample allows up to 64 parts and 128 KiB
 of text. Payload/image budget violations return HTTP 413; malformed images return 400.
 
 The model adapter converts images to RGB, performs aspect-preserving,

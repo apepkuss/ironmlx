@@ -100,13 +100,13 @@ mod tests {
         let (_fixture, files, spec) = fixture();
         let mut cache = PagedExperts::new(files, vec![spec], 5888, 16 * 1024, 3840).unwrap();
         assert_eq!(cache.max_batch_experts(0).unwrap(), 1);
-        let pinned = cache.lease(0, 0, ().into()).unwrap();
-        assert!(cache.lease(0, 1, ().into()).is_err());
+        let pinned = cache.lease(0, 0).unwrap();
+        assert!(cache.lease(0, 1).is_err());
         assert_eq!(cache.stats().charged_bytes, 5888);
-        let hit = cache.lease(0, 0, ().into()).unwrap();
+        let hit = cache.lease(0, 0).unwrap();
         drop(hit);
         drop(pinned);
-        let next = cache.lease(0, 1, ().into()).unwrap();
+        let next = cache.lease(0, 1).unwrap();
         assert_eq!(next.arrays.gate_up[0].shape().as_slice(), [1, 64, 8]);
         assert!(next.arrays.gate_up[0]
             .to_vec::<u32>()
@@ -117,9 +117,26 @@ mod tests {
         assert_eq!(cache.stats().peak_charged_bytes, 5888);
         drop(next);
         let batch = cache.pack(0, &[2], ().into()).unwrap();
-        assert!(cache.lease(0, 0, ().into()).is_err());
+        assert!(cache.lease(0, 0).is_err());
         drop(batch);
-        assert!(cache.lease(0, 0, ().into()).is_ok());
+        assert!(cache.lease(0, 0).is_ok());
+        assert_eq!(cache.stats().charged_bytes, 5888);
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn shrinking_evicts_unpinned_entries_and_keeps_one_entry_of_budget() {
+        let (_fixture, files, spec) = fixture();
+        let mut cache = PagedExperts::new(files, vec![spec], 3 * 5888, 16 * 1024, 3840).unwrap();
+        let pinned = cache.lease(0, 0).unwrap();
+        drop(cache.lease(0, 1).unwrap());
+        drop(cache.lease(0, 2).unwrap());
+        assert_eq!(cache.shrink_to(1), 2 * 5888);
+        assert_eq!(cache.stats().charged_bytes, 5888);
+        assert_eq!(cache.shrink_to(0), 0);
+        assert!(cache.lease(0, 1).is_err());
+        drop(pinned);
+        assert!(cache.lease(0, 1).is_ok());
         assert_eq!(cache.stats().charged_bytes, 5888);
     }
 
@@ -205,6 +222,9 @@ pub struct ExpertLease {
     pub arrays: ExpertArrays,
     _pin: Arc<()>,
 }
+/// A compact working set. From `pack_shared` its arrays may still be lazy:
+/// evaluate whatever reads them before dropping the batch, which unpins the
+/// cached experts they join.
 pub struct ExpertBatch {
     pub arrays: ExpertArrays,
     _leases: Vec<ExpertLease>,
@@ -227,22 +247,35 @@ pub struct ExpertCacheStats {
     pub resident_experts: usize,
 }
 
+/// How often the residency of pinned entries is renewed, as for pinned
+/// weights.
+const RESIDENCY_REFRESH_MS: u32 = 500;
+
 pub struct PagedExperts {
     files: Arc<ModelTensorFiles>,
     tables: Vec<ExpertTableSpec>,
     charges: Vec<usize>,
     entries: HashMap<(usize, u32), Entry>,
-    ages: BTreeMap<u64, (usize, u32)>,
+    /// Entries by `(protected, age)`: oldest unprotected first, so the next
+    /// victim never needs a walk past the protected ones.
+    ages: BTreeMap<(bool, u64), (usize, u32)>,
     clock: u64,
     cache_bytes: usize,
     staging_bytes: usize,
     pack_bytes: usize,
     protected_bytes: usize,
+    /// Decode batches whose forward has not been waited on yet.
+    deferred: Vec<ExpertBatch>,
     scan_resistant: bool,
     stats: ExpertCacheStats,
     telemetry: Arc<PagingTelemetry>,
     pending: Option<PendingExpert>,
     prefetch_enabled: bool,
+    /// Keep each cached expert GPU-resident. macOS otherwise compresses the
+    /// colder entries when memory is tight; quantized weights do not shrink,
+    /// so it spends CPU to free nothing and the next use waits to restore
+    /// them. A pin ends when its entry is evicted and its buffers freed.
+    resident: bool,
 }
 
 impl PagedExperts {
@@ -323,6 +356,7 @@ impl PagedExperts {
             staging_bytes,
             pack_bytes,
             protected_bytes: 0,
+            deferred: Vec::new(),
             scan_resistant: match std::env::var("IRONMLX_FLASH_EXPERT_CACHE_POLICY")
                 .unwrap_or_else(|_| "segmented".into())
                 .as_str()
@@ -331,6 +365,7 @@ impl PagedExperts {
                 "lru" => false,
                 _ => anyhow::bail!("IRONMLX_FLASH_EXPERT_CACHE_POLICY must be segmented or lru"),
             },
+            resident: false,
             stats: ExpertCacheStats::default(),
             telemetry: Arc::new(PagingTelemetry::new(true)),
             pending: None,
@@ -345,6 +380,18 @@ impl PagedExperts {
         })
     }
 
+    /// Pin entries GPU-resident as they are loaded (see `resident`).
+    pub fn with_resident_entries(mut self, resident: bool) -> Self {
+        // macOS drops residency soon after the GPU goes idle; renewing it
+        // keeps the entries between requests too. Later starts are no-ops.
+        if resident {
+            if let Err(error) = mlx::memory::start_residency_refresh(RESIDENCY_REFRESH_MS) {
+                tracing::warn!(%error, "expert cache residency refresh not started");
+            }
+        }
+        self.resident = resident;
+        self
+    }
     pub fn with_telemetry(mut self, telemetry: Arc<PagingTelemetry>) -> Self {
         self.telemetry = telemetry;
         self.publish();
@@ -380,7 +427,21 @@ impl PagedExperts {
     pub fn finished_batch(&self) {
         self.publish();
     }
+    /// Keeps a batch whose forward is still unevaluated until the caller has
+    /// waited on work that reads it.
+    pub fn defer(&mut self, batch: ExpertBatch) {
+        self.deferred.push(batch);
+    }
+    /// Unpins deferred batches once the caller has waited on every forward
+    /// that reads them.
+    pub fn release_deferred(&mut self) {
+        self.deferred.clear();
+    }
     fn requests(&self, table: usize, expert: u32) -> Vec<(String, u64, u64)> {
+        self.range_requests(table, expert, 1)
+    }
+    /// The nine projection tensors' rows of `count` consecutive experts.
+    fn range_requests(&self, table: usize, first: u32, count: u64) -> Vec<(String, u64, u64)> {
         ["gate_proj", "up_proj", "down_proj"]
             .into_iter()
             .flat_map(|projection| {
@@ -389,8 +450,8 @@ impl PagedExperts {
                     .map(move |suffix| {
                         (
                             format!("{}.{projection}.{suffix}", self.tables[table].prefix),
-                            expert as u64,
-                            1,
+                            first as u64,
+                            count,
                         )
                     })
             })
@@ -471,35 +532,24 @@ impl PagedExperts {
         Ok((self.cache_bytes / charge).min(self.pack_bytes / (charge - ENTRY_OVERHEAD)))
     }
 
-    pub fn lease(
-        &mut self,
-        table: usize,
-        expert: u32,
-        target: StreamOrDevice,
-    ) -> Result<ExpertLease> {
+    pub fn lease(&mut self, table: usize, expert: u32) -> Result<ExpertLease> {
         let spec = self
             .tables
             .get(table)
             .context("expert table index out of bounds")?;
         ensure!(expert < spec.experts, "expert index out of bounds");
         self.files.validate_sources()?;
-        let lease = self.lease_validated(table, expert, target)?;
+        let lease = self.lease_validated(table, expert)?;
         self.files.validate_sources()?;
         Ok(lease)
     }
-    fn lease_validated(
-        &mut self,
-        table: usize,
-        expert: u32,
-        target: StreamOrDevice,
-    ) -> Result<ExpertLease> {
-        self.lease_loaded(table, expert, target, None)
+    fn lease_validated(&mut self, table: usize, expert: u32) -> Result<ExpertLease> {
+        self.lease_loaded(table, expert, None)
     }
     fn lease_loaded(
         &mut self,
         table: usize,
         expert: u32,
-        target: StreamOrDevice,
         loaded: Option<ExpertArrays>,
     ) -> Result<ExpertLease> {
         self.tick();
@@ -507,13 +557,13 @@ impl PagedExperts {
         if let Some(entry) = self.entries.get_mut(&key) {
             // A scan hit must not change the decode recency/frequency history.
             if !self.scan_resistant || !crate::core::paging_stats::is_prefill() {
-                self.ages.remove(&entry.age);
+                self.ages.remove(&(entry.protected, entry.age));
                 entry.age = self.clock;
                 if self.scan_resistant && !entry.protected {
                     self.protected_bytes += entry.charge;
                 }
                 entry.protected = self.scan_resistant;
-                self.ages.insert(self.clock, key);
+                self.ages.insert((entry.protected, self.clock), key);
             }
             self.stats.hits = self.stats.hits.saturating_add(1);
             self.telemetry.experts.current().hits.fetch_add(1, Relaxed);
@@ -523,46 +573,31 @@ impl PagedExperts {
             });
         }
         let charge = self.charges[table];
-        if self.protected_bytes > self.cache_bytes / 4 * 3 {
-            for key in self.ages.values() {
-                let entry = self.entries.get_mut(key).expect("indexed entry");
-                if entry.protected {
-                    entry.protected = false;
-                    self.protected_bytes -= entry.charge;
-                }
-                if self.protected_bytes <= self.cache_bytes / 4 * 3 {
-                    break;
-                }
-            }
+        while self.protected_bytes > self.cache_bytes / 4 * 3 {
+            let Some((&(_, age), &key)) = self.ages.range((true, 0)..).next() else {
+                break;
+            };
+            self.ages.remove(&(true, age));
+            let entry = self.entries.get_mut(&key).expect("indexed entry");
+            entry.protected = false;
+            self.protected_bytes -= entry.charge;
+            self.ages.insert((false, age), key);
         }
-        while self.stats.charged_bytes > self.cache_bytes - charge {
-            let victim = [false, true].into_iter().find_map(|protected| {
-                self.ages.iter().find_map(|(&age, &key)| {
-                    let entry = &self.entries[&key];
-                    (entry.protected == protected && Arc::strong_count(&entry.pin) == 1)
-                        .then_some((age, key))
-                })
-            });
-            let (age, key) = victim
+        while self.stats.charged_bytes > self.cache_bytes.saturating_sub(charge) {
+            self.evict_oldest()
                 .context("expert cache is pinned by in-flight execution; finish/chunk the batch")?;
-            self.ages.remove(&age);
-            let removed = self.entries.remove(&key).expect("indexed cache entry");
-            self.stats.charged_bytes -= removed.charge;
-            if removed.protected {
-                self.protected_bytes -= removed.charge;
-            }
-            self.stats.evictions = self.stats.evictions.saturating_add(1);
-            self.telemetry
-                .experts
-                .current()
-                .evictions
-                .fetch_add(1, Relaxed);
-            drop(removed);
         }
         let arrays = match loaded {
             Some(arrays) => arrays,
-            None => self.load(table, expert, target)?,
+            None => self.load(table, expert)?,
         };
+        if self.resident {
+            let buffers: Vec<&Array> = arrays.gate_up.iter().chain(&arrays.down).collect();
+            if let Err(error) = mlx::memory::pin_resident(&buffers) {
+                tracing::warn!(%error, "expert cache entries no longer kept GPU-resident");
+                self.resident = false;
+            }
+        }
         let pin = Arc::new(());
         let lease = ExpertLease {
             arrays: arrays.clone(),
@@ -578,7 +613,7 @@ impl PagedExperts {
                 protected: false,
             },
         );
-        self.ages.insert(self.clock, key);
+        self.ages.insert((false, self.clock), key);
         self.stats.charged_bytes += charge;
         self.stats.peak_charged_bytes = self.stats.peak_charged_bytes.max(self.stats.charged_bytes);
         self.stats.misses = self.stats.misses.saturating_add(1);
@@ -595,6 +630,46 @@ impl PagedExperts {
                 .fetch_add(1, Relaxed);
         }
         Ok(lease)
+    }
+
+    /// Drops the oldest unpinned entry, an unprotected one first. `None`
+    /// when every entry is pinned by execution in flight.
+    fn evict_oldest(&mut self) -> Option<()> {
+        let (slot, key) = self
+            .ages
+            .iter()
+            .find(|(_, key)| Arc::strong_count(&self.entries[*key].pin) == 1)
+            .map(|(&slot, &key)| (slot, key))?;
+        self.ages.remove(&slot);
+        let removed = self.entries.remove(&key).expect("indexed cache entry");
+        self.stats.charged_bytes -= removed.charge;
+        if removed.protected {
+            self.protected_bytes -= removed.charge;
+        }
+        self.stats.evictions = self.stats.evictions.saturating_add(1);
+        self.telemetry
+            .experts
+            .current()
+            .evictions
+            .fetch_add(1, Relaxed);
+        Some(())
+    }
+
+    /// Lowers the cache budget to `bytes`, never below the largest entry,
+    /// and evicts the oldest entries above it. Entries pinned by execution
+    /// in flight stay until a later lease evicts them. Returns the bytes
+    /// released now.
+    pub fn shrink_to(&mut self, bytes: usize) -> usize {
+        let largest = self.charges.iter().copied().max().unwrap_or(0);
+        let bytes = bytes.max(largest);
+        if bytes >= self.cache_bytes {
+            return 0;
+        }
+        self.cache_bytes = bytes;
+        let before = self.stats.charged_bytes;
+        while self.stats.charged_bytes > self.cache_bytes && self.evict_oldest().is_some() {}
+        self.publish();
+        before - self.stats.charged_bytes
     }
 
     /// `experts` must be unique; order defines the compact gather indices.
@@ -621,7 +696,7 @@ impl PagedExperts {
         let pack_start = Instant::now();
         let mut leases = Vec::with_capacity(experts.len());
         for &expert in experts {
-            leases.push(self.lease_validated(table, expert, target)?);
+            leases.push(self.lease_validated(table, expert)?);
         }
         let combine = |gate_up: bool, index: usize| -> Result<Array> {
             let rows: Vec<&Array> = leases
@@ -678,8 +753,8 @@ impl PagedExperts {
             pending,
         }
     }
-    fn load(&mut self, table: usize, expert: u32, target: StreamOrDevice) -> Result<ExpertArrays> {
-        self.prepare_load(table, expert).run(target)
+    fn load(&mut self, table: usize, expert: u32) -> Result<ExpertArrays> {
+        self.prepare_load(table, expert).run()
     }
     /// Loading and MLX materialization happen outside the metadata lock. Raw
     /// and decoded replacement overlap is bounded by the staging reservation.
@@ -710,33 +785,136 @@ impl PagedExperts {
             (Arc::clone(&cache.files), Arc::clone(&cache.telemetry))
         };
         files.validate_sources()?;
-        let mut leases = Vec::new();
-        for &expert in experts {
+        // Hits lease now; a prefetched expert finishes its own load; the
+        // other misses are read as runs of consecutive experts, so a scan
+        // reads long sequential ranges and scattered misses read together.
+        let mut slots: Vec<Option<ExpertLease>> = Vec::with_capacity(experts.len());
+        let mut prefetched = Vec::new();
+        let mut missing = Vec::new();
+        let (charge, staging, runs_of) = {
             let waiting = Instant::now();
-            let prepared = {
-                let mut cache = store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
-                telemetry
-                    .experts
-                    .current()
-                    .lock_wait_us
-                    .fetch_add(elapsed_us(waiting), Relaxed);
+            let mut cache = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+            telemetry
+                .experts
+                .current()
+                .lock_wait_us
+                .fetch_add(elapsed_us(waiting), Relaxed);
+            for (slot, &expert) in experts.iter().enumerate() {
                 if cache.entries.contains_key(&(table, expert)) {
-                    leases.push(cache.lease_validated(table, expert, target)?);
-                    None
-                } else {
-                    Some(cache.prepare_load(table, expert))
+                    slots.push(Some(cache.lease_validated(table, expert)?));
+                    continue;
                 }
-            };
-            if let Some(prepared) = prepared {
-                let arrays = prepared.run(target)?;
-                let mut cache = store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
-                leases.push(cache.lease_loaded(table, expert, target, Some(arrays))?);
+                slots.push(None);
+                if cache
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.key == (table, expert))
+                {
+                    prefetched.push((slot, cache.prepare_load(table, expert)));
+                } else {
+                    missing.push((expert, slot));
+                }
+            }
+            missing.sort_unstable();
+            let expert_bytes = cache.charges[table] - ENTRY_OVERHEAD;
+            // Raw rows and the arrays built from them both fit the staging
+            // reservation.
+            let per_read = (cache.staging_bytes / 2 / expert_bytes).max(1);
+            let mut runs: Vec<Vec<(u32, u64, Vec<usize>)>> = Vec::new();
+            let mut group: Vec<(u32, u64, Vec<usize>)> = Vec::new();
+            let mut in_group = 0usize;
+            for &(expert, slot) in &missing {
+                if in_group == per_read {
+                    runs.push(std::mem::take(&mut group));
+                    in_group = 0;
+                }
+                match group.last_mut() {
+                    Some((first, count, slots)) if *first as u64 + *count == expert as u64 => {
+                        *count += 1;
+                        slots.push(slot);
+                    }
+                    _ => group.push((expert, 1, vec![slot])),
+                }
+                in_group += 1;
+            }
+            if !group.is_empty() {
+                runs.push(group);
+            }
+            let runs_of: Vec<_> = runs
+                .into_iter()
+                .map(|group| {
+                    let requests: Vec<_> = group
+                        .iter()
+                        .flat_map(|(first, count, _)| cache.range_requests(table, *first, *count))
+                        .collect();
+                    (group, requests)
+                })
+                .collect();
+            (cache.charges[table], cache.staging_bytes, runs_of)
+        };
+        for (slot, prepared) in prefetched {
+            let arrays = prepared.run()?;
+            let mut cache = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+            slots[slot] = Some(cache.lease_loaded(table, experts[slot], Some(arrays))?);
+        }
+        for (group, requests) in runs_of {
+            let started = Instant::now();
+            let raw = files.read_rows_batch(&requests, staging)?;
+            telemetry
+                .experts
+                .current()
+                .read_bytes
+                .fetch_add(raw.iter().map(|r| r.data.len() as u64).sum(), Relaxed);
+            telemetry
+                .experts
+                .current()
+                .read_us
+                .fetch_add(elapsed_us(started), Relaxed);
+            let mut loaded = Vec::new();
+            for ((first, count, run_slots), rows) in group.iter().zip(raw.chunks(9)) {
+                for (offset, &slot) in (0..*count).zip(run_slots) {
+                    let gate_up = (0..3)
+                        .map(|i| rows[i].row_array(offset, Some(&rows[i + 3])))
+                        .collect::<Result<Vec<_>>>()?;
+                    let down = (6..9)
+                        .map(|i| rows[i].row_array(offset, None))
+                        .collect::<Result<Vec<_>>>()?;
+                    let arrays = ExpertArrays {
+                        gate_up: gate_up
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("missing gate rows"))?,
+                        down: down
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("missing down rows"))?,
+                    };
+                    let bytes: usize = arrays
+                        .gate_up
+                        .iter()
+                        .chain(&arrays.down)
+                        .map(|a| a.size() * a.dtype().byte_size())
+                        .sum();
+                    ensure!(
+                        bytes == charge - ENTRY_OVERHEAD,
+                        "expert load disagrees with residency accounting"
+                    );
+                    loaded.push((slot, first + offset as u32, arrays));
+                }
+            }
+            let mut cache = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+            for (slot, expert, arrays) in loaded {
+                slots[slot] = Some(cache.lease_loaded(table, expert, Some(arrays))?);
             }
         }
+        let leases: Vec<ExpertLease> = slots
+            .into_iter()
+            .map(|lease| lease.context("expert lease missing after load"))
+            .collect::<Result<_>>()?;
         let combine = |gate_up: bool, index: usize| -> Result<Array> {
             let rows: Vec<_> = leases
                 .iter()
@@ -758,13 +936,8 @@ impl PagedExperts {
             gate_up: [combine(true, 0)?, combine(true, 1)?, combine(true, 2)?],
             down: [combine(false, 0)?, combine(false, 1)?, combine(false, 2)?],
         };
-        mlx::transforms::eval(
-            &arrays
-                .gate_up
-                .iter()
-                .chain(&arrays.down)
-                .collect::<Vec<_>>(),
-        )?;
+        // The joined rows stay lazy: the caller's forward evaluates them while
+        // the batch still holds its leases.
         files.validate_sources()?;
         telemetry
             .experts
@@ -783,12 +956,16 @@ impl PagedExperts {
 
     fn tick(&mut self) {
         if self.clock == u64::MAX {
-            let order: Vec<_> = self.ages.values().copied().collect();
+            let order: Vec<_> = self
+                .ages
+                .iter()
+                .map(|(&(protected, _), &key)| (protected, key))
+                .collect();
             self.ages.clear();
-            for (i, key) in order.into_iter().enumerate() {
+            for (i, (protected, key)) in order.into_iter().enumerate() {
                 let age = i as u64 + 1;
                 self.entries.get_mut(&key).unwrap().age = age;
-                self.ages.insert(age, key);
+                self.ages.insert((protected, age), key);
             }
             self.clock = self.entries.len() as u64;
         }
@@ -826,7 +1003,9 @@ struct PreparedExpertLoad {
     pending: Option<PendingExpert>,
 }
 impl PreparedExpertLoad {
-    fn run(mut self, target: StreamOrDevice) -> Result<ExpertArrays> {
+    /// The expert read and fused on the CPU into evaluated arrays: a load
+    /// never waits for the GPU.
+    fn run(mut self) -> Result<ExpertArrays> {
         let started = Instant::now();
         let pending = self.pending.take();
         let prefetched = pending.is_some();
@@ -860,25 +1039,18 @@ impl PreparedExpertLoad {
                 .read_us
                 .fetch_add(read_us, Relaxed);
         }
-        let mut arrays = raw
-            .into_iter()
-            .map(|r| r.into_array(self.staging_bytes))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter();
-        let mut gate_up = Vec::new();
-        let gate: Vec<_> = arrays.by_ref().take(3).collect();
-        let up: Vec<_> = arrays.by_ref().take(3).collect();
-        for (gate, up) in gate.iter().zip(&up) {
-            let fused = mlx::ops::shape::concatenate_on(&[gate, up], 1, target)?;
-            fused.eval()?;
-            gate_up.push(fused);
-        }
+        ensure!(raw.len() == 9, "expert load returned the wrong row count");
+        let gate_up = (0..3)
+            .map(|i| raw[i].row_array(0, Some(&raw[i + 3])))
+            .collect::<Result<Vec<_>>>()?;
+        let down = (6..9)
+            .map(|i| raw[i].row_array(0, None))
+            .collect::<Result<Vec<_>>>()?;
         let arrays = ExpertArrays {
             gate_up: gate_up
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("missing gate rows"))?,
-            down: arrays
-                .collect::<Vec<_>>()
+            down: down
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("missing down rows"))?,
         };

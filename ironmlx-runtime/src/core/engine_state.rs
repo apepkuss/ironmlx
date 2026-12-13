@@ -703,6 +703,14 @@ where
     M: Model + DenseVlMethods + MtpSpeculativeModel + Send + 'static,
     M::MtpHead: Send + 'static,
 {
+    if let Some(limit) = M::MTP_ADMISSION_BATCH_LIMIT.filter(|&limit| b_max > limit) {
+        tracing::warn!(
+            b_max,
+            mtp_batch_limit = limit,
+            "MTP decodes at most {limit} requests together; with --max-sequences {b_max} \
+             the others wait in the admission queue"
+        );
+    }
     let prompt_lookup = prompt_lookup
         .map(|cfg| -> Result<_> {
             let qualification = crate::core::prompt_lookup::PromptLookupQualificationRuntimeConfig::for_scheduler_profile_with_baseline(
@@ -849,11 +857,16 @@ fn with_chat_turn_boundary(
     paged_prefix_cache.map(|mut config| {
         namespace_m1_prefix_cache(&mut config, plan.as_deref());
         let turn_boundary = crate::core::chat_prefix::ChatTurnBoundary::probe(tokenizer);
+        let continues_whole_prompt = turn_boundary.is_none()
+            && crate::core::chat_prefix::ChatTurnBoundary::whole_prompt_continues(tokenizer);
         tracing::info!(
             generation_suffixes = ?turn_boundary.as_ref().map(|b| b.suffixes()),
+            continues_whole_prompt,
             "paged prefix cache chat turn boundary"
         );
-        config.with_turn_boundary(turn_boundary)
+        config
+            .with_turn_boundary(turn_boundary)
+            .with_continues_whole_prompt(continues_whole_prompt)
     })
 }
 
@@ -910,6 +923,17 @@ where
     M: Model + DenseVlMethods + Send + 'static,
     S: SchedulerActorSpawner<M>,
 {
+    // A model may run a longer chunk in passes of the configured size.
+    let prefill_chunk_size = model.prefill_chunk_tokens(prefill_chunk_size);
+    let mut scheduler_runtime_profile = scheduler_runtime_profile;
+    for config in std::iter::once(&mut scheduler_runtime_profile.config).chain(
+        scheduler_runtime_profile
+            .rules
+            .iter_mut()
+            .map(|rule| &mut rule.config),
+    ) {
+        config.prefill_chunk_size = model.prefill_chunk_tokens(config.prefill_chunk_size);
+    }
     let m1_plan = model.m1_execution_plan();
     let mut static_memory_estimate = static_memory_estimate;
     static_memory_estimate.text_cold_bytes = static_memory_estimate

@@ -39,7 +39,7 @@ impl DFlash2TargetFamily {
     ) -> Result<Self> {
         match architecture {
             ModelArchitecture::Qwen35Dense => Ok(Self::Qwen35Dense),
-            ModelArchitecture::Qwen38FlashNext => {ironmlx_lm::models::qwen4_exp::config::FlashTextConfig::from_root(config_raw)?; Ok(Self::Qwen38FlashNext)},
+            ModelArchitecture::Qwen38FlashNext => {ironmlx_lm::models::qwen4_exp::config::from_root(config_raw)?; Ok(Self::Qwen38FlashNext)},
             ModelArchitecture::Qwen35Moe => {
                 ironmlx_lm::models::qwen36_moe_dflash2_target_bits(config_raw)
                     .map(|bits| Self::Qwen36Moe { bits })

@@ -789,6 +789,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             }
         case "/admin/api/prompt-lookup/clear":
             clearSharedPromptLookup(path: payload.path)
+        case "/admin/api/models/options":
+            sendModelOptions(path: payload.path, model: payload.body["model"]?.stringValue)
         case "/v1/models/pin":
             setBackendPinnedModel(payload: payload, pinned: true)
         case "/v1/models/unpin":
@@ -1142,6 +1144,29 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         sendFetchResult(path: payload.path, jsonString: json)
     }
 
+    /// The load options the backend reports for `model` before it is loaded,
+    /// with the model id, so the page can match them to its open dialog.
+    private func sendModelOptions(path: String, model: String?) {
+        guard let model, let modelDir = scanner.resolveModelPath(for: model) else {
+            sendFetchResult(path: path, jsonString: #"{"success":false,"code":"model_path_not_found"}"#)
+            return
+        }
+        let config = configStore.load()
+        Task {
+            let result: String
+            do {
+                let client = BackendAPIClient(host: config.host, port: config.port)
+                let options = try await client.fetchModelOptions(modelDir: modelDir)
+                result = #"{"success":true,"model":\#(Self.jsStringLiteral(model)),"options":\#(options)}"#
+            } catch {
+                result = self.backendErrorJSON(error)
+            }
+            await MainActor.run {
+                self.sendFetchResult(path: path, jsonString: result)
+            }
+        }
+    }
+
     private func clearSharedPromptLookup(path: String) {
         let config = configStore.load()
         Task {
@@ -1215,6 +1240,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                     client: client,
                     targetModel: target.model,
                     targetModelPath: target.path,
+                    targetNgramTable: self.parameterStore.parameters(for: target.model)?.ngramTableValue,
                     validateModelPath: self.benchmarkModelPathValidator(config: config),
                     audioResources: { [scanner = self.scanner, parameterStore = self.parameterStore] model in
                         try scanner.audioResources(
@@ -1649,10 +1675,12 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                                 modelDir: targetPath,
                                 setDefault: loaded.isDefault,
                                 maxCacheCap: parameters?.maxCacheCap,
+                                maxSequences: parameters?.maxSequencesValue,
                                 pinned: loaded.pinned,
                                 mtpModelDir: loaded.mtpModelDir,
                                 mtpDraftTokens: loaded.mtpDraftTokens,
                                 promptLookup: loaded.promptLookup,
+                                ngramTable: parameters?.ngramTableValue,
                                 reloadWhenIdle: true,
                                 deferWhenBusy: false,
                                 samplingDefaults: (parameters?.samplingDefaults ?? .empty).filtered(for: scanner.model(for: repoID)?.capabilities),
@@ -1929,10 +1957,14 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         modelDir: loadModelPath,
                         setDefault: setDefault,
                         maxCacheCap: maxCacheCap,
+                        maxSequences: capabilities?.supportsKvCache != false
+                            ? self.parameterStore.parameters(for: model)?.maxSequencesValue
+                            : nil,
                         pinned: pinned,
                         mtpModelDir: loadMtpRuntime?.modelDir,
                         mtpDraftTokens: loadMtpRuntime?.draftTokens,
                         promptLookup: promptLookup,
+                        ngramTable: self.parameterStore.parameters(for: model)?.ngramTableValue,
                         reloadWhenIdle: false,
                         samplingDefaults: (
                             self.parameterStore.parameters(for: model)?.samplingDefaults ?? .empty
@@ -2836,10 +2868,12 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                             parameterStore: self.parameterStore,
                             activeKvOffloadEnabled: config.activeKvOffload == true
                         ),
+                        maxSequences: self.parameterStore.parameters(for: model)?.maxSequencesValue,
                         pinned: config.pinnedModelReferences.contains(model),
                         mtpModelDir: mtpRuntime?.modelDir,
                         mtpDraftTokens: mtpRuntime?.draftTokens,
                         promptLookup: self.parameterStore.parameters(for: model)?.promptLookupConfig,
+                        ngramTable: self.parameterStore.parameters(for: model)?.ngramTableValue,
                         samplingDefaults: (self.parameterStore.parameters(for: model)?.samplingDefaults ?? .empty).filtered(for: self.scanner.model(for: model)?.capabilities),
                         audio: try self.scanner.audioResources(
                             for: model,
@@ -3062,10 +3096,12 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         modelDir: resolvedModel,
                         setDefault: loaded.isDefault,
                         maxCacheCap: parameters.maxCacheCap,
+                        maxSequences: parameters.maxSequencesValue,
                         pinned: loaded.pinned,
                         mtpModelDir: mtpRuntime?.modelDir,
                         mtpDraftTokens: mtpRuntime?.draftTokens,
                         promptLookup: parameters.promptLookupConfig,
+                        ngramTable: parameters.ngramTableValue,
                         reloadWhenIdle: true,
                         samplingDefaults: parameters.samplingDefaults.filtered(for: scanner.model(for: model)?.capabilities),
                         audio: try scanner.audioResources(
@@ -3350,12 +3386,18 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     private func sendScannedModels(afterScanJavaScript: String? = nil) {
         Task {
             let state = await self.loadedModelState()
-            let models = self.scanner.scan(
-                loadedModels: state.references,
-                pinnedModels: state.pinnedModels,
-                mtpEnabledModels: state.mtpEnabledModels,
-                dflash2EnabledModels: state.dflash2EnabledModels
-            )
+            let scan = {
+                self.scanner.scan(
+                    loadedModels: state.references,
+                    pinnedModels: state.pinnedModels,
+                    mtpEnabledModels: state.mtpEnabledModels,
+                    dflash2EnabledModels: state.dflash2EnabledModels
+                )
+            }
+            var models = scan()
+            if await DownloadOnlySnapshotPromoter.shared.promote(models, scanner: self.scanner) {
+                models = scan()
+            }
             let config = self.configStore.load()
             let dashboardModels = self.modelsWithEffectiveMaxTokens(
                 models,
@@ -3561,6 +3603,18 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
     }
 
     /// The loaded causal model an agent client will be configured for, or nil.
+    /// The context the backend serves a registered model with, from
+    /// `/v1/models`; `nil` when the backend or the model is not there.
+    private func backendContextWindow(of modelID: String, config: AppConfig) async -> Int? {
+        let client = BackendAPIClient(host: config.host, port: config.port)
+        guard let data = try? await client.fetchData(path: "/v1/models"),
+              let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = response["data"] as? [[String: Any]] else {
+            return nil
+        }
+        return models.first { $0["id"] as? String == modelID }?["context_window"] as? Int
+    }
+
     private func loadedAgentModel(_ modelID: String, client: BackendAPIClient,
                                   config: AppConfig) async throws -> BackendLoadedModelInfo? {
         try await Self.loadedAgentModel(
@@ -3789,14 +3843,18 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         let mtpRuntime = target.mtpRuntime
 
         let launchOptions = BackendLaunchOptions(config: config)
+        let loadCap = ModelLoadParameters.maxCacheCap(
+            for: model,
+            scanner: scanner,
+            parameterStore: parameterStore,
+            activeKvOffloadEnabled: launchOptions.activeKvOffload
+        )
         let maxCacheCap = ModelLoadParameters.calibrationMaxCacheCap(
-            loadCap: ModelLoadParameters.maxCacheCap(
-                for: model,
-                scanner: scanner,
-                parameterStore: parameterStore,
-                activeKvOffloadEnabled: launchOptions.activeKvOffload
-            ),
-            launchOptions: launchOptions
+            loadCap: loadCap,
+            launchOptions: launchOptions,
+            backendContextWindow: loadCap == nil && !config.isLANMode
+                ? await backendContextWindow(of: model, config: config)
+                : nil
         )
 
         return SchedulerProfileGenerationRequest(
@@ -3817,7 +3875,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             promptLookup: ModelLoadParameters.promptLookupConfig(
                 saved: parameterStore.parameters(for: model),
                 supportsPromptLookup: scanner.model(for: model)?.capabilities?.supportsPromptLookup != false
-            )
+            ),
+            ngramTable: parameterStore.parameters(for: model)?.ngramTableValue
         )
     }
 

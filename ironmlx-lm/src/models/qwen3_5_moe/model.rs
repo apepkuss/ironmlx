@@ -9,7 +9,7 @@ use crate::core::cache::layer::LayerCache;
 use crate::core::cache::{GatedDeltaCache, KVCache, MtpCache};
 use crate::core::model::ModelMeta;
 use crate::core::{Loader, Model};
-use crate::models::vision::{VisionConfig, VisionSlot, VisionTower};
+use crate::models::vision::{VisionConfig, VisionNumerics, VisionSlot, VisionTower};
 use crate::nn::{AttnKind, Linear, MtpStepOutput};
 use crate::Result;
 
@@ -125,7 +125,8 @@ impl Qwen35MoeModel {
                     .pointer("/text_config/dtype")
                     .and_then(serde_json::Value::as_str),
             );
-        let vision = VisionSlot::from_loader(loader, cfg.vision_config.as_ref())?;
+        let vision =
+            VisionSlot::from_loader(loader, cfg.vision_config.as_ref(), VisionNumerics::Default)?;
         let dflash2_target_bits =
             crate::models::qwen3_6_moe::qwen36_moe_dflash2_target_bits(loader.config_raw_value())
                 .ok();
@@ -919,12 +920,18 @@ impl Model for Qwen35MoeModel {
         context_tokens: usize,
         verify_width: usize,
     ) -> bool {
-        crate::models::qwen3_5::speculative::exact_batched_verify_qualified(
-            self.exact_batched_verify_profile,
-            batch_width,
-            context_tokens,
-            verify_width,
-        )
+        // Several rows run every cache-bearing layer one row at a time (the
+        // batch-stable context), which neither covers rows whose windows end
+        // early nor records the recurrent prefixes a rejected draft restores
+        // from. Several requests therefore decode as an ordinary batch, which
+        // runs the same per-row arithmetic.
+        batch_width == 1
+            && crate::models::qwen3_5::speculative::exact_batched_verify_qualified(
+                self.exact_batched_verify_profile,
+                batch_width,
+                context_tokens,
+                verify_width,
+            )
     }
 
     fn supports_sequential_prompt_lookup_verify(

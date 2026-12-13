@@ -162,6 +162,9 @@ pub fn prefix_segment_layout(spec: &PagedPrefixKeySpec) -> PrefixSegmentLayout {
             None => text.push_str(&format!("|{name}:-")),
         }
     }
+    if let Some(format) = &spec.mtp_state {
+        text.push_str(&format!("|mtp_state:{format}"));
+    }
     PrefixSegmentLayout(fnv1a_hex(&format!("{LAYOUT_DOMAIN}\n{text}")))
 }
 
@@ -1350,6 +1353,7 @@ mod tests {
             mtp_layers: vec![],
             mtp_last_hidden: None,
             gemma4_drafter_last_hidden: None,
+            mtp_state: None,
         };
         // Changing this breaks every `wp8/<layout>` directory on disk.
         assert_eq!(prefix_segment_layout(&spec).0, "69023322dabb0d31");

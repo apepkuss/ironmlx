@@ -225,6 +225,7 @@ impl ActiveKvOffloadStore {
             mtp_layers: entry.mtp_layer_specs(),
             mtp_last_hidden: entry.mtp_last_hidden_spec(),
             gemma4_drafter_last_hidden: entry.gemma4_drafter_last_hidden_spec(),
+            mtp_state: None,
         };
         // A parked request is not a cache entry: it keeps `<root>/<key>/`.
         let key = self.store.save_root_entry(&spec, entry)?;

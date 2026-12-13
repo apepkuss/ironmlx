@@ -20,7 +20,7 @@ pub enum LayerCache {
     Linear(GatedDeltaCache),
     Mla(crate::models::glm4_moe_lite::mla_cache::MlaLatentCache),
     #[cfg(unix)]
-    Flash(crate::models::qwen4_exp::cache::FlashLayerCache),
+    Flash(crate::models::flash_core::cache::FlashLayerCache),
 }
 
 /// Per-layer cache checkpoint used by speculative decoding rollback.
@@ -30,7 +30,7 @@ pub enum LayerCacheSnapshot {
     Linear(GatedDeltaCacheSnapshot),
     Mla(MlaLatentCacheSnapshot),
     #[cfg(unix)]
-    Flash(crate::models::qwen4_exp::cache::FlashLayerSnapshot),
+    Flash(crate::models::flash_core::cache::FlashLayerSnapshot),
 }
 
 impl LayerCache {
@@ -575,6 +575,7 @@ pub fn prefix_key_spec_for_caches(
         mtp_layers: vec![],
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
+        mtp_state: None,
     }))
 }
 
@@ -686,6 +687,7 @@ fn entry_from_layers(main_layers: Vec<PrefixLayerPayload>) -> PagedPrefixEntry {
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
         last_logits: None,
+        mtp_state: Vec::new(),
     }
 }
 
@@ -1156,6 +1158,7 @@ pub fn paged_prefix_key_spec_for_full_caches(
         mtp_layers: vec![],
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
+        mtp_state: None,
     }))
 }
 
@@ -1186,6 +1189,7 @@ pub fn paged_prefix_layers_for_row(
         mtp_last_hidden: None,
         gemma4_drafter_last_hidden: None,
         last_logits: None,
+        mtp_state: Vec::new(),
     }))
 }
 

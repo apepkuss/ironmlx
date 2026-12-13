@@ -177,6 +177,7 @@ pub struct PagingTelemetry {
     pub ple: CacheTelemetry,
     #[cfg(unix)]
     active_state: std::sync::OnceLock<std::sync::Arc<super::active_pages::ActivePagesStats>>,
+    execution_profile: std::sync::OnceLock<&'static str>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PagingFallback {
@@ -196,6 +197,10 @@ pub struct PagingSnapshot {
     #[cfg(unix)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_state: Option<super::active_pages::ActivePagesSnapshot>,
+    /// The model's dedicated execution path and why it is or is not in use,
+    /// e.g. Qwen4's M5 path disabled for lack of memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_profile: Option<&'static str>,
 }
 pub fn elapsed_us(start: Instant) -> u64 {
     start.elapsed().as_micros().min(u64::MAX as u128) as u64
@@ -214,7 +219,11 @@ impl PagingTelemetry {
             ple: CacheTelemetry::default(),
             #[cfg(unix)]
             active_state: std::sync::OnceLock::new(),
+            execution_profile: std::sync::OnceLock::new(),
         }
+    }
+    pub fn set_execution_profile(&self, profile: &'static str) {
+        let _ = self.execution_profile.set(profile);
     }
     #[cfg(unix)]
     pub fn active_state_enabled(&self) -> bool {
@@ -252,6 +261,7 @@ impl PagingTelemetry {
             ple: self.ple.snapshot(),
             #[cfg(unix)]
             active_state: self.active_state.get().map(|s| s.snapshot()),
+            execution_profile: self.execution_profile.get().copied(),
         }
     }
 }

@@ -101,7 +101,12 @@ fn flash_prefix_cross_process_exact_b1_b2_b4() {
             .unwrap();
     let plan = FlashLoadPlan::inspect(Path::new(&snapshot), &request).unwrap();
     let loader = plan.open_loader(Path::new(&snapshot)).unwrap();
-    let model = plan.build_model(&loader).unwrap();
+    let model = plan
+        .build_model(
+            &loader,
+            ironmlx_lm::core::residency::ResidentWeightsMode::Auto,
+        )
+        .unwrap();
     drop(loader);
     let tokens: Vec<u32> = (0..len)
         .map(|i| {

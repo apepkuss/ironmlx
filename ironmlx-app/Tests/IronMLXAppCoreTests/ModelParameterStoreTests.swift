@@ -546,10 +546,11 @@ func configurationRecoveryManagerInspectsAndResetsBothStores() throws {
     #expect(maxCacheCap == 65536)
 }
 
-@Test func modelLoadParametersUseSafeDefaultForLongContextWithoutActiveKvOffload() throws {
+@Test func modelLoadParametersLeaveLongContextToTheBackendWithoutActiveKvOffload() throws {
     let root = try temporaryDirectory()
     _ = try writeLongContextSnapshot(root: root)
 
+    // The backend applies its default, or the model's own choice for this Mac.
     let maxCacheCap = ModelLoadParameters.maxCacheCap(
         for: "mlx-community/LongContext-4bit",
         scanner: LocalModelScanner(rootURL: root),
@@ -557,7 +558,7 @@ func configurationRecoveryManagerInspectsAndResetsBothStores() throws {
         activeKvOffloadEnabled: false
     )
 
-    #expect(maxCacheCap == 32768)
+    #expect(maxCacheCap == nil)
 }
 
 @Test func modelLoadParametersAllowFullLongContextWithActiveKvOffload() throws {

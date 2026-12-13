@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context};
 use llguidance::api::TopLevelGrammar;
-use llguidance::toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie};
+pub use llguidance::toktrie::SimpleVob;
+use llguidance::toktrie::{ApproximateTokEnv, TokEnv, TokRxInfo, TokTrie};
 use llguidance::{token_bytes_from_tokenizer_json, Matcher, ParserFactory};
 use serde_json::{Map, Value};
 
@@ -142,6 +143,13 @@ impl ConstraintTokenizer {
             );
             *bytes = token.as_bytes().to_vec();
         }
+        Self::from_token_bytes(token_bytes, eos_token_ids)
+    }
+
+    pub(crate) fn from_token_bytes(
+        token_bytes: Vec<Vec<u8>>,
+        eos_token_ids: &[u32],
+    ) -> Result<Self> {
         let eos = eos_token_ids
             .first()
             .copied()
@@ -247,11 +255,22 @@ impl ConstraintTokenizer {
         options: &ToolConstraintOptions,
         output_schema: Option<&Value>,
     ) -> Result<ConstraintPlan> {
+        self.compile_qwen_dialect_tools(ToolDialect::Qwen35, tools, options, output_schema)
+    }
+
+    /// The Qwen XML call grammar for `dialect` (Qwen3.x or Qwen4).
+    pub fn compile_qwen_dialect_tools(
+        &self,
+        dialect: ToolDialect,
+        tools: &[ToolDefinition],
+        options: &ToolConstraintOptions,
+        output_schema: Option<&Value>,
+    ) -> Result<ConstraintPlan> {
         validate_tool_schemas(tools)?;
         if let Some(schema) = output_schema {
             validate_constraint_output_schema(schema)?;
         }
-        let grammar_source = build_qwen_tool_grammar(tools, options, output_schema)?;
+        let grammar_source = build_qwen_tool_grammar(tools, options, output_schema, dialect)?;
         let grammar = TopLevelGrammar::from_lark(grammar_source.clone());
         let matcher = Matcher::new(self.factory.create_parser(grammar.clone()));
         if matcher.is_error() {
@@ -272,7 +291,7 @@ impl ConstraintTokenizer {
             budget_plan: None,
             semantic: None,
         })
-        .and_then(|plan| plan.guard_tool_schemas(ToolDialect::Qwen35, tools, output_schema, None))
+        .and_then(|plan| plan.guard_tool_schemas(dialect, tools, output_schema, None))
     }
 
     pub fn compile_gemma_tools(
@@ -563,8 +582,8 @@ impl ConstraintTokenizer {
             validate_constraint_output_schema(schema)?;
         }
         let grammar_source = match tool_dialect {
-            ToolDialect::Qwen35 | ToolDialect::MiniCpmV46 => {
-                build_qwen_tool_grammar(tools, options, output_schema)?
+            ToolDialect::Qwen35 | ToolDialect::Qwen4 | ToolDialect::MiniCpmV46 => {
+                build_qwen_tool_grammar(tools, options, output_schema, tool_dialect)?
             }
             ToolDialect::Gemma => build_gemma_tool_grammar(tools, options, output_schema)?,
             ToolDialect::Glm => build_glm_tool_grammar(tools, options, output_schema)?,
@@ -1764,6 +1783,7 @@ fn wrap_with_native_reasoning(
         NativeOutputDialect::Qwen35
         | NativeOutputDialect::Qwen36
         | NativeOutputDialect::Qwen38
+        | NativeOutputDialect::Qwen4
         | NativeOutputDialect::Glm
         | NativeOutputDialect::MiniCpmV46
         | NativeOutputDialect::MiniCpm5 => concat!(
@@ -1780,7 +1800,9 @@ fn build_qwen_tool_grammar(
     tools: &[ToolDefinition],
     options: &ToolConstraintOptions,
     output_schema: Option<&Value>,
+    dialect: ToolDialect,
 ) -> Result<String> {
+    let parameter_close = crate::core::tool_calling::qwen_parameter_close(dialect);
     let normalized = crate::core::tool_calling::lower_tool_definitions(tools)?;
     let tools = normalized.as_slice();
     let selected_indexes = match &options.choice {
@@ -1892,7 +1914,14 @@ fn build_qwen_tool_grammar(
             value_rules.push((value_rule, schema));
         }
         for (value_rule, schema) in value_rules {
-            append_value_rule(&mut grammar, &value_rule, schema, &mut next_tagged_rule)?;
+            append_tagged_value_rule(
+                &mut grammar,
+                &value_rule,
+                schema,
+                parameter_close,
+                true,
+                &mut next_tagged_rule,
+            )?;
         }
     }
     grammar.push_str(
@@ -2551,15 +2580,6 @@ fn and_condition(conditions: &[String]) -> String {
     }
 }
 
-fn append_value_rule(
-    grammar: &mut String,
-    rule: &str,
-    schema: &Value,
-    next_rule: &mut usize,
-) -> Result<()> {
-    append_tagged_value_rule(grammar, rule, schema, "</parameter>", true, next_rule)
-}
-
 fn append_tagged_value_rule(
     grammar: &mut String,
     rule: &str,
@@ -2608,6 +2628,12 @@ fn append_tagged_value_rule(
         }
     }
     let close = lark_literal(close_marker)?;
+    // A newline-led close is itself the line break before the tag.
+    let trailing = if close_marker.starts_with('\n') {
+        ""
+    } else {
+        "native_line? "
+    };
     if schema_is_string_only(schema) {
         if object.contains_key("pattern") {
             let terminal = append_pattern_terminal(grammar, rule, schema)?;
@@ -2622,7 +2648,7 @@ fn append_tagged_value_rule(
                 }
                 if allow_native_line_padding {
                     grammar.push_str(&format!(
-                        "native_line? {} native_line? {close}",
+                        "native_line? {} {trailing}{close}",
                         lark_literal(value)?
                     ));
                 } else {
@@ -2637,7 +2663,7 @@ fn append_tagged_value_rule(
     } else {
         if allow_native_line_padding {
             grammar.push_str(&format!(
-                "{rule}: native_line? %json {} native_line? {close}\n",
+                "{rule}: native_line? %json {} {trailing}{close}\n",
                 serde_json::to_string(&grammar_schema(schema))?
             ));
         } else {
@@ -3722,6 +3748,7 @@ mod tests {
         let tokenizer = ConstraintTokenizer::byte_level().unwrap();
         for dialect in [
             ToolDialect::Qwen35,
+            ToolDialect::Qwen4,
             ToolDialect::Glm,
             ToolDialect::Llama,
             ToolDialect::MiniCpmV46,
@@ -3731,6 +3758,7 @@ mod tests {
             let make_output = |count| {
                 match dialect {
                 ToolDialect::Qwen35 | ToolDialect::MiniCpmV46 => format!("<tool_call><function=count><parameter=count>{count}</parameter></function></tool_call>"),
+                ToolDialect::Qwen4 => format!("<tool_call>\n<function=count>\n<parameter=count>\n{count}\n</parameter>\n</function>\n</tool_call>"),
                 ToolDialect::Glm => format!("<tool_call>count<arg_key>count</arg_key><arg_value>{count}</arg_value></tool_call>"),
                 ToolDialect::Llama => format!("{{\"name\":\"count\",\"parameters\":{{\"count\":{count}}}}}"),
                 ToolDialect::Inkling2 => format!("<|message_model|>count<|content_invoke_tool_json|>{{\"name\":\"count\",\"args\":{{\"count\":{count}}}}}<|end_message|>"),
@@ -3741,6 +3769,9 @@ mod tests {
             let plan = match dialect {
                 ToolDialect::Qwen35 | ToolDialect::MiniCpmV46 => {
                     tokenizer.compile_qwen_tools(tools, &options)
+                }
+                ToolDialect::Qwen4 => {
+                    tokenizer.compile_qwen_dialect_tools(dialect, tools, &options, None)
                 }
                 ToolDialect::Glm => tokenizer.compile_glm_tools(tools, &options),
                 ToolDialect::Llama => tokenizer.compile_llama_tools(tools, &options),
@@ -4148,6 +4179,7 @@ mod tests {
         ];
         for dialect in [
             ToolDialect::Qwen35,
+            ToolDialect::Qwen4,
             ToolDialect::Glm,
             ToolDialect::Llama,
             ToolDialect::MiniCpmV46,
@@ -4157,6 +4189,9 @@ mod tests {
             let plan = match dialect {
                 ToolDialect::Qwen35 | ToolDialect::MiniCpmV46 => {
                     tokenizer.compile_qwen_tools(tools, &options)
+                }
+                ToolDialect::Qwen4 => {
+                    tokenizer.compile_qwen_dialect_tools(dialect, tools, &options, None)
                 }
                 ToolDialect::Glm => tokenizer.compile_glm_tools(tools, &options),
                 ToolDialect::Llama => tokenizer.compile_llama_tools(tools, &options),
@@ -4173,6 +4208,7 @@ mod tests {
                     .replace('<', "\\u003c");
                 let output = match dialect {
                     ToolDialect::Qwen35|ToolDialect::MiniCpmV46 => format!("<tool_call><function=edit><parameter=arguments_json>{encoded}</parameter></function></tool_call>"),
+                    ToolDialect::Qwen4 => format!("<tool_call>\n<function=edit>\n<parameter=arguments_json>\n{encoded}\n</parameter>\n</function>\n</tool_call>"),
                     ToolDialect::Glm => format!("<tool_call>edit<arg_key>arguments_json</arg_key><arg_value>{encoded}</arg_value></tool_call>"),
                     ToolDialect::Llama => serde_json::json!({"name":"edit","parameters":{"arguments_json":encoded}}).to_string(),
                     ToolDialect::Inkling2 => format!("<|message_model|>edit<|content_invoke_tool_json|>{}<|end_message|>", serde_json::json!({"name":"edit","args":{"arguments_json":encoded}})),

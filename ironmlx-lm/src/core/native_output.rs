@@ -21,6 +21,7 @@ pub enum NativeOutputDialect {
     Qwen35,
     Qwen36,
     Qwen38,
+    Qwen4,
     Glm,
     MiniCpmV46,
     MiniCpm5,
@@ -29,12 +30,15 @@ pub enum NativeOutputDialect {
 }
 
 impl NativeOutputDialect {
-    /// Reasoning effort levels the chat template understands natively.
-    /// Empty when the model only supports thinking on/off.
+    /// Reasoning effort levels the chat template understands natively, as
+    /// clients send them in `reasoning_effort`, so every entry is a value
+    /// the API accepts. Empty when the model only supports thinking on/off.
+    /// Qwen4's template level `off` is not one: a client turns thinking off.
     pub fn native_efforts(self) -> &'static [&'static str] {
         match self {
             Self::Inkling2 => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::Qwen38 => &["low", "medium", "xhigh"],
+            Self::Qwen4 => &["low", "high", "xhigh"],
             Self::Qwen35
             | Self::Qwen36
             | Self::Glm
@@ -52,6 +56,25 @@ impl NativeOutputDialect {
     pub fn default_reasoning_effort(self) -> Option<&'static str> {
         match self {
             Self::Inkling2 => Some("medium"),
+            Self::Qwen4 => Some("high"),
+            _ => None,
+        }
+    }
+
+    /// The template's own level for an API reasoning effort (the OpenAI and
+    /// Anthropic vocabulary: `none`, `minimal`, `low`, `medium`, `high`,
+    /// `xhigh`, `max`), or `None` when this dialect keeps the protocol's own
+    /// translation. Qwen4 has `off`, `low`, `high` and `xhigh`: `medium`, the
+    /// APIs' default, takes the template's default `high`.
+    pub fn template_effort(self, requested: &str) -> Option<&'static str> {
+        match self {
+            Self::Qwen4 => match requested {
+                "none" => Some("off"),
+                "minimal" | "low" => Some("low"),
+                "medium" | "high" => Some("high"),
+                "xhigh" | "max" => Some("xhigh"),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -175,7 +198,7 @@ impl NativeOutputDialect {
     pub fn default_reasoning_enabled(self) -> bool {
         matches!(
             self,
-            Self::Qwen36 | Self::Qwen38 | Self::Glm | Self::Inkling2
+            Self::Qwen36 | Self::Qwen38 | Self::Qwen4 | Self::Glm | Self::Inkling2
         )
     }
 
@@ -187,6 +210,14 @@ impl NativeOutputDialect {
         let object = kwargs
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("chat_template_kwargs must be a JSON object"))?;
+        if self == Self::Qwen4
+            && object
+                .get("reasoning_effort")
+                .and_then(serde_json::Value::as_str)
+                == Some("off")
+        {
+            return Ok(false);
+        }
         if self == Self::Inkling2
             && object.get("reasoning_effort").is_some_and(|effort| {
                 effort.as_str() == Some("none") || effort.as_f64() == Some(0.0)
@@ -229,17 +260,25 @@ impl NativeOutputDialect {
         matches!(self, Self::Inkling2)
     }
 
+    /// Whether an automatic tool choice parses enabled reasoning as its own
+    /// section. Qwen4's constraint vocabulary spells `<tool_call>` as text,
+    /// so reasoning that mentions a call would otherwise open the lazy call
+    /// grammar inside the reasoning and never reach `</think>`.
+    pub fn auto_tool_grammar_wraps_reasoning(self) -> bool {
+        matches!(self, Self::Inkling2 | Self::Qwen4)
+    }
+
     /// Whether a response hides reasoning this dialect produced although the
     /// request disabled it (see [`Self::tool_grammar_keeps_reasoning`]).
     pub fn hides_disabled_reasoning(self) -> bool {
         self.tool_grammar_keeps_reasoning()
     }
 
-    /// Gemma channel delimiters and GLM's `<think>` delimiters are special
+    /// Gemma, GLM, Inkling and Qwen4 use special reasoning delimiter
     /// tokens and must remain visible to the parser. The remaining tagged
     /// reasoning dialects encode their markers as ordinary text.
     pub fn skip_special_tokens(self) -> bool {
-        !matches!(self, Self::Gemma | Self::Glm | Self::Inkling2)
+        !matches!(self, Self::Gemma | Self::Glm | Self::Inkling2 | Self::Qwen4)
     }
 }
 
@@ -608,6 +647,52 @@ fn partial_marker_suffix_len(value: &str, marker: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_reasoning_matches_its_native_opening() {
+        let dialect = NativeOutputDialect::Qwen4;
+        assert!(dialect.reasoning_enabled(None).unwrap());
+        assert!(!dialect
+            .reasoning_enabled(Some(&serde_json::json!({"enable_thinking": false})))
+            .unwrap());
+        assert!(!dialect
+            .reasoning_enabled(Some(&serde_json::json!({"reasoning_effort": "off"})))
+            .unwrap());
+    }
+
+    #[test]
+    fn qwen4_maps_api_efforts_onto_template_levels() {
+        let dialect = NativeOutputDialect::Qwen4;
+        for (requested, level) in [
+            ("none", "off"),
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+        ] {
+            assert_eq!(
+                dialect.template_effort(requested),
+                Some(level),
+                "{requested}"
+            );
+        }
+        assert_eq!(dialect.template_effort("bogus"), None);
+        assert_eq!(NativeOutputDialect::Qwen38.template_effort("medium"), None);
+    }
+
+    #[test]
+    fn qwen4_native_efforts_are_request_values() {
+        // A client offers these as `reasoning_effort` choices, so each one
+        // must reach a template level of its own name.
+        for effort in NativeOutputDialect::Qwen4.native_efforts() {
+            assert_eq!(
+                NativeOutputDialect::Qwen4.template_effort(effort),
+                Some(*effort)
+            );
+        }
+    }
 
     #[test]
     fn native_efforts_only_for_qwen38() {

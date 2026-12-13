@@ -48,60 +48,63 @@ pub fn replace_image_tokens(
         ));
     }
 
-    // --- read input_ids to host (int32 cast first) --------------------------
-    let ids_i32 = ops::astype(input_ids, Dtype::Int32)?;
-    let ids_flat: Vec<i32> = ids_i32
-        .reshape(&[b * s][..])?
-        .to_vec::<i32>()
-        .map_err(|e| anyhow!("to_vec input_ids: {e}"))?;
-
-    // --- read vision_embeds to host (via f32) --------------------------------
-    let ve_f32 = ops::astype(vision_embeds, Dtype::Float32)?;
-    let ve_flat: Vec<f32> = ve_f32
-        .to_vec::<f32>()
-        .map_err(|e| anyhow!("to_vec vision_embeds: {e}"))?;
+    // --- read input_ids to host ---------------------------------------------
+    // Integer ids are read in place; only other dtypes need a device cast.
+    let ids_flat: Vec<i64> = match input_ids.dtype() {
+        Dtype::Int32 => input_ids
+            .to_vec::<i32>()
+            .map(|v| v.into_iter().map(i64::from).collect()),
+        Dtype::Uint32 => input_ids
+            .to_vec::<u32>()
+            .map(|v| v.into_iter().map(i64::from).collect()),
+        _ => ops::astype(input_ids, Dtype::Int32)?
+            .to_vec::<i32>()
+            .map(|v| v.into_iter().map(i64::from).collect()),
+    }
+    .map_err(|e| anyhow!("to_vec input_ids: {e}"))?;
+    let image = i64::from(image_token_id);
 
     // Verify count of image positions == n_img
-    let img_count = ids_flat.iter().filter(|&&id| id == image_token_id).count();
+    let img_count = ids_flat.iter().filter(|&&id| id == image).count();
     if img_count != n_img as usize {
         return Err(anyhow!(
             "input_ids has {img_count} image tokens but vision_embeds has {n_img} rows"
         ));
     }
 
-    // --- build vision_at_text on host ----------------------------------------
-    // Output layout: flat [B * S * hidden] f32, row-major.
-    // Image positions filled with vision_embeds[k, :]; text positions filled with
-    // zeros (will be discarded by mx::where selection — not multiplied in).
-    let total = (b * s * hidden) as usize;
-    let mut vat = vec![0.0_f32; total];
-
-    let hidden_usize = hidden as usize;
-    let mut k: usize = 0;
-    for (pos, &token_id) in ids_flat.iter().enumerate() {
-        if token_id == image_token_id {
-            let src_start = k * hidden_usize;
-            let dst_start = pos * hidden_usize;
-            vat[dst_start..dst_start + hidden_usize]
-                .copy_from_slice(&ve_flat[src_start..src_start + hidden_usize]);
-            k += 1;
-        }
+    if n_img == 0 {
+        return Ok(text_embeds.clone());
     }
-    // Algorithmic invariant: loop above iterates exactly img_count == n_img
-    // times by the pre-check at line 67. Asserted via debug_assert only.
-    debug_assert_eq!(k, n_img as usize);
 
-    // --- ship vision_at_text back to device ---------------------------------
-    let vat_arr: Array = (vat.as_slice(), &[b, s, hidden][..])
+    // --- vision row for every position, gathered on device -------------------
+    // Image positions take vision_embeds[k] in order; text positions take
+    // row 0, which the selection below discards. The rows are copied and
+    // cast once to the text dtype, as the earlier host-side assembly did.
+    let mut k = 0_i32;
+    let rows: Vec<i32> = ids_flat
+        .iter()
+        .map(|&id| {
+            if id == image {
+                k += 1;
+                k - 1
+            } else {
+                0
+            }
+        })
+        .collect();
+    debug_assert_eq!(k, n_img);
+    let rows: Array = (rows.as_slice(), &[b, s][..])
         .try_into()
-        .map_err(|e| anyhow!("vision_at_text array construction: {e}"))?;
-    // cast to text_embeds dtype (e.g. bf16)
-    let vat_arr = ops::astype(&vat_arr, text_embeds.dtype())?;
+        .map_err(|e| anyhow!("vision row index construction: {e}"))?;
+    let vat_arr = ops::astype(
+        &ops::indexing::take(vision_embeds, &rows, 0)?,
+        text_embeds.dtype(),
+    )?;
 
     // --- build bool mask [B, S, 1] for mx::where ----------------------------
     // true where input_ids[b, s] == image_token_id, else false.
     // Broadcast over hidden dim via mx::where's broadcasting semantics.
-    let mask_bool: Vec<bool> = ids_flat.iter().map(|&id| id == image_token_id).collect();
+    let mask_bool: Vec<bool> = ids_flat.iter().map(|&id| id == image).collect();
     let mask_arr: Array = (mask_bool.as_slice(), &[b, s, 1][..])
         .try_into()
         .map_err(|e| anyhow!("bool mask array construction: {e}"))?;

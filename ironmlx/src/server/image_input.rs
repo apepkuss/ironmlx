@@ -45,6 +45,39 @@ pub fn image_error_status(error: ImageInputError) -> StatusCode {
     }
 }
 
+/// A request carries more images than [`MAX_IMAGE_COUNT`]; counted before
+/// any image is decoded so the error can say how many it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageCountExceeded {
+    pub count: usize,
+}
+
+impl ImageCountExceeded {
+    pub fn check(count: usize) -> Result<(), Self> {
+        if count > MAX_IMAGE_COUNT {
+            Err(Self { count })
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn message(self) -> String {
+        format!(
+            "A request may contain at most {MAX_IMAGE_COUNT} images, including images in \
+             earlier messages; this request has {}.",
+            self.count
+        )
+    }
+}
+
+impl std::fmt::Display for ImageCountExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(ImageInputError::ImageCountExceeded.code())
+    }
+}
+
+impl std::error::Error for ImageCountExceeded {}
+
 #[derive(Default)]
 pub struct ImageRequestBudget {
     image_count: usize,

@@ -1,7 +1,7 @@
 //! Composite request state for Flash's recurrent, PLE and QSA branches.
 //! Row adoption/snapshots carry every auxiliary state, including EOS-reset
 //! n-gram history. No cache row may cross loaded model or layer identities.
-use super::text_model::{LayerSnapshot, LayerState};
+use super::layer_state::{LayerSnapshot, LayerState};
 use crate::core::cache::GatedDeltaCache;
 use anyhow::{ensure, Result};
 use mlx::{Array, Dtype, StreamOrDevice};
@@ -45,10 +45,17 @@ impl LayerState {
             Self::Sparse(state) => [&state.keys, &state.values, &state.raw_index_keys]
                 .into_iter()
                 .filter_map(|history| history.as_ref().map(|history| history.buffer()))
+                .chain(state.raw_prefix.iter())
+                .chain(state.resident_prefix.iter().flat_map(|(k, v)| [k, v]))
                 .chain(
-                    [&state.block_keys, &state.positions]
-                        .into_iter()
-                        .filter_map(Option::as_ref),
+                    [
+                        &state.block_keys,
+                        &state.block_tail,
+                        &state.positions,
+                        &state.position_prefix,
+                    ]
+                    .into_iter()
+                    .filter_map(Option::as_ref),
                 )
                 .collect(),
         }

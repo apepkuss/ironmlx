@@ -76,6 +76,7 @@ fn main() {
     ])
     .file("shim/src/array.cc")
     .file("shim/src/compile.cc")
+    .file("shim/src/metal_block.cc")
     .file("shim/src/conv.cc")
     .file("shim/src/fft.cc")
     .file("shim/src/einsum.cc")

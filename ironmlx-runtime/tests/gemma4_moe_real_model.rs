@@ -250,9 +250,12 @@ fn make_image_request(
         .vision_config
         .clone()
         .expect("Gemma4 MoE checkpoint must include vision_config");
-    let vision_input = VisionInputConfig::Gemma4 {
-        vision_config: vision_config.clone(),
-    };
+    let vision_input = VisionInputConfig::image(
+        ironmlx_lm::models::gemma4::image_processor::Gemma4ImageInput {
+            vision_config: vision_config.clone(),
+            image_token_id: cfg.image_token_id,
+        },
+    );
     let (image_token_id, spatial_merge_size) =
         derive_image_token_and_merge(&vision_input, tokenizer);
     let image = std::fs::read(coco_fixture()).expect("read COCO fixture image");

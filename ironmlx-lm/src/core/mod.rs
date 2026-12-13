@@ -17,6 +17,7 @@ pub mod native_output;
 #[cfg(unix)]
 pub mod paged_experts;
 pub mod paging_stats;
+mod qwen4_tokenizer;
 pub mod reasoning_budget;
 pub mod residency;
 pub mod sampler;

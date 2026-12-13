@@ -31,6 +31,8 @@ impl ReasoningBudget {
             NativeOutputDialect::Qwen35
             | NativeOutputDialect::Qwen36
             | NativeOutputDialect::Qwen38 => "</think>\n\n".len() + 4,
+            // Qwen4's answer follows its close marker directly.
+            NativeOutputDialect::Qwen4 => "</think>".len() + 4,
             NativeOutputDialect::Gemma => "<|channel>thought\n<channel|>".len() + 4,
             _ => return None,
         };
@@ -168,7 +170,7 @@ impl ReasoningBudgetSession {
             return Ok(());
         };
         let suffix = match self.plan.dialect {
-            NativeOutputDialect::Gemma => suffix.to_owned(),
+            NativeOutputDialect::Gemma | NativeOutputDialect::Qwen4 => suffix.to_owned(),
             _ => format!("{suffix}\n\n"),
         };
         // Prefer the whole native delimiter token, not a sampled spelling of

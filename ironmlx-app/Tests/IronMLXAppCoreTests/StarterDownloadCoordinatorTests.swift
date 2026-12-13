@@ -100,7 +100,7 @@ private actor FakeModelManager: BackendModelManaging {
     func fetchHealthz() async throws -> HealthzSnapshot { throw ManagerError() }
     func loadModel(
         model: String, modelDir: String, setDefault: Bool, maxCacheCap _: Int?, pinned _: Bool,
-        promptLookup _: BackendPromptLookupConfig?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
+        promptLookup _: BackendPromptLookupConfig?, ngramTable _: String?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse {
         await log.append("load:\(model):\(modelDir):\(setDefault)")
         return response(model)

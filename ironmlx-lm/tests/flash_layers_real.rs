@@ -9,7 +9,6 @@ use ironmlx_lm::{
     },
     models::qwen4_exp::{
         attention::{QsaAttention, QsaState},
-        config::FlashTextConfig,
         hyper::HyperConnection,
         ple::PleLayer,
         ple_rows::PleRows,
@@ -87,7 +86,7 @@ fn real_hc_gdn_matches_pinned_reference() {
         std::fs::File::open(Path::new(&snapshot).join("config.json")).unwrap(),
     )
     .unwrap();
-    let cfg = FlashTextConfig::from_root(&config).unwrap();
+    let cfg = ironmlx_lm::models::qwen4_exp::config::from_root(&config).unwrap();
     let files = Arc::new(ModelTensorFiles::open(Path::new(&snapshot)).unwrap());
     let mut tensors = HashMap::new();
     let mut payload_hash = Sha256::new();

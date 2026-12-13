@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
 use std::sync::OnceLock;
 
-fn blocks(n: usize) -> Result<usize> {
+pub(crate) fn blocks(n: usize) -> Result<usize> {
     static ARCH: OnceLock<std::result::Result<String, String>> = OnceLock::new();
     let arch = ARCH
         .get_or_init(|| mlx::metal::architecture().map_err(|e| e.to_string()))
@@ -47,7 +47,7 @@ fn blocks(n: usize) -> Result<usize> {
         Err(_) => Ok(value),
     }
 }
-fn kernel(first: bool) -> Result<&'static MetalKernel> {
+pub(crate) fn kernel(first: bool) -> Result<&'static MetalKernel> {
     static FIRST: OnceLock<MetalKernel> = OnceLock::new();
     static SECOND: OnceLock<MetalKernel> = OnceLock::new();
     let slot = if first { &FIRST } else { &SECOND };
@@ -90,7 +90,7 @@ fn kernel(first: bool) -> Result<&'static MetalKernel> {
     Ok(slot.get().unwrap())
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) fn decode(
+pub(crate) fn decode(
     q: &Array,
     k: &Array,
     v: &Array,
@@ -108,7 +108,8 @@ pub(super) fn decode(
     ensure!(
         logical >= 4096
             && d == 256
-            && heads == 24
+            // Qwen3.8 Flash-Next (24) and Qwen4 MoE (16) query heads.
+            && matches!(heads, 16 | 24)
             && kv == 2
             && qs.as_slice()[2] == 1
             && q.dtype() == Dtype::Bfloat16,
@@ -169,7 +170,11 @@ mod tests {
     #[test]
     #[ignore = "requires actual Apple GPU; checks native reduction boundaries to 256K"]
     fn indexed_decode_preserves_native_long_context_arithmetic() {
-        for logical in [4096usize, 8193, 16384, 32769, 65537, 262144] {
+        for (heads, logical) in [16, 24].into_iter().flat_map(|heads| {
+            [4096usize, 8193, 16384, 32769, 65537, 262144]
+                .into_iter()
+                .map(move |logical| (heads, logical))
+        }) {
             let sequence =
                 mlx::ops::constructors::arange(0., (2 * logical * 256) as f64, 1., Dtype::Float32)
                     .unwrap();
@@ -185,11 +190,11 @@ mod tests {
                 .unwrap()
                 .astype(Dtype::Bfloat16)
                 .unwrap();
-            let q =
-                mlx::ops::constructors::arange(0., (24 * 256) as f64, 1., Dtype::Float32).unwrap();
+            let q = mlx::ops::constructors::arange(0., (heads * 256) as f64, 1., Dtype::Float32)
+                .unwrap();
             let q = mlx::ops::unary::sin(&q)
                 .unwrap()
-                .reshape([1, 24, 1, 256])
+                .reshape([1, heads, 1, 256])
                 .unwrap()
                 .astype(Dtype::Bfloat16)
                 .unwrap();
@@ -235,7 +240,7 @@ mod tests {
             assert_eq!(
                 expected.to_vec::<half::bf16>().unwrap(),
                 actual.to_vec::<half::bf16>().unwrap(),
-                "native reduction changed at N={logical}"
+                "native reduction changed at H={heads} N={logical}"
             );
             eprintln!(
                 "indexed/native exact at N={logical} blocks={}",

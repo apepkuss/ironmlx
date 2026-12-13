@@ -210,6 +210,18 @@ impl ReasoningEffort {
     fn enables_native_reasoning(self) -> bool {
         self != Self::None
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -760,6 +772,7 @@ fn convert_input(
                             let has_body = match &content {
                                 Content::Text(text) => !text.trim().is_empty(),
                                 Content::Parts(parts) => parts.iter().any(|part| matches!(part, ContentPart::Text { text } if !text.trim().is_empty())),
+                                Content::Prepared(parts) => !parts.is_empty(),
                             };
                             pending_reasoning.take().filter(|_| has_body)
                         } else {
@@ -1193,6 +1206,25 @@ struct PreparedResponse {
     tool_aliases: ToolAliases,
 }
 
+/// Template kwargs for dialects whose template reads its own effort level
+/// (Inkling 2 takes the Responses level as is, Qwen4 its mapped level);
+/// `None` keeps the generic Responses translation.
+fn native_effort_kwargs(
+    dialect: Option<ironmlx_lm::core::native_output::NativeOutputDialect>,
+    effort: Option<ReasoningEffort>,
+) -> Option<serde_json::Value> {
+    let (dialect, effort) = (dialect?, effort?);
+    let level = if dialect == ironmlx_lm::core::native_output::NativeOutputDialect::Inkling2 {
+        serde_json::to_value(effort).expect("effort enum serializes")
+    } else {
+        dialect.template_effort(effort.as_str())?.into()
+    };
+    Some(serde_json::json!({
+        "enable_thinking": effort.enables_native_reasoning(),
+        "reasoning_effort": level,
+    }))
+}
+
 async fn prepare_response<M>(
     state: &AppState<M>,
     mut normalized: NormalizedRequest,
@@ -1200,15 +1232,11 @@ async fn prepare_response<M>(
 where
     M: Model + DenseVlMethods + Send + 'static,
 {
-    if state.tokenizer.native_output_dialect()
-        == Some(ironmlx_lm::core::native_output::NativeOutputDialect::Inkling2)
-    {
-        if let Some(effort) = normalized.reasoning.effort {
-            normalized.chat.chat_template_kwargs = Some(serde_json::json!({
-                "enable_thinking": effort.enables_native_reasoning(),
-                "reasoning_effort": effort,
-            }));
-        }
+    if let Some(kwargs) = native_effort_kwargs(
+        state.tokenizer.native_output_dialect(),
+        normalized.reasoning.effort,
+    ) {
+        normalized.chat.chat_template_kwargs = Some(kwargs);
     }
     let native_output = match normalized.native_output_config(&state.tokenizer) {
         Ok(config) => config,
@@ -1281,7 +1309,13 @@ where
         )
         .and_then(|messages| {
             let kwargs = openai::tool_template_kwargs(chat_template_kwargs, prepared)?;
-            openai::render_tool_prompt(&state.tokenizer, &messages, &kwargs, prepared)
+            openai::render_tool_prompt(
+                &state.tokenizer,
+                &messages,
+                &flat_messages,
+                &kwargs,
+                prepared,
+            )
         })
     } else {
         super::chat_format::render_and_encode(
@@ -1300,6 +1334,17 @@ where
         }
     };
     let prompt_len = prompt_ids.len();
+    // The response object reports the budget the client asked for.
+    let requested_max_output_tokens = max_output_tokens;
+    let max_output_tokens = ironmlx_runtime::core::scheduler::fit_output_budget(
+        prompt_len,
+        max_output_tokens,
+        state.effective_cap_max,
+    )
+    .map_err(|error| {
+        super::api_error::ApiError::request_token_capacity(&error)
+            .into_response(super::api_error::ApiProtocol::OpenAi)
+    })?;
     let scheduler_config = state.scheduler_request_config(prompt_len, max_output_tokens);
     let output_schema = text_format.constraint_schema();
     let constraint = match openai::compile_output_constraint_with_native(
@@ -1357,7 +1402,7 @@ where
         model,
         prompt_tokens: prompt_len as u32,
         stream,
-        max_output_tokens,
+        max_output_tokens: requested_max_output_tokens,
         instructions,
         text_format,
         tools: response_tools,
@@ -1406,6 +1451,12 @@ impl Usage {
 
     pub(crate) fn with_reasoning_tokens(mut self, reasoning_tokens: u32) -> Self {
         self.output_tokens_details.reasoning_tokens = reasoning_tokens;
+        self
+    }
+
+    /// Prompt tokens restored from the prefix cache rather than computed.
+    pub(crate) fn with_cached_tokens(mut self, cached_tokens: u32) -> Self {
+        self.input_tokens_details.cached_tokens = cached_tokens.min(self.input_tokens);
         self
     }
 }
@@ -1674,6 +1725,8 @@ pub(crate) struct CollectedOutput {
     pub(crate) completion_tokens: u32,
     pub(crate) reasoning_tokens: u32,
     pub(crate) reasoning_incomplete: bool,
+    /// Prompt tokens the engine restored from the prefix cache.
+    pub(crate) cached_tokens: u32,
 }
 
 impl CollectedOutput {
@@ -1687,6 +1740,7 @@ impl CollectedOutput {
             completion_tokens: 0,
             reasoning_tokens: 0,
             reasoning_incomplete: false,
+            cached_tokens: 0,
         }
     }
 
@@ -1791,7 +1845,8 @@ pub(crate) fn unary_response(
             items,
             Some(
                 Usage::new(input_tokens, output.completion_tokens)
-                    .with_reasoning_tokens(output.reasoning_tokens),
+                    .with_reasoning_tokens(output.reasoning_tokens)
+                    .with_cached_tokens(output.cached_tokens),
             ),
         ),
     )
@@ -2314,6 +2369,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = match admit_request(
         &state,
         prepared.request,
@@ -2403,6 +2459,7 @@ where
         );
     }
     performance.complete();
+    output.cached_tokens = cached_prompt_tokens.get();
     unary_response(meta, input_tokens, output)
 }
 
@@ -2450,6 +2507,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = match admit_request(
         &state,
         prepared.request,
@@ -2585,7 +2643,8 @@ where
         for frame in formatter.completed(
             output.finish_reason,
             Usage::new(input_tokens, output.completion_tokens)
-                .with_reasoning_tokens(output.reasoning_tokens),
+                .with_reasoning_tokens(output.reasoning_tokens)
+                .with_cached_tokens(cached_prompt_tokens.get()),
             decoder.reasoning_incomplete(),
         ) {
             if tx.send(Ok(frame)).await.is_err() {
@@ -3224,6 +3283,34 @@ mod tests {
         assert_eq!(
             normalized.reasoning.summary,
             Some(ReasoningSummaryMode::None)
+        );
+    }
+
+    #[test]
+    fn qwen4_reasoning_efforts_use_template_levels() {
+        use ironmlx_lm::core::native_output::NativeOutputDialect;
+        for (effort, thinking, level) in [
+            (ReasoningEffort::None, false, "off"),
+            (ReasoningEffort::Minimal, true, "low"),
+            (ReasoningEffort::Medium, true, "high"),
+            (ReasoningEffort::High, true, "high"),
+            (ReasoningEffort::Max, true, "xhigh"),
+        ] {
+            assert_eq!(
+                native_effort_kwargs(Some(NativeOutputDialect::Qwen4), Some(effort)),
+                Some(serde_json::json!({"enable_thinking": thinking, "reasoning_effort": level}))
+            );
+        }
+        assert_eq!(
+            native_effort_kwargs(Some(NativeOutputDialect::Qwen4), None),
+            None
+        );
+        assert_eq!(
+            native_effort_kwargs(
+                Some(NativeOutputDialect::Qwen38),
+                Some(ReasoningEffort::High)
+            ),
+            None
         );
     }
 

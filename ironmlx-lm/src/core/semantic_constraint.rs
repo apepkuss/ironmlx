@@ -202,9 +202,10 @@ impl PreparedSemantic<'_> {
             }
             Contract::Tools { dialect, .. } => {
                 let marker = match dialect {
-                    ToolDialect::Qwen35 | ToolDialect::MiniCpmV46 | ToolDialect::Glm => {
-                        b"</tool_call>".as_slice()
-                    }
+                    ToolDialect::Qwen35
+                    | ToolDialect::Qwen4
+                    | ToolDialect::MiniCpmV46
+                    | ToolDialect::Glm => b"</tool_call>".as_slice(),
                     ToolDialect::MiniCpm5 => b"</function>".as_slice(),
                     ToolDialect::Gemma => b"<tool_call|>".as_slice(),
                     ToolDialect::Llama => b"}".as_slice(),

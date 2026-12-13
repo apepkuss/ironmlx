@@ -23,7 +23,7 @@ public struct ModelMetadataPreflightResult: Decodable, Equatable, Sendable {
     /// Flash's bounded expert/PLE loader performs its complete memory plan
     /// at load time; downloading the checkpoint does not require all weights
     /// to fit RAM. Disk and snapshot-integrity checks remain mandatory.
-    var requiresFullWeightResidency: Bool { modelType != "qwen4_exp" }
+    var requiresFullWeightResidency: Bool { !["qwen4_exp", "qwen4_moe"].contains(modelType) }
 
     func requiredMetadataPaths(availablePaths: Set<String>) -> [String] {
         switch artifactRole {
@@ -31,6 +31,7 @@ public struct ModelMetadataPreflightResult: Decodable, Equatable, Sendable {
         case "decision": return ["tokenizer/tokenizer.json"]
         case ModelArtifactRole.imageGeneration: return ["processor/tokenizer.json"]
         default:
+            if modelType == "qwen4_moe" { return ["tiktoken.model", "tokenizer_config.json"] }
             if modelType == "nemotron_diarization" { return ["config.json"] }
             if ["qwen3_asr", "qwen3_tts"].contains(modelType) {
                 let tokenizerPaths = availablePaths.contains("tokenizer.json")
@@ -105,12 +106,11 @@ public enum ModelMetadataPreflightError: LocalizedError {
     case rejected(String)
     case invalidResponse(String)
 
-    /// Restrict the override to explicit runtime incompatibility, never malformed metadata.
-    static func allowsDownloadOnly(_ message: String) -> Bool {
-        message.range(
-            of: #"(?:^|Error: |\n)(?:unsupported model_type: [A-Za-z0-9_.-]+|unsupported (?:quantization|quantization_config|optiq_metadata)\.(?:mode|bits|group_size|method)\b|unsupported DFlash2 configuration: target_layer_ids count [1-9][0-9]* differs from draft layer count [1-9][0-9]*(?:$|\n))"#,
-            options: .regularExpression
-        ) != nil
+    /// A rejection is the backend's verdict on the model: IronMLX cannot run
+    /// it, but its files can still be kept. Any other failure is a fault of
+    /// the check itself and says nothing about the model.
+    var isModelRejection: Bool {
+        if case .rejected = self { true } else { false }
     }
 
     public var errorDescription: String? {

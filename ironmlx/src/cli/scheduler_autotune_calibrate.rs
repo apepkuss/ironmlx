@@ -820,6 +820,9 @@ fn build_serve_invocation(
     if let Some(draft_tokens) = args.runtime.mtp_draft_tokens {
         invocation_args.extend(["--mtp-draft-tokens".to_string(), draft_tokens.to_string()]);
     }
+    if let Some(mode) = args.runtime.ngram_table {
+        invocation_args.extend(["--ngram-table".to_string(), mode.as_str().to_string()]);
+    }
     // Candidates run with the PromptLookup the runtime context records.
     if args.runtime.prompt_lookup {
         invocation_args.push("--prompt-lookup".to_string());

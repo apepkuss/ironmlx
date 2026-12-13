@@ -43,11 +43,40 @@ pub struct ModelMeta {
 }
 
 /// Transient memory one prefill chunk needs beyond what it writes to the
-/// cache, for a model whose attention does not grow it with the context.
+/// cache, for a model whose attention holds no context-sized score matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillPeak {
     pub fixed_bytes: usize,
+    /// Transient per chunk token, counted for at most `pass_tokens` tokens.
     pub bytes_per_token: usize,
+    /// The most tokens one pass of the forward holds transients for: a
+    /// model that runs a longer chunk in passes of this many tokens. 0: the
+    /// whole chunk is one pass.
+    pub pass_tokens: usize,
+    /// Kept for every token of the chunk across passes, e.g. the passes'
+    /// hidden states.
+    pub bytes_per_chunk_token: usize,
+    /// Transient per token already in the context, e.g. history that a
+    /// chunk's append copies before the old buffer is released.
+    pub bytes_per_context_token: usize,
+    /// Persistent K/V a chunk appends per token, when the model knows it.
+    /// 0: the uniform every-layer figure.
+    pub kv_bytes_per_token: usize,
+}
+
+impl PrefillPeak {
+    /// One single-sequence chunk of `query` tokens after `kv_len` context
+    /// tokens, without the K/V the chunk appends.
+    pub fn transient_bytes(&self, query: usize, kv_len: usize) -> usize {
+        let pass = match self.pass_tokens {
+            0 => query,
+            pass => query.min(pass),
+        };
+        self.fixed_bytes
+            .saturating_add(self.bytes_per_token.saturating_mul(pass))
+            .saturating_add(self.bytes_per_chunk_token.saturating_mul(query))
+            .saturating_add(self.bytes_per_context_token.saturating_mul(kv_len))
+    }
 }
 
 impl ModelMeta {
@@ -87,9 +116,24 @@ pub trait Model {
     fn execution_cache_fingerprint(&self) -> Option<String> {
         None
     }
+    /// Drop weights held in memory only for speed, whose values the model
+    /// can still read from its checkpoint, when the process is short of
+    /// memory. Called between forwards; returns the bytes released.
+    fn release_optional_residency(&self) -> Result<usize> {
+        Ok(0)
+    }
     /// Lazy, model-owned accelerator workspace reserved before first use.
     fn auxiliary_memory_bytes(&self) -> usize {
         0
+    }
+
+    /// The prefill chunk the scheduler should send for a configured
+    /// `configured` tokens. A model that runs a longer chunk in passes of
+    /// `configured` tokens, with the result of those chunks run one after
+    /// another, can ask for a larger one; [`ModelMeta::prefill_peak`] must
+    /// then describe those passes.
+    fn prefill_chunk_tokens(&self, configured: usize) -> usize {
+        configured
     }
 
     /// Architecture-specific reservation including recurrent/auxiliary state

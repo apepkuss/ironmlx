@@ -33,7 +33,7 @@ use crate::core::adaptive_admission::{
 use crate::core::cache::{
     ActiveKvOffloadConfig, ActiveKvOffloadSharedStats, PagedPrefixCacheConfig, PrefixLruCacheConfig,
 };
-use crate::core::generation_types::GenerateRequest;
+use crate::core::generation_types::{CachedPromptTokens, GenerateRequest};
 use crate::core::prompt_lookup::{
     PromptLookupConfig, PromptLookupCostAction, PromptLookupCostController,
     PromptLookupDraftLimits, PromptLookupProposalSource, PromptLookupQualificationRegime,
@@ -1698,7 +1698,6 @@ where
             })
             .unwrap_or(NeuralExactAction::Exact);
         let stats_before = sched.mtp_stats().unwrap_or_default();
-        let started = Instant::now();
         let events = if action == NeuralExactAction::Exact
             && sched.speculative_batch_active_fresh_eligible()
             && sched.native_mtp_fresh_exact_verify_eligible(model, self.cfg)?
@@ -1717,8 +1716,10 @@ where
             self.exact_episode = Some(NeuralExactMeasuredEpisode {
                 regime,
                 action,
-                elapsed_ns: duration_ns(started.elapsed()),
-                committed_tokens: events.len(),
+                // Decode steps only: prefill costs the same either way and
+                // would bury the per-token difference under a long prompt.
+                elapsed_ns: 0,
+                committed_tokens: 0,
                 stats_before,
             });
             if sched.active_batch_finished() {
@@ -2261,7 +2262,6 @@ impl SchedulerActorMtpMode<ironmlx_lm::models::Gemma4Model> for SchedulerActorGe
             })
             .unwrap_or(NeuralExactAction::Exact);
         let stats_before = sched.gemma4_drafter_stats().unwrap_or_default();
-        let started = Instant::now();
         let events = if action == NeuralExactAction::Exact
             && sched.speculative_batch_active_fresh_eligible()
         {
@@ -2280,8 +2280,10 @@ impl SchedulerActorMtpMode<ironmlx_lm::models::Gemma4Model> for SchedulerActorGe
             self.exact_episode = Some(NeuralExactMeasuredEpisode {
                 regime,
                 action,
-                elapsed_ns: duration_ns(started.elapsed()),
-                committed_tokens: events.len(),
+                // Decode steps only: prefill costs the same either way and
+                // would bury the per-token difference under a long prompt.
+                elapsed_ns: 0,
+                committed_tokens: 0,
                 stats_before,
             });
             if sched.active_batch_finished() {
@@ -2694,6 +2696,9 @@ enum RollingControl {
 pub struct AdmitReply {
     pub request_id: RequestId,
     pub event_rx: mpsc::UnboundedReceiver<StepEvent>,
+    /// Prompt tokens this request took from the prefix cache; final once
+    /// its first event has arrived.
+    pub cached_prompt_tokens: CachedPromptTokens,
 }
 
 /// Native execution handle. Cheap to clone
@@ -3049,7 +3054,7 @@ where
         meta,
         paged_prefix_cache,
         prefix_lru_cache,
-        AdaptiveAdmissionPolicy::qwen_mtp(),
+        AdaptiveAdmissionPolicy::qwen_mtp_with_batch_limit(M::MTP_ADMISSION_BATCH_LIMIT),
         ActiveKvOffloadConfig::disabled(),
     )?)
 }
@@ -3168,7 +3173,7 @@ where
         meta,
         paged_prefix_cache,
         prefix_lru_cache,
-        AdaptiveAdmissionPolicy::qwen_mtp(),
+        AdaptiveAdmissionPolicy::qwen_mtp_with_batch_limit(M::MTP_ADMISSION_BATCH_LIMIT),
         active_kv_offload,
     )?)
 }
@@ -3722,7 +3727,9 @@ fn driver_loop<M, A>(
                                 tracing::warn!(%error, "idle immutable block SSD retry failed");
                             }
                         }
-                        Ok(_) => {}
+                        Ok(reclaim) => {
+                            release_optional_residency(&model, reclaim.level);
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "idle scheduler memory-pressure reclaim failed");
                         }
@@ -3934,16 +3941,19 @@ fn driver_loop<M, A>(
                 b_active.store(sched.active_count() as u64, Ordering::Relaxed);
                 b_queued.store(admission_queue.len() as u64, Ordering::Relaxed);
                 match sched.apply_process_memory_pressure() {
-                    Ok(reclaim) if reclaim.should_park_request && in_flight_mid_admit.is_none() => {
-                        let _ = try_park_one_active_kv_request(
-                            &mut sched,
-                            &model,
-                            &mut parked_active_kv,
-                            &active_kv_stats,
-                        );
-                        b_active.store(sched.active_count() as u64, Ordering::Relaxed);
+                    Ok(reclaim) => {
+                        let released = release_optional_residency(&model, reclaim.level);
+                        if reclaim.should_park_request && !released && in_flight_mid_admit.is_none()
+                        {
+                            let _ = try_park_one_active_kv_request(
+                                &mut sched,
+                                &model,
+                                &mut parked_active_kv,
+                                &active_kv_stats,
+                            );
+                            b_active.store(sched.active_count() as u64, Ordering::Relaxed);
+                        }
                     }
-                    Ok(_) => {}
                     Err(error) => {
                         tracing::warn!(%error, "scheduler memory-pressure reclaim failed");
                     }
@@ -4666,10 +4676,12 @@ fn handle_admit<M>(
         Ok(id) => {
             admit_count.fetch_add(1, Ordering::Relaxed);
             event_txs.insert(id, event_tx);
+            let cached_prompt_tokens = sched.cached_prompt_tokens(id).unwrap_or_default();
             if reply_tx
                 .send(Ok(AdmitReply {
                     request_id: id,
                     event_rx,
+                    cached_prompt_tokens,
                 }))
                 .is_err()
             {
@@ -4776,10 +4788,12 @@ where
         );
     }
     event_txs.insert(id, event_tx);
+    let cached_prompt_tokens = sched.cached_prompt_tokens(id).unwrap_or_default();
     if reply_tx
         .send(Ok(AdmitReply {
             request_id: id,
             event_rx,
+            cached_prompt_tokens,
         }))
         .is_err()
     {
@@ -5468,6 +5482,24 @@ where
         let _ = sched.gc_finished_rows(event_txs)?;
     }
     Ok(())
+}
+
+/// Under hard process pressure, return the weights the model keeps in memory
+/// only for speed before a request is parked. Whether any were released.
+fn release_optional_residency<M: Model>(
+    model: &Arc<Mutex<M>>,
+    level: crate::core::process_memory::PressureLevel,
+) -> bool {
+    if level.rank() < crate::core::process_memory::PressureLevel::Hard.rank() {
+        return false;
+    }
+    match model.blocking_lock().release_optional_residency() {
+        Ok(bytes) => bytes > 0,
+        Err(error) => {
+            tracing::warn!(%error, "optional weight residency release failed");
+            false
+        }
+    }
 }
 
 fn try_park_one_active_kv_request<M>(
@@ -8134,6 +8166,9 @@ pub(crate) mod tests {
             counters.mtp_prefill_fallback_count.load(Ordering::Relaxed),
             0
         );
+        // Prefill returns the first token; the first step opens the window.
+        mode.step(&mut scheduler, &SchedulerActorFakeModel, &counters, false)
+            .expect("first sampled exact MTP step");
         assert!(counters.mtp_drafted_tokens.load(Ordering::Relaxed) > 0);
         assert!(counters.mtp_exact_sampling_windows.load(Ordering::Relaxed) > 0);
         assert!(scheduler.mtp_stats().is_some());

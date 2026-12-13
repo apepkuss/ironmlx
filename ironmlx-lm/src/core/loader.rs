@@ -89,6 +89,18 @@ fn validate_dflash2_draft_metadata(config: &serde_json::Value) -> Result<()> {
     let hidden_size = positive_integer(config, "hidden_size")?;
     let vocab_size = positive_integer(config, "vocab_size")?;
     let _num_hidden_layers = positive_integer(config, "num_hidden_layers")?;
+    // A draft may write the key as null and leave its target's depth to the
+    // runtime. That is a draft this version does not run, not a broken one:
+    // the "unsupported DFlash2 configuration:" prefix lets a client still
+    // download its files.
+    if config
+        .get("num_target_layers")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        return Err(anyhow!(
+            "unsupported DFlash2 configuration: num_target_layers is not stated"
+        ));
+    }
     let num_target_layers = positive_integer(config, "num_target_layers")?;
     let dflash = config
         .get("dflash_config")
@@ -186,8 +198,18 @@ pub fn preflight_model_metadata(model_dir: &Path) -> Result<ModelMetadataPreflig
             "gemma4_assistant" | "gemma4_unified_assistant" => "gemma4_drafter",
             _ => {
                 crate::models::ModelArchitecture::from_model_type(model_type)?;
-                if model_type == "qwen4_exp" {
-                    crate::models::qwen4_exp::config::FlashTextConfig::from_root(&config_raw)?;
+                match model_type {
+                    "qwen4_exp" => {
+                        crate::models::qwen4_exp::config::from_root(&config_raw)?;
+                    }
+                    "qwen4_moe" => {
+                        let cfg = crate::models::qwen4_moe::config::from_root(&config_raw)?;
+                        crate::models::qwen4_moe::load_plan::validate_checkpoint(
+                            &config_raw,
+                            &cfg,
+                        )?;
+                    }
+                    _ => {}
                 }
                 "base"
             }
@@ -583,7 +605,10 @@ impl Loader {
             paged_experts,
         } = sanitize_mode
         {
-            crate::models::qwen4_exp::config::FlashTextConfig::from_root(&config_raw)?;
+            match config_raw["model_type"].as_str() {
+                Some("qwen4_moe") => crate::models::qwen4_moe::config::from_root(&config_raw)?,
+                _ => crate::models::qwen4_exp::config::from_root(&config_raw)?,
+            };
             let files = crate::core::tensor_file::ModelTensorFiles::open(model_dir)?;
             let bytes = files
                 .tensors()
@@ -669,6 +694,13 @@ impl Loader {
                     )?;
                 }
                 Self::sanitize(&mut tensors, &config_raw, keep_vision_tower)?;
+            }
+            SanitizeMode::Mtp if config_raw["model_type"] == "qwen4_moe" => {
+                tensors.retain(|key, _| key.starts_with("mtp."));
+                anyhow::ensure!(
+                    !tensors.is_empty(),
+                    "Qwen4 snapshot has no embedded MTP tensors"
+                );
             }
             SanitizeMode::Mtp => Self::sanitize_mtp(&mut tensors, &config_raw)?,
             SanitizeMode::Gemma4Drafter => {
@@ -1853,6 +1885,12 @@ mod tests {
         assert!(!error
             .to_string()
             .starts_with("unsupported DFlash2 configuration:"));
+        config["num_target_layers"] = json!(null);
+        let error = validate_dflash2_draft_metadata(&config).expect_err("unstated target count");
+        assert_eq!(
+            error.to_string(),
+            "unsupported DFlash2 configuration: num_target_layers is not stated"
+        );
     }
 
     #[test]

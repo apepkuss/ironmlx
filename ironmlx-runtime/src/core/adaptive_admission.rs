@@ -38,7 +38,7 @@ enum AdaptiveAdmissionMode {
     Disabled,
     Gemma4Drafter,
     PromptLookup,
-    QwenMtp,
+    QwenMtp { batch_limit: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +60,14 @@ impl AdaptiveAdmissionPolicy {
     }
 
     pub(crate) fn qwen_mtp() -> Self {
+        Self::qwen_mtp_with_batch_limit(None)
+    }
+
+    pub(crate) fn qwen_mtp_with_batch_limit(batch_limit: Option<usize>) -> Self {
         Self {
-            mode: AdaptiveAdmissionMode::QwenMtp,
+            mode: AdaptiveAdmissionMode::QwenMtp {
+                batch_limit: batch_limit.unwrap_or(ADAPTIVE_LATENCY_BATCH_LIMIT).max(1),
+            },
         }
     }
 
@@ -89,19 +95,11 @@ impl AdaptiveAdmissionPolicy {
                         .clamp(1, b_max.max(1))
                 }
             }
-            AdaptiveAdmissionMode::QwenMtp => {
-                if request.uses_multi_chunk_prefill() {
-                    if request.speculative_pipelinable {
-                        model_limit
-                            .min(ADAPTIVE_LATENCY_BATCH_LIMIT)
-                            .clamp(1, b_max.max(1))
-                    } else {
-                        1
-                    }
+            AdaptiveAdmissionMode::QwenMtp { batch_limit } => {
+                if request.uses_multi_chunk_prefill() && !request.speculative_pipelinable {
+                    1
                 } else {
-                    model_limit
-                        .min(ADAPTIVE_LATENCY_BATCH_LIMIT)
-                        .clamp(1, b_max.max(1))
+                    model_limit.min(batch_limit)
                 }
             }
         }
@@ -117,7 +115,7 @@ impl AdaptiveAdmissionPolicy {
             AdaptiveAdmissionMode::Gemma4Drafter | AdaptiveAdmissionMode::PromptLookup => {
                 first.uses_multi_chunk_prefill() == candidate.uses_multi_chunk_prefill()
             }
-            AdaptiveAdmissionMode::QwenMtp => {
+            AdaptiveAdmissionMode::QwenMtp { .. } => {
                 if first.uses_multi_chunk_prefill() != candidate.uses_multi_chunk_prefill() {
                     return false;
                 }
@@ -151,10 +149,10 @@ impl AdaptiveAdmissionPolicy {
             {
                 true
             }
-            AdaptiveAdmissionMode::QwenMtp if request.uses_multi_chunk_prefill() => false,
-            AdaptiveAdmissionMode::Gemma4Drafter
-            | AdaptiveAdmissionMode::PromptLookup
-            | AdaptiveAdmissionMode::QwenMtp => {
+            AdaptiveAdmissionMode::QwenMtp { batch_limit } => {
+                !request.uses_multi_chunk_prefill() && active_count < model_limit.min(batch_limit)
+            }
+            AdaptiveAdmissionMode::Gemma4Drafter | AdaptiveAdmissionMode::PromptLookup => {
                 active_count < model_limit.min(ADAPTIVE_LATENCY_BATCH_LIMIT)
             }
         }
@@ -164,6 +162,22 @@ impl AdaptiveAdmissionPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wider_mtp_admission_honors_the_configured_capacity() {
+        let policy = AdaptiveAdmissionPolicy::qwen_mtp_with_batch_limit(Some(4));
+        let request = AdmissionRequestShape {
+            prompt_len: 512,
+            prefill_chunk_size: 2048,
+            decode_cadence_mid_chunk_cap: 256,
+            speculative_pipelinable: true,
+        };
+
+        assert_eq!(policy.fresh_batch_limit(request, 1, 1), 1);
+        assert_eq!(policy.fresh_batch_limit(request, 4, 4), 4);
+        assert!(policy.can_start_rolling_mid_admit(request, 3, 4, 4, 0));
+        assert!(!policy.can_start_rolling_mid_admit(request, 4, 4, 4, 0));
+    }
 
     #[test]
     fn disabled_policy_preserves_model_limits() {

@@ -236,8 +236,8 @@ private actor AudioRecordingClient: BackendModelLoading {
     func updateASRSettings(model: String, settings: BackendASRSettings) async throws {}
     func waitUntilReady(timeout: TimeInterval) async throws {}
     func registerModel(
-        model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, pinned: Bool?,
-        mtpModelDir: String?, mtpDraftTokens: Int?, promptLookup: BackendPromptLookupConfig?,
+        model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, maxSequences: Int?, pinned: Bool?,
+        mtpModelDir: String?, mtpDraftTokens: Int?, promptLookup: BackendPromptLookupConfig?, ngramTable: String?,
         samplingDefaults: BackendSamplingDefaults, audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse {
@@ -248,8 +248,8 @@ private actor AudioRecordingClient: BackendModelLoading {
         )
     }
     func loadModel(
-        model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, pinned: Bool,
-        mtpModelDir: String?, mtpDraftTokens: Int?, promptLookup: BackendPromptLookupConfig?,
+        model: String, modelDir: String, setDefault: Bool, maxCacheCap: Int?, maxSequences: Int?, pinned: Bool,
+        mtpModelDir: String?, mtpDraftTokens: Int?, promptLookup: BackendPromptLookupConfig?, ngramTable: String?,
         reloadWhenIdle: Bool, samplingDefaults: BackendSamplingDefaults, audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse {

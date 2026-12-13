@@ -91,6 +91,13 @@ impl Mlp {
         })
     }
 
+    pub(crate) fn separate_projections(&self) -> [&Linear; 3] {
+        match &self.gate_up {
+            GateUp::Separate { gate, up } => [gate, up, &self.down],
+            GateUp::Fused(fused) => [&fused.gate, &fused.up, &self.down],
+        }
+    }
+
     /// Projections applied to activations (fused storage when fused).
     pub(crate) fn activation_projections(&self) -> Vec<&Linear> {
         let mut out = match &self.gate_up {
@@ -589,6 +596,33 @@ impl Mlp {
             eprintln!("ANE_FFN_COMPARE units={units} rel_all={e_all:.5} rel_ane={e_ane:.5}");
         }
         Ok(Some(mlx::ops::shape::reshape_on(&out, dims, target)?))
+    }
+
+    pub(crate) fn qwen4_shared_stage_on(
+        &self,
+        x: &Array,
+        route: &Linear,
+        t: StreamOrDevice,
+    ) -> Result<Option<crate::models::qwen4_moe::qwen4_m5::SharedStage>> {
+        let GateUp::Separate { gate, up } = &self.gate_up else {
+            return Ok(None);
+        };
+        crate::models::qwen4_moe::qwen4_m5::shared_stage_on(x, gate, up, &self.down, route, t)
+    }
+
+    pub(crate) fn qwen4_shared_expert_on(
+        &self,
+        x: &Array,
+        routed: &Array,
+        route: &Linear,
+        target: StreamOrDevice,
+    ) -> Result<Option<Array>> {
+        let GateUp::Separate { gate, up } = &self.gate_up else {
+            return Ok(None);
+        };
+        crate::models::qwen4_moe::qwen4_m5::shared_expert_on(
+            x, routed, gate, up, &self.down, route, target,
+        )
     }
 
     /// Stream-targeted forward pass.

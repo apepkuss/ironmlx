@@ -66,6 +66,8 @@ pub struct EngineModelManifest {
     pub mtp_draft_tokens: Option<usize>,
     #[serde(default)]
     pub prompt_lookup: Option<PromptLookupConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +418,9 @@ pub struct EngineModelConfig {
     pub scheduler_profile_kind: Option<SchedulerProfileKind>,
     pub mtp: Option<EngineMtpSettings>,
     pub prompt_lookup: Option<PromptLookupConfig>,
+    /// How to hold the model's n-gram embedding table, for a model that has
+    /// one; None uses the model's own default.
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
     pub sampling_defaults: SamplingDefaults,
     /// Used by Chat Completions and Responses requests that omit their output budget.
     pub default_max_output_tokens: Option<usize>,
@@ -433,6 +438,9 @@ pub struct EngineModelCapabilities {
     pub supports_speculative_decoding: bool,
     pub supports_kv_cache: bool,
     pub supported_sampling_parameters: &'static [&'static str],
+    /// Most requests the model's MTP decodes together, when it declares a
+    /// limit; a per-model concurrency above it is refused with MTP on.
+    pub mtp_batch_limit: Option<usize>,
 }
 
 impl EngineModelCapabilities {
@@ -470,6 +478,7 @@ impl EngineModelCapabilities {
             supports_speculative_decoding: false,
             supports_kv_cache: false,
             supported_sampling_parameters: &["seed", "size", "inference_steps"],
+            mtp_batch_limit: None,
         }
     }
 
@@ -500,6 +509,7 @@ impl EngineModelCapabilities {
             supports_speculative_decoding: false,
             supports_kv_cache: false,
             supported_sampling_parameters: &[],
+            mtp_batch_limit: None,
         }
     }
 
@@ -540,6 +550,7 @@ impl EngineModelCapabilities {
                     "seed",
                 ]
             },
+            mtp_batch_limit: None,
         }
     }
 }
@@ -557,6 +568,7 @@ impl EngineModelConfig {
             mtp_model_dir: self.mtp.as_ref().map(|mtp| mtp.model_dir.clone()),
             mtp_draft_tokens: self.mtp.as_ref().and_then(|mtp| mtp.draft_tokens),
             prompt_lookup: self.prompt_lookup,
+            ngram_table: self.ngram_table,
         }
     }
 }

@@ -251,7 +251,11 @@ impl ChatRequest {
             Some(serde_json::Value::Object(kwargs)) => kwargs,
             Some(_) => anyhow::bail!("chat_template_kwargs must be a JSON object"),
         };
-        if dialect != Some(ironmlx_lm::core::native_output::NativeOutputDialect::Inkling2) {
+        let template_effort =
+            dialect.and_then(|dialect| dialect.template_effort(reasoning_effort.as_str()));
+        if template_effort.is_none()
+            && dialect != Some(ironmlx_lm::core::native_output::NativeOutputDialect::Inkling2)
+        {
             anyhow::ensure!(
                 matches!(
                     reasoning_effort,
@@ -262,7 +266,11 @@ impl ChatRequest {
                 "this model accepts reasoning_effort low, medium or xhigh"
             );
         }
-        let reasoning_effort = serde_json::Value::String(reasoning_effort.as_str().to_owned());
+        let reasoning_effort = serde_json::Value::String(
+            template_effort
+                .unwrap_or(reasoning_effort.as_str())
+                .to_owned(),
+        );
         if let Some(existing) = kwargs.get("reasoning_effort") {
             anyhow::ensure!(
                 existing == &reasoning_effort,
@@ -491,18 +499,20 @@ struct StreamUsageChunk {
 }
 
 impl StreamUsageChunk {
-    fn new(id: impl Into<String>, model: impl Into<String>, prompt: u32, completion: u32) -> Self {
+    fn new(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        prompt: u32,
+        completion: u32,
+        cached: u32,
+    ) -> Self {
         Self {
             id: id.into(),
             object: "chat.completion.chunk",
             created: now_unix(),
             model: model.into(),
             choices: Vec::new(),
-            usage: Usage {
-                prompt_tokens: prompt,
-                completion_tokens: completion,
-                total_tokens: prompt + completion,
-            },
+            usage: Usage::new(prompt, completion, cached),
         }
     }
 }
@@ -543,6 +553,26 @@ struct Usage {
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u32,
+    prompt_tokens_details: PromptTokensDetails,
+}
+
+#[derive(Debug, Serialize)]
+struct PromptTokensDetails {
+    /// Prompt tokens restored from the prefix cache rather than computed.
+    cached_tokens: u32,
+}
+
+impl Usage {
+    fn new(prompt: u32, completion: u32, cached: u32) -> Self {
+        Self {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            prompt_tokens_details: PromptTokensDetails {
+                cached_tokens: cached.min(prompt),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -585,6 +615,7 @@ pub fn decode_openai_messages(
                 budget.add_text(&t)?;
                 parts.push(DecodedPart::Text(t));
             }
+            Content::Prepared(_) => unreachable!("prepared content cannot be a wire input"),
             Content::Parts(ps) => {
                 for p in ps {
                     match p {
@@ -616,11 +647,38 @@ pub async fn expand_image_parts_in_messages(
     messages: Vec<ChatMessage>,
     vision_input: &VisionInputConfig,
 ) -> anyhow::Result<(Vec<ChatMessage>, Option<Vec<Array>>, Vec<(i32, i32, i32)>)> {
-    if messages.iter().any(|message| matches!(&message.content,
-        Content::Parts(parts) if parts.iter().any(|part| matches!(part, ContentPart::ImageUrl { .. })))) {
+    let images = messages
+        .iter()
+        .map(|message| match &message.content {
+            Content::Parts(parts) => parts
+                .iter()
+                .filter(|part| matches!(part, ContentPart::ImageUrl { .. }))
+                .count(),
+            Content::Text(_) | Content::Prepared(_) => 0,
+        })
+        .sum::<usize>();
+    if images > 0 {
         vision_input.validate_image_input()?;
+        super::image_input::ImageCountExceeded::check(images)?;
     }
     let decoded = decode_openai_messages(messages)?;
+    if let Some(limit) = vision_input.max_image_pixels() {
+        let downscaled = decoded
+            .iter()
+            .flat_map(|message| &message.parts)
+            .filter_map(|part| match part {
+                DecodedPart::Image(bytes) => Some(bytes),
+                DecodedPart::Text(_) => None,
+            })
+            .enumerate()
+            .filter_map(|(index, bytes)| {
+                let (width, height, _) =
+                    ironmlx_lm::core::image_input::inspect_image(bytes).ok()?;
+                (u64::from(width) * u64::from(height) > limit).then_some((index + 1, width, height))
+            })
+            .collect::<Vec<_>>();
+        super::image_notice::record(limit, &downscaled);
+    }
     expand_decoded_messages_bounded(decoded, vision_input.clone()).await
 }
 
@@ -797,7 +855,7 @@ pub(crate) fn compile_output_constraint_with_native(
             }
             let reasoning = tool_reasoning.filter(|reasoning| {
                 !matches!(options.choice, ToolChoiceConstraint::Auto)
-                    || reasoning.dialect.tool_grammar_keeps_reasoning()
+                    || reasoning.dialect.auto_tool_grammar_wraps_reasoning()
             });
             if let Some(reasoning) = reasoning {
                 return tokenizer.compile_tool_constraint_with_reasoning(
@@ -881,18 +939,27 @@ pub(crate) fn build_agent_messages(
     for (wire, flat) in original.iter().zip(flattened) {
         let content = match &flat.content {
             Content::Text(text) => text.clone(),
+            Content::Prepared(_) => flat
+                .content
+                .to_flat_string(&mut std::collections::VecDeque::new()),
             Content::Parts(_) => anyhow::bail!("message image parts were not flattened"),
         };
         match wire.role.as_str() {
-            "system" | "user" => {
+            "system" | "developer" | "user" => {
                 if !unresolved.is_empty() {
                     anyhow::bail!("all assistant tool calls must receive tool results before the next conversation turn");
                 }
                 if !wire.tool_calls.is_empty() || wire.tool_call_id.is_some() {
                     anyhow::bail!("role `{}` cannot contain tool call fields", wire.role);
                 }
+                // As in Responses: developer instructions are the system turn.
+                let role = if wire.role == "developer" {
+                    "system"
+                } else {
+                    wire.role.as_str()
+                };
                 output.push(AgentMessage {
-                    role: wire.role.clone(),
+                    role: role.to_owned(),
                     content: Some(content),
                     reasoning_content: wire.reasoning_content.clone(),
                     tool_calls: Vec::new(),
@@ -974,13 +1041,29 @@ pub(crate) fn build_agent_messages(
 pub(crate) fn render_tool_prompt(
     tokenizer: &ironmlx_lm::core::tokenizer::Tokenizer,
     messages: &[AgentMessage],
+    expanded: &[ChatMessage],
     kwargs: &serde_json::Value,
     prepared: &PreparedToolRequest,
 ) -> anyhow::Result<Vec<u32>> {
     let needs_envelope =
         ironmlx_lm::core::tool_calling::tool_schemas_need_envelope(&prepared.definitions);
+    let render = |messages: &[AgentMessage]| {
+        if tokenizer.uses_qwen4_chat() {
+            let mut native = Vec::with_capacity(messages.len());
+            for (message, expanded) in messages.iter().zip(expanded) {
+                let mut json = serde_json::to_value(message)?;
+                if let Content::Prepared(parts) = &expanded.content {
+                    json["content"] = serde_json::to_value(parts)?;
+                }
+                native.push(json);
+            }
+            tokenizer.render_and_encode_tool_prompt(&native, kwargs)
+        } else {
+            tokenizer.render_and_encode_tool_prompt(messages, kwargs)
+        }
+    };
     if prepared.dialect != ToolDialect::Gemma && !needs_envelope {
-        return tokenizer.render_and_encode_tool_prompt(messages, kwargs);
+        return render(messages);
     }
     let native_definitions =
         ironmlx_lm::core::tool_calling::lower_tool_definitions(&prepared.definitions)?;
@@ -1001,7 +1084,7 @@ pub(crate) fn render_tool_prompt(
             }
         }
     }
-    tokenizer.render_and_encode_tool_prompt(&lowered, kwargs)
+    render(&lowered)
 }
 
 /// Seed for a request that names none: different for every request, so
@@ -1162,7 +1245,13 @@ where
         );
         agent_messages.and_then(|messages| {
             let kwargs = tool_template_kwargs(chat_template_kwargs.clone(), prepared)?;
-            render_tool_prompt(&state.tokenizer, &messages, &kwargs, prepared)
+            render_tool_prompt(
+                &state.tokenizer,
+                &messages,
+                &flat_messages,
+                &kwargs,
+                prepared,
+            )
         })
     } else {
         render_and_encode(
@@ -1182,6 +1271,17 @@ where
     };
 
     let prompt_len = prompt_ids.len();
+    let max_tokens = match ironmlx_runtime::core::scheduler::fit_output_budget(
+        prompt_len,
+        max_tokens,
+        state.effective_cap_max,
+    ) {
+        Ok(budget) => budget,
+        Err(error) => {
+            return super::api_error::ApiError::request_token_capacity(&error)
+                .into_response(super::api_error::ApiProtocol::OpenAi)
+        }
+    };
     let scheduler_config = state.scheduler_request_config(prompt_len, max_tokens);
 
     let stop_token_ids = stop_token_ids_for_request(state.tokenizer.eos_token_ids(), ignore_eos);
@@ -1360,7 +1460,13 @@ pub(crate) async fn chat_completions_with_gemma4_drafter_state(
         )
         .and_then(|messages| {
             let kwargs = tool_template_kwargs(chat_template_kwargs.clone(), prepared)?;
-            render_tool_prompt(&state.base.tokenizer, &messages, &kwargs, prepared)
+            render_tool_prompt(
+                &state.base.tokenizer,
+                &messages,
+                &flat_messages,
+                &kwargs,
+                prepared,
+            )
         })
     } else {
         render_and_encode(
@@ -1379,18 +1485,17 @@ pub(crate) async fn chat_completions_with_gemma4_drafter_state(
         }
     };
     let prompt_len = prompt_ids.len();
-    let total_tokens = prompt_len.saturating_add(max_tokens);
-    if total_tokens > state.base.effective_cap_max {
-        let error = ironmlx_runtime::core::scheduler::SchedulerError::RequestTooLarge {
-            required_total_tokens: total_tokens,
-            input_tokens: prompt_len,
-            requested_max_output_tokens: max_tokens,
-            server_max_context_tokens: state.base.effective_cap_max,
-            max_allowed_output_tokens: state.base.effective_cap_max.saturating_sub(prompt_len),
-        };
-        return super::api_error::ApiError::request_token_capacity(&error)
-            .into_response(super::api_error::ApiProtocol::OpenAi);
-    }
+    let max_tokens = match ironmlx_runtime::core::scheduler::fit_output_budget(
+        prompt_len,
+        max_tokens,
+        state.base.effective_cap_max,
+    ) {
+        Ok(budget) => budget,
+        Err(error) => {
+            return super::api_error::ApiError::request_token_capacity(&error)
+                .into_response(super::api_error::ApiProtocol::OpenAi)
+        }
+    };
     let scheduler_config = state.base.scheduler_request_config(prompt_len, max_tokens);
     let stop_token_ids =
         stop_token_ids_for_request(state.base.tokenizer.eos_token_ids(), ignore_eos);
@@ -1562,6 +1667,7 @@ fn tool_completion_response(
     id: String,
     model_id: String,
     prompt_tokens: u32,
+    cached_tokens: u32,
     output: ParsedAssistantOutput,
 ) -> Response {
     let message = CompletionMessage {
@@ -1592,11 +1698,7 @@ fn tool_completion_response(
             message,
             finish_reason: output.finish_reason,
         }],
-        usage: Usage {
-            prompt_tokens,
-            completion_tokens: output.completion_tokens,
-            total_tokens: prompt_tokens + output.completion_tokens,
-        },
+        usage: Usage::new(prompt_tokens, output.completion_tokens, cached_tokens),
     };
     Json(response).into_response()
 }
@@ -1704,6 +1806,7 @@ fn tool_stream_response(
             model_id,
             prompt_tokens,
             output.completion_tokens,
+            0,
         ))));
     }
     frames.push(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
@@ -1910,6 +2013,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = reply;
     let mut performance =
         state.record_request_started(prompt_tokens, started_at, "/v1/chat/completions");
@@ -2042,6 +2146,7 @@ where
                 model_id.clone(),
                 prompt_tokens,
                 completion_tokens,
+                cached_prompt_tokens.get(),
             );
             if tx.send(Ok(format_sse_data(&usage))).await.is_err() {
                 return;
@@ -2109,6 +2214,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = reply;
     let mut performance =
         state.record_request_started(prompt_tokens, started_at, "/v1/chat/completions");
@@ -2180,7 +2286,13 @@ where
         return generation_err_to_response(error);
     }
     performance.complete();
-    tool_completion_response(id, model_id, prompt_tokens, output)
+    tool_completion_response(
+        id,
+        model_id,
+        prompt_tokens,
+        cached_prompt_tokens.get(),
+        output,
+    )
 }
 
 async fn serve_via_scheduler_stream<M>(
@@ -2237,6 +2349,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = reply;
     let mut performance =
         state.record_request_started(prompt_tokens, started_at, "/v1/chat/completions");
@@ -2371,6 +2484,7 @@ where
                 model_id_for_task.clone(),
                 prompt_tokens,
                 completion_tokens,
+                cached_prompt_tokens.get(),
             );
             let _ = tx.send(Ok(format_sse_data(&usage))).await;
         }
@@ -2428,6 +2542,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
     } = reply;
     let mut performance =
         state.record_request_started(prompt_tokens, started_at, "/v1/chat/completions");
@@ -2497,11 +2612,11 @@ where
             },
             finish_reason: output.finish_reason,
         }],
-        usage: Usage {
+        usage: Usage::new(
             prompt_tokens,
-            completion_tokens: output.completion_tokens,
-            total_tokens: prompt_tokens + output.completion_tokens,
-        },
+            output.completion_tokens,
+            cached_prompt_tokens.get(),
+        ),
     };
     Json(resp).into_response()
 }
@@ -2572,6 +2687,7 @@ mod tests {
             AdmitReply {
                 request_id,
                 event_rx,
+                cached_prompt_tokens: Default::default(),
             }
         }
 
@@ -2609,6 +2725,7 @@ mod tests {
             AdmitReply {
                 request_id,
                 event_rx,
+                cached_prompt_tokens: Default::default(),
             }
         }
 
@@ -2634,6 +2751,7 @@ mod tests {
                 AdmitReply {
                     request_id,
                     event_rx,
+                    cached_prompt_tokens: Default::default(),
                 },
                 Instant::now(),
                 "failure-test".into(),
@@ -2972,7 +3090,7 @@ mod tests {
                 .collect::<String>();
             assert!(wire.contains("reasoning_content"));
             assert!(!wire.contains("</think>"));
-            let response = tool_completion_response("id".into(), "model".into(), 3, output);
+            let response = tool_completion_response("id".into(), "model".into(), 3, 0, output);
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -3151,6 +3269,29 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_reasoning_effort_uses_template_levels() {
+        let qwen4 = Some(ironmlx_lm::core::native_output::NativeOutputDialect::Qwen4);
+        for (requested, level) in [
+            ("none", "off"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+        ] {
+            let request: ChatRequest = serde_json::from_value(serde_json::json!({
+                "messages": [{"role": "user", "content": "Solve it"}],
+                "reasoning_effort": requested
+            }))
+            .unwrap();
+            assert_eq!(
+                request.resolved_chat_template_kwargs(qwen4).unwrap(),
+                Some(serde_json::json!({"reasoning_effort": level})),
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
     fn qwen38_reasoning_effort_rejects_conflicting_template_kwarg() {
         let request: ChatRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "Solve it"}],
@@ -3182,7 +3323,7 @@ mod tests {
 
     #[test]
     fn stream_usage_chunk_reports_authoritative_token_counts() {
-        let chunk = StreamUsageChunk::new("x", "m", 50, 512);
+        let chunk = StreamUsageChunk::new("x", "m", 50, 512, 32);
         let value = serde_json::to_value(chunk).expect("serialize usage chunk");
 
         assert_eq!(value["object"], "chat.completion.chunk");
@@ -3190,6 +3331,10 @@ mod tests {
         assert_eq!(value["usage"]["prompt_tokens"], 50);
         assert_eq!(value["usage"]["completion_tokens"], 512);
         assert_eq!(value["usage"]["total_tokens"], 562);
+        assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 32);
+        // Never more cached than the prompt holds.
+        let over = serde_json::to_value(Usage::new(8, 1, 20)).unwrap();
+        assert_eq!(over["prompt_tokens_details"]["cached_tokens"], 8);
     }
 
     #[test]
@@ -3251,11 +3396,7 @@ mod tests {
                 },
                 finish_reason: "stop",
             }],
-            usage: Usage {
-                prompt_tokens: 5,
-                completion_tokens: 1,
-                total_tokens: 6,
-            },
+            usage: Usage::new(5, 1, 0),
         };
         let s = serde_json::to_string(&r).unwrap();
         assert!(s.contains("\"object\":\"chat.completion\""));
@@ -3830,6 +3971,20 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("orphan"));
+    }
+
+    #[test]
+    fn tool_history_reads_developer_instructions_as_system_turn() {
+        let request: ChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [
+                {"role": "developer", "content": "Use tools."},
+                {"role": "user", "content": "weather"}
+            ]
+        }))
+        .unwrap();
+        let messages = build_agent_messages(&request.messages, &request.messages).unwrap();
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content.as_deref(), Some("Use tools."));
     }
 
     #[tokio::test]

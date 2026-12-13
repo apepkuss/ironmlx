@@ -477,7 +477,7 @@ async fn load_progress_joined_load_answers_like_the_initiator() {
     fixture.hook.fail_with(Some(|| {
         ModelCapabilityError {
             code: DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,
-            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE,
+            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE.into(),
         }
         .into()
     }));
@@ -851,7 +851,7 @@ async fn load_progress_inference_request_on_a_misconfigured_lazy_load_is_400() {
     fn capability() -> anyhow::Error {
         ModelCapabilityError {
             code: DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,
-            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE,
+            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE.into(),
         }
         .into()
     }
@@ -950,7 +950,7 @@ async fn load_progress_later_request_to_a_failed_model_answers_like_the_first() 
     fn capability() -> anyhow::Error {
         ModelCapabilityError {
             code: DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,
-            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE,
+            message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE.into(),
         }
         .into()
     }

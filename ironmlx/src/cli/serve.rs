@@ -157,7 +157,8 @@ pub struct ServeArgs {
 
     /// Most pixels an input image is resized to, within the model's own
     /// processor limit (Qwen3.x: 16,777,216). Each 32x32 pixels becomes one
-    /// image token. Defaults to 4,194,304 (4096 image tokens).
+    /// image token. Defaults to 4,194,304 (4096 image tokens); Qwen4 MoE
+    /// defaults to 8,388,608.
     #[arg(long = "max-image-pixels", value_parser = clap::value_parser!(i32).range(1..))]
     pub max_image_pixels: Option<i32>,
 
@@ -323,9 +324,10 @@ pub struct ServeArgs {
     #[arg(long = "ssd-prefix-cache-max-gb")]
     pub ssd_prefix_cache_max_gb: Option<usize>,
 
-    /// Flash prefix persistence: auto uses a bounded hardware-adaptive background
-    /// writer; sync waits for durable commit. Cache enable settings still apply.
-    #[arg(long = "prefix-save-mode", default_value = "sync")]
+    /// Flash prefix persistence: auto (default) writes in the background with a
+    /// hardware-adaptive memory budget, so replies do not wait for the disk;
+    /// sync waits for the durable commit. Cache enable settings still apply.
+    #[arg(long = "prefix-save-mode", default_value = "auto")]
     pub prefix_save_mode: ironmlx_runtime::core::cache::prefix_save::PrefixSaveMode,
 
     /// Maximum bytes for the in-process cross-request prefix LRU cache. Disabled
@@ -339,8 +341,9 @@ pub struct ServeArgs {
     /// still be parked to SSD when the scheduler is full; paged full-attention
     /// KV caches also use transparent hot/cold page residency so older decode
     /// pages can be offloaded and streamed back in chunks during attention.
-    /// Flash-Next uses selected sparse KV history paging during ordinary and
-    /// DFlash2 inference; indexer and recurrent state remain in RAM. Disposable
+    /// Flash-Next and Qwen4 MoE page selected sparse KV history only when
+    /// holding it in memory would move experts to SSD, leave the M5 path or
+    /// lower concurrency; indexer and recurrent state remain in RAM. Disposable
     /// active pages do not resume a request after a process crash.
     #[arg(long = "active-kv-offload", default_value_t = false)]
     pub active_kv_offload: bool,
@@ -357,8 +360,19 @@ pub struct ServeArgs {
     /// the weights are at most two thirds of the device's recommended working
     /// set. `on`: whatever their size. `off`: never. Resident memory cannot
     /// be compressed or swapped, so it is taken from the rest of the machine.
+    /// Qwen4 MoE and Flash-Next hold their text weights with a lease that is
+    /// withdrawn under memory pressure instead: `auto` keeps it while every
+    /// expert is in memory and everything resident fits the working set.
     #[arg(long = "resident-weights", default_value = "auto")]
     pub resident_weights: ironmlx_runtime::core::resident_weights::ResidentWeightsMode,
+
+    /// How a model with an n-gram embedding table holds it: `resident` keeps
+    /// it in memory, `stream` reads its rows from the checkpoint on demand.
+    /// Defaults to resident when the table is at most a fifth of the
+    /// machine's memory. A resident table that does not fit beside the rest
+    /// of the model is streamed for that load, with a warning.
+    #[arg(long = "ngram-table")]
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
 }
 
 impl ServeArgs {
@@ -652,11 +666,15 @@ fn resolve_serve_mtp_config(
     let Some(model_dir) = args.mtp_model_dir.as_ref() else {
         return Ok(None);
     };
-    if architecture == ironmlx_lm::models::ModelArchitecture::Inkling2 {
+    if matches!(
+        architecture,
+        ironmlx_lm::models::ModelArchitecture::Inkling2
+            | ironmlx_lm::models::ModelArchitecture::Qwen4Moe
+    ) {
         let target = Path::new(
             args.model
                 .as_deref()
-                .context("Inkling DSpark needs --model")?,
+                .context("embedded MTP needs --model")?,
         );
         let validation = ironmlx_runtime::core::model_validation::validate_mtp_pair(
             target,
@@ -670,7 +688,7 @@ fn resolve_serve_mtp_config(
             model_dir: model_dir.clone(),
             draft_tokens: validation
                 .draft_tokens
-                .context("missing Inkling DSpark draft width")?,
+                .context("missing embedded MTP draft width")?,
         }));
     }
     match architecture {
@@ -929,6 +947,7 @@ pub(crate) fn resolve_scheduler_for_model_with_speculative(
         mtp_model_dir,
         mtp_draft_tokens,
         prompt_lookup,
+        args.ngram_table,
         max_cache_cap_override,
     )
 }
@@ -963,6 +982,23 @@ fn serve_runtime() -> Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
         .context("tokio::Runtime::new")
+}
+
+/// Flash models keep their text weights resident with a lease of their own
+/// instead of the generic pins: record what was decided beside the pins, so
+/// it shows in health and later decisions count it.
+fn record_flash_residency(
+    args: &ServeArgs,
+    report: Option<ironmlx_runtime::core::resident_weights::ResidentModel>,
+) -> Result<()> {
+    if let Some(report) = report {
+        ironmlx_runtime::core::resident_weights::record_model_residency(
+            &format!("{} (text weights)", single_model_id(args)?),
+            args.resident_weights,
+            report,
+        );
+    }
+    Ok(())
 }
 
 fn single_model_id(args: &ServeArgs) -> Result<String> {
@@ -1284,8 +1320,8 @@ fn flash_load_plan(
     architecture: ironmlx_lm::models::ModelArchitecture,
     scheduler_config: SchedulerServeConfig,
     extra_bytes: u64,
-) -> Result<Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>> {
-    if architecture != ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext {
+) -> Result<Option<ironmlx_runtime::core::flash_load::FlashPlan>> {
+    if !architecture.uses_flash_graph() {
         return Ok(None);
     }
     anyhow::ensure!(
@@ -1301,6 +1337,7 @@ fn flash_load_plan(
             scheduler_config.prefill_chunk_size,
             extra_bytes,
             &resolve_active_kv_offload_config(args)?,
+            args.ngram_table,
         )?,
     ))
 }
@@ -1337,18 +1374,30 @@ fn load_dflash2_router(
     model_dir: &Path,
     architecture: ironmlx_lm::models::ModelArchitecture,
     family: DFlash2TargetFamily,
-    resolved_scheduler: ResolvedSchedulerRuntime,
+    mut resolved_scheduler: ResolvedSchedulerRuntime,
     mut load_timer: LoadStageTimer,
     startup: &mut DFlash2Startup,
 ) -> Result<axum::Router> {
+    startup.enter_stage(LoadStage::ReadingWeights)?;
+    let observer = startup.observer();
+    let flash_plan = flash_load_plan(
+        args,
+        model_dir,
+        architecture,
+        resolved_scheduler.scheduler_config,
+        1536 << 20,
+    )?;
+    if let Some(plan) = &flash_plan {
+        ironmlx_runtime::core::scheduler_resolution::limit_scheduler_b_max(
+            &mut resolved_scheduler,
+            plan.max_sequences(),
+        );
+    }
     let ResolvedSchedulerRuntime {
         scheduler_runtime_profile,
         scheduler_config,
         ..
     } = resolved_scheduler;
-    startup.enter_stage(LoadStage::ReadingWeights)?;
-    let observer = startup.observer();
-    let flash_plan = flash_load_plan(args, model_dir, architecture, scheduler_config, 1536 << 20)?;
     // open_multimodal so Qwen VL checkpoints retain vision_tower.* keys.
     let mut loader = if let Some(plan) = &flash_plan {
         plan.open_loader(model_dir)?
@@ -1410,8 +1459,13 @@ fn load_dflash2_router(
             )
         }
         ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
-            let plan = flash_plan.as_ref().context("Flash load plan missing")?;
-            let model = plan.build_model(&loader)?;
+            let Some(ironmlx_runtime::core::flash_load::FlashPlan::FlashNext(plan)) =
+                flash_plan.as_ref()
+            else {
+                anyhow::bail!("Flash-Next load plan missing");
+            };
+            let model = plan.build_model(&loader, args.resident_weights)?;
+            record_flash_residency(args, model.weight_residency_report())?;
             // Flash's retained weights were read and evaluated on the load
             // thread; only the deferred vision tower remains cold.
             let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
@@ -1843,6 +1897,7 @@ fn run_audio_server(args: ServeArgs, model_dir: PathBuf, indextts: bool) -> Resu
         mtp_model_dir: None,
         mtp_draft_tokens: None,
         prompt_lookup: None,
+        ngram_table: None,
     };
     let model = build_engine_model_config_for_pool(&args, manifest, None, "")?;
     let config = EnginePoolConfig {
@@ -1959,8 +2014,20 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         &model_dir,
         architecture,
         resolved_scheduler.scheduler_config,
-        0,
+        if architecture == ironmlx_lm::models::ModelArchitecture::Qwen4Moe
+            && args.mtp_model_dir.is_some()
+        {
+            ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(&model_dir)?
+        } else {
+            0
+        },
     )?;
+    if let Some(plan) = &flash_plan {
+        ironmlx_runtime::core::scheduler_resolution::limit_scheduler_b_max(
+            &mut resolved_scheduler,
+            plan.max_sequences(),
+        );
+    }
     // open_multimodal so Qwen VL checkpoints retain vision_tower.* keys.
     let loader = if let Some(plan) = &flash_plan {
         plan.open_loader(&model_dir)?
@@ -2149,8 +2216,14 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             }
         }
         ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
-            let plan = flash_plan.as_ref().context("Flash load plan missing")?;
-            let model = plan.build_model(&loader)?;
+            let Some(ironmlx_runtime::core::flash_load::FlashPlan::FlashNext(plan)) =
+                flash_plan.as_ref()
+            else {
+                anyhow::bail!("Flash-Next load plan missing");
+            };
+            anyhow::ensure!(mtp_config.is_none(), "Flash-Next has no MTP head");
+            let model = plan.build_model(&loader, args.resident_weights)?;
+            record_flash_residency(&args, model.weight_residency_report())?;
             // Flash's retained weights were read and evaluated on the load
             // thread; only the deferred vision tower remains cold.
             let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
@@ -2166,6 +2239,61 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 model,
                 tokenizer,
                 &flash_args,
+                scheduler_config,
+                scheduler_runtime_profile,
+                vision_input,
+                static_memory_estimate,
+                load_timer,
+            )
+        }
+        ironmlx_lm::models::ModelArchitecture::Qwen4Moe => {
+            let Some(ironmlx_runtime::core::flash_load::FlashPlan::Qwen4(plan)) =
+                flash_plan.as_ref()
+            else {
+                anyhow::bail!("Qwen4 MoE load plan missing");
+            };
+            let model = plan.build_model(&loader, args.resident_weights)?;
+            record_flash_residency(&args, model.weight_residency_report())?;
+            // Qwen4's retained weights were read and evaluated on the load
+            // thread; only the deferred vision tower remains cold.
+            let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
+                component_bytes.text,
+                plan.vision_weight_bytes as usize,
+            );
+            static_memory_estimate.allocated.vision = false;
+            drop(loader);
+            // Qwen4 pages its own history; the generic active-KV offload does not apply.
+            let mut qwen4_args = args.clone();
+            qwen4_args.active_kv_offload = false;
+            // Drafts pay off only with the M5 layer-major verifier. Elsewhere
+            // verifying a draft costs as much as decoding it, so MTP would
+            // only add its weights and per-row state.
+            let mtp_config = mtp_config.filter(|_| {
+                let verifier = model.has_parallel_mtp_verifier();
+                if !verifier {
+                    tracing::warn!(
+                        "Qwen4 MTP not loaded: this configuration has no parallel draft verifier"
+                    );
+                }
+                verifier
+            });
+            if let Some(mtp) = mtp_config {
+                return serve_with_mtp_model(
+                    model,
+                    tokenizer,
+                    mtp,
+                    &qwen4_args,
+                    scheduler_config,
+                    scheduler_runtime_profile,
+                    vision_input,
+                    static_memory_estimate,
+                    load_timer,
+                );
+            }
+            serve_with_model(
+                model,
+                tokenizer,
+                &qwen4_args,
                 scheduler_config,
                 scheduler_runtime_profile,
                 vision_input,
@@ -2276,11 +2404,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         ironmlx_lm::models::ModelArchitecture::DiffusionGemma => {
             let cfg = ironmlx_lm::models::DiffusionGemmaConfig::from_loader(&loader)
                 .context("DiffusionGemmaConfig::from_loader")?;
-            let vision_config = cfg
-                .vision_config
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("DiffusionGemma config has no vision_config"))?;
-            let image_token_id = cfg.image_token_id;
+            let vision_input = ironmlx_lm::models::diffusion_gemma::vision_input_config(&cfg)?;
             let generation_config =
                 ironmlx_lm::models::DiffusionGemmaGenerationConfig::from_loader(&loader)
                     .context("DiffusionGemmaGenerationConfig::from_loader")?;
@@ -2295,10 +2419,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 generation_config,
                 model_weight_bytes,
                 &args,
-                ironmlx_lm::core::vision_input::VisionInputConfig::DiffusionGemma {
-                    vision_config,
-                    image_token_id,
-                },
+                vision_input,
             )
         }
     }
@@ -2447,6 +2568,7 @@ mod scheduler_profile_tests {
             active_kv_offload: false,
             active_kv_offload_dir: None,
             resident_weights: Default::default(),
+            ngram_table: None,
         }
     }
 
@@ -2800,6 +2922,7 @@ mod scheduler_profile_tests {
             mtp_model_dir: None,
             mtp_draft_tokens: None,
             prompt_lookup: None,
+            ngram_table: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")
@@ -2843,6 +2966,7 @@ mod scheduler_profile_tests {
             mtp_model_dir: Some(mtp_dir),
             mtp_draft_tokens: Some(2),
             prompt_lookup: None,
+            ngram_table: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")
@@ -2889,6 +3013,7 @@ mod scheduler_profile_tests {
             mtp_model_dir: None,
             mtp_draft_tokens: None,
             prompt_lookup: Some(prompt_lookup),
+            ngram_table: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")
@@ -2935,6 +3060,7 @@ mod scheduler_profile_tests {
             mtp_model_dir: Some(mtp_dir),
             mtp_draft_tokens: Some(2),
             prompt_lookup: Some(prompt_lookup),
+            ngram_table: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")

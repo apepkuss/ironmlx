@@ -27,17 +27,17 @@ Limits are enforced before expensive preprocessing:
 | Resource | Limit |
 | --- | ---: |
 | HTTP request body | 32 MiB |
-| Text content per request | 2 MiB |
-| Images per request | 8 |
+| Text content per request | 16 MiB |
+| Images per request, earlier messages included | 32 |
 | Decoded bytes per image | 10 MiB |
 | Total decoded image bytes | 24 MiB |
 | Width or height | 8192 px |
 | Pixels per image | 16,777,216 |
-| Total pixels per request | 33,554,432 |
+| Total pixels per request | 134,217,728 |
 | Decoder allocation per image | 96 MiB |
 | Concurrent image preprocessing jobs | 2 |
 
-An accepted image is then resized for the model. Qwen models keep its aspect ratio, align both sides to 32 px and bring its pixel count into the range their checkpoint's `preprocessor_config.json` gives (Qwen3.x: 65,536 to 16,777,216). `ironmlx serve --max-image-pixels` lowers that maximum; it defaults to 4,194,304. Each 32×32 block becomes one image token, so the default allows at most 4,096 per image.
+An accepted image is then resized for the model. Qwen models keep its aspect ratio, align both sides to 32 px and bring its pixel count into the range their checkpoint's `preprocessor_config.json` gives (Qwen3.x: 65,536 to 16,777,216). `ironmlx serve --max-image-pixels` lowers that maximum; it defaults to 4,194,304, and to 8,388,608 for Qwen4 MoE. Each 32×32 block becomes one image token, so the default allows at most 4,096 per image (Qwen4 MoE: 8,192). When an image exceeds that maximum, the response carries an `x-ironmlx-image-notice` header naming each downscaled image by its position in the request and its original size, for example `downscaled to the 4194304-pixel limit: image 1 (4032x3024)`.
 
 ## Stable security error codes
 
@@ -51,11 +51,11 @@ An accepted image is then resized for the model. Qwen models keep its aspect rat
 | 413 | `image_encoded_too_large` | Base64 value exceeds its pre-decode bound |
 | 413 | `image_decoded_too_large` | One decoded image exceeds 10 MiB |
 | 413 | `image_total_decoded_too_large` | Decoded images exceed 24 MiB in total |
-| 413 | `image_count_exceeded` | More than 8 images were supplied |
+| 413 | `image_count_exceeded` | More than 32 images were supplied, earlier messages included |
 | 413 | `image_dimensions_exceeded` | Width or height exceeds 8192 px |
 | 413 | `image_pixel_budget_exceeded` | One image exceeds the pixel budget |
 | 413 | `image_total_pixel_budget_exceeded` | All images exceed the request pixel budget |
-| 413 | `text_content_too_large` | Request text exceeds 2 MiB |
+| 413 | `text_content_too_large` | Request text exceeds 16 MiB |
 | 400 | `image_decode_failed` | The image cannot be decoded within safety limits |
 
 LAN authentication is deliberately applied around the entire router, so new inference or administrative endpoints are protected by default rather than relying on a route-by-route allowlist.

@@ -35,7 +35,9 @@ fn adapt_prepared_messages(
         .into_iter()
         .map(|message| ChatMessage {
             role: message.role,
-            content: Content::Text(message.content),
+            content: message
+                .native_parts
+                .map_or(Content::Text(message.content), Content::Prepared),
             reasoning_content: message.reasoning_content,
             tool_calls: Vec::new(),
             tool_call_id: None,

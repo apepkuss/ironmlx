@@ -21,43 +21,7 @@ use serde::Serialize;
 /// within seconds of GPU idleness despite a standing request.
 pub const RESIDENCY_REFRESH_MS: u32 = 500;
 
-/// `--resident-weights`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResidentWeightsMode {
-    /// Resident when the weights fit ([`fits_auto`]).
-    #[default]
-    Auto,
-    /// Resident whatever their size.
-    On,
-    Off,
-}
-
-impl std::str::FromStr for ResidentWeightsMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "on" => Ok(Self::On),
-            "off" => Ok(Self::Off),
-            other => Err(format!("invalid value {other:?}: expected auto, on or off")),
-        }
-    }
-}
-
-/// What was decided for one model's weights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResidentDecision {
-    Resident,
-    /// `--resident-weights off`.
-    Off,
-    /// `auto`, and the weights are too large a share of the working set.
-    TooLarge,
-    /// The request to MLX failed; the weights are not resident.
-    Failed,
-}
+pub use ironmlx_lm::core::residency::{ResidentDecision, ResidentModel, ResidentWeightsMode};
 
 /// In `auto`, weights stay resident only while everything resident is at most
 /// two thirds of the device's recommended working set: resident memory cannot
@@ -89,21 +53,16 @@ pub fn decide(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ResidentModel {
-    pub decision: ResidentDecision,
-    pub weight_bytes: usize,
-    /// Bytes this load made resident. Smaller than `weight_bytes` when the
-    /// model keeps part of its weights in buffers of its own.
-    pub resident_bytes: usize,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ResidentWeightsHealth {
     /// Bytes pinned right now; falls when a pinned model is unloaded.
     pub pinned_bytes: usize,
+    /// Bytes models hold resident through weight leases of their own; falls
+    /// when such a model is unloaded.
+    pub leased_bytes: usize,
     /// What each model's most recent load decided. A model stays listed
-    /// after it is unloaded; `pinned_bytes` is what is resident now.
+    /// after it is unloaded; `pinned_bytes` and `leased_bytes` are what is
+    /// resident now.
     pub last_load: BTreeMap<String, ResidentModel>,
 }
 
@@ -153,7 +112,7 @@ fn pin_with(
     let mut decision = decide(
         mode,
         weight_bytes,
-        mlx::memory::pinned_bytes(),
+        ironmlx_lm::core::residency::resident_ledger_bytes(),
         max_recommended_bytes,
     );
     let mut resident_bytes = 0;
@@ -250,6 +209,21 @@ pub fn pin_derived_weights<'a>(
     }
 }
 
+/// Record the decision a model took for the weights it keeps resident by
+/// itself (a weight lease), under `model_id`: it then shows in [`health`],
+/// and its bytes are counted by later decisions through
+/// [`resident_ledger_bytes`](ironmlx_lm::core::residency::resident_ledger_bytes).
+pub fn record_model_residency(model_id: &str, mode: ResidentWeightsMode, model: ResidentModel) {
+    tracing::info!(
+        model = model_id,
+        decision = ?model.decision,
+        weight_bytes = model.weight_bytes,
+        resident_bytes = model.resident_bytes,
+        "resident weights"
+    );
+    record(model_id, mode, model);
+}
+
 fn is_resident(model_id: &str) -> bool {
     registry()
         .models
@@ -314,6 +288,7 @@ pub fn health() -> ResidentWeightsHealth {
     let registry = registry();
     ResidentWeightsHealth {
         pinned_bytes: mlx::memory::pinned_bytes(),
+        leased_bytes: mlx::memory::weight_residency_stats().reserved_bytes,
         last_load: registry.models.clone(),
     }
 }

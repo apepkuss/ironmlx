@@ -1,7 +1,7 @@
 //! Metadata and bounded-I/O qualification, not Flash inference acceptance.
 //! Only selected rows are materialized by MLX; the snapshot remains on SSD.
 use ironmlx_lm::core::tensor_file::ModelTensorFiles;
-use ironmlx_lm::models::qwen4_exp::{config::FlashTextConfig, ple_rows::PleRows};
+use ironmlx_lm::models::qwen4_exp::ple_rows::PleRows;
 use std::sync::Arc;
 
 #[test]
@@ -103,7 +103,7 @@ fn local_flash_snapshot_metadata_and_bounded_reads() {
         std::fs::File::open(std::path::Path::new(&directory).join("config.json")).unwrap(),
     )
     .unwrap();
-    let cfg = FlashTextConfig::from_root(&config).unwrap();
+    let cfg = ironmlx_lm::models::qwen4_exp::config::from_root(&config).unwrap();
     let index = cfg.ple_index(0).unwrap();
     let rows = index
         .indices(&[42], &mut index.history())
@@ -120,7 +120,7 @@ fn local_flash_snapshot_metadata_and_bounded_reads() {
     )
     .unwrap();
     let selected = [rows[0], rows[15], rows[0]];
-    let cached = provider.gather_on(&selected, true, ().into()).unwrap();
+    let cached = provider.gather_on(&selected, true).unwrap();
     assert_eq!(provider.resident_rows(), 2);
     assert_eq!(provider.charged_bytes(), 712);
     assert_eq!((provider.hits, provider.misses), (1, 2));
@@ -156,9 +156,9 @@ fn local_flash_snapshot_metadata_and_bounded_reads() {
         .unwrap();
         assert_eq!(&cached[position * width..(position + 1) * width], expected);
     }
-    provider.gather_on(&[rows[1]], true, ().into()).unwrap();
+    provider.gather_on(&[rows[1]], true).unwrap();
     assert_eq!(provider.resident_rows(), 2);
-    assert!(provider.gather_on(&[u64::MAX], true, ().into()).is_err());
+    assert!(provider.gather_on(&[u64::MAX], true).is_err());
     assert_eq!((provider.hits, provider.misses), (1, 3));
 }
 

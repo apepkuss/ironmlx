@@ -7,7 +7,7 @@ use super::{config::FlashTextConfig, math};
 use crate::core::weights::WeightSource;
 use crate::nn::Linear;
 
-pub struct HyperConnection {
+struct HyperWeights {
     norm: math::GroupedRms,
     down: Linear,
     up: Linear,
@@ -19,20 +19,10 @@ pub struct HyperConnection {
     two: math::Scalar,
 }
 
-pub struct HyperBranch {
-    pub input: Array,
-    residual: Array,
-    injection: Array,
-}
+pub use crate::models::flash_core::math::HyperBranch;
 
-impl HyperBranch {
-    pub fn combine_on(&self, output: &Array, target: StreamOrDevice) -> Result<Array> {
-        math::hc_inject_on(&self.residual, output, &self.injection, target)
-    }
-}
-
-impl HyperConnection {
-    pub fn from_weights(
+impl HyperWeights {
+    fn from_weights(
         source: &(impl WeightSource + ?Sized),
         prefix: &str,
         cfg: &FlashTextConfig,
@@ -83,45 +73,71 @@ impl HyperConnection {
 
     fn project_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<(Array, Array)> {
         let normed = math::grouped_residual_rms_on(hyper, &self.norm, target)?;
-        let activated = math::hc_activate_on(
-            &self.down.forward_on(&normed, target)?,
-            &self.stream_count,
-            target,
-        )?;
-        let input = math::hc_mix_on(
-            &self.up.forward_on(&activated, target)?,
-            &normed,
-            self.streams,
-            self.hidden,
-            target,
-        )?;
+        let down = self.down.forward_on(&normed, target)?;
+        let activated = math::hc_activate_on(&down, &self.stream_count, target)?;
+        let projected = self.up.forward_on(&activated, target)?;
+        let input = math::hc_mix_on(&projected, &normed, self.streams, self.hidden, target)?;
         Ok((input, normed))
     }
 
-    pub fn branch_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<HyperBranch> {
+    fn branch_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<HyperBranch> {
         let inject = self
             .inject
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("final HC mixer has no branch"))?;
         let (input, normed) = self.project_on(hyper, target)?;
-        let injection = math::hc_injection_gate_on(
-            &inject.forward_singleton_gather_on(&normed, target)?,
-            &self.stream_count,
-            &self.two,
-            target,
-        )?;
+        let projected = inject.forward_singleton_gather_on(&normed, target)?;
         Ok(HyperBranch {
             input,
             residual: hyper.clone(),
-            injection,
+            injection: math::hc_injection_gate_on(
+                &projected,
+                &self.stream_count,
+                &self.two,
+                target,
+            )?,
         })
     }
 
-    pub fn final_mix_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<Array> {
+    fn final_mix_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<Array> {
         ensure!(
             self.inject.is_none(),
             "branch HC requires residual injection"
         );
         Ok(self.project_on(hyper, target)?.0)
+    }
+}
+
+pub struct HyperConnection {
+    weights: HyperWeights,
+}
+
+impl HyperConnection {
+    pub fn from_weights(
+        source: &(impl WeightSource + ?Sized),
+        prefix: &str,
+        cfg: &FlashTextConfig,
+        branch: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            weights: HyperWeights::from_weights(source, prefix, cfg, branch)?,
+        })
+    }
+
+    pub(super) fn after_branch_on(
+        &self,
+        prev: &HyperBranch,
+        out: &Array,
+        t: StreamOrDevice,
+    ) -> Result<HyperBranch> {
+        self.branch_on(&prev.combine_on(out, t)?, t)
+    }
+
+    pub fn branch_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<HyperBranch> {
+        self.weights.branch_on(hyper, target)
+    }
+
+    pub fn final_mix_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<Array> {
+        self.weights.final_mix_on(hyper, target)
     }
 }

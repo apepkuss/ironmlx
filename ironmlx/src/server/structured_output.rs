@@ -122,6 +122,14 @@ impl StructuredOutputFormat {
 }
 
 pub(crate) fn coalesce_system_messages(messages: &mut Vec<ChatMessage>) {
+    // Prepared native prompt parts have no wire form to merge into; leave
+    // such system turns as they are rather than fail the request.
+    if messages
+        .iter()
+        .any(|message| message.role == "system" && matches!(message.content, Content::Prepared(_)))
+    {
+        return;
+    }
     let mut system_contents = Vec::new();
     messages.retain(|message| {
         if message.role == "system" {
@@ -143,7 +151,7 @@ pub(crate) fn coalesce_system_messages(messages: &mut Vec<ChatMessage>) {
                 .into_iter()
                 .filter_map(|content| match content {
                     Content::Text(text) => Some(text),
-                    Content::Parts(_) => None,
+                    Content::Parts(_) | Content::Prepared(_) => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n"),
@@ -159,6 +167,8 @@ pub(crate) fn coalesce_system_messages(messages: &mut Vec<ChatMessage>) {
             match content {
                 Content::Text(text) => parts.push(ContentPart::Text { text }),
                 Content::Parts(content_parts) => parts.extend(content_parts),
+                // Returned above.
+                Content::Prepared(_) => {}
             }
         }
         Content::Parts(parts)

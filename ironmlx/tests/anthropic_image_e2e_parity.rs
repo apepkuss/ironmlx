@@ -276,7 +276,6 @@ async fn e2e_qwen35_vl_dense() {
     let tok = Tokenizer::from_loader(&loader).unwrap();
     let model = ironmlx_lm::models::Qwen35Model::from_loader(&loader).unwrap();
     let port = alloc_port().await;
-    // None → server falls back to VisionInputConfig::Qwen{spatial_merge_size from ModelMeta}
     let _s = boot(model, tok, port, None);
     assert_transitive_parity(port).await;
 }
@@ -309,10 +308,7 @@ async fn e2e_gemma4() {
     let dir = PathBuf::from(std::env::var("GEMMA4_MODEL").unwrap());
     let loader = Loader::open_multimodal(&dir).unwrap();
     let tok = Tokenizer::from_loader(&loader).unwrap();
-    let cfg = ironmlx_lm::models::Gemma4Config::from_loader(&loader).unwrap();
-    let vision = cfg
-        .vision_config
-        .map(|vision_config| VisionInputConfig::Gemma4 { vision_config });
+    let vision = Some(ironmlx_lm::models::gemma4::vision_input_config(&loader).unwrap());
     let model = ironmlx_lm::models::Gemma4Model::from_loader(&loader).unwrap();
     let port = alloc_port().await;
     let _s = boot(model, tok, port, vision);
@@ -333,9 +329,7 @@ async fn e2e_minicpmv46() {
     let tok = Tokenizer::from_loader(&loader).unwrap();
     let model = ironmlx_lm::models::minicpmv4_6::model_from_loader(&loader).unwrap();
     let port = alloc_port().await;
-    let vision = Some(VisionInputConfig::MiniCpmV46 {
-        spatial_merge_size: 4,
-    });
+    let vision = Some(ironmlx_lm::models::minicpmv4_6::vision_input_config(&loader).unwrap());
     let _s = boot(model, tok, port, vision);
     assert_transitive_parity(port).await;
 }

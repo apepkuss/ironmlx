@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use ironmlx_runtime::core::scheduler_resolution::SchedulerResolutionOptions;
 
 use crate::Result;
+use ironmlx_lm::core::residency::NgramTableMode;
 use ironmlx_runtime::core::prompt_lookup::PromptLookupConfig;
 
 use {
@@ -437,6 +438,12 @@ fn parse_load_model_request(
         Some(0) => return Err(AdminError::invalid_max_cache_cap()),
         value => value,
     };
+    if request.max_sequences == Some(0) {
+        return Err(AdminError::bad_request_with_code(
+            "max_sequences must be greater than zero",
+            Some("invalid_max_sequences"),
+        ));
+    }
     if request.default_max_output_tokens == Some(0) {
         return Err(AdminError::bad_request_with_code(
             "default_max_output_tokens must be greater than zero",
@@ -496,10 +503,12 @@ fn parse_load_model_request(
         model_reference,
         model_dir,
         max_cache_cap_override,
+        max_sequences_override: request.max_sequences,
         default_max_output_tokens: request.default_max_output_tokens,
         sampling_defaults: request.sampling_defaults,
         mtp,
         prompt_lookup,
+        ngram_table: request.ngram_table,
         pinned: request.pinned.unwrap_or(false),
         set_default: request.set_default.unwrap_or(false),
         reload_when_idle: request.reload_when_idle.unwrap_or(false),
@@ -656,6 +665,7 @@ fn app_router(manager: ModelManager, voices: super::voices::VoiceStore) -> Route
         )
         .route("/admin/api/models/load-plan", post(load_plan_handler))
         .route("/admin/api/models/mtp/validate", post(validate_mtp_handler))
+        .route("/admin/api/models/options", post(model_options_handler))
         .route("/admin/api/models/unload", post(unload_model_handler))
         .route(
             "/admin/api/prompt-lookup/clear",
@@ -907,6 +917,31 @@ async fn register_model_handler(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ModelOptionsRequest {
+    model_dir: String,
+}
+
+/// Load options a model offers before it is loaded: the weights its user
+/// may hold resident or stream (`resident_components`).
+async fn model_options_handler(Json(request): Json<ModelOptionsRequest>) -> Response {
+    let model_dir = PathBuf::from(request.model_dir.trim());
+    if !model_dir.is_dir() {
+        return AdminError::model_directory_not_found(&model_dir).into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        ironmlx_runtime::core::flash_load::resident_component_options(&model_dir)
+    })
+    .await
+    {
+        Ok(Ok(components)) => {
+            Json(serde_json::json!({ "resident_components": components })).into_response()
+        }
+        Ok(Err(error)) => AdminError::from_load_error(error).into_response(),
+        Err(error) => AdminError::from_load_error(anyhow::anyhow!(error)).into_response(),
+    }
+}
+
 async fn validate_mtp_handler(Json(request): Json<MtpValidationRequest>) -> Response {
     let base = request
         .model_dir
@@ -986,11 +1021,16 @@ struct LoadModelRequest {
     repo_id: Option<String>,
     set_default: Option<bool>,
     max_cache_cap: Option<usize>,
+    /// This model's concurrent requests; the global `--max-sequences` when
+    /// absent.
+    max_sequences: Option<usize>,
     default_max_output_tokens: Option<usize>,
     pinned: Option<bool>,
     mtp_model_dir: Option<String>,
     mtp_draft_tokens: Option<usize>,
     prompt_lookup: Option<PromptLookupConfig>,
+    /// `resident` or `stream`, for a model that reports an n-gram table.
+    ngram_table: Option<NgramTableMode>,
     reload_when_idle: Option<bool>,
     defer_when_busy: Option<bool>,
     /// Registry id for this load, so the client can watch or cancel it.
@@ -1186,6 +1226,14 @@ struct LoadedModelInfo {
     /// configuration in effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     scheduler_profile: Option<ironmlx_runtime::core::scheduler_resolution::SchedulerProfileKind>,
+    /// How the model holds its n-gram table: what was asked, what this load
+    /// does, and the memory it lacked when a resident table did not fit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    /// Concurrent requests set and served, when the load serves fewer so
+    /// its experts stay in memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence_limit: Option<ironmlx_lm::core::residency::SequenceLimitReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1234,6 +1282,8 @@ impl From<EngineLoadedModelInfo> for LoadedModelInfo {
             embedding_metrics: info.embedding_metrics,
             reasoning: ReasoningCapabilityInfo::from_dialect(info.native_output_dialect),
             scheduler_profile: info.scheduler_profile,
+            ngram_table: info.ngram_table,
+            sequence_limit: info.sequence_limit,
         }
     }
 }
@@ -1721,10 +1771,12 @@ mod tests {
             model_id: "tts-test".to_owned(),
             model_dir: path,
             max_cache_cap_override: None,
+            max_sequences_override: None,
             default_max_output_tokens: None,
             sampling_defaults_override: SamplingDefaults::default(),
             mtp: None,
             prompt_lookup: None,
+            ngram_table: None,
             pinned: false,
         }
     }
@@ -1916,6 +1968,7 @@ mod tests {
                     scheduler_profile_kind: None,
                     mtp: None,
                     prompt_lookup: None,
+                    ngram_table: None,
                     sampling_defaults: SamplingDefaults::default(),
                     default_max_output_tokens: None,
                     capabilities: EngineModelCapabilities::for_architecture(
@@ -2052,10 +2105,12 @@ mod tests {
                     model_id: id.to_string(),
                     model_dir: &model_dir,
                     max_cache_cap_override: Some(cache_cap),
+                    max_sequences_override: None,
                     default_max_output_tokens: default_budget,
                     sampling_defaults_override: SamplingDefaults::default(),
                     mtp: None,
                     prompt_lookup: None,
+                    ngram_table: None,
                     pinned: false,
                 },
             )
@@ -2166,6 +2221,8 @@ mod tests {
             prompt_lookup: None,
             native_output_dialect: None,
             scheduler_profile,
+            ngram_table: None,
+            sequence_limit: None,
         };
         let json = |kind| serde_json::to_value(LoadedModelInfo::from(info(kind))).unwrap();
         assert_eq!(
@@ -2216,6 +2273,8 @@ mod tests {
             prompt_lookup: None,
             native_output_dialect: dialect,
             scheduler_profile: None,
+            ngram_table: None,
+            sequence_limit: None,
         };
         let json = |dialect| {
             serde_json::to_value(LoadedModelInfo::from(info(dialect))).expect("serialize")
@@ -2271,6 +2330,8 @@ mod tests {
             prompt_lookup: None,
             native_output_dialect: None,
             scheduler_profile: None,
+            ngram_table: None,
+            sequence_limit: None,
         };
 
         let enabled = serde_json::to_value(LoadedModelInfo::from(info.clone()))
@@ -2507,6 +2568,7 @@ mod tests {
                 model_id: "gemma4-test".to_string(),
                 model_dir: &base,
                 max_cache_cap_override: None,
+                max_sequences_override: None,
                 default_max_output_tokens: Some(8192),
                 sampling_defaults_override: SamplingDefaults::default(),
                 mtp: Some(ironmlx_runtime::core::engine_pool::EngineMtpSettings {
@@ -2514,6 +2576,7 @@ mod tests {
                     draft_tokens: Some(2),
                 }),
                 prompt_lookup: None,
+                ngram_table: None,
                 pinned: false,
             },
         )
@@ -2553,6 +2616,7 @@ mod tests {
                 model_id: "diffusion-gemma-test".to_string(),
                 model_dir: &model,
                 max_cache_cap_override: None,
+                max_sequences_override: None,
                 default_max_output_tokens: None,
                 sampling_defaults_override: SamplingDefaults {
                     temperature: Some(0.7),
@@ -2560,6 +2624,7 @@ mod tests {
                 },
                 mtp: None,
                 prompt_lookup: None,
+                ngram_table: None,
                 pinned: true,
             },
         )
@@ -2611,10 +2676,12 @@ mod tests {
                 model_id: "diffusion-gemma-test".to_string(),
                 model_dir: &model,
                 max_cache_cap_override: Some(4096),
+                max_sequences_override: None,
                 default_max_output_tokens: None,
                 sampling_defaults_override: SamplingDefaults::default(),
                 mtp: None,
                 prompt_lookup: None,
+                ngram_table: None,
                 pinned: false,
             },
         ) {
@@ -2632,6 +2699,43 @@ mod tests {
         let admin = AdminError::from_load_error(error);
         assert_eq!(admin.code, Some(DIFFUSION_GEMMA_KV_CACHE_UNSUPPORTED_CODE));
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn per_model_max_sequences_replaces_the_global_value() {
+        let model_dir = unique_temp_dir("per-model-max-sequences");
+        write_config(
+            &model_dir,
+            &gemma4_base_config("gemma4", "gemma4_text", 2560),
+        );
+        let b_max = |max_sequences_override| {
+            build_engine_model_config(
+                &SchedulerResolutionOptions::from(&serve_args()),
+                EngineModelBuildRequest {
+                    audio: None,
+                    decision: None,
+                    model_id: "gemma4-test".to_string(),
+                    model_dir: &model_dir,
+                    max_cache_cap_override: None,
+                    max_sequences_override,
+                    default_max_output_tokens: None,
+                    sampling_defaults_override: SamplingDefaults::default(),
+                    mtp: None,
+                    prompt_lookup: None,
+                    ngram_table: None,
+                    pinned: false,
+                },
+            )
+            .expect("build model config")
+            .config
+            .scheduler_runtime_profile
+            .expect("causal profile")
+            .config
+            .b_max
+        };
+        assert_eq!(b_max(None), 1);
+        assert_eq!(b_max(Some(3)), 3);
+        std::fs::remove_dir_all(model_dir).expect("cleanup");
     }
 
     #[test]
@@ -3131,6 +3235,7 @@ mod tests {
     pub(super) fn serve_args() -> ServeArgs {
         ServeArgs {
             resident_weights: Default::default(),
+            ngram_table: None,
             model: None,
             model_id: None,
             model_manifest: None,

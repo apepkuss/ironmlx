@@ -140,6 +140,11 @@ pub struct PagedPrefixKeySpec {
     pub mtp_layers: Vec<PrefixMtpLayerSpec>,
     pub mtp_last_hidden: Option<PrefixTensorSpec>,
     pub gemma4_drafter_last_hidden: Option<PrefixTensorSpec>,
+    /// The format of an MTP head's own prefix state
+    /// ([`PagedPrefixEntry::mtp_state`]), as the model that wrote it names
+    /// it; `None` when the head keeps none. Its tensors' shapes are not part
+    /// of the key: the model validates them when it restores.
+    pub mtp_state: Option<String>,
 }
 
 impl PagedPrefixKeySpec {
@@ -155,6 +160,7 @@ impl PagedPrefixKeySpec {
             && self.kv_cache_profile == shorter.kv_cache_profile
             && self.mtp_layers.len() == shorter.mtp_layers.len()
             && self.mtp_last_hidden.is_some() == shorter.mtp_last_hidden.is_some()
+            && self.mtp_state == shorter.mtp_state
             && self.gemma4_drafter_last_hidden.is_some()
                 == shorter.gemma4_drafter_last_hidden.is_some()
             && self.token_ids.starts_with(&shorter.token_ids)
@@ -236,6 +242,10 @@ pub struct PagedPrefixEntry {
     pub mtp_layers: Vec<PrefixMtpLayerPayload>,
     pub mtp_last_hidden: Option<Array>,
     pub gemma4_drafter_last_hidden: Option<Array>,
+    /// An MTP head's own prefix state, in the format its model names in
+    /// [`PagedPrefixKeySpec::mtp_state`]: for a head whose history is not
+    /// dense K/V. Outside the key, like `last_logits`.
+    pub mtp_state: Vec<Array>,
     /// The `[1, 1, vocab]` logits of the entry's last position, as the
     /// prefill that saved it computed them. The same prompt sent again
     /// restores the whole entry and samples its first token from these
@@ -298,6 +308,7 @@ impl PagedPrefixEntry {
         if let Some(logits) = self.last_logits.as_ref() {
             arrays.push(logits);
         }
+        arrays.extend(&self.mtp_state);
         mlx::transforms::eval(&arrays).context("evaluate async prefix store payload")?;
         Ok(())
     }
@@ -432,7 +443,16 @@ impl PagedPrefixEntry {
                 .payload_bytes
                 .saturating_add(tensor_payload_bytes(logits));
         }
+        stats.tensor_count += self.mtp_state.len();
+        stats.payload_bytes = stats.payload_bytes.saturating_add(self.mtp_state_bytes());
         stats
+    }
+
+    /// Bytes of [`Self::mtp_state`], which the key spec does not size.
+    pub fn mtp_state_bytes(&self) -> usize {
+        self.mtp_state.iter().fold(0usize, |bytes, a| {
+            bytes.saturating_add(tensor_payload_bytes(a))
+        })
     }
 }
 

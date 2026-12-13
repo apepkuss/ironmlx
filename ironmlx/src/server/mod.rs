@@ -36,6 +36,7 @@ pub mod diffusion_gemma;
 mod embedding_audio;
 pub(crate) mod embeddings;
 pub mod engine;
+mod exit_flush;
 pub(crate) mod images;
 pub(crate) mod realtime;
 mod realtime_speakers;
@@ -649,3 +650,4 @@ mod tests {
 }
 
 pub mod image_input;
+pub(crate) mod image_notice;

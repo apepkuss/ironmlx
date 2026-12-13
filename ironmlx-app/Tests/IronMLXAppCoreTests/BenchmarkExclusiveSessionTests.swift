@@ -164,12 +164,26 @@ import Testing
     #expect(await client.restoredAudio["tts"] == audio)
 }
 
+@Test func benchmarkExclusiveKeepsChosenNgramTableModes() async throws {
+    var streamed = loadedModel("moe", path: "/moe", isDefault: true)
+    streamed.ngramTable = BackendNgramTableReport(requested: "stream", mode: "stream", tableBytes: 1)
+    let client = MockBenchmarkModelClient(health: healthSnapshot(active: 0, queued: 0),
+                                         loadedModels: [streamed])
+    let coordinator = BenchmarkExclusiveSessionCoordinator()
+    _ = try await coordinator.prepare(client: client, targetModel: "llm", targetModelPath: "/llm",
+                                      targetNgramTable: "resident")
+    #expect(await client.requestedNgramTable["llm"] == .some("resident"))
+    _ = try await coordinator.restore(client: client)
+    #expect(await client.requestedNgramTable["moe"] == .some("stream"))
+}
+
 private actor MockBenchmarkModelClient: BackendModelManaging {
     private var health: HealthzSnapshot
     private var loadedModelsByID: [String: BackendLoadedModelInfo]
     private var defaultModelID: String?
     private(set) var calls: [String] = []
     private(set) var restoredAudio: [String: BackendAudioResources] = [:]
+    private(set) var requestedNgramTable: [String: String?] = [:]
 
     init(health: HealthzSnapshot, loadedModels: [BackendLoadedModelInfo]) {
         self.health = health
@@ -215,13 +229,18 @@ private actor MockBenchmarkModelClient: BackendModelManaging {
         maxCacheCap: Int?,
         pinned: Bool,
         promptLookup: BackendPromptLookupConfig?,
+        ngramTable: String?,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings? = nil
     ) async throws -> BackendModelAdminResponse {
         calls.append("load:\(model):\(modelDir):\(setDefault):\(pinned)")
         restoredAudio[model] = audio
+        requestedNgramTable[model] = ngramTable
         var loaded = loadedModel(model, path: modelDir, isDefault: setDefault, pinned: pinned)
         loaded.promptLookup = promptLookup
+        loaded.ngramTable = ngramTable.map {
+            BackendNgramTableReport(requested: $0, mode: $0, tableBytes: 1)
+        }
         loadedModelsByID[model] = loaded
         if setDefault {
             defaultModelID = model

@@ -9,9 +9,57 @@ use crate::Result;
 use anyhow::anyhow;
 use mlx::{Array, Dtype, StreamOrDevice};
 
+/// How the draft steps of a sampling row pick their tokens on the device: the
+/// row's temperature, top-k, top-p and min-p.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftSampling {
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+}
+
+impl DraftSampling {
+    /// Largest top-k a device draft sampler has to keep.
+    pub const MAX_TOP_K: u32 = 64;
+
+    /// `None` for a sampler a device draft cannot follow: greedy, one that
+    /// reads the token history, or one without a top-k of at most
+    /// [`Self::MAX_TOP_K`].
+    pub fn new(sampler: &ironmlx_core::sampler::Sampler) -> Option<Self> {
+        let top_k = u32::try_from(sampler.top_k?).ok()?;
+        let top_p = sampler.top_p.unwrap_or(1.0);
+        let min_p = sampler.min_p.unwrap_or(0.0);
+        (sampler.temperature > 0.0
+            && sampler.temperature.is_finite()
+            && !sampler.requires_sampling_history()
+            && (1..=Self::MAX_TOP_K).contains(&top_k)
+            && top_p > 0.0
+            && min_p >= 0.0)
+            .then_some(Self {
+                temperature: sampler.temperature,
+                top_k,
+                top_p,
+                min_p,
+            })
+    }
+}
+
+/// One draft step's candidates, read to the host: the next hidden state and
+/// the score of each token id in `ids`.
+pub struct MtpCandidateScores {
+    pub hidden: Array,
+    pub scores: Vec<f32>,
+    pub ids: std::sync::Arc<[u32]>,
+}
+
 /// Narrow model capability required by single-request MTP speculative decoding.
 pub trait MtpSpeculativeModel: Model {
     type MtpHead;
+
+    /// Override the scheduler's adaptive MTP admission width when the model
+    /// supports a wider batch. The configured scheduler capacity still applies.
+    const MTP_ADMISSION_BATCH_LIMIT: Option<usize> = None;
 
     fn load_mtp_head(&self, loader: &Loader) -> Result<Self::MtpHead>;
 
@@ -35,8 +83,155 @@ pub trait MtpSpeculativeModel: Model {
         Model::project_hidden_on(self, hidden, target.into())
     }
 
+    /// A verifier that processes the draft positions together can amortize a
+    /// partially accepted window. Calibrate its cost across multiple windows.
+    fn has_parallel_mtp_verifier(&self) -> bool {
+        false
+    }
+
+    /// Some heads can materialize their cache without computing discarded logits
+    /// or feed-forward outputs. Return true after committing the complete state.
+    #[allow(clippy::too_many_arguments)]
+    fn try_prime_mtp_cache_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _tokens: &Array,
+        _positions: &Array,
+        _cache: &mut MtpCache,
+        _target: StreamOrDevice,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Exact target argmax when the request permits unconstrained greedy decoding.
+    fn mtp_verified_argmax_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _t: StreamOrDevice,
+    ) -> Result<Option<Array>> {
+        Ok(None)
+    }
+
+    /// Whether short synthetic requests should run before serving starts:
+    /// a model whose decode kernels are specialized on the verification
+    /// width compiles them there instead of inside its first requests.
+    fn mtp_startup_warmup(&self) -> bool {
+        false
+    }
+
+    /// Optional model-specific proposal head for unconstrained greedy MTP.
+    /// The caller verifies each proposal against the full target distribution.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_greedy_proposal_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _token: &Array,
+        _positions: &Array,
+        _cache: &mut MtpCache,
+        _target: StreamOrDevice,
+    ) -> Result<Option<(Array, Array)>> {
+        Ok(None)
+    }
+
+    /// Optional proposal for one draft step of a sampling row, sampled on
+    /// the device as `sampling` describes with `uniforms[uniform]`, the
+    /// uniform the row's verification draws for the same position (the
+    /// uniforms may not be evaluated yet): the next hidden state and the
+    /// token. The caller verifies it against the full target distribution.
+    /// A model that returns `None` must leave `cache` untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_sampled_proposal_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _token: &Array,
+        _positions: &Array,
+        _cache: &mut MtpCache,
+        _sampling: DraftSampling,
+        _uniforms: &Array,
+        _uniform: usize,
+        _target: StreamOrDevice,
+    ) -> Result<Option<(Array, Array)>> {
+        Ok(None)
+    }
+
+    /// Optional candidate scores for one draft step of a sampling row. The
+    /// caller samples the draft from them and verifies it against the full
+    /// target distribution.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_candidate_scores_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _hidden: &Array,
+        _token: &Array,
+        _positions: &Array,
+        _cache: &mut MtpCache,
+        _target: StreamOrDevice,
+    ) -> Result<Option<MtpCandidateScores>> {
+        Ok(None)
+    }
+
+    /// Restore a prefix already retained by a single-row verification forward.
+    /// Models that need a separate capture pass use the normal replay path.
+    fn try_restore_mtp_single_prefix_on(
+        &self,
+        _cache: &mut [LayerCache],
+        _base: &[LayerCacheSnapshot],
+        _accepted_len: usize,
+        _target: StreamOrDevice,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn supports_mtp_accepted_prefix_restore(&self) -> bool {
         false
+    }
+
+    /// Whether several rows' MTP windows should open together. A model whose
+    /// one-pass verification of several rows needs windows of equal width
+    /// returns true; the scheduler then lets rows that finish their verified
+    /// tokens first wait for the others instead of verifying alone, and
+    /// narrows every row's drafts to the widest window
+    /// [`Self::supports_exact_batched_speculative_verify`] accepts for the
+    /// batch, where otherwise only the configured width is tried.
+    fn mtp_windows_in_lockstep(&self) -> bool {
+        false
+    }
+
+    /// The format of the prefix state this head's `cache` keeps when it is
+    /// not dense K/V layers, which a saved prefix names in its key. `None`:
+    /// the cache's dense layers are the whole state.
+    fn mtp_prefix_state_format(&self, _mtp: &Self::MtpHead, _cache: &MtpCache) -> Option<String> {
+        None
+    }
+
+    /// One row's state in the format [`Self::mtp_prefix_state_format`]
+    /// names, as it stands after `main_len` prompt positions.
+    fn mtp_prefix_state_for_row(
+        &self,
+        _mtp: &Self::MtpHead,
+        _cache: &MtpCache,
+        _row: usize,
+        _main_len: i32,
+    ) -> Result<Vec<Array>> {
+        Err(anyhow!("this MTP head keeps no prefix state of its own"))
+    }
+
+    /// Replace one row with state [`Self::mtp_prefix_state_for_row`] wrote
+    /// for `main_len` prompt positions. Validates everything first: on
+    /// error the row is unchanged.
+    fn restore_mtp_prefix_state_for_row(
+        &self,
+        _mtp: &Self::MtpHead,
+        _cache: &mut MtpCache,
+        _row: usize,
+        _state: &[Array],
+        _main_len: i32,
+    ) -> Result<()> {
+        Err(anyhow!("this MTP head keeps no prefix state of its own"))
     }
 
     fn supports_affine8_b4_mtp_exact_hot_path(

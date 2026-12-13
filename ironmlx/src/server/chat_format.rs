@@ -31,6 +31,9 @@ pub enum ContentPart {
 pub enum Content {
     Text(String),
     Parts(Vec<ContentPart>),
+    /// Internal prompt parts populated after native vision preprocessing.
+    #[serde(skip_deserializing)]
+    Prepared(Vec<serde_json::Value>),
 }
 
 impl Content {
@@ -49,6 +52,10 @@ impl Content {
     ) -> String {
         match self {
             Content::Text(t) => t.clone(),
+            Content::Prepared(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
             Content::Parts(parts) => {
                 let mut image_buf = String::new();
                 let mut text_buf = String::new();
@@ -84,7 +91,11 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default = "empty_content", deserialize_with = "deserialize_content")]
     pub content: Content,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_reasoning_content",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ChatToolCall>,
@@ -116,6 +127,47 @@ where
 {
     Option::<Content>::deserialize(deserializer)
         .map(|content| content.unwrap_or_else(empty_content))
+}
+
+/// Reads `reasoning_content` as a string or as an array of parts. Clients that
+/// replay reasoning in the parts form send strings or `{"type": "text",
+/// "text": ...}` objects (an object without `type` counts as text); their text
+/// is concatenated in order, and any other part is kept as its JSON text, so
+/// the reasoning a client sent is never dropped.
+fn deserialize_reasoning_content<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde_json::Value;
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text),
+        Some(Value::Array(parts)) => Some(
+            parts
+                .iter()
+                .map(|part| match part {
+                    Value::String(text) => text.clone(),
+                    Value::Object(fields)
+                        if fields
+                            .get("type")
+                            .is_none_or(|kind| kind.is_null() || kind == "text") =>
+                    {
+                        fields
+                            .get("text")
+                            .map(|text| {
+                                text.as_str()
+                                    .map_or_else(|| text.to_string(), str::to_owned)
+                            })
+                            .unwrap_or_default()
+                    }
+                    other => other.to_string(),
+                })
+                .collect(),
+        ),
+        Some(other) => Some(other.to_string()),
+    })
 }
 
 impl ChatMessage {
@@ -157,12 +209,15 @@ pub fn render_and_encode(
             "tokenizer has no chat_template — cannot serve /v1/chat/completions or /v1/messages"
         ));
     }
+    if tokenizer.uses_qwen4_chat() {
+        return tokenizer.render_and_encode_generation_prompt(messages, chat_template_kwargs);
+    }
     let template_messages: Vec<ChatMessage> = messages
         .iter()
         .map(|m| {
             let text = match &m.content {
                 Content::Text(t) => t.clone(),
-                Content::Parts(_) => {
+                Content::Parts(_) | Content::Prepared(_) => {
                     // Callers should have expanded parts before calling render_and_encode.
                     // Fallback: flatten without image-count info.
                     m.content
@@ -174,9 +229,7 @@ pub fn render_and_encode(
             message
         })
         .collect();
-    let prompt =
-        tokenizer.apply_generation_chat_template(&template_messages, chat_template_kwargs)?;
-    tokenizer.encode(&prompt, /* add_special_tokens = */ false)
+    tokenizer.render_and_encode_generation_prompt(&template_messages, chat_template_kwargs)
 }
 
 #[cfg(test)]
@@ -199,7 +252,7 @@ mod tests {
         let cm = ChatMessage::text("assistant", "ok");
         let flat = match &cm.content {
             Content::Text(t) => t.clone(),
-            Content::Parts(_) => panic!("expected Text"),
+            Content::Parts(_) | Content::Prepared(_) => panic!("expected Text"),
         };
         assert_eq!(cm.role, "assistant");
         assert_eq!(flat, "ok");
@@ -217,6 +270,40 @@ mod tests {
         let serialized = serde_json::to_value(&message).unwrap();
         assert_eq!(serialized["content"], "final answer");
         assert_eq!(serialized["reasoning_content"], "inspect inputs");
+    }
+
+    #[test]
+    fn reasoning_content_accepts_the_parts_form() {
+        let parse = |reasoning: serde_json::Value| {
+            serde_json::from_value::<ChatMessage>(serde_json::json!({
+                "role": "assistant",
+                "content": "answer",
+                "reasoning_content": reasoning,
+            }))
+            .unwrap()
+            .reasoning_content
+        };
+        assert_eq!(parse(serde_json::json!(null)), None);
+        assert_eq!(parse(serde_json::json!("plan")), Some("plan".to_owned()));
+        assert_eq!(
+            parse(serde_json::json!([{"type": "text", "text": "plan"}])),
+            Some("plan".to_owned())
+        );
+        assert_eq!(
+            parse(serde_json::json!([
+                "a",
+                {"text": "b"},
+                {"type": "text", "text": "c"},
+                {"type": "image", "x": 1}
+            ])),
+            Some(r#"abc{"type":"image","x":1}"#.to_owned())
+        );
+        let missing = serde_json::from_value::<ChatMessage>(serde_json::json!({
+            "role": "assistant",
+            "content": "answer",
+        }))
+        .unwrap();
+        assert_eq!(missing.reasoning_content, None);
     }
 
     #[test]

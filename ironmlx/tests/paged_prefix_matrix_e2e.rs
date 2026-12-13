@@ -1924,13 +1924,11 @@ fn gemma4_vl_split_prefill_paged_kv_matches_dense_argmax() {
     let model_dir = gemma4_model_dir();
     let loader = Loader::open_multimodal(&model_dir).expect("open Gemma4 loader");
     let tokenizer = Tokenizer::from_loader(&loader).expect("Gemma4 tokenizer");
-    let cfg = ironmlx_lm::models::Gemma4Config::from_loader(&loader).expect("Gemma4 config");
-    let vision = VisionInputConfig::Gemma4 {
-        vision_config: cfg
-            .vision_config
-            .clone()
-            .expect("Gemma4 checkpoint must include vision config"),
-    };
+    let vision =
+        ironmlx_lm::models::gemma4::vision_input_config(&loader).expect("Gemma4 vision input");
+    vision
+        .validate_image_input()
+        .expect("Gemma4 checkpoint must include vision config");
     let model = ironmlx_lm::models::Gemma4Model::from_loader(&loader).expect("Gemma4 model");
     let (prompt_ids, pixel_values, grid_thw, image_token_id) =
         gemma4_prompt_inputs(&tokenizer, &vision);

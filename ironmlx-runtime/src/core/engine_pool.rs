@@ -30,6 +30,7 @@ use ironmlx_image::models::QwenImage21Pipeline;
 use ironmlx_lm::core::model::Model;
 use ironmlx_lm::core::speculative_model::MtpSpeculativeModel;
 use ironmlx_lm::models::qwen4_exp::text_model::FlashTextModel;
+use ironmlx_lm::models::qwen4_moe::text_model::Qwen4TextModel;
 use {ironmlx_lm::core::loader::Loader, ironmlx_lm::core::tokenizer::Tokenizer};
 use {
     ironmlx_lm::models::DiffusionGemmaConfig, ironmlx_lm::models::DiffusionGemmaGenerationConfig,
@@ -173,6 +174,11 @@ pub struct EngineLoadedModelInfo {
     pub native_output_dialect: Option<ironmlx_lm::core::native_output::NativeOutputDialect>,
     /// Scheduler configuration in effect; `None` without a causal scheduler.
     pub scheduler_profile: Option<crate::core::scheduler_resolution::SchedulerProfileKind>,
+    /// How the loaded model holds its n-gram table, for a model that has one.
+    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    /// Set when the engine serves fewer concurrent sequences than configured
+    /// so its experts stay in memory.
+    pub sequence_limit: Option<ironmlx_lm::core::residency::SequenceLimitReport>,
 }
 
 struct EnginePoolInner {
@@ -243,6 +249,10 @@ struct EngineSlot {
     /// through tasks holding it, but must not overwrite the current slot's
     /// entry in the metrics hub.
     metrics_attached: AtomicBool,
+    /// What the current load decided for the model's n-gram table.
+    ngram_table: std::sync::Mutex<Option<ironmlx_lm::core::residency::NgramTableReport>>,
+    /// Set when the loaded engine serves fewer sequences than configured.
+    sequence_limit: std::sync::Mutex<Option<ironmlx_lm::core::residency::SequenceLimitReport>>,
 }
 
 /// How the caller of a load is identified in the load registry.
@@ -748,6 +758,7 @@ pub enum EngineVariant {
     Qwen35Moe(AppState<Qwen35MoeModel>),
     Qwen36Moe(AppState<Qwen36MoeModel>),
     Qwen38FlashNext(AppState<FlashTextModel>),
+    Qwen4Moe(AppState<Qwen4TextModel>),
     Gemma4(AppState<Gemma4Model>),
     Gemma4Drafter(Box<Gemma4DrafterAppState>),
     Glm4MoeLite(AppState<Glm4MoeLiteModel>),
@@ -1369,7 +1380,7 @@ impl EnginePoolState {
     pub async fn preview_flash_load(
         &self,
         model: &EngineModelConfig,
-    ) -> Result<Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>> {
+    ) -> Result<Option<super::flash_load::FlashPlan>> {
         if !model.path.join("config.json").is_file() || !super::flash_load::is_flash(&model.path)? {
             return Ok(None);
         }
@@ -1383,18 +1394,21 @@ impl EnginePoolState {
             .context("Flash scheduler profile missing")?
             .config;
         let path = model.path.clone();
+        let draft_bytes = flash_mtp_bytes(model)?;
         let limit = self.inner.runtime.memory_limits.model_memory_limit_bytes;
         let active = self.inner.runtime.active_kv_offload.clone();
+        let ngram_table = model.ngram_table;
         tokio::task::spawn_blocking(move || {
             super::flash_load::plan_with_active_occupied(
                 &path,
                 cfg.b_max,
                 cfg.max_cache_cap,
                 cfg.prefill_chunk_size,
-                0,
+                draft_bytes,
                 limit,
                 occupied,
                 &active,
+                ngram_table,
             )
             .map(Some)
         })
@@ -1955,6 +1969,14 @@ impl EnginePoolState {
                 prompt_lookup: slot.model.prompt_lookup,
                 native_output_dialect: engine.native_output_dialect(),
                 scheduler_profile: slot.model.scheduler_profile_kind,
+                ngram_table: *slot
+                    .ngram_table
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                sequence_limit: *slot
+                    .sequence_limit
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
             });
         }
         models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -2233,7 +2255,7 @@ impl EnginePoolInner {
         tracker: &LoadTracker,
     ) -> Result<(
         Option<MemoryReservation>,
-        Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>,
+        Option<super::flash_load::FlashPlan>,
     )> {
         let target_id = model.id.as_str();
         let (pool_has_flash, planned_occupied) =
@@ -2249,17 +2271,18 @@ impl EnginePoolInner {
                 batch: cfg.b_max,
                 cap: cfg.max_cache_cap,
                 chunk: cfg.prefill_chunk_size,
-                draft_bytes: 0,
+                draft_bytes: flash_mtp_bytes(model)?,
                 limit: self.runtime.memory_limits.model_memory_limit_bytes,
                 minimum_occupied: planned_occupied,
                 active: &self.runtime.active_kv_offload,
+                ngram_table: model.ngram_table,
             };
             let mut admission = request.admission();
             // The load shows as preparing memory while host memory recovers;
             // a cancel ends the wait.
             Some(loop {
                 match admission.poll() {
-                    super::flash_load::AdmissionStep::Done(plan) => break plan?,
+                    super::flash_load::AdmissionStep::Done(plan) => break (*plan)?,
                     super::flash_load::AdmissionStep::Wait(delay) => {
                         tracker.checkpoint()?;
                         tokio::time::sleep(delay).await;
@@ -2270,7 +2293,7 @@ impl EnginePoolInner {
             None
         };
         let estimated_weight_bytes = if let Some(plan) = &flash_plan {
-            plan.residency.peak_bytes as usize
+            plan.peak_bytes() as usize
         } else {
             estimated_engine_weight_bytes(model)?
         };
@@ -2616,6 +2639,8 @@ impl EngineSlot {
             pending_load: std::sync::Mutex::new(None),
             metrics,
             metrics_attached: AtomicBool::new(true),
+            ngram_table: std::sync::Mutex::new(None),
+            sequence_limit: std::sync::Mutex::new(None),
         }
     }
 
@@ -3021,6 +3046,18 @@ impl EngineSlot {
             load_attempts
         };
 
+        let sequence_limit = flash_plan
+            .as_ref()
+            .and_then(super::flash_load::FlashPlan::sequence_limit);
+        if let Some(report) = &sequence_limit {
+            tracker.add_warning(sequence_limit_warning(report));
+        }
+        let ngram_table = flash_plan
+            .as_ref()
+            .and_then(super::flash_load::FlashPlan::ngram_table);
+        if let Some(warning) = ngram_table.as_ref().and_then(ngram_table_fallback_warning) {
+            tracker.add_warning(warning);
+        }
         let snapshot_use_lease = match ModelSnapshotUseLease::acquire(&self.model.path) {
             Ok(lease) => lease.map(Arc::new),
             Err(error) => {
@@ -3074,6 +3111,14 @@ impl EngineSlot {
         if let Some(reservation) = load_reservation {
             reservation.commit();
         }
+        *self
+            .ngram_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ngram_table;
+        *self
+            .sequence_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sequence_limit;
         global_process_memory_governor().sample_process();
         let now = unix_time_ms();
         let engine = Arc::new(engine);
@@ -3143,7 +3188,7 @@ impl EngineSlot {
             load_attempts,
         };
         self.publish_metrics_state(&state);
-        crate::core::cache::cancel_process_async_prefix_store_model(&self.model.id);
+        crate::core::cache::settle_process_async_prefix_store_model(&self.model.id);
         self.notify.notify_waiters();
         true
     }
@@ -3197,7 +3242,7 @@ impl EngineSlot {
             load_attempts,
         };
         self.publish_metrics_state(&state);
-        crate::core::cache::cancel_process_async_prefix_store_model(&self.model.id);
+        crate::core::cache::settle_process_async_prefix_store_model(&self.model.id);
         self.notify.notify_waiters();
         Ok(())
     }
@@ -3217,7 +3262,7 @@ impl EngineSlot {
                             load_attempts,
                         };
                         slot.publish_metrics_state(&state);
-                        crate::core::cache::cancel_process_async_prefix_store_model(&slot.model.id);
+                        crate::core::cache::settle_process_async_prefix_store_model(&slot.model.id);
                         slot.notify.notify_waiters();
                     }
                     break;
@@ -3299,14 +3344,70 @@ impl EngineSlot {
     }
 }
 
+/// Flash models keep their text weights resident with a lease of their own
+/// instead of the generic pins: record what was decided beside the pins, so
+/// it shows in health and later decisions count it.
+pub const NGRAM_TABLE_STREAMED_WARNING_CODE: &str = "ngram_table_streamed";
+
+/// The load's notice when the user asked for a resident n-gram table that did
+/// not fit, so this load streams it.
+pub const SEQUENCE_LIMIT_WARNING_CODE: &str = "max_sequences_lowered";
+
+/// The notice of a load that serves fewer concurrent requests than set.
+pub fn sequence_limit_warning(
+    report: &ironmlx_lm::core::residency::SequenceLimitReport,
+) -> LoadWarning {
+    LoadWarning {
+        code: SEQUENCE_LIMIT_WARNING_CODE.to_owned(),
+        message: format!(
+            "Concurrent requests run {} at a time instead of {}: that is the most that fits \
+             beside the model's experts in memory. Your setting is unchanged.",
+            report.effective, report.requested
+        ),
+    }
+}
+
+pub fn ngram_table_fallback_warning(
+    report: &ironmlx_lm::core::residency::NgramTableReport,
+) -> Option<LoadWarning> {
+    const GB: f64 = 1e9;
+    report.fell_back().then(|| LoadWarning {
+        code: NGRAM_TABLE_STREAMED_WARNING_CODE.to_owned(),
+        message: format!(
+            "The n-gram table needs {:.1} GB to stay resident but only {:.1} GB is left \
+             beside the rest of the model; it is read from disk for this load.",
+            report.table_bytes as f64 / GB,
+            report.available_bytes.unwrap_or(0) as f64 / GB
+        ),
+    })
+}
+
+fn record_flash_residency(
+    model_id: &str,
+    runtime: &EngineRuntimeOptions,
+    report: Option<crate::core::resident_weights::ResidentModel>,
+) {
+    if let Some(report) = report {
+        crate::core::resident_weights::record_model_residency(
+            &format!("{model_id} (text weights)"),
+            runtime.resident_weights,
+            report,
+        );
+    }
+}
+
+/// Reserved peak of a loaded Flash-graph model: its weights plus the request
+/// state `cache_cost` charges per token and per sequence, given whether its
+/// request KV is paged.
 fn flash_reserved_peak(
     weights: usize,
     batch: usize,
     cap: usize,
     paging: Option<&ironmlx_lm::core::paging_stats::PagingTelemetry>,
+    cache_cost: fn(bool) -> (u64, u64),
 ) -> usize {
     let active = paging.is_some_and(|p| p.active_state_enabled());
-    let (token, fixed) = ironmlx_lm::models::qwen4_exp::load_plan::flash_cache_cost(active);
+    let (token, fixed) = cache_cost(active);
     weights.saturating_add(
         batch.saturating_mul(
             cap.saturating_mul(token as usize)
@@ -3317,15 +3418,29 @@ fn flash_reserved_peak(
 
 impl EngineVariant {
     fn flash_peak_bytes(&self) -> Option<usize> {
-        let Self::Qwen38FlashNext(state) = self else {
-            return None;
-        };
-        Some(flash_reserved_peak(
-            state.model_weight_bytes,
-            state.b_max,
-            state.effective_cap_max,
-            state.health_collector.paging.as_deref(),
-        ))
+        fn peak<M>(state: &AppState<M>, cache_cost: fn(bool) -> (u64, u64)) -> usize
+        where
+            M: Model + ironmlx_lm::core::vision::DenseVlMethods + Send + 'static,
+        {
+            flash_reserved_peak(
+                state.model_weight_bytes,
+                state.b_max,
+                state.effective_cap_max,
+                state.health_collector.paging.as_deref(),
+                cache_cost,
+            )
+        }
+        match self {
+            Self::Qwen38FlashNext(state) => Some(peak(
+                state,
+                ironmlx_lm::models::qwen4_exp::load_plan::flash_cache_cost,
+            )),
+            Self::Qwen4Moe(state) => Some(peak(
+                state,
+                ironmlx_lm::models::qwen4_moe::load_plan::model_cache_cost,
+            )),
+            _ => None,
+        }
     }
 
     fn context_window(&self) -> Option<usize> {
@@ -3334,6 +3449,7 @@ impl EngineVariant {
             Self::Qwen35Moe(state) => state.effective_cap_max,
             Self::Qwen36Moe(state) => state.effective_cap_max,
             Self::Qwen38FlashNext(state) => state.effective_cap_max,
+            Self::Qwen4Moe(state) => state.effective_cap_max,
             Self::Gemma4(state) => state.effective_cap_max,
             Self::Gemma4Drafter(state) => state.base.effective_cap_max,
             Self::Glm4MoeLite(state) => state.effective_cap_max,
@@ -3362,6 +3478,7 @@ impl EngineVariant {
             Self::Qwen38FlashNext(state) => {
                 state.request_execution.clear_shared_prompt_lookup().await
             }
+            Self::Qwen4Moe(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Gemma4(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Gemma4Drafter(state) => {
                 state
@@ -3457,6 +3574,9 @@ impl EngineVariant {
             Self::Qwen38FlashNext(state) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
+            Self::Qwen4Moe(state) => {
+                LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
+            }
             Self::Gemma4(state) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
@@ -3517,6 +3637,7 @@ impl EngineVariant {
             Self::Inkling2(state) => state.tokenizer.native_output_dialect(),
             Self::MiniCpmV46(state) => state.tokenizer.native_output_dialect(),
             Self::Qwen38FlashNext(state) => state.tokenizer.native_output_dialect(),
+            Self::Qwen4Moe(state) => state.tokenizer.native_output_dialect(),
             Self::DiffusionGemma(state) => state.tokenizer.native_output_dialect(),
             Self::QwenImage(_)
             | Self::Audio(_)
@@ -3536,6 +3657,7 @@ impl EngineVariant {
             Self::Qwen35Moe(_) => "qwen3_5_moe",
             Self::Qwen36Moe(_) => "qwen3_6_moe",
             Self::Qwen38FlashNext(_) => "qwen4_exp",
+            Self::Qwen4Moe(_) => "qwen4_moe",
             Self::Gemma4(_) => "gemma4",
             Self::Gemma4Drafter(_) => "gemma4",
             Self::Glm4MoeLite(_) => "glm4_moe_lite",
@@ -3561,6 +3683,7 @@ impl EngineVariant {
             Self::Qwen35Moe(state) => state.model_weight_bytes,
             Self::Qwen36Moe(state) => state.model_weight_bytes,
             Self::Qwen38FlashNext(state) => state.model_weight_bytes,
+            Self::Qwen4Moe(state) => state.model_weight_bytes,
             Self::Gemma4(state) => state.model_weight_bytes,
             Self::Gemma4Drafter(state) => state.base.model_weight_bytes,
             Self::Glm4MoeLite(state) => state.model_weight_bytes,
@@ -3610,6 +3733,7 @@ impl EngineVariant {
             Self::Qwen35Moe(state) => causal_pending_requests(state),
             Self::Qwen36Moe(state) => causal_pending_requests(state),
             Self::Qwen38FlashNext(state) => causal_pending_requests(state),
+            Self::Qwen4Moe(state) => causal_pending_requests(state),
             Self::Gemma4(state) => causal_pending_requests(state),
             Self::Gemma4Drafter(state) => causal_pending_requests(&state.base),
             Self::Glm4MoeLite(state) => causal_pending_requests(state),
@@ -3635,6 +3759,7 @@ impl EngineVariant {
             Self::Qwen35Moe(state) => state.runtime_usage.snapshot(true),
             Self::Qwen36Moe(state) => state.runtime_usage.snapshot(true),
             Self::Qwen38FlashNext(state) => state.runtime_usage.snapshot(true),
+            Self::Qwen4Moe(state) => state.runtime_usage.snapshot(true),
             Self::Gemma4(state) => state.runtime_usage.snapshot(true),
             Self::Gemma4Drafter(state) => state.base.runtime_usage.snapshot(true),
             Self::Glm4MoeLite(state) => state.runtime_usage.snapshot(true),
@@ -3693,6 +3818,7 @@ impl EngineVariant {
             Self::Inkling2(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::MiniCpmV46(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Qwen38FlashNext(state) => causal(&state.health_collector, &state.runtime_usage),
+            Self::Qwen4Moe(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Diarization(state) => queue(
                 Box::new(state.queue_counter()),
                 super::diarization_execution::DIARIZATION_QUEUE_CAPACITY,
@@ -3801,6 +3927,14 @@ struct ResolvedEngineMtpConfig {
     draft_tokens: usize,
 }
 
+fn flash_mtp_bytes(model: &EngineModelConfig) -> Result<u64> {
+    if model.mtp.is_some() {
+        ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(&model.path)
+    } else {
+        Ok(0)
+    }
+}
+
 fn resolve_engine_mtp_config(
     model: &EngineModelConfig,
     architecture: ModelArchitecture,
@@ -3812,6 +3946,7 @@ fn resolve_engine_mtp_config(
     match architecture {
         ModelArchitecture::Qwen35Dense
         | ModelArchitecture::Qwen35Moe
+        | ModelArchitecture::Qwen4Moe
         | ModelArchitecture::Gemma4
         | ModelArchitecture::Inkling2 => {}
         _ => bail!(
@@ -3901,8 +4036,15 @@ fn plan_weight_progress(model: &EngineModelConfig, tracker: &LoadTracker) {
         tracker.set_component_estimate(WeightComponent::Main, bytes as u64);
     }
     if let Some(mtp) = &model.mtp {
-        if let Ok(bytes) = estimated_weight_bytes_for_roots([mtp.model_dir.as_path()]) {
-            tracker.set_component_estimate(WeightComponent::Draft, bytes as u64);
+        let bytes = if model.path == mtp.model_dir
+            && super::flash_load::is_flash(&model.path).unwrap_or(false)
+        {
+            flash_mtp_bytes(model)
+        } else {
+            estimated_weight_bytes_for_roots([mtp.model_dir.as_path()]).map(|bytes| bytes as u64)
+        };
+        if let Ok(bytes) = bytes {
+            tracker.set_component_estimate(WeightComponent::Draft, bytes);
         }
     }
 }
@@ -3929,9 +4071,22 @@ async fn load_engine_variant(
     model: &EngineModelConfig,
     runtime: &EngineRuntimeOptions,
     tracker: &LoadTracker,
-    flash_plan: Option<ironmlx_lm::models::qwen4_exp::load_plan::FlashLoadPlan>,
+    flash_plan: Option<super::flash_load::FlashPlan>,
 ) -> Result<EngineVariant> {
     tracker.enter_stage(LoadStage::ReadingWeights);
+    // The scheduler serves no more sequences than the memory plan reserves.
+    let limited;
+    let model = match flash_plan.as_ref() {
+        Some(plan) if plan.sequence_limit().is_some() => {
+            let mut config = model.clone();
+            if let Some(profile) = config.scheduler_runtime_profile.as_mut() {
+                profile.limit_b_max(plan.max_sequences());
+            }
+            limited = config;
+            &limited
+        }
+        _ => model,
+    };
     #[cfg(test)]
     run_load_section(|| tests::hold_load(&model.path));
     if model.capabilities.runtime_kind == "diarization" {
@@ -3980,9 +4135,6 @@ async fn load_engine_variant(
             ),
         ));
     }
-    if flash_plan.is_some() {
-        anyhow::ensure!(model.mtp.is_none(), "Flash uses its DFlash2 draft, not MTP");
-    }
     plan_weight_progress(model, tracker);
     let observer = tracker.observer();
     let loader = if let Some(plan) = &flash_plan {
@@ -3995,12 +4147,16 @@ async fn load_engine_variant(
     let component_bytes = loader.loaded_tensor_component_bytes();
     let static_memory_estimate =
         StaticMemoryEstimate::from_allocated_weights(component_bytes.text, component_bytes.vision);
-    crate::core::resident_weights::pin_loaded_weights(
-        runtime.resident_weights,
-        &model.id,
-        loader.loaded_tensors(),
-        loader.loaded_tensor_bytes(),
-    );
+    if flash_plan.is_none() {
+        // Flash models keep their text weights resident with a lease of
+        // their own (`record_flash_residency`), as the CLI does.
+        crate::core::resident_weights::pin_loaded_weights(
+            runtime.resident_weights,
+            &model.id,
+            loader.loaded_tensors(),
+            loader.loaded_tensor_bytes(),
+        );
+    }
     let tokenizer =
         run_load_section(|| Tokenizer::from_loader(&loader)).context("Tokenizer::from_loader")?;
     let model_type = loader
@@ -4012,11 +4168,7 @@ async fn load_engine_variant(
     if architecture == ModelArchitecture::DiffusionGemma {
         let cfg = DiffusionGemmaConfig::from_loader(&loader)
             .context("DiffusionGemmaConfig::from_loader")?;
-        let vision_config = cfg
-            .vision_config
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("DiffusionGemma config has no vision_config"))?;
-        let image_token_id = cfg.image_token_id;
+        let vision_input = ironmlx_lm::models::diffusion_gemma::vision_input_config(&cfg)?;
         let generation_config = DiffusionGemmaGenerationConfig::from_loader(&loader)
             .context("DiffusionGemmaGenerationConfig::from_loader")?;
         let model_impl = run_load_section(|| DiffusionGemmaModel::from_loader(&loader))
@@ -4028,10 +4180,7 @@ async fn load_engine_variant(
             generation_config,
             model.id.clone(),
             static_memory_estimate.total_cold_bytes(),
-            VisionInputConfig::DiffusionGemma {
-                vision_config,
-                image_token_id,
-            },
+            vision_input,
             model.sampling_defaults.temperature,
         );
         return Ok(EngineVariant::DiffusionGemma(state));
@@ -4166,8 +4315,11 @@ async fn load_engine_variant(
             }
         }
         ModelArchitecture::Qwen38FlashNext => {
-            let plan = flash_plan.as_ref().context("Flash load plan missing")?;
-            let model_impl = plan.build_model(&loader)?;
+            let Some(super::flash_load::FlashPlan::FlashNext(plan)) = flash_plan.as_ref() else {
+                bail!("Flash-Next load plan missing");
+            };
+            let model_impl = plan.build_model(&loader, runtime.resident_weights)?;
+            record_flash_residency(&model.id, runtime, model_impl.weight_residency_report());
             // The Flash loader already materialized the retained weights;
             // only the deferred vision tower remains cold.
             let mut estimate = StaticMemoryEstimate::from_allocated_weights(
@@ -4195,6 +4347,70 @@ async fn load_engine_variant(
             )
             .await?;
             Ok(EngineVariant::Qwen38FlashNext(state))
+        }
+        ModelArchitecture::Qwen4Moe => {
+            let Some(super::flash_load::FlashPlan::Qwen4(plan)) = flash_plan.as_ref() else {
+                bail!("Qwen4 MoE load plan missing");
+            };
+            let model_impl = plan.build_model(&loader, runtime.resident_weights)?;
+            record_flash_residency(&model.id, runtime, model_impl.weight_residency_report());
+            // The Qwen4 loader already materialized the retained weights;
+            // only the deferred vision tower remains cold.
+            let mut estimate = StaticMemoryEstimate::from_allocated_weights(
+                component_bytes.text,
+                plan.vision_weight_bytes as usize,
+            );
+            estimate.allocated.vision = false;
+            drop(loader);
+            // Global App KV settings apply only to architectures whose
+            // complete auxiliary state has qualified those storage formats.
+            let mut qwen4_runtime = runtime.clone();
+            qwen4_runtime.kv_cache_turboquant_bits = None;
+            qwen4_runtime.active_kv_offload = crate::core::cache::ActiveKvOffloadConfig::disabled();
+            // Drafts pay off only with the M5 layer-major verifier. Elsewhere
+            // verifying a draft costs as much as decoding it, so MTP would
+            // only add its weights and per-row state.
+            let mtp_config = mtp_config.filter(|_| {
+                let verifier = model_impl.has_parallel_mtp_verifier();
+                if !verifier {
+                    tracing::warn!(
+                        model = %model.id,
+                        "Qwen4 MTP not loaded: this configuration has no parallel draft verifier"
+                    );
+                }
+                verifier
+            });
+            if let Some(mtp) = mtp_config {
+                let state = build_mtp_causal_state(
+                    model_impl,
+                    tokenizer,
+                    model,
+                    &qwen4_runtime,
+                    estimate,
+                    paged_prefix_cache,
+                    prefix_lru_cache,
+                    mtp,
+                    None,
+                    vision_input,
+                    tracker,
+                )
+                .await?;
+                return Ok(EngineVariant::Qwen4Moe(state));
+            }
+            let state = build_plain_or_prompt_lookup_causal_state(
+                model_impl,
+                tokenizer,
+                model,
+                &qwen4_runtime,
+                estimate,
+                paged_prefix_cache,
+                prefix_lru_cache,
+                prompt_lookup,
+                vision_input,
+                tracker,
+            )
+            .await?;
+            Ok(EngineVariant::Qwen4Moe(state))
         }
         ModelArchitecture::Glm4MoeLite => {
             let model_impl = run_load_section(|| Glm4MoeLiteModel::from_loader(&loader))
@@ -4662,6 +4878,18 @@ where
         .scheduler_runtime_profile
         .clone()
         .context("causal engine model is missing scheduler runtime profile")?;
+    if model_impl.mtp_startup_warmup() {
+        run_load_section(|| {
+            crate::core::single_request::run_mtp_startup_warmup(
+                &model_impl,
+                &mtp,
+                &tokenizer,
+                mtp_config.draft_tokens,
+                profile.config.prefill_chunk_size,
+            )
+        })
+        .context("MTP startup warmup")?;
+    }
     let state = crate::core::engine_state::build_mtp_app_state(
         model_impl,
         mtp,
@@ -4998,19 +5226,26 @@ mod tests {
     #[test]
     fn loaded_flash_reservation_uses_active_storage_contract() {
         use ironmlx_lm::core::{active_pages::ActivePagesStats, paging_stats::PagingTelemetry};
+        let flash = ironmlx_lm::models::qwen4_exp::load_plan::flash_cache_cost;
+        let qwen4 = ironmlx_lm::models::qwen4_moe::load_plan::model_cache_cost;
         let paging = PagingTelemetry::new(false);
         assert_eq!(
-            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging)),
-            20usize << 30
+            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging), flash),
+            (4usize << 30) + 2 * (32768 * 71_040 + (2usize << 30))
         );
         paging.attach_active_state(std::sync::Arc::new(ActivePagesStats::default()));
         assert_eq!(
-            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging)),
+            super::flash_reserved_peak(4usize << 30, 2, 32768, Some(&paging), flash),
             11usize << 30
         );
         assert_eq!(
-            super::flash_reserved_peak(4usize << 30, 2, 32768, None),
-            20usize << 30
+            super::flash_reserved_peak(4usize << 30, 2, 32768, None, flash),
+            (4usize << 30) + 2 * (32768 * 71_040 + (2usize << 30))
+        );
+        // Qwen4 charges its own attention-history cost.
+        assert_eq!(
+            super::flash_reserved_peak(4usize << 30, 1, 32768, None, qwen4),
+            (4usize << 30) + 32768 * 42_328 + (2usize << 30)
         );
     }
 
@@ -5049,6 +5284,7 @@ mod tests {
             mtp_model_dir: None,
             mtp_draft_tokens: None,
             prompt_lookup: None,
+            ngram_table: None,
         }
     }
 
@@ -5106,6 +5342,7 @@ mod tests {
             scheduler_profile_kind: None,
             mtp: None,
             prompt_lookup: None,
+            ngram_table: None,
             sampling_defaults: SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities: EngineModelCapabilities::for_architecture(
@@ -6004,7 +6241,8 @@ mod tests {
 
     // One worker: a load blocking it would starve every other request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    #[serial_test::serial(engine_pool_load_hold)]
+    // Holds a model-load reservation in the global governor.
+    #[serial_test::serial(engine_pool_load_hold, model_load_governor)]
     async fn queries_do_not_wait_for_a_blocked_load_and_failure_is_reported() {
         let pool = EnginePoolState::new_dynamic(runtime_config(), None).expect("pool");
         let model_dir = write_minimal_model_config("qwen3_5");
@@ -6068,7 +6306,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial(engine_pool_load_hold)]
+    // Holds a model-load reservation in the global governor.
+    #[serial_test::serial(engine_pool_load_hold, model_load_governor)]
     async fn caller_disconnect_cannot_strand_a_load_in_loading() {
         let pool = EnginePoolState::new_dynamic(runtime_config(), None).expect("pool");
         let model_dir = write_minimal_model_config("qwen3_5");
@@ -6127,6 +6366,8 @@ mod tests {
             pending_load: std::sync::Mutex::new(None),
             metrics: pool.metrics_hub(),
             metrics_attached: std::sync::atomic::AtomicBool::new(true),
+            ngram_table: std::sync::Mutex::new(None),
+            sequence_limit: std::sync::Mutex::new(None),
         });
 
         let error = slot
@@ -7020,7 +7261,7 @@ mod tests {
             fixture.hook.fail_with(Some(|| {
                 ModelCapabilityError {
                     code: DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,
-                    message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE,
+                    message: DIFFUSION_GEMMA_MTP_UNSUPPORTED_MESSAGE.into(),
                 }
                 .into()
             }));

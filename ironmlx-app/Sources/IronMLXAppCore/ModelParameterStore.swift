@@ -10,6 +10,8 @@ public struct ModelParameters: Codable, Equatable, Sendable {
     public var contextSize: String?
     /// Historical name: the runtime KV cache cap, not response output tokens.
     public var maxTokens: String?
+    /// This model's concurrent requests; blank follows the global setting.
+    public var maxSequences: String?
     /// Per-model default when Chat Completions or Responses omits its output budget.
     public var maxOutputTokens: String?
     public var temperature: String?
@@ -26,6 +28,9 @@ public struct ModelParameters: Codable, Equatable, Sendable {
     public var dflash2TensorBatchMaxWidth: String?
     public var promptLookupEnabled: Bool?
     public var promptLookupCrossRequest: Bool?
+    /// `resident` or `stream`, for a model whose backend reports an n-gram
+    /// table; nil follows the model's own default.
+    public var ngramTable: String?
 
     public init(
         modelID: String,
@@ -36,6 +41,7 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         modelType: String? = nil,
         contextSize: String? = nil,
         maxTokens: String? = nil,
+        maxSequences: String? = nil,
         maxOutputTokens: String? = nil,
         temperature: String? = nil,
         topP: String? = nil,
@@ -50,7 +56,8 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         dflash2DraftBits: String? = nil,
         dflash2TensorBatchMaxWidth: String? = nil,
         promptLookupEnabled: Bool? = nil,
-        promptLookupCrossRequest: Bool? = nil
+        promptLookupCrossRequest: Bool? = nil,
+        ngramTable: String? = nil
     ) {
         self.modelID = modelID
         self.asr = asr
@@ -60,6 +67,7 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         self.modelType = modelType
         self.contextSize = contextSize
         self.maxTokens = maxTokens
+        self.maxSequences = maxSequences
         self.maxOutputTokens = maxOutputTokens
         self.temperature = temperature
         self.topP = topP
@@ -75,6 +83,7 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         self.dflash2TensorBatchMaxWidth = dflash2TensorBatchMaxWidth
         self.promptLookupEnabled = promptLookupEnabled
         self.promptLookupCrossRequest = promptLookupCrossRequest
+        self.ngramTable = ngramTable
     }
 
     // Dashboard and legacy configurations use blank strings for no selection.
@@ -98,6 +107,11 @@ public struct ModelParameters: Codable, Equatable, Sendable {
             return nil
         }
         return value
+    }
+
+    /// The concurrency a load sends; `nil` keeps the global `--max-sequences`.
+    public var maxSequencesValue: Int? {
+        positiveInt(maxSequences)
     }
 
     public var defaultMaxOutputTokens: Int? {
@@ -136,6 +150,14 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         positiveInt(dflash2TensorBatchMaxWidth)
     }
 
+    /// The n-gram table mode a load sends; nil keeps the model's default.
+    public var ngramTableValue: String? {
+        let value = ngramTable?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.flatMap { Self.ngramTableModes.contains($0) ? $0 : nil }
+    }
+
+    static let ngramTableModes: Set<String> = ["resident", "stream"]
+
     public var promptLookupConfig: BackendPromptLookupConfig? {
         guard promptLookupEnabled == true else {
             return nil
@@ -154,6 +176,7 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         case modelType = "model_type"
         case contextSize = "context_size"
         case maxTokens = "max_tokens"
+        case maxSequences = "max_sequences"
         case maxOutputTokens = "max_output_tokens"
         case temperature
         case topP = "top_p"
@@ -169,6 +192,7 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         case dflash2TensorBatchMaxWidth = "dflash2_tensor_batch_max_width"
         case promptLookupEnabled = "prompt_lookup_enabled"
         case promptLookupCrossRequest = "prompt_lookup_cross_request"
+        case ngramTable = "ngram_table"
     }
 
     private func positiveInt(_ value: String?) -> Int? {
@@ -564,6 +588,7 @@ public final class ModelParameterStore: @unchecked Sendable {
         }
         try validatePositiveInteger(parameters.contextSize, field: "context_size")
         try validatePositiveInteger(parameters.maxTokens, field: "max_tokens")
+        try validatePositiveInteger(parameters.maxSequences, field: "max_sequences")
         try validatePositiveInteger(parameters.maxOutputTokens, field: "max_output_tokens")
         try validatePositiveInteger(parameters.topK, field: "top_k")
         try validatePositiveInteger(parameters.mtpDraftTokens, field: "mtp_draft_tokens")
@@ -596,6 +621,10 @@ public final class ModelParameterStore: @unchecked Sendable {
         if let dflash2ModelID = parameters.dflash2ModelID,
            dflash2ModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw ConfigurationPersistenceError.invalidValue("dflash2_model_id")
+        }
+        if let value = nonEmpty(parameters.ngramTable),
+           !ModelParameters.ngramTableModes.contains(value) {
+            throw ConfigurationPersistenceError.invalidValue("ngram_table")
         }
         if parameters.dflash2Enabled == true,
            parameters.mtpEnabled == true || parameters.promptLookupEnabled == true {
@@ -710,11 +739,11 @@ public final class ModelParameterStore: @unchecked Sendable {
 
     private static let modelKeys: Set<String> = [
         "asr", "decision", "audio_execution", "model_id", "alias", "model_type", "context_size", "max_tokens",
-        "max_output_tokens", "temperature",
+        "max_sequences", "max_output_tokens", "temperature",
         "top_p", "top_k", "repeat_penalty", "mtp_enabled", "mtp_model_id",
         "mtp_draft_tokens", "dflash2_enabled", "dflash2_model_id", "dflash2_block_size",
         "dflash2_draft_bits", "dflash2_tensor_batch_max_width", "prompt_lookup_enabled",
-        "prompt_lookup_cross_request",
+        "prompt_lookup_cross_request", "ngram_table",
     ]
 
     public static func defaultURL() -> URL {
@@ -751,17 +780,23 @@ public enum ModelLoadParameters {
     public static let backendDefaultMaxCacheCap = 32_768
 
     /// The KV cap a load runs with: the cap the load sends (`maxCacheCap`),
-    /// else the launch `--max-cache-cap`, else the backend default. Scheduler
-    /// profile calibration uses it so the profile matches that load.
+    /// else the launch `--max-cache-cap`, else the context the backend
+    /// reports for the registered model (its own choice for this Mac), else
+    /// the backend default. Scheduler profile calibration uses it so the
+    /// profile matches that load.
     public static func calibrationMaxCacheCap(
         loadCap: Int?,
-        launchOptions: BackendLaunchOptions
+        launchOptions: BackendLaunchOptions,
+        backendContextWindow: Int? = nil
     ) -> Int {
         if let loadCap {
             return loadCap
         }
         if let launchCap = launchOptions.maxCacheCap, launchCap > 0 {
             return launchCap
+        }
+        if let backendContextWindow, backendContextWindow > 0 {
+            return backendContextWindow
         }
         return backendDefaultMaxCacheCap
     }
@@ -814,17 +849,20 @@ public enum ModelLoadParameters {
         )
     }
 
+    /// The cap a load sends when none is saved: the whole context with KV
+    /// offload, a context shorter than the backend default, else none, so the
+    /// backend picks what the model plans for on this Mac.
     public static func defaultMaxCacheCap(
         contextWindow: Int,
         activeKvOffloadEnabled: Bool
-    ) -> Int {
+    ) -> Int? {
         guard contextWindow > 0 else {
-            return conservativeLongContextCap
+            return nil
         }
         guard !activeKvOffloadEnabled else {
             return contextWindow
         }
-        return min(contextWindow, conservativeLongContextCap)
+        return contextWindow < backendDefaultMaxCacheCap ? contextWindow : nil
     }
 }
 

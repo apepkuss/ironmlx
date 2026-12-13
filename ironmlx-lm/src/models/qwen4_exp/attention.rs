@@ -11,216 +11,19 @@ use super::{
     history::{self, History},
     math::{grouped_residual_rms_on, GroupedRms},
 };
+use crate::models::flash_core::index_scores;
+use crate::models::flash_core::qsa_state::append;
+pub use crate::models::flash_core::qsa_state::{QsaRollback, QsaState};
 use crate::{
     core::weights::WeightSource,
     nn::{Linear, Mrope},
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use mlx::ops::{
     binary::{divide_on, maximum_on, multiply_on},
     shape::{concatenate_on, transpose_axes_on},
 };
 use mlx::{Array, Dtype, StreamOrDevice};
-
-#[derive(Clone)]
-pub struct QsaState {
-    /// `[1, kv_heads, positions, head_dim]`.
-    pub keys: Option<History>,
-    /// `[1, kv_heads, positions, head_dim]`.
-    pub values: Option<History>,
-    /// `[1, positions, indexer_head_dim]`.
-    pub raw_index_keys: Option<History>,
-    pub block_keys: Option<Array>,
-    pub positions: Option<Array>,
-    pub offset: i32,
-    #[cfg(unix)]
-    pub(crate) active: Option<std::sync::Arc<crate::core::active_pages::ActivePagesPool>>,
-    #[cfg(unix)]
-    pub(crate) paged: Option<super::paged_qsa::PagedQsa>,
-    cap: i32,
-}
-
-impl QsaState {
-    pub fn reset(&mut self) {
-        self.keys = None;
-        self.values = None;
-        self.raw_index_keys = None;
-        self.block_keys = None;
-        self.positions = None;
-        self.offset = 0;
-        #[cfg(unix)]
-        {
-            self.paged = None;
-        }
-    }
-    pub(crate) fn set_cap(&mut self, cap: i32) -> Result<()> {
-        ensure!(
-            cap > 0 && (0..=cap).contains(&self.offset),
-            "QSA snapshot exceeds destination capacity"
-        );
-        self.cap = cap;
-        Ok(())
-    }
-    pub fn new(cap: i32) -> Result<Self> {
-        ensure!(cap > 0, "QSA cache capacity must be positive");
-        Ok(Self {
-            keys: None,
-            values: None,
-            raw_index_keys: None,
-            block_keys: None,
-            positions: None,
-            offset: 0,
-            #[cfg(unix)]
-            active: None,
-            #[cfg(unix)]
-            paged: None,
-            cap,
-        })
-    }
-    #[cfg(unix)]
-    pub fn with_active_pages(
-        mut self,
-        pool: std::sync::Arc<crate::core::active_pages::ActivePagesPool>,
-    ) -> Self {
-        self.active = Some(pool);
-        self
-    }
-    fn uses_paged_at(&self, end: i32, heads: i32, dim: i32) -> bool {
-        #[cfg(unix)]
-        {
-            self.paged.is_some()
-                || self.active.as_ref().is_some_and(|pool| {
-                    (end as usize)
-                        .saturating_mul(heads as usize)
-                        .saturating_mul(dim as usize)
-                        .saturating_mul(4)
-                        > pool
-                            .config
-                            .cache_bytes
-                            .max(4096 * heads as usize * dim as usize * 4)
-                })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (end, heads, dim);
-            false
-        }
-    }
-    /// Rollback trims all token histories and invalidates pooled blocks.
-    pub fn trim_on(&mut self, offset: i32, target: StreamOrDevice) -> Result<()> {
-        ensure!(
-            (0..=self.offset).contains(&offset),
-            "invalid QSA rollback offset"
-        );
-        let positions = self
-            .positions
-            .as_ref()
-            .map(|x| {
-                mlx::ops::indexing::slice_strided_on(
-                    x,
-                    &[0, 0, 0][..],
-                    &[3, 1, offset][..],
-                    &[1, 1, 1][..],
-                    target,
-                )
-            })
-            .transpose()?;
-        let mut histories = [
-            self.keys.clone(),
-            self.values.clone(),
-            self.raw_index_keys.clone(),
-        ];
-        for history in histories.iter_mut().flatten() {
-            history.truncate(offset)?;
-        }
-        #[cfg(unix)]
-        if let Some(history) = self.paged.as_mut() {
-            history.trim(offset as usize)?;
-        }
-        let [keys, values, index] = histories;
-        self.keys = keys;
-        self.values = values;
-        self.raw_index_keys = index;
-        self.positions = positions;
-        self.block_keys = None;
-        self.offset = offset;
-        Ok(())
-    }
-
-    fn histories(&self) -> [&Option<History>; 3] {
-        [&self.keys, &self.values, &self.raw_index_keys]
-    }
-
-    /// What one forward needs to put this state back if it fails. A resident
-    /// state gives up its history handles here: a forward only appends to
-    /// them, so their lengths are enough, and a handle kept across the
-    /// forward would force every append to copy the whole history. A state
-    /// that can move its history to pages keeps a full copy of the handles.
-    pub(crate) fn rollback_point(&self) -> QsaRollback {
-        #[cfg(unix)]
-        if self.active.is_some() || self.paged.is_some() {
-            return QsaRollback {
-                rest: self.clone(),
-                lengths: None,
-            };
-        }
-        let lengths = self.histories().map(|h| h.as_ref().map(History::len));
-        let mut rest = self.clone();
-        rest.keys = None;
-        rest.values = None;
-        rest.raw_index_keys = None;
-        QsaRollback {
-            rest,
-            lengths: Some(lengths),
-        }
-    }
-
-    /// Restores the state `point` was taken from. Only valid for a point of
-    /// this state, with at most one forward in between.
-    pub(crate) fn roll_back(&mut self, point: &QsaRollback) -> Result<()> {
-        let Some(lengths) = point.lengths else {
-            *self = point.rest.clone();
-            return Ok(());
-        };
-        ensure!(
-            self.histories()
-                .into_iter()
-                .zip(lengths)
-                .all(|(history, len)| history.is_some() || len.is_none()),
-            "QSA history vanished during a forward"
-        );
-        let current = [
-            self.keys.take(),
-            self.values.take(),
-            self.raw_index_keys.take(),
-        ];
-        let mut restored = Vec::with_capacity(3);
-        for (history, len) in current.into_iter().zip(lengths) {
-            restored.push(match (history, len) {
-                (_, None) => None,
-                (Some(mut history), Some(len)) => {
-                    history.undo_append(len)?;
-                    Some(history)
-                }
-                (None, Some(_)) => unreachable!("checked above"),
-            });
-        }
-        *self = point.rest.clone();
-        self.raw_index_keys = restored.pop().unwrap();
-        self.values = restored.pop().unwrap();
-        self.keys = restored.pop().unwrap();
-        Ok(())
-    }
-}
-
-/// See [`QsaState::rollback_point`].
-#[derive(Clone)]
-pub struct QsaRollback {
-    /// The state, without its histories when `lengths` is set.
-    rest: QsaState,
-    /// Lengths of keys, values and raw indexer keys; `None` for an absent one.
-    lengths: Option<[Option<i32>; 3]>,
-}
 
 pub struct QsaAttention {
     q: Linear,
@@ -237,6 +40,66 @@ pub struct QsaAttention {
     cfg: FlashTextConfig,
     /// Dense fallback mask/scores are allowed only inside this reservation.
     scratch_bytes: usize,
+    /// Prefill with the M5 kernels: the tensor-unit kernel, and the grouped
+    /// kernel whose 1024-thread groups are qualified on M5 GPUs only.
+    grouped_prefill: bool,
+}
+
+/// Whether prefill scores index blocks on the GPU tensor units, which the
+/// shared scoring kernel needs.
+fn tensor_index_prefill() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        index_scores::tensor_prefill()
+            && crate::nn::m5_affine4::tensor_unit_available()
+            && mlx::metal::nax_available().unwrap_or(false)
+    })
+}
+
+/// Whether single-token decode reads only the selected pages.
+/// `IRONMLX_FLASH_SPARSE_DECODE=dense` keeps the masked native attention.
+fn sparse_decode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE
+        .get_or_init(|| std::env::var("IRONMLX_FLASH_SPARSE_DECODE").map_or(true, |m| m != "dense"))
+}
+
+/// Indexed prefill attention on an M5 GPU: the tensor-unit kernel, or with
+/// `IRONMLX_FLASH_QSA_PREFILL=grouped` the SIMD grouped kernel.
+fn m5_prefill_on(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    selected: &Array,
+    ends: &Array,
+    ratio: i32,
+    target: StreamOrDevice,
+) -> Result<Option<Array>> {
+    static TENSOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let tensor = *TENSOR.get_or_init(|| {
+        std::env::var("IRONMLX_FLASH_QSA_PREFILL").map_or(true, |m| m != "grouped")
+    });
+    if tensor {
+        if let Some(out) = crate::models::flash_core::qsa_tensor_prefill::prefill_on(
+            q, k, v, selected, ends, ratio, target,
+        )? {
+            return Ok(Some(out));
+        }
+    }
+    crate::models::flash_core::qsa_grouped_prefill::prefill_on(
+        q, k, v, selected, ends, ratio, target,
+    )
+}
+
+/// Whether this GPU runs the M5 prefill kernels. `IRONMLX_FLASH_QSA_PREFILL
+/// =generic` keeps the reference kernel.
+fn grouped_prefill() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("IRONMLX_FLASH_QSA_PREFILL").map_or(true, |m| m != "generic")
+            && crate::nn::m5_affine4::tensor_unit_available()
+            && mlx::metal::nax_available().unwrap_or(false)
+    })
 }
 
 fn positions(start: i32, length: i32, stride: i32) -> Result<Array> {
@@ -289,13 +152,6 @@ fn decode_mask_on(
     Ok(row.reshape_on([1, 1, 1, total], target)?)
 }
 
-fn append(old: &Option<Array>, new: &Array, axis: i32, target: StreamOrDevice) -> Result<Array> {
-    Ok(match old {
-        Some(old) => concatenate_on(&[old, new], axis, target)?,
-        None => new.clone(),
-    })
-}
-
 impl QsaAttention {
     pub fn from_weights(
         source: &(impl WeightSource + ?Sized),
@@ -313,12 +169,19 @@ impl QsaAttention {
         };
         let rope = &cfg.rope_parameters;
         let rotary = cfg.head_dim as f32 * rope.partial_rotary_factor;
+        let projections = [
+            linear("q_proj")?,
+            linear("k_proj")?,
+            linear("v_proj")?,
+            linear("indexer.index_qk_proj")?,
+        ];
+        let [q, k, v, index] = projections;
         Ok(Self {
-            q: linear("q_proj")?,
-            k: linear("k_proj")?,
-            v: linear("v_proj")?,
+            q,
+            k,
+            v,
             out: linear("o_proj")?,
-            index: linear("indexer.index_qk_proj")?,
+            index,
             q_norm: norm("q_norm", cfg.head_dim)?,
             k_norm: norm("k_norm", cfg.head_dim)?,
             index_q_norm: norm("indexer.q_layernorm", cfg.indexer_head_dim)?,
@@ -339,17 +202,40 @@ impl QsaAttention {
             )?,
             cfg: cfg.clone(),
             scratch_bytes,
+            grouped_prefill: grouped_prefill(),
         })
     }
 
+    /// Whether this decode step attends through the sparse decode kernel,
+    /// which reads only the selected pages of a resident history.
+    fn indexed_decode(&self, state: &QsaState, seq: i32, verify: bool, dtype: Dtype) -> bool {
+        let cfg = &self.cfg;
+        seq == 1
+            && !verify
+            && sparse_decode()
+            // Two-pass decode lengths, with the page bitmap within the
+            // threadgroup memory budget.
+            && (4095..512 * 1024).contains(&state.offset)
+            && cfg.indexer_compress_ratio == 4
+            && cfg.head_dim == 256
+            && cfg.num_key_value_heads == 2
+            && dtype == Dtype::Bfloat16
+            && !state.uses_paged_at(state.offset + seq, cfg.num_key_value_heads, cfg.head_dim)
+    }
+
+    /// Block selection of this chunk, and for an indexed decode step the
+    /// page bitmap when the selection produced one.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn sparse_mask_on(
         &self,
         projected: &Array,
         state: &mut QsaState,
         seq: i32,
         chunk_positions: &Array,
+        verify: bool,
+        indexed: bool,
         target: StreamOrDevice,
-    ) -> Result<(Option<Array>, Option<Array>)> {
+    ) -> Result<(Option<Array>, Option<Array>, Option<Array>)> {
         let cfg = &self.cfg;
         let hd = cfg.indexer_head_dim;
         let heads = cfg.indexer_n_heads;
@@ -357,7 +243,17 @@ impl QsaAttention {
         let raw = projected
             .slice(&[0, 0, heads, 0][..], &[1, seq, heads + 1, hd][..])?
             .reshape_on([1, seq, hd], target)?;
-        history::append_on(&mut state.raw_index_keys, &raw, 1, state.cap, target)?;
+        let frozen = state
+            .raw_prefix
+            .as_ref()
+            .map_or(0, |a| a.shape().as_slice()[1]);
+        history::append_on(
+            &mut state.raw_index_keys,
+            &raw,
+            1,
+            state.cap - frozen,
+            target,
+        )?;
         // Read by position below the history length, so spare rows are fine.
         let raw = state.raw_index_keys.as_ref().unwrap().buffer().clone();
         let total = state.offset + seq;
@@ -366,7 +262,7 @@ impl QsaAttention {
         let picks = cfg.indexer_budget / ratio;
         if blocks <= picks {
             if seq == 1 {
-                return Ok((None, None));
+                return Ok((None, None, None));
             }
             let mut selected = Vec::with_capacity(seq as usize * picks as usize);
             for t in 0..seq {
@@ -377,88 +273,188 @@ impl QsaAttention {
             return Ok((
                 None,
                 Some(Array::try_from((selected.as_slice(), [1, seq, picks]))?),
+                None,
             ));
         }
-        let required = (seq as usize)
-            .checked_mul(total as usize)
-            .and_then(|n| n.checked_mul(4))
+        // Block scores take `seq * total * 4` bytes. An image keeps its whole
+        // placeholder run in one prefill chunk, which can exceed the reserved
+        // scratch; such chunks score and select their query rows in tiles.
+        // Every row's selection depends only on its own position, so tiling
+        // returns the same blocks.
+        let row_bytes = (total as usize)
+            .checked_mul(4)
             .ok_or_else(|| anyhow::anyhow!("QSA scratch overflow"))?;
-        ensure!(
-            required <= self.scratch_bytes && required / 4 <= i32::MAX as usize,
-            "QSA mask exceeds scratch reservation; chunk prefill"
-        );
+        let tile_rows = (self.scratch_bytes / row_bytes)
+            .min(i32::MAX as usize / total as usize)
+            .min(seq as usize) as i32;
+        ensure!(tile_rows > 0, "QSA mask exceeds scratch reservation");
         let query = projected.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
-        let query = grouped_residual_rms_on(&query, &self.index_q_norm, target)?;
-        let query = transpose_axes_on(&query, [0, 2, 1, 3], target)?;
-        let (cos, sin) = self.index_rope.cos_sin(chunk_positions)?;
-        let (query, _) = self.index_rope.apply(&query, &query, &cos, &sin)?;
-        let previous = state
-            .block_keys
-            .as_ref()
-            .map_or(0, |x| x.shape().as_slice()[2]);
+        let query = {
+            let query = grouped_residual_rms_on(&query, &self.index_q_norm, target)?;
+            let query = transpose_axes_on(&query, [0, 2, 1, 3], target)?;
+            let (cos, sin) = self.index_rope.cos_sin(chunk_positions)?;
+            self.index_rope.apply(&query, &query, &cos, &sin)?.0
+        };
+        let count = |a: &Option<Array>| a.as_ref().map_or(0, |v| v.shape().as_slice()[2]);
+        let previous = count(&state.block_keys) + count(&state.block_tail);
         ensure!(previous <= blocks, "QSA block cache exceeds raw history");
-        let pooled = if previous < blocks {
+        if previous < blocks {
+            let raw = raw.slice_on(
+                [0, previous * ratio - frozen, 0],
+                [1, blocks * ratio - frozen, hd],
+                target,
+            )?;
+            let start = previous * ratio;
+            let frozen_positions = state
+                .position_prefix
+                .as_ref()
+                .map_or(0, |p| p.shape().as_slice()[2]);
+            // A restored prefix can lack a pooled index. Reconstruct only when
+            // the requested interval crosses the frozen position boundary.
+            let complete;
+            let (history, origin) = if start < frozen_positions {
+                complete = state.position_history_on(target)?;
+                (complete.as_ref().context("QSA position history")?, 0)
+            } else {
+                (
+                    state.positions.as_ref().context("QSA position tail")?,
+                    frozen_positions,
+                )
+            };
+            let block_positions = mlx::ops::indexing::slice_strided_on(
+                history,
+                &[0, 0, start - origin][..],
+                &[3, 1, blocks * ratio - origin][..],
+                &[1, 1, ratio][..],
+                target,
+            )?;
             let pooled = raw
-                .slice(&[0, previous * ratio, 0][..], &[1, blocks * ratio, hd][..])?
                 .reshape_on([1, blocks - previous, ratio, hd], target)?
                 .astype_on(Dtype::Float32, target)?
                 .mean_on(2, false, target)?
                 .astype_on(raw.dtype(), target)?;
             let pooled = grouped_residual_rms_on(&pooled, &self.index_k_norm, target)?
                 .reshape_on([1, 1, blocks - previous, hd], target)?;
-            let block_positions = mlx::ops::indexing::slice_strided_on(
-                state.positions.as_ref().expect("QSA position history"),
-                &[0, 0, previous * ratio][..],
-                &[3, 1, blocks * ratio][..],
-                &[1, 1, ratio][..],
-                target,
-            )?;
             let (cos, sin) = self.index_rope.cos_sin(&block_positions)?;
             let (pooled, _) = self.index_rope.apply(&pooled, &pooled, &cos, &sin)?;
-            append(&state.block_keys, &pooled, 2, target)?
-        } else {
-            state.block_keys.as_ref().unwrap().clone()
-        };
-        state.block_keys = Some(pooled.clone());
-        let keys_t = transpose_axes_on(
-            &pooled.astype_on(Dtype::Float32, target)?,
-            [0, 1, 3, 2],
-            target,
-        )?;
-        let scores = mlx::ops::matmul::matmul_on(
-            &query.astype_on(Dtype::Float32, target)?,
-            &keys_t,
-            target,
-        )?;
-        let zero = Array::try_from((&[0f32][..], ()))?;
-        let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
-        let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
-        let scores = divide_on(&scores, &scale, target)?;
-        let mut valid = Vec::with_capacity((seq * blocks) as usize);
-        for t in 0..seq {
-            for block in 0..blocks {
-                valid.push(block < (state.offset + t + 1) / ratio);
+            if state.raw_prefix.is_some() && state.block_keys.is_some() {
+                state.block_tail = Some(append(&state.block_tail, &pooled, 2, target)?);
+            } else {
+                state.block_keys = Some(append(&state.block_keys, &pooled, 2, target)?);
             }
         }
-        let valid = Array::try_from((valid.as_slice(), [1, seq, blocks]))?;
-        let neginf = Array::try_from((&[f32::NEG_INFINITY][..], ()))?;
-        let scores = mlx::ops::indexing::where_on(&valid, &scores, &neginf, target)?;
-        let selected = mlx::ops::sort::argpartition_on(&scores, -picks, -1, target)?
-            .slice(&[0, 0, blocks - picks][..], &[1, seq, blocks][..])?
-            .astype_on(Dtype::Int32, target)?;
-        // Sentinels must precede real blocks after sorting, including future
-        // blocks invalidated independently for every causal query position.
-        let counts: Vec<i32> = (0..seq).map(|t| (state.offset + t + 1) / ratio).collect();
-        let counts = Array::try_from((counts.as_slice(), [1, seq, 1]))?;
-        let valid = selected.less_on(&counts, target)?;
-        let sentinel = Array::try_from((&[-1_i32][..], ()))?;
-        let selected = mlx::ops::indexing::where_on(&valid, &selected, &sentinel, target)?;
-        if seq > 1 || state.uses_paged_at(total, cfg.num_key_value_heads, cfg.head_dim) {
-            return Ok((None, Some(selected)));
+        state.retained_block_ratio = None;
+        ensure!(state.block_keys.is_some(), "missing pooled QSA keys");
+        // Selects blocks for `rows` query rows whose first row sits at
+        // `offset`; `query` holds exactly those rows on axis 2. Prefill rows
+        // score on the shared fused kernels and select with the shared page
+        // selection, which keeps the same pages as the partition below in
+        // logical page order. Decode and verification windows keep the
+        // partition.
+        let select_rows = |query: &Array, offset: i32, rows: i32| -> Result<_> {
+            let prefill = !verify && rows > 4;
+            let pooled = state
+                .pooled_keys_on(target)?
+                .context("missing pooled QSA keys")?;
+            // The decode score kernel rounds as MLX's FP32 matmul does.
+            let fused = if prefill && tensor_index_prefill() {
+                index_scores::prefill_on(query, &pooled, target)?
+            } else if indexed {
+                let prefix = state
+                    .block_keys
+                    .as_ref()
+                    .context("missing pooled QSA keys")?;
+                index_scores::compute(query, prefix, state.block_tail.as_ref(), target)?
+            } else {
+                None
+            };
+            let scores = if let Some(scores) = fused {
+                scores
+            } else {
+                let keys_t = transpose_axes_on(
+                    &pooled.astype_on(Dtype::Float32, target)?,
+                    [0, 1, 3, 2],
+                    target,
+                )?;
+                let scores = mlx::ops::matmul::matmul_on(
+                    &query.astype_on(Dtype::Float32, target)?,
+                    &keys_t,
+                    target,
+                )?;
+                let reduced = if prefill {
+                    index_scores::reduce_heads(&scores, hd, target)?
+                } else {
+                    None
+                };
+                if let Some(scores) = reduced {
+                    scores
+                } else {
+                    let zero = Array::try_from((&[0f32][..], ()))?;
+                    let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
+                    let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
+                    divide_on(&scores, &scale, target)?
+                }
+            };
+            if prefill || indexed {
+                return index_scores::select_blocks_on(&scores, offset, rows, ratio, picks, target);
+            }
+            let mut valid = Vec::with_capacity((rows * blocks) as usize);
+            for t in 0..rows {
+                for block in 0..blocks {
+                    valid.push(block < (offset + t + 1) / ratio);
+                }
+            }
+            let valid = Array::try_from((valid.as_slice(), [1, rows, blocks]))?;
+            let neginf = Array::try_from((&[f32::NEG_INFINITY][..], ()))?;
+            let scores = mlx::ops::indexing::where_on(&valid, &scores, &neginf, target)?;
+            let selected = mlx::ops::sort::argpartition_on(&scores, -picks, -1, target)?
+                .slice(&[0, 0, blocks - picks][..], &[1, rows, blocks][..])?
+                .astype_on(Dtype::Int32, target)?;
+            // Sentinels must precede real blocks after sorting, including future
+            // blocks invalidated independently for every causal query position.
+            let counts: Vec<i32> = (0..rows).map(|t| (offset + t + 1) / ratio).collect();
+            let counts = Array::try_from((counts.as_slice(), [1, rows, 1]))?;
+            let valid = selected.less_on(&counts, target)?;
+            let sentinel = Array::try_from((&[-1_i32][..], ()))?;
+            Ok((
+                mlx::ops::indexing::where_on(&valid, &selected, &sentinel, target)?,
+                None,
+            ))
+        };
+        let (selected, flags) = if tile_rows >= seq {
+            select_rows(&query, state.offset, seq)?
+        } else {
+            // Even tiles keep every tile a multi-row prefill selection, which
+            // has no decode flags. Each tile is evaluated before the next is
+            // scored so only one tile's scores are alive.
+            let tiles = (seq + tile_rows - 1) / tile_rows;
+            let step = (seq + tiles - 1) / tiles;
+            let dims = query.shape().as_slice().to_vec();
+            ensure!(dims.len() == 4 && dims[2] == seq, "QSA index query layout");
+            let mut parts = Vec::with_capacity(tiles as usize);
+            let mut start = 0;
+            while start < seq {
+                let rows = step.min(seq - start);
+                let rows_query = query.slice_on(
+                    [0, 0, start, 0],
+                    [dims[0], dims[1], start + rows, dims[3]],
+                    target,
+                )?;
+                let (part, _) = select_rows(&rows_query, state.offset + start, rows)?;
+                mlx::transforms::eval(&[&part])?;
+                parts.push(part);
+                start += rows;
+            }
+            let parts = parts.iter().collect::<Vec<_>>();
+            (mlx::ops::shape::concatenate_on(&parts, 1, target)?, None)
+        };
+        if seq > 1 || indexed || state.uses_paged_at(total, cfg.num_key_value_heads, cfg.head_dim) {
+            return Ok((None, Some(selected), flags));
         }
         Ok((
             Some(decode_mask_on(&selected, total, ratio, target)?),
             Some(selected),
+            None,
         ))
     }
 
@@ -476,6 +472,17 @@ impl QsaAttention {
         input: &Array,
         cache: &mut QsaState,
         position_ids: Option<&Array>,
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        self.forward_window_on(input, cache, position_ids, false, target)
+    }
+
+    pub(super) fn forward_window_on(
+        &self,
+        input: &Array,
+        cache: &mut QsaState,
+        position_ids: Option<&Array>,
+        verify: bool,
         target: StreamOrDevice,
     ) -> Result<Array> {
         let shape = input.shape();
@@ -503,41 +510,59 @@ impl QsaAttention {
             None => positions(cache.offset, seq, 1)?,
         };
         let mut state = cache.clone();
-        state.positions = Some(append(&state.positions, &chunk_positions, 2, target)?);
-        let (mask, selected) = self.sparse_mask_on(
-            &self.index.forward_on(input, target)?,
-            &mut state,
-            seq,
+        state.append_positions_on(
             &chunk_positions,
+            false,
+            self.cfg.indexer_compress_ratio,
             target,
         )?;
         let cfg = &self.cfg;
         let heads = cfg.num_attention_heads;
         let kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        let q_gate = self
-            .q
-            .forward_on(input, target)?
-            .reshape_on([1, seq, heads, 2 * hd], target)?;
+        let query = self.q.forward_on(input, target)?;
+        let key = self.k.forward_on(input, target)?;
+        let value = self.v.forward_on(input, target)?;
+        let index = self.index.forward_on(input, target)?;
+
+        let q_gate = query.reshape_on([1, seq, heads, 2 * hd], target)?;
         let q = q_gate.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
-        let gate = q_gate
-            .slice(&[0, 0, 0, hd][..], &[1, seq, heads, 2 * hd][..])?
-            .reshape_on([1, seq, heads * hd], target)?;
-        let q = grouped_residual_rms_on(&q, &self.q_norm, target)?;
-        let k = self
-            .k
-            .forward_on(input, target)?
-            .reshape_on([1, seq, kv, hd], target)?;
-        let k = grouped_residual_rms_on(&k, &self.k_norm, target)?;
-        let q = transpose_axes_on(&q, [0, 2, 1, 3], target)?;
-        let k = transpose_axes_on(&k, [0, 2, 1, 3], target)?;
-        let v = self
-            .v
-            .forward_on(input, target)?
-            .reshape_on([1, seq, kv, hd], target)?;
+        let gate = q_gate.slice(&[0, 0, 0, hd][..], &[1, seq, heads, 2 * hd][..])?;
+        let k = key.reshape_on([1, seq, kv, hd], target)?;
+        let indexed = self.indexed_decode(&state, seq, verify, q.dtype());
+        let (mask, selected, flags) = self.sparse_mask_on(
+            &index,
+            &mut state,
+            seq,
+            &chunk_positions,
+            verify,
+            indexed,
+            target,
+        )?;
+        let (q, k) = {
+            let q = transpose_axes_on(
+                &grouped_residual_rms_on(&q, &self.q_norm, target)?,
+                [0, 2, 1, 3],
+                target,
+            )?;
+            let k = transpose_axes_on(
+                &grouped_residual_rms_on(&k, &self.k_norm, target)?,
+                [0, 2, 1, 3],
+                target,
+            )?;
+            let (cos, sin) = self.rope.cos_sin(&chunk_positions)?;
+            self.rope.apply(&q, &k, &cos, &sin)?
+        };
+        let v = value.reshape_on([1, seq, kv, hd], target)?;
         let v = transpose_axes_on(&v, [0, 2, 1, 3], target)?;
-        let (cos, sin) = self.rope.cos_sin(&chunk_positions)?;
-        let (q, k) = self.rope.apply(&q, &k, &cos, &sin)?;
+        // Only the segmented layout keeps a resident prefix; Flash-Next
+        // attends over one contiguous history.
+        if state.resident_prefix.is_some() {
+            let (pk, pv) = state.resident_kv_on(target)?;
+            state.keys = Some(History::exact(pk, 2)?);
+            state.values = Some(History::exact(pv, 2)?);
+            state.resident_prefix = None;
+        }
         let attended = if state.uses_paged_at(state.offset + seq, kv, hd) {
             #[cfg(unix)]
             {
@@ -556,11 +581,17 @@ impl QsaAttention {
                     history
                 };
                 history.append(&k, &v, target)?;
+                let prefill = GroupedPrefill {
+                    ratio: cfg.indexer_compress_ratio,
+                    target,
+                };
                 let output = history.attention(
                     &q,
                     selected.as_ref(),
                     state.offset,
                     (hd as f32).powf(-0.5),
+                    (self.grouped_prefill && !verify)
+                        .then_some(&prefill as &dyn super::paged_qsa::PagedPrefill),
                     target,
                 )?;
                 state.paged = Some(history);
@@ -573,11 +604,24 @@ impl QsaAttention {
                 unreachable!()
             }
         } else {
-            history::append_on(&mut state.keys, &k, 2, state.cap, target)?;
-            history::append_on(&mut state.values, &v, 2, state.cap, target)?;
-            // A multi-token append leaves exact arrays for the prefill
-            // kernel. After a single token these may be strided views, which
-            // the single-query attention kernels read in place.
+            let tail_cap = state.cap
+                - state
+                    .resident_prefix
+                    .as_ref()
+                    .map_or(0, |(pk, _)| pk.shape().as_slice()[2]);
+            // Prefill chunks write into spare rows instead of copying the
+            // whole history at every chunk; the prefill kernels read the
+            // buffer itself. Verification and decode keep their appends.
+            let prefill = !verify && seq > 1;
+            let append = if prefill {
+                history::append_reserving_on
+            } else {
+                history::append_on
+            };
+            append(&mut state.keys, &k, 2, tail_cap, target)?;
+            append(&mut state.values, &v, 2, tail_cap, target)?;
+            // These may be strided views, which the single-query attention
+            // kernels read in place.
             let k = state.keys.as_ref().unwrap().view_on(target)?;
             let v = state.values.as_ref().unwrap().view_on(target)?;
             let mode = if mask.is_some() || seq == 1 {
@@ -585,19 +629,86 @@ impl QsaAttention {
             } else {
                 "causal"
             };
-            let attended = if seq > 1 {
-                let ends: Vec<i32> = (0..seq).map(|t| state.offset + t + 1).collect();
-                let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
-                super::qsa_kernel::prefill_on(
+            let attended = if let (true, Some(selected)) = (indexed, selected.as_ref()) {
+                // Gated in the kernel. The buffer's spare rows lie past the
+                // history, which the kernel never reads.
+                let k = state.keys.as_ref().unwrap().buffer().clone();
+                let v = state.values.as_ref().unwrap().buffer().clone();
+                let gated = crate::models::flash_core::ordinary_sdpa::decode(
+                    &q,
+                    &gate,
+                    &(k.clone(), v.clone()),
+                    (&k, &v),
+                    selected,
+                    flags.as_ref(),
+                    state.offset + 1,
+                    cfg.indexer_compress_ratio,
+                    target,
+                )?;
+                let gated = transpose_axes_on(&gated, [0, 2, 1, 3], target)?
+                    .reshape_on([1, seq, heads * hd], target)?;
+                let output = self.out.forward_on(&gated, target)?;
+                state.offset += seq;
+                *cache = state;
+                return Ok(output);
+            } else if verify && seq > 1 {
+                let selected = selected.as_ref().expect("verify block selection");
+                let picks = selected.shape().as_slice()[2];
+                let total = state.offset + seq;
+                let mut masks = Vec::with_capacity(seq as usize);
+                for pos in 0..seq {
+                    let end = state.offset + pos + 1;
+                    let row = selected.slice(&[0, pos, 0][..], &[1, pos + 1, picks][..])?;
+                    let mask = if end / cfg.indexer_compress_ratio <= picks {
+                        mlx::ops::constructors::ones_on([1, 1, 1, end], Dtype::Bool, target)?
+                    } else {
+                        decode_mask_on(&row, end, cfg.indexer_compress_ratio, target)?
+                    };
+                    masks.push(if end == total {
+                        mask
+                    } else {
+                        let padding = Array::zeros_on([1, 1, 1, total - end], Dtype::Bool, target)?;
+                        concatenate_on(&[&mask, &padding], 3, target)?
+                    });
+                }
+                let mask = concatenate_on(&masks.iter().collect::<Vec<_>>(), 2, target)?;
+                mlx::fast::scaled_dot_product_attention_on(
                     &q,
                     &k,
                     &v,
-                    selected.as_ref().expect("prefill selection"),
-                    &ends,
                     (hd as f32).powf(-0.5),
-                    cfg.indexer_compress_ratio,
+                    "",
+                    Some(&mask),
+                    None,
                     target,
                 )?
+            } else if seq > 1 {
+                let ends: Vec<i32> = (0..seq).map(|t| state.offset + t + 1).collect();
+                let ends = Array::try_from((ends.as_slice(), [1, seq]))?;
+                let pages = selected.as_ref().expect("prefill selection");
+                // Both prefill kernels read only selected positions before
+                // each query's end, so they take the buffer with its spare
+                // rows as it is.
+                let k = state.keys.as_ref().unwrap().buffer();
+                let v = state.values.as_ref().unwrap().buffer();
+                let grouped = if self.grouped_prefill {
+                    m5_prefill_on(&q, k, v, pages, &ends, cfg.indexer_compress_ratio, target)?
+                } else {
+                    None
+                };
+                match grouped {
+                    Some(attended) => attended,
+                    None => super::qsa_kernel::prefill_on(
+                        &q,
+                        k,
+                        v,
+                        pages,
+                        &ends,
+                        (hd as f32).powf(-0.5),
+                        cfg.indexer_compress_ratio,
+                        target,
+                    )?,
+                }
             } else {
                 mlx::fast::scaled_dot_product_attention_on(
                     &q,
@@ -614,13 +725,41 @@ impl QsaAttention {
         };
         let attended = transpose_axes_on(&attended, [0, 2, 1, 3], target)?
             .reshape_on([1, seq, heads * hd], target)?;
-        let output = self.out.forward_on(
-            &multiply_on(&attended, &gate.sigmoid_on(target)?, target)?,
-            target,
-        )?;
+        let gate = gate.reshape_on([1, seq, heads * hd], target)?;
+        let gated = multiply_on(&attended, &gate.sigmoid_on(target)?, target)?;
+        let output = self.out.forward_on(&gated, target)?;
         state.offset += seq;
         *cache = state;
         Ok(output)
+    }
+}
+
+/// The M5 prefill kernels over a paged history that one gather holds;
+/// longer histories keep the span fold.
+#[cfg(unix)]
+struct GroupedPrefill {
+    ratio: i32,
+    target: StreamOrDevice,
+}
+#[cfg(unix)]
+impl super::paged_qsa::PagedPrefill for GroupedPrefill {
+    fn whole(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        selected: &Array,
+        ends: &Array,
+    ) -> Result<Option<Array>> {
+        m5_prefill_on(q, k, v, selected, ends, self.ratio, self.target)
+    }
+    fn spans<'a>(
+        &'a self,
+        _q: &'a Array,
+        _selected: &Array,
+        _ends: &Array,
+    ) -> Result<Option<Box<dyn super::paged_qsa::SpanFold + 'a>>> {
+        Ok(None)
     }
 }
 
@@ -654,6 +793,45 @@ mod tests {
         state.positions = Some(filled(5.0, &[3, 1, 2]));
         state.offset = 2;
         state
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn segmented_qsa_trims_on_both_sides_of_the_prefill_boundary() {
+        let target = StreamOrDevice::default();
+        let mut state = QsaState::new(4096).unwrap();
+        let keys = filled(1.0, &[1, 2, 2048, 1]);
+        let values = filled(2.0, &[1, 2, 2048, 1]);
+        state.resident_prefix = Some((keys, values));
+        state.keys = Some(History::exact(filled(5.0, &[1, 2, 3, 1]), 2).unwrap());
+        state.values = Some(History::exact(filled(6.0, &[1, 2, 3, 1]), 2).unwrap());
+        state.raw_index_keys = Some(History::exact(filled(3.0, &[1, 2051, 1]), 1).unwrap());
+        state.block_keys = Some(filled(4.0, &[1, 1, 512, 1]));
+        state.retained_block_ratio = Some(4);
+        state.offset = 2051;
+        state.freeze_raw_on(4, target).unwrap();
+        for offset in [2050, 2048, 2047, 0] {
+            state.trim_on(offset, target).unwrap();
+            let (k, v) = state.resident_kv_on(target).unwrap();
+            assert_eq!(k.shape().as_slice(), [1, 2, offset, 1]);
+            assert_eq!(v.shape(), k.shape());
+            let got = k.to_vec::<f32>().unwrap();
+            for (i, &x) in got.iter().enumerate() {
+                assert_eq!(
+                    x,
+                    if i % (offset as usize) >= 2048 {
+                        5.0
+                    } else {
+                        1.0
+                    }
+                );
+            }
+            let raw = state.raw_keys_on(target).unwrap();
+            assert_eq!(raw.shape().as_slice(), [1, offset, 1]);
+            assert!(raw.to_vec::<f32>().unwrap().iter().all(|&x| x == 3.0));
+            assert_eq!(state.resident_prefix.is_some(), offset >= 2048);
+            assert_eq!(state.raw_prefix.is_some(), offset >= 2048);
+        }
     }
 
     fn append_one_position(state: &mut QsaState) {
@@ -700,6 +878,32 @@ mod tests {
             state.positions.as_ref().unwrap().shape().as_slice(),
             [3, 1, 2]
         );
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn pooled_keys_and_rope_positions_survive_a_segmented_rollback() -> Result<()> {
+        let t = StreamOrDevice::default();
+        let mut state = QsaState::new(4096)?;
+        state.offset = 2048;
+        state.block_keys = Some(filled(1., &[1, 1, 512, 1]));
+        state.block_tail = Some(filled(2., &[1, 1, 2, 1]));
+        state.retained_block_ratio = Some(4);
+        state.positions = Some(positions(0, 2048, 1)?);
+        state.append_positions_on(&positions(2048, 8, 1)?, true, 4, t)?;
+        state.offset += 8;
+        for end in [2056, 2052, 2048, 2044] {
+            state.trim_on(end, t)?;
+            let rope = state.position_history_on(t)?.unwrap().to_vec::<i32>()?;
+            assert_eq!(rope, (0..3).flat_map(|_| 0..end).collect::<Vec<_>>());
+            let blocks = state.pooled_keys_on(t)?.unwrap().to_vec::<f32>()?;
+            assert_eq!(blocks.len(), (end / 4) as usize);
+            assert!(blocks
+                .iter()
+                .enumerate()
+                .all(|(i, x)| *x == if i < 512 { 1. } else { 2. }));
+        }
+        Ok(())
     }
 
     #[test]

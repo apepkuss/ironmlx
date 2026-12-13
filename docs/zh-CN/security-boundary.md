@@ -34,14 +34,14 @@ OpenAI 兼容 API 仅接受严格的 `data:image/jpeg;base64,...`、PNG 或 WebP
 Anthropic 兼容 API 接受同样的受控 base64 source。IronMLX 永远不会抓取 HTTP/HTTPS
 图片 URL。跨机器客户端必须自行读取图片并上传内容。
 
-资源会在昂贵的预处理前限制：请求体 32 MiB、文本 2 MiB、每次最多 8 张图片、每张
-解码 10 MiB、总解码 24 MiB、宽高 8192 像素、单张像素 16,777,216、总像素 33,554,432、
+资源会在昂贵的预处理前限制：请求体 32 MiB、文本 16 MiB、每次最多 32 张图片（含之前消息里的图片）、每张
+解码 10 MiB、总解码 24 MiB、宽高 8192 像素、单张像素 16,777,216、总像素 134,217,728、
 单张 decoder 分配 96 MiB，以及最多 2 个并发预处理任务。
 
 通过检查的图片再按模型要求缩放。Qwen 模型保持宽高比，两边对齐到 32 像素，并把像素数调整到模型
 `preprocessor_config.json` 给出的范围内（Qwen3.x 为 65,536 到 16,777,216）。`ironmlx serve
---max-image-pixels` 可降低这个上限，默认 4,194,304。每 32×32 像素对应一个图像 token，
-默认每张图最多 4,096 个。
+--max-image-pixels` 可降低这个上限，默认 4,194,304，Qwen4 MoE 默认 8,388,608。每 32×32 像素对应一个图像 token，
+默认每张图最多 4,096 个（Qwen4 MoE 为 8,192 个）。图片超过这个上限时，响应带 `x-ironmlx-image-notice` 头，按图片在请求中的位置列出每张被缩小的图及其原始尺寸，例如 `downscaled to the 4194304-pixel limit: image 1 (4032x3024)`。
 
 ## 稳定安全错误码
 
@@ -55,11 +55,11 @@ Anthropic 兼容 API 接受同样的受控 base64 source。IronMLX 永远不会�
 | 413 | `image_encoded_too_large` | base64 值超过解码前上限 |
 | 413 | `image_decoded_too_large` | 单张解码图片超过 10 MiB |
 | 413 | `image_total_decoded_too_large` | 图片总解码大小超过 24 MiB |
-| 413 | `image_count_exceeded` | 图片数量超过 8 张 |
+| 413 | `image_count_exceeded` | 图片数量超过 32 张（含之前消息里的图片） |
 | 413 | `image_dimensions_exceeded` | 宽或高超过 8192 像素 |
 | 413 | `image_pixel_budget_exceeded` | 单张图片超过像素预算 |
 | 413 | `image_total_pixel_budget_exceeded` | 图片总像素超过预算 |
-| 413 | `text_content_too_large` | 请求文本超过 2 MiB |
+| 413 | `text_content_too_large` | 请求文本超过 16 MiB |
 | 400 | `image_decode_failed` | 图片无法在安全限制内解码 |
 
 LAN 认证包裹整个 router，新推理或管理 endpoint 默认受到保护，不依赖逐路由白名单。

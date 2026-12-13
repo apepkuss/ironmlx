@@ -118,6 +118,12 @@ impl PagedMoe {
             indices.extend(selected.astype_on(Dtype::Uint32, target)?.to_vec::<u32>()?);
             scores.push(score.reshape_on([seq, k], target)?);
         }
+        // Reading the routes waited on every earlier forward, so batches the
+        // previous layer deferred are no longer read.
+        self.store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?
+            .release_deferred();
         let flat = mlx::ops::shape::concatenate_on(&inputs.iter().collect::<Vec<_>>(), 1, target)?
             .reshape_on([-1, self.cfg.hidden_size], target)?;
         let scores =
@@ -234,7 +240,12 @@ impl PagedMoe {
             compact
                 .set_paged_reference_rows((group.pieces[0].end - group.pieces[0].start) as i32)?;
             let output = compact.apply_experts(&x, &local, &score, target, layer)?;
-            output.eval()?;
+            // A lone decode group stays lazy: the next layer's route read
+            // waits for it, and the store keeps its experts pinned until then.
+            let defer = groups.len() == 1 && !crate::core::paging_stats::is_prefill();
+            if !defer {
+                output.eval()?;
+            }
             let mut offset = 0;
             for piece in &group.pieces {
                 let len = (piece.end - piece.start) as i32;
@@ -245,11 +256,16 @@ impl PagedMoe {
                 offset += len;
             }
             drop(compact);
-            drop(batch);
-            self.store
+            let mut store = self
+                .store
                 .lock()
-                .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?
-                .finished_batch();
+                .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+            if defer {
+                store.defer(batch);
+            } else {
+                drop(batch);
+            }
+            store.finished_batch();
         }
         let routed =
             mlx::ops::shape::concatenate_on(&outputs.values().collect::<Vec<_>>(), 0, target)?;

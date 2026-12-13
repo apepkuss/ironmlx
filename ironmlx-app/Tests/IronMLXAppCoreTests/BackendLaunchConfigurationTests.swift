@@ -646,7 +646,8 @@ private func dflash2LaunchArguments(config appConfig: AppConfig) -> [String] {
     let disabled = BackendLaunchConfiguration(executableURL: URL(fileURLWithPath: "/tmp/ironmlx"), host: "127.0.0.1", port: 9068, options: BackendLaunchOptions(config: AppConfig(prefixSaveMode: "auto", cacheEnable: false)))
     #expect(!disabled.arguments.contains("--prefix-save-mode"))
     #expect(!disabled.arguments.contains("--paged-prefix-cache-dir"))
-    #expect(BackendLaunchOptions(config: AppConfig()).prefixSaveMode == "sync")
+    #expect(BackendLaunchOptions(config: AppConfig()).prefixSaveMode == "auto")
+    #expect(BackendLaunchOptions(config: AppConfig(prefixSaveMode: "sync")).prefixSaveMode == "sync")
     let roundtrip = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(app))
     #expect(roundtrip.prefixSaveMode == "auto")
 }

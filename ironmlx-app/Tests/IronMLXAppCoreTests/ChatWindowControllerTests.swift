@@ -25,7 +25,7 @@ private actor OneModelManager: BackendModelManaging {
     func fetchHealthz() async throws -> HealthzSnapshot { throw Unavailable() }
     func loadModel(
         model _: String, modelDir _: String, setDefault _: Bool, maxCacheCap _: Int?, pinned _: Bool,
-        promptLookup _: BackendPromptLookupConfig?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
+        promptLookup _: BackendPromptLookupConfig?, ngramTable _: String?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse { throw Unavailable() }
     func unloadModel(model _: String, modelDir _: String?) async throws -> BackendModelAdminResponse { throw Unavailable() }
     func setDefaultModel(_: String) async throws -> BackendModelAdminResponse { throw Unavailable() }
@@ -47,7 +47,7 @@ private actor LoadingModelManager: BackendModelManaging {
     func fetchHealthz() async throws -> HealthzSnapshot { throw Unavailable() }
     func loadModel(
         model _: String, modelDir _: String, setDefault _: Bool, maxCacheCap _: Int?, pinned _: Bool,
-        promptLookup _: BackendPromptLookupConfig?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
+        promptLookup _: BackendPromptLookupConfig?, ngramTable _: String?, audio _: BackendAudioResources?, decision _: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse { throw Unavailable() }
     func unloadModel(model _: String, modelDir _: String?) async throws -> BackendModelAdminResponse { throw Unavailable() }
     func setDefaultModel(_: String) async throws -> BackendModelAdminResponse { throw Unavailable() }

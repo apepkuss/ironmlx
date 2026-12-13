@@ -9,7 +9,7 @@ use crate::core::vision::{
     estimate_transformer_vision_prefill_tensor_bytes, DenseVlMethods, VisionPrefillMemoryProfile,
 };
 use crate::core::Loader;
-use crate::models::vision::VisionSlot;
+use crate::models::vision::{VisionNumerics, VisionSlot};
 use crate::nn::{AttnKind, Linear, Mtp, MtpStepOutput};
 use crate::Result;
 
@@ -131,7 +131,8 @@ impl Qwen35Model {
         } else {
             Some(Linear::from_loader(loader, "lm_head")?)
         };
-        let vision = VisionSlot::from_loader(loader, cfg.vision_config.as_ref())?;
+        let vision =
+            VisionSlot::from_loader(loader, cfg.vision_config.as_ref(), VisionNumerics::Default)?;
         let text = Qwen35TextModel::from_loader_dflash2(loader, cfg)?;
         let mut model = Self {
             ane_context: crate::nn::ane_ffn::context(),
@@ -397,7 +398,8 @@ impl Qwen35Model {
         // lightweight sentinel rather than attempting VisionTower::from_loader and catching errors.
         // This avoids spurious error messages for text-only callers who use Loader::open (which
         // drops all vision_tower.* keys during sanitize).
-        let vision = VisionSlot::from_loader(loader, cfg.vision_config.as_ref())?;
+        let vision =
+            VisionSlot::from_loader(loader, cfg.vision_config.as_ref(), VisionNumerics::Default)?;
 
         let text = Qwen35TextModel::from_loader(loader, cfg)?;
         Ok(Self {
