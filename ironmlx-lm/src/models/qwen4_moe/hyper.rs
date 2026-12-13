@@ -101,16 +101,6 @@ impl HyperWeights {
         {
             return super::ordinary_hc::mix_projected(&projected, normed, target);
         }
-        if self.down_inject.is_some()
-            && matches!(normed.shape().as_slice(), [1, 5..=i32::MAX, 8192])
-            && normed.dtype() == mlx::Dtype::Bfloat16
-            && self.streams == 4
-            && self.hidden == 2048
-            && projected.shape() == normed.shape()
-            && projected.dtype() == normed.dtype()
-        {
-            return super::qwen4_m5::prefill_mix_on(&projected, normed, target);
-        }
         math::hc_mix_on(&projected, normed, self.streams, self.hidden, target)
     }
 
@@ -253,9 +243,9 @@ impl HyperWeights {
         target: StreamOrDevice,
     ) -> Result<(Array, Array)> {
         let down = self.down.forward_on(normed, target)?;
-        let mixed = self.mix_on(normed, &down, target)?;
-        let injection = super::qwen4_m5::prefill_injection_on(normed, inject, target)?;
-        Ok((mixed, injection))
+        let activated = math::hc_activate_on(&down, &self.stream_count, target)?;
+        let projected = self.up.forward_on(&activated, target)?;
+        super::qwen4_m5::prefill_mix_injection_on(&projected, normed, inject, target)
     }
 
     pub fn branch_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<HyperBranch> {

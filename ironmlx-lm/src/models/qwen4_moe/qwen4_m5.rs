@@ -544,32 +544,6 @@ pub(crate) fn router_on(x: &Array, weight: &Array, target: StreamOrDevice) -> Re
     Ok(out.take_at(0)?)
 }
 
-pub(super) fn prefill_mix_on(gates: &Array, norm: &Array, t: StreamOrDevice) -> Result<Array> {
-    use std::sync::OnceLock;
-    static SLOT: OnceLock<mlx::MetalKernel> = OnceLock::new();
-    if SLOT.get().is_none() {
-        let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_m5_prefill_mix")
-            .inputs(&["gates", "norm"])
-            .outputs(&["y"])
-            .source(include_str!("qwen4_m5_prefill_mix.metal"))
-            .build()?;
-        let _ = SLOT.set(kernel);
-    }
-    let m = norm.shape().as_slice()[1];
-    let mut out = SLOT
-        .get()
-        .unwrap()
-        .dispatch_builder()
-        .inputs(&[gates, norm])
-        .output_shapes(&[mlx::Shape::from([1, m, 2048])])
-        .output_dtypes(&[norm.dtype()])
-        .grid(512, m, 1)
-        .threadgroup(256, 1, 1)
-        .stream(t)
-        .dispatch()?;
-    Ok(out.take_at(0)?)
-}
-
 pub(crate) struct SharedStage {
     activation: Array,
     probability: Array,
@@ -1783,25 +1757,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial(mlx_metal)]
-    fn hc_chunk_mix_matches_the_op_chain() -> Result<()> {
-        if let Ok(root) = std::env::var("MLX_DIR") {
-            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
-        }
-        use crate::models::flash_core::math as fm;
-        let t = StreamOrDevice::Default;
-        for (seq, seed) in [(5, 10), (37, 20), (2048, 30)] {
-            let gates = chunk_noise(&[1, seq, 8192], seed, 3.0)?;
-            let normed = chunk_noise(&[1, seq, 8192], seed + 1, 2.0)?;
-            let chain = fm::hc_mix_on(&gates, &normed, 4, 2048, t)?;
-            let kernel = prefill_mix_on(&gates, &normed, t)?;
-            assert_eq!(differing(&chain, &kernel)?, 0, "{seq} rows");
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[serial_test::serial(mlx_metal)]
-    fn hc_chunk_injection_matches_the_dequantized_projection() -> Result<()> {
+    fn hc_chunk_mix_and_injection_match_their_references() -> Result<()> {
         if let Ok(root) = std::env::var("MLX_DIR") {
             mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
         }
@@ -1830,9 +1786,14 @@ mod tests {
             .astype(Dtype::Float32)?
             .reshape([-1])?
             .to_vec::<f32>()?;
-        for (seq, seed) in [(5_usize, 10), (37, 20), (300, 30)] {
+        for (seq, seed) in [(5_usize, 10), (37, 20), (2048, 30)] {
             let x = chunk_noise(&[1, seq as i32, 8192], seed, 2.0)?;
-            let y = prefill_injection_arrays_on(&x, &packed, &scales, &biases, t)?;
+            let gates = chunk_noise(&[1, seq as i32, 8192], seed + 1, 3.0)?;
+            let (mixed, y) =
+                prefill_mix_injection_arrays_on(&gates, &x, &packed, &scales, &biases, t)?;
+            // The mix is the op chain's, bit for bit.
+            let chain = crate::models::flash_core::math::hc_mix_on(&gates, &x, 4, 2048, t)?;
+            assert_eq!(differing(&chain, &mixed)?, 0, "mix, {seq} rows");
             assert_eq!(y.shape().as_slice(), [1, seq as i32, 4]);
             let got = y.astype(Dtype::Float32)?.reshape([-1])?.to_vec::<f32>()?;
             let x = x.astype(Dtype::Float32)?.reshape([-1])?.to_vec::<f32>()?;
@@ -1989,47 +1950,51 @@ mod tests {
     }
 }
 
-pub(super) fn prefill_injection_on(
-    x: &Array,
+/// A prefill chunk's branch input (the op chain's mix of the gated stream
+/// norms) and its injection gates, in one pass over the norms.
+pub(super) fn prefill_mix_injection_on(
+    gates: &Array,
+    norm: &Array,
     inject: &crate::nn::Linear,
     target: StreamOrDevice,
-) -> Result<Array> {
+) -> Result<(Array, Array)> {
     let p = inject
         .quantized_parts()
         .context("expected quantized HC injection")?;
     let bias = p.biases.context("expected affine HC injection")?;
-    prefill_injection_arrays_on(x, p.weight, p.scales, bias, target)
+    prefill_mix_injection_arrays_on(gates, norm, p.weight, p.scales, bias, target)
 }
 
-fn prefill_injection_arrays_on(
-    x: &Array,
+fn prefill_mix_injection_arrays_on(
+    gates: &Array,
+    norm: &Array,
     weight: &Array,
     scales: &Array,
     bias: &Array,
     target: StreamOrDevice,
-) -> Result<Array> {
+) -> Result<(Array, Array)> {
     use mlx::{MetalKernel, Shape};
     use std::sync::OnceLock;
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     if SLOT.get().is_none() {
-        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_inject")
-            .inputs(&["x", "w", "sc", "bias"])
-            .outputs(&["y"])
-            .source(include_str!("qwen4_m5_prefill_inject.metal"))
+        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_mix_inject")
+            .inputs(&["gates", "norm", "w", "sc", "bias"])
+            .outputs(&["mixed", "injection"])
+            .source(include_str!("qwen4_m5_prefill_mix_inject.metal"))
             .build()?;
         let _ = SLOT.set(kernel);
     }
-    let seq = x.shape().as_slice()[1];
+    let seq = norm.shape().as_slice()[1];
     let mut out = SLOT
         .get()
         .unwrap()
         .dispatch_builder()
-        .inputs(&[x, weight, scales, bias])
-        .output_shapes(&[Shape::from([1, seq, 4])])
-        .output_dtypes(&[x.dtype()])
+        .inputs(&[gates, norm, weight, scales, bias])
+        .output_shapes(&[Shape::from([1, seq, 2048]), Shape::from([1, seq, 4])])
+        .output_dtypes(&[norm.dtype(); 2])
         .grid(32, seq, 1)
         .threadgroup(32, 1, 1)
         .stream(target)
         .dispatch()?;
-    Ok(out.take_at(0)?)
+    Ok((out.take_at(0)?, out.take_at(0)?))
 }
