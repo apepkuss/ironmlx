@@ -1031,7 +1031,9 @@ impl Model for Qwen4TextModel {
             }),
             // QSA reads a bounded key budget, so a chunk never holds a dense
             // score matrix: see `load_plan::prefill_peak`.
-            prefill_peak: self.prefill_peak.filter(|_| self.active_pages.is_none()),
+            prefill_peak: self.prefill_peak.map(|peak| {
+                super::load_plan::scheduler_prefill_peak(peak, self.active_pages.is_some())
+            }),
         }
     }
     fn num_hidden_layers(&self) -> usize {

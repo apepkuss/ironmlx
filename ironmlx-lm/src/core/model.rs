@@ -59,6 +59,11 @@ pub struct PrefillPeak {
     /// Transient per token already in the context, e.g. history that a
     /// chunk's append copies before the old buffer is released.
     pub bytes_per_context_token: usize,
+    /// Transient per token of a pass for each token already in the context,
+    /// e.g. a row of scores over the whole context. A shorter chunk holds
+    /// less of it, which is what lets a chunk be shrunk to fit at a long
+    /// context.
+    pub bytes_per_token_per_context_token: usize,
     /// Persistent K/V a chunk appends per token, when the model knows it.
     /// 0: the uniform every-layer figure.
     pub kv_bytes_per_token: usize,
@@ -76,6 +81,11 @@ impl PrefillPeak {
             .saturating_add(self.bytes_per_token.saturating_mul(pass))
             .saturating_add(self.bytes_per_chunk_token.saturating_mul(query))
             .saturating_add(self.bytes_per_context_token.saturating_mul(kv_len))
+            .saturating_add(
+                self.bytes_per_token_per_context_token
+                    .saturating_mul(pass)
+                    .saturating_mul(kv_len),
+            )
     }
 }
 

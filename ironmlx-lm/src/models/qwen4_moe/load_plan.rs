@@ -362,8 +362,7 @@ impl Qwen4LoadPlan {
         let temporary_for = |rows: usize, query: usize| -> Result<u64> {
             scratch
                 .checked_add(
-                    prefill_peak(chunk, rows, kv_per_token as usize).transient_bytes(query, 0)
-                        as u64,
+                    prefill_peak(rows, kv_per_token as usize).transient_bytes(query, 0) as u64,
                 )
                 .and_then(|n| n.checked_add(kv_per_token.checked_mul(query as u64)?))
                 .context("Flash temporary bytes overflow")
@@ -584,7 +583,7 @@ impl Qwen4LoadPlan {
             ple_cache_bytes: ple_cache as usize,
             ple_staging_bytes: 16 * MIB as usize,
             qsa_scratch_bytes: usize::try_from(scratch)?,
-            prefill_peak: prefill_peak(chunk, layer_major_rows, kv_per_token as usize),
+            prefill_peak: prefill_peak(layer_major_rows, kv_per_token as usize),
             request_cache_cost: request_cache_cost(tiered, budget.draft_bytes != 0),
             prefill_temporary_bytes: budget.temporary_bytes,
             paging,
@@ -776,18 +775,19 @@ pub const QWEN4_UNDRAFTED_FIXED_BYTES_PER_SEQUENCE: u64 = 512 * MIB;
 /// history appends.
 pub const QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN / 8;
 
-/// What one prefill forward of `chunk`-token chunks holds beyond the process
+/// What one prefill forward holds beyond the process
 /// footprint and the K/V it appends; `layer_major_rows` runs a window in
 /// passes of that many rows. Measured per forward (MLX peak over the active
 /// memory before it), 2048-token chunks resident and 16384-token windows
 /// paged, contexts to 240K: at most 2.6 GB plus 13.6 KB per context token,
 /// whatever the context capacity, every forward under this estimate by at
-/// least 0.57 GB. Each chunk row's QSA scores span the context (4 bytes a
-/// token) beside twice the copy-on-write history appends; at 1M context a
-/// 2048-token chunk adds 13.7 GiB over the footprint, under the 17 GiB this
-/// estimates.
+/// least 0.57 GB. Each row of a pass holds QSA scores over the context (4
+/// bytes a token) beside twice the copy-on-write history appends; at 1M
+/// context a 2048-token chunk adds 13.7 GiB over the footprint, under the
+/// 17 GiB this estimates. The scores are counted for the rows a chunk has:
+/// counted for a full chunk whatever its length, the last tokens of a 1M
+/// prompt were refused over an estimate of 15 GiB for a one-token chunk.
 pub(crate) fn prefill_peak(
-    chunk: usize,
     layer_major_rows: usize,
     kv_bytes_per_token: usize,
 ) -> crate::core::model::PrefillPeak {
@@ -801,10 +801,34 @@ pub(crate) fn prefill_peak(
         } else {
             super::text_model::LAYER_MAJOR_BYTES_PER_TOKEN
         },
-        bytes_per_context_token: chunk
-            .saturating_mul(4)
-            .saturating_add(2 * QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN as usize),
+        bytes_per_context_token: 2 * QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN as usize,
+        bytes_per_token_per_context_token: 4,
         kv_bytes_per_token,
+    }
+}
+
+/// The peak the scheduler plans a chunk with. Request K/V paged to SSD does
+/// not change what a chunk holds: QSA still scores the whole context from the
+/// indexer state in memory and gathers a bounded key budget. Such a model
+/// runs every chunk in one pass (`Qwen4TextModel::layer_major_rows`).
+/// Measured as [`prefill_peak`] was, 2048-token chunks with request K/V
+/// paged on M5 Max 128 GiB: 1.21 GiB at an empty context rising to 5.53 GiB
+/// at 1M with experts resident, and at most 2.84 GiB to 200K with experts on
+/// SSD; every forward under this estimate by at least 1.07 GiB. Without it
+/// the governor falls back to a dense score matrix for every head, about
+/// 60 GiB a chunk at 1M, and shrinks every chunk of a long prefill.
+pub(crate) fn scheduler_prefill_peak(
+    peak: crate::core::model::PrefillPeak,
+    pages_request_kv: bool,
+) -> crate::core::model::PrefillPeak {
+    if pages_request_kv {
+        crate::core::model::PrefillPeak {
+            pass_tokens: 0,
+            bytes_per_chunk_token: 0,
+            ..peak
+        }
+    } else {
+        peak
     }
 }
 
@@ -929,6 +953,49 @@ fn largest_default_context<L: PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_peak_counts_scores_for_the_rows_of_the_chunk() {
+        let gib = |bytes: usize| bytes as f64 / GIB as f64;
+        let peak = prefill_peak(0, 26_048);
+        // A full chunk at 1M: as measured against (13.7 GiB), unchanged.
+        let full = gib(peak.transient_bytes(2048, 1_018_148));
+        assert!((16.0..17.5).contains(&full), "{full} GiB");
+        // The one-token chunk that ends a 1M prompt holds one row of scores
+        // and the history copies, not a full chunk's 8 GiB of scores.
+        let last = gib(peak.transient_bytes(1, 1_018_148));
+        assert!((6.5..7.5).contains(&last), "{last} GiB");
+        // Halving a chunk gives back its share, so a chunk can be shrunk to
+        // fit.
+        let half = gib(peak.transient_bytes(1024, 1_018_148));
+        assert!(full - half > 4.5, "{full} -> {half} GiB");
+        // Layer-major windows hold one pass of rows, as before.
+        let windowed = prefill_peak(2048, 26_048);
+        assert_eq!(
+            windowed.transient_bytes(16_384, 240_000) - windowed.transient_bytes(16_384, 0),
+            240_000 * (2048 * 4 + 2 * QWEN4_PREFILL_BYTES_PER_CONTEXT_TOKEN as usize)
+        );
+    }
+
+    #[test]
+    fn paged_request_kv_keeps_a_measured_prefill_peak() {
+        let gib = |bytes: usize| bytes as f64 / GIB as f64;
+        let kv = 26_048;
+        // Resident request K/V: the plan's peak as it is.
+        let windowed = prefill_peak(2048, kv);
+        assert_eq!(scheduler_prefill_peak(windowed, false), windowed);
+
+        // Paged: one pass a chunk, whatever windows the plan chose.
+        let paged = scheduler_prefill_peak(windowed, true);
+        assert_eq!(paged, prefill_peak(0, kv));
+        // Above what a 2048-token chunk measured (GiB) at each context.
+        for (context, measured) in [(0, 1.21), (491_520, 2.91), (1_015_808, 5.53)] {
+            let planned = gib(paged.transient_bytes(2048, context));
+            assert!(planned >= measured + 1.0, "{context}: {planned} GiB");
+        }
+        // And far below a dense score matrix for 16 heads at 1M (61 GiB).
+        assert!(gib(paged.transient_bytes(2048, 1_015_808)) < 20.0);
+    }
 
     #[test]
     fn default_context_is_the_largest_step_that_keeps_the_plan_with_margin() {

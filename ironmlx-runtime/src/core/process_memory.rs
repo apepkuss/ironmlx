@@ -2672,6 +2672,7 @@ mod tests {
                 pass_tokens: 0,
                 bytes_per_chunk_token: 0,
                 bytes_per_context_token: 0,
+                bytes_per_token_per_context_token: 0,
                 kv_bytes_per_token: 0,
             }),
         };
@@ -2703,6 +2704,23 @@ mod tests {
                 - estimate_prefill_peak_growth(&copying, 2048, 0, 1),
             57_344_000
         );
+        // Scores over the context are held for the tokens of one pass: a
+        // one-token chunk at a long context holds almost none.
+        let scoring = |pass_tokens| ModelMeta {
+            prefill_peak: Some(PrefillPeak {
+                pass_tokens,
+                bytes_per_token_per_context_token: 4,
+                ..meta.prefill_peak.unwrap()
+            }),
+            ..meta
+        };
+        let grows = |meta: &ModelMeta, query| {
+            estimate_prefill_peak_growth(meta, query, 1_000_000, 1)
+                - estimate_prefill_peak_growth(meta, query, 0, 1)
+        };
+        assert_eq!(grows(&scoring(0), 2048), 4 * 2048 * 1_000_000);
+        assert_eq!(grows(&scoring(0), 1), 4 * 1_000_000);
+        assert_eq!(grows(&scoring(2048), 16_384), 4 * 2048 * 1_000_000);
         // A chunk run in passes holds one pass's transient plus what it
         // keeps for every token.
         let passes = ModelMeta {
