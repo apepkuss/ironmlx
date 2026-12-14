@@ -3073,7 +3073,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                 let scanner = scanner
                 let parameterStore = parameterStore
                 let loadActivity = loadActivity
-                let response = try await loadActivity.track(
+                var response = try await loadActivity.track(
                     model: model,
                     variant: loaded.mtpModelDir == nil ? .plain : .mtp,
                     origin: .dashboard,
@@ -3111,6 +3111,16 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         decision: parameterStore.parameters(for: model)?.decision
                     )
                     return try await loadActivity.loadThroughBackend(ticket, request: request)
+                }
+                if response.status == "reloaded", loaded.architecture == "qwen4_moe",
+                   let previous = loaded.paging,
+                   let current = response.loadedModels.first(where: { $0.id == loaded.id })?.paging {
+                    if previous.instanceId == current.instanceId {
+                        response.status = "sampling_updated"
+                    } else if previous.mode == "full", current.mode == "ssd" {
+                        response.warningCode = "qwen4_experts_paged"
+                        response.warning = "Qwen4 experts now use SSD. The M5 path and MTP are inactive."
+                    }
                 }
                 let json = try Self.jsonString(response)
                 await MainActor.run {

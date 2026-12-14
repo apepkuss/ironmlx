@@ -3550,6 +3550,15 @@ where
             decode_cadence_mid_chunk_cap,
             adaptive_policy,
         );
+        // Qwen4 traces capture expert weights. MLX erases a compiled
+        // function from its creator's cache, but replays here populate a
+        // separate thread-local cache. Drop those traces before Tokio
+        // parks this worker, so the next load can use the released memory.
+        if std::any::TypeId::of::<M>()
+            == std::any::TypeId::of::<ironmlx_lm::models::qwen4_moe::text_model::Qwen4TextModel>()
+        {
+            mlx::compile::clear_cache();
+        }
     });
 
     Ok(SchedulerActorHandle {

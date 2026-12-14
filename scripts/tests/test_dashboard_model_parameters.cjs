@@ -53,6 +53,27 @@ test('saving an ordinary model keeps output budget separate from the context lim
   assert.ok(!Object.hasOwn(page.payload, 'model_type'), 'readonly display must not save a type override');
 });
 
+test('sampling updates and degraded reloads report the effective result', () => {
+  const start = html.indexOf('  const I18N =');
+  const I18N = vm.runInNewContext(html.slice(start, html.indexOf('\n  };', start) + 5) + '\nI18N');
+  const notices = [];
+  const page = vm.createContext({
+    I18N, currentLang: 'zh-Hans', syncModelList() {},
+    t: key => I18N['zh-Hans'][key],
+    showToast: (message, level) => notices.push([message, level]),
+  });
+  vm.runInContext(extract('localizeWarningResult', 'localizeBackendErrorMessage'), page);
+  vm.runInContext(extract('onModelParamsReloaded', 'refreshModelList'), page);
+  page.onModelParamsReloaded(JSON.stringify({ success: true, status: 'sampling_updated' }));
+  page.onModelParamsReloaded(JSON.stringify({
+    success: true, status: 'reloaded', warning_code: 'qwen4_experts_paged', warning: 'SSD',
+  }));
+  assert.deepEqual(notices, [
+    ['采样参数已生效。', 'success'],
+    ['Qwen4 专家权重已改用 SSD，M5 专用通道和 MTP 已停用。', 'info'],
+  ]);
+});
+
 test('model parameter help explains the three capacity fields in each language', () => {
   const start = html.indexOf('  const I18N =');
   const dictionary = html.slice(start, html.indexOf('\n  };', start) + 5);

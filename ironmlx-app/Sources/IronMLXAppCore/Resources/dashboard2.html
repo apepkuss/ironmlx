@@ -7470,6 +7470,8 @@
       err_log_level_busy: "Wait for the log level change to finish.",
       cold_cache_too_large: "SSD cache limit was reduced to {max}GB to fit available disk space.",
       params_saved: "Model parameters saved.",
+      params_sampling_applied: "Sampling settings applied.",
+      warn_qwen4_experts_paged: "Qwen4 experts now use SSD. The M5 path and MTP are inactive.",
       params_reloaded: "Model parameters applied. The model has been reloaded.",
       params_reload_deferred: "Model parameters saved. The model is processing requests and will reload automatically when it becomes idle.",
       params_invalid_max_tokens: "MAX CONTEXT TOKENS must be a positive integer, or empty for Auto.",
@@ -8366,6 +8368,8 @@
       err_log_level_busy: "请等待日志级别修改完成。",
       cold_cache_too_large: "SSD 缓存限制已根据磁盘可用空间下调为 {max}GB。",
       params_saved: "模型参数已保存。",
+      params_sampling_applied: "采样参数已生效。",
+      warn_qwen4_experts_paged: "Qwen4 专家权重已改用 SSD，M5 专用通道和 MTP 已停用。",
       params_reloaded: "模型参数已生效，模型已重新加载。",
       params_reload_deferred: "模型参数已保存。该模型正在处理请求，将在空闲后自动重新加载。",
       params_invalid_max_tokens: "「最大上下文 Token 数」必须是正整数，或留空表示自动。",
@@ -9265,6 +9269,8 @@
       err_log_level_busy: "請等待日誌等級修改完成。",
       cold_cache_too_large: "SSD 快取限制已根據磁碟可用空間下調為 {max}GB。",
       params_saved: "模型參數已儲存。",
+      params_sampling_applied: "取樣參數已生效。",
+      warn_qwen4_experts_paged: "Qwen4 專家權重已改用 SSD，M5 專用通道和 MTP 已停用。",
       params_reloaded: "模型參數已生效，模型已重新載入。",
       params_reload_deferred: "模型參數已儲存。該模型正在處理請求，將在空閒後自動重新載入。",
       params_invalid_max_tokens: "「最大上下文 Token 數」必須是正整數，或留空表示自動。",
@@ -10164,6 +10170,8 @@
       err_log_level_busy: "ログレベルの変更が完了するまでお待ちください。",
       cold_cache_too_large: "SSDキャッシュ制限はディスク空き容量に合わせて {max}GB に下げられました。",
       params_saved: "モデルパラメータが保存されました。",
+      params_sampling_applied: "サンプリング設定を適用しました。",
+      warn_qwen4_experts_paged: "Qwen4 のエキスパート重みは SSD から読み込まれます。M5 専用処理と MTP は無効です。",
       params_reloaded: "モデルパラメータが適用され、モデルを再読み込みしました。",
       params_reload_deferred: "モデルパラメータを保存しました。モデルはリクエスト処理中のため、アイドル状態になった後に自動で再読み込みします。",
       params_invalid_max_tokens: "「最大コンテキストトークン数」は正の整数にするか、空欄で自動にしてください。",
@@ -11063,6 +11071,8 @@
       err_log_level_busy: "로그 수준 변경이 완료될 때까지 기다려 주세요.",
       cold_cache_too_large: "SSD 캐시 제한이 디스크 여유 공간에 맞춰 {max}GB로 낮아졌습니다.",
       params_saved: "모델 매개변수가 저장되었습니다.",
+      params_sampling_applied: "샘플링 설정을 적용했습니다.",
+      warn_qwen4_experts_paged: "Qwen4 전문가 가중치가 SSD로 전환되었습니다. M5 전용 경로와 MTP가 비활성화되었습니다.",
       params_reloaded: "모델 매개변수가 적용되었고 모델을 다시 로드했습니다.",
       params_reload_deferred: "모델 매개변수가 저장되었습니다. 모델이 요청을 처리 중이므로 유휴 상태가 되면 자동으로 다시 로드됩니다.",
       params_invalid_max_tokens: "'최대 컨텍스트 토큰 수'는 양의 정수이거나 비워 두어 자동으로 설정해야 합니다.",
@@ -13855,6 +13865,10 @@
         showToast(dict.params_reload_deferred || 'Model parameters saved. The model will reload when idle.', 'info');
       } else if (result.status === 'settings_updated') {
         showToast(t('asr_settings_applied'), 'success');
+      } else if (result.warning_code === 'qwen4_experts_paged') {
+        showToast(localizeWarningResult(result), 'info');
+      } else if (result.status === 'sampling_updated') {
+        showToast(t('params_sampling_applied'), 'success');
       } else if (result.status === 'reloaded') {
         showToast(dict.params_reloaded || 'Model parameters applied. The model has been reloaded.', 'success');
       } else if (result.warning) {

@@ -4650,18 +4650,21 @@ fn try_restore_paged_prefix_for_prompt_with_mtp_row<M: MtpSpeculativeModel>(
         return Ok(None);
     }
     let store = config.store();
+    let state_format = model.mtp_prefix_state_format(mtp, mtp_cache);
+    // Qwen4 saves the last hidden row and its complete draft state. On
+    // an exact hit it can project the first token directly from that row.
+    let whole = state_format.is_some() && config.continues_whole_prompt();
     let Some(candidates) = flash_tolerant_restore_candidates(
         store.as_ref(),
         prefix_lru_cache,
         config,
         main_cache,
         prompt_ids,
-        false,
+        whole,
     )?
     else {
         return Ok(None);
     };
-    let state_format = model.mtp_prefix_state_format(mtp, mtp_cache);
     let hidden_size = model.mtp_hidden_size(mtp);
     let hidden_dtype = model.mtp_hidden_dtype(mtp);
     for (restore_len, cached_len) in candidates {
@@ -4788,11 +4791,13 @@ fn try_restore_paged_prefix_for_prompt_with_mtp_row<M: MtpSpeculativeModel>(
 /// on disk too (`to_disk`), and whether a save that keeps only some
 /// boundaries keeps it (`preferred`): the prompt's split point, or when the
 /// whole prompt supersedes that, the whole prompt and the last checkpoint
-/// before it, which the same prompt sent again restores.
+/// before it. A model that can restore an exact match may omit the latter
+/// to make room for the full prompt.
 #[derive(Clone, Copy)]
 struct PrefillCheckpoint {
     to_disk: bool,
     preferred: bool,
+    before_whole: bool,
 }
 
 impl PrefillCheckpoint {
@@ -4811,12 +4816,14 @@ impl PrefillCheckpoint {
         if len == split && split_superseded {
             return None;
         }
-        let preferred = len == split
-            || (split_superseded
-                && (len == prompt_ids.len()
-                    || is_last_checkpoint_before_end(previous, len, prompt_ids.len())));
+        let before_whole = split_superseded
+            && len < prompt_ids.len()
+            && is_last_checkpoint_before_end(previous, len, prompt_ids.len());
+        let preferred =
+            len == split || before_whole || (split_superseded && len == prompt_ids.len());
         prefill_checkpoint_is_kept(cache, previous, len, prompt_ids.len(), preferred).then(|| {
             Self {
+                before_whole,
                 to_disk: prefill_checkpoint_goes_to_disk(
                     cache,
                     previous,
@@ -4827,6 +4834,13 @@ impl PrefillCheckpoint {
                 preferred,
             }
         })
+    }
+
+    fn defer_to_whole(self, config: &PagedPrefixCacheConfig, bytes: usize) -> bool {
+        self.before_whole
+            && config.root.is_some()
+            && config.save_mode == crate::core::cache::prefix_save::PrefixSaveMode::Auto
+            && !crate::core::cache::prefix_save::fits_adjacent_snapshots(bytes)
     }
 }
 
@@ -4918,6 +4932,13 @@ fn try_save_paged_prefix_for_prompt_with_mtp_row<M: MtpSpeculativeModel>(
         .any(|layer| layer.kind == ironmlx_lm::core::cache::prefix_payload::PrefixLayerKind::Flash)
     {
         // A Flash prefix is saved whole, like the ordinary Flash path.
+        // The next turn and exact retries can both use the whole Qwen4
+        // prompt. Keep just that boundary when adjacent snapshots cannot
+        // coexist within the async writer's budget. Decide before export:
+        // compacting the QSA histories can itself allocate a full copy.
+        if state_format.is_some() && checkpoint.defer_to_whole(config, spec.payload_bytes()) {
+            return Ok(None);
+        }
         let Some((mut entry, _)) = prefix_entry_for_row(main_cache, main_cache_row)? else {
             return Ok(None);
         };
@@ -14152,6 +14173,14 @@ impl<M: Model> Scheduler<M> {
                 state.cached_prompt_tokens.record(restore_len as usize);
             }
             pos = restore_len;
+            if model.mtp_prefix_state_format(mtp, &mtp_cache).is_some() {
+                // The store evaluates the durable QSA buffers before returning
+                // them. The restored row adopts those same buffers.
+                self.settle_restored_admission(id, restore_len as usize);
+                if pos == prompt_len_i32 {
+                    last_prompt_hidden = Some(restored_last_hidden.clone());
+                }
+            }
             mtp_prev_hidden = Some(restored_last_hidden);
         }
         let mut image_pad_cursor = 0;
@@ -20216,6 +20245,9 @@ impl<M: Model> Scheduler<M> {
                 state.cached_prompt_tokens.record(restore_len as usize);
             }
             chunk_start = restore_len;
+            if model.mtp_prefix_state_format(mtp, &mtp_cache).is_some() {
+                self.settle_restored_admission(id, restore_len as usize);
+            }
             mtp_prev_hidden = Some(restored_last_hidden.clone());
             if chunk_start >= prompt_len {
                 last_prompt_hidden = Some(restored_last_hidden);
@@ -23727,6 +23759,31 @@ mod tests {
 
     fn configure_local_test_metallib() {
         crate::test_metallib::configure_from_mlx_dir();
+    }
+
+    #[test]
+    fn only_the_adjacent_checkpoint_yields_to_a_whole_prompt() {
+        use crate::core::cache::prefix_save::PrefixSaveMode;
+        let config = PagedPrefixCacheConfig::new("unused", "whole", 2, 64)
+            .unwrap()
+            .with_save_mode(PrefixSaveMode::Auto)
+            .with_continues_whole_prompt(true);
+        let prompt = vec![1; 1_018_148];
+        let checkpoint =
+            |start, end| PrefillCheckpoint::after_chunk(Some(&config), &[], &prompt, start, end);
+        let large = 26_753_259_270;
+        let earlier = checkpoint(894_976, 897_024).unwrap();
+        assert!(!earlier.defer_to_whole(&config, large));
+        let adjacent = checkpoint(1_015_808, 1_017_856).unwrap();
+        assert!(adjacent.defer_to_whole(&config, large));
+        assert!(!adjacent.defer_to_whole(&config, 1024));
+        let sync = config.clone().with_save_mode(PrefixSaveMode::Sync);
+        assert!(!adjacent.defer_to_whole(&sync, large));
+        let ram = PagedPrefixCacheConfig::memory_only("whole", 2, 64).unwrap();
+        assert!(!adjacent.defer_to_whole(&ram, large));
+        assert!(checkpoint(1_017_856, 1_018_147).is_none());
+        let whole = checkpoint(1_018_147, 1_018_148).unwrap();
+        assert!(whole.preferred && whole.to_disk && !whole.defer_to_whole(&config, large));
     }
 
     #[test]

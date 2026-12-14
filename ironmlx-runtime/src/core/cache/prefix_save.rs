@@ -342,6 +342,13 @@ pub fn busy() -> bool {
         .get()
         .is_some_and(|c| c.state.lock().expect("prefix state").stats.pending_jobs > 0)
 }
+
+/// An idle writer may hold one oversized snapshot. Don't start one just
+/// before a second, equally large snapshot of the same prompt is due.
+pub(crate) fn fits_adjacent_snapshots(bytes: usize) -> bool {
+    controller().profile.admits(bytes, bytes, false)
+}
+
 /// Cancel model snapshots and immediately release queued (not active) jobs.
 /// The active writer checks cancellation between bounded writes and lock waits.
 pub fn cancel_model(model: &str) -> usize {

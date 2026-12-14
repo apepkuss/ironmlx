@@ -314,6 +314,27 @@ fn load_variant(model: &EngineModelConfig) -> LoadVariant {
     }
 }
 
+// Sampling defaults are read when a request is prepared. They do not
+// change the weights, the scheduler, or the prefix cache contract.
+fn only_sampling_changed(old: &EngineModelConfig, new: &EngineModelConfig) -> bool {
+    if old.sampling_defaults == new.sampling_defaults {
+        return false;
+    }
+    let mut updated = old.clone();
+    updated.sampling_defaults = new.sampling_defaults;
+    engine_model_config_fingerprint(&updated) == engine_model_config_fingerprint(new)
+}
+
+enum Replacement<'a> {
+    Load,
+    Reuse(EngineLease),
+    // Keep the previous snapshot protected from deletion through rollback.
+    Rebuild {
+        previous: &'a Arc<EngineSlot>,
+        _snapshot: Option<Arc<ModelSnapshotUseLease>>,
+    },
+}
+
 /// A slot load other callers can join. The outcome is published once the
 /// slot state holds the result.
 #[derive(Clone)]
@@ -1625,7 +1646,13 @@ impl EnginePoolState {
 
         let tracker = handle.tracker();
         match new_slot
-            .run_load(&self.inner, &tracker, outcome, EngineLoadTrigger::Control)
+            .run_load(
+                &self.inner,
+                &tracker,
+                outcome,
+                EngineLoadTrigger::Control,
+                old_slot.as_ref(),
+            )
             .await
         {
             Ok(lease) => {
@@ -1636,8 +1663,6 @@ impl EnginePoolState {
                 Ok(new_slot.control_result().await)
             }
             Err(error) => {
-                // A failed or cancelled reload restores the previous slot, so
-                // the model stays loaded with its earlier configuration.
                 let restored = self
                     .restore_replaced_slot(
                         &model_id,
@@ -2621,6 +2646,131 @@ impl EnginePoolInner {
 }
 
 impl EngineSlot {
+    /// The replacement is registered and the old slot is detached. Move a
+    /// Qwen4 engine across a sampling-only change. Otherwise release its
+    /// weights before the planner takes a fresh process memory sample.
+    async fn prepare_replacement<'a>(
+        &self,
+        old: &'a Arc<EngineSlot>,
+        tracker: &LoadTracker,
+        settler: &mut SlotLoadSettler,
+    ) -> Result<Replacement<'a>> {
+        let mut state = old.state.lock().await;
+        let EngineSlotState::Loaded {
+            engine,
+            snapshot_use_lease,
+            load_attempts,
+            ..
+        } = &mut *state
+        else {
+            return Ok(Replacement::Load);
+        };
+        if !matches!(engine.as_ref(), EngineVariant::Qwen4Moe(_)) {
+            return Ok(Replacement::Load);
+        }
+        anyhow::ensure!(
+            old.active_requests.load(Ordering::SeqCst) == 0 && engine.pending_requests() == 0,
+            "cannot replace a Qwen4 model with active requests"
+        );
+        tracker.checkpoint()?;
+        if only_sampling_changed(&old.model, &self.model) {
+            tracker.begin_finishing(LoadStage::StartingEngine)?;
+            let EngineVariant::Qwen4Moe(runtime) = Arc::make_mut(engine) else {
+                unreachable!()
+            };
+            runtime.sampling_defaults = self.model.sampling_defaults;
+            let lease = EngineLease::new(
+                engine.clone(),
+                self.model.default_max_output_tokens,
+                None,
+                snapshot_use_lease.clone(),
+            );
+            self.last_released_unix_ms.store(
+                old.last_released_unix_ms.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            *self
+                .ngram_table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = *old
+                .ngram_table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *self
+                .sequence_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = *old
+                .sequence_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut next = self.state.lock().await;
+            std::mem::swap(&mut *state, &mut *next);
+            self.publish_metrics_state(&next);
+            settler.publish(SlotLoadOutcome::Loaded);
+            tracing::info!(model = %self.model.id, "updated Qwen4 sampling defaults in place");
+            return Ok(Replacement::Reuse(lease));
+        }
+        let snapshot = snapshot_use_lease.clone();
+        let unloaded = EngineSlotState::Unloaded {
+            reason: EngineUnloadReason::Manual,
+            load_attempts: *load_attempts,
+            last_error: None,
+            changed_unix_ms: unix_time_ms(),
+        };
+        let previous_state = std::mem::replace(&mut *state, unloaded);
+        drop(state);
+        let id = old.model.id.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            drop(previous_state);
+            crate::core::cache::settle_process_async_prefix_store_model(&id);
+            mlx::transforms::clear_cache();
+            global_process_memory_governor().refresh_after_release(&mut |_| false);
+        })
+        .await
+        {
+            tracing::warn!(%error, "could not wait for Qwen4 buffers to be released");
+        }
+        Ok(Replacement::Rebuild {
+            previous: old,
+            _snapshot: snapshot,
+        })
+    }
+
+    /// The public load remains pending until the old configuration is
+    /// serving again. Cancellation of the replacement must not cancel recovery.
+    async fn reload_previous(self: &Arc<Self>, pool: &EnginePoolInner) -> Result<()> {
+        let recovery = LoadRegistry::new().begin(LoadBegin {
+            load_id: None,
+            model: self.model.id.clone(),
+            variant: load_variant(&self.model),
+            kind: LoadKind::Reload,
+            trigger: LoadTriggerKind::Admin,
+            config_fingerprint: engine_model_config_fingerprint(&self.model),
+            warning: None,
+        });
+        let result = self
+            .load_under_gate(
+                pool,
+                &recovery.tracker(),
+                SlotLoadSettler {
+                    slot: self.clone(),
+                    outcome: None,
+                },
+                EngineLoadTrigger::Control,
+            )
+            .await;
+        match result {
+            Ok(_) => {
+                recovery.finish_loaded();
+                Ok(())
+            }
+            Err(error) => {
+                recovery.finish_failed(&error);
+                Err(error)
+            }
+        }
+    }
+
     fn new_unloaded(
         model: EngineModelConfig,
         runtime: EngineRuntimeOptions,
@@ -2966,7 +3116,7 @@ impl EngineSlot {
         let pool = pool.clone();
         tokio::spawn(async move {
             let tracker = handle.tracker();
-            let loaded = slot.run_load(&pool, &tracker, outcome, trigger).await;
+            let loaded = slot.run_load(&pool, &tracker, outcome, trigger, None).await;
             match &loaded {
                 Ok(_) => handle.finish_loaded(),
                 Err(error) => handle.finish_failed(error),
@@ -2996,6 +3146,7 @@ impl EngineSlot {
         tracker: &LoadTracker,
         outcome: watch::Sender<Option<SlotLoadOutcome>>,
         trigger: EngineLoadTrigger,
+        replacing: Option<&Arc<Self>>,
     ) -> Result<EngineLease> {
         let mut settler = SlotLoadSettler {
             slot: self.clone(),
@@ -3009,6 +3160,49 @@ impl EngineSlot {
             }
             gate = pool.load_gate.lock() => gate,
         };
+        // Serialize release, planning and any rollback with other model loads.
+        // A cancellation while queued leaves the previous engine intact.
+        let replacement = if let Some(old) = replacing {
+            match self.prepare_replacement(old, tracker, &mut settler).await {
+                Ok(Replacement::Reuse(lease)) => return Ok(lease),
+                Ok(action) => action,
+                Err(error) => {
+                    if is_load_cancelled(&error) {
+                        settler.settle_cancelled().await;
+                    } else {
+                        settler.settle_failed(0, &error).await;
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            Replacement::Load
+        };
+        let result = self.load_under_gate(pool, tracker, settler, trigger).await;
+        if let (
+            Err(error),
+            Replacement::Rebuild {
+                previous,
+                _snapshot,
+            },
+        ) = (&result, replacement)
+        {
+            if let Err(rollback) = previous.reload_previous(pool).await {
+                bail!(
+                    "reload failed: {error:#}; restoring the previous engine failed: {rollback:#}"
+                );
+            }
+        }
+        result
+    }
+
+    async fn load_under_gate(
+        self: &Arc<Self>,
+        pool: &EnginePoolInner,
+        tracker: &LoadTracker,
+        mut settler: SlotLoadSettler,
+        trigger: EngineLoadTrigger,
+    ) -> Result<EngineLease> {
         tracker.enter_stage(LoadStage::PreparingMemory);
 
         let (load_reservation, flash_plan) =
@@ -7794,6 +7988,28 @@ mod tests {
             for dir in dirs {
                 let _ = std::fs::remove_dir_all(dir);
             }
+        }
+
+        #[test]
+        fn sampling_hot_update_requires_the_same_engine_configuration() {
+            let config = model_config(
+                "alpha",
+                &PathBuf::from("/models/alpha"),
+                EngineLoadPolicy::Lazy,
+            );
+            let mut updated = config.clone();
+            updated.sampling_defaults.temperature = Some(0.0);
+            assert!(super::super::only_sampling_changed(&config, &updated));
+            let mut changed = updated.clone();
+            changed
+                .scheduler_runtime_profile
+                .as_mut()
+                .unwrap()
+                .config
+                .max_cache_cap = 1_048_576;
+            assert!(!super::super::only_sampling_changed(&config, &changed));
+            updated.path = PathBuf::from("/models/new-snapshot");
+            assert!(!super::super::only_sampling_changed(&config, &updated));
         }
 
         #[test]
