@@ -300,6 +300,7 @@ final class ChatWindowController: NSObject, ChatWindowPresenting, NSWindowDelega
             "reasoning": reasoning,
             "reasoningChoice": session.reasoningChoice.rawValue,
             "supportsVision": vision,
+            "maxTextLength": session.maxMessageCharacters,
             "generating": session.isGenerating,
         ]
     }

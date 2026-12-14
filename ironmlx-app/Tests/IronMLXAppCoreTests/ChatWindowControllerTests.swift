@@ -178,7 +178,14 @@ struct ChatWindowControllerTests {
         #expect(!bridge.receive(["type": "openConversation", "id": "../../etc"]))
         #expect(!bridge.receive(["type": "setReasoning", "choice": "unknown"]))
         #expect(!bridge.receive(["type": "switchModel", "id": ""]))
+        #expect(!bridge.receive(["type": "send", "text": String(repeating: "x", count: ChatPageMessage.maxTextLength + 1)]))
         #expect(accepted.isEmpty)
+
+        // More than the old 200 000-character limit gets through.
+        let paste = String(repeating: "x", count: 300_000)
+        #expect(bridge.receive(["type": "send", "text": paste]))
+        #expect(accepted == [.send(text: paste, images: [], retry: false)])
+        accepted.removeAll()
 
         let id = UUID()
         #expect(bridge.receive(["type": "send", "text": "你好", "images": ["data:image/png;base64,AAAA"], "retry": true]))

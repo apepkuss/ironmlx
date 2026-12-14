@@ -92,10 +92,40 @@ struct ChatRequestBuilderTests {
         #expect(build(turns, contextWindow: 3000).body["max_output_tokens"] as? Int == 1500)
         #expect(build(turns, reasoning: .on, capability: toggle, contextWindow: 3000, configured: 16_384)
             .body["max_output_tokens"] as? Int == 1500)
-        // A message larger than half the window gets what the estimate leaves:
-        // 4000 bytes ≈ 2000 input tokens.
-        let long = [ChatTurn(role: .user, text: String(repeating: "a", count: 4000))]
-        #expect(build(long, contextWindow: 3000).body["max_output_tokens"] as? Int == 1000)
+        // A last message that seems too long keeps the full budget; the server
+        // counts real tokens and limits or rejects it. 12000 characters ≈ 3000.
+        let long = [ChatTurn(role: .user, text: String(repeating: "a", count: 12_000))]
+        #expect(build(long, contextWindow: 3000).body["max_output_tokens"] as? Int == 1500)
+    }
+
+    @Test func estimateCountsAsciiByFourAndOtherCharactersByOne() {
+        #expect(ChatRequestBuilder.estimatedTokens(text: "", imageCount: 0) == 0)
+        #expect(ChatRequestBuilder.estimatedTokens(text: "func", imageCount: 0) == 1)
+        #expect(ChatRequestBuilder.estimatedTokens(text: "func x", imageCount: 0) == 2)
+        #expect(ChatRequestBuilder.estimatedTokens(text: "abcd2026你好", imageCount: 1) == 1 + 4 + 2 + 1024)
+    }
+
+    @Test func tokenScaleAppliesTheServerCalibration() {
+        let text = String(repeating: "x", count: 4000)
+        let turns = [
+            ChatTurn(role: .user, text: text), ChatTurn(role: .assistant, text: "ok"),
+            ChatTurn(role: .user, text: "next"),
+        ]
+        // 1002 estimated input tokens plus a 1000-token output (half the
+        // window) overflow 2000 unscaled, and fit once the server has counted
+        // half as many.
+        let unscaled = ChatRequestBuilder.build(
+            conversation: conversation(turns), modelID: "m", reasoning: .off, capability: nil,
+            contextWindow: 2000, configuredMaxOutputTokens: 1024
+        )
+        let scaled = ChatRequestBuilder.build(
+            conversation: conversation(turns), modelID: "m", reasoning: .off, capability: nil,
+            contextWindow: 2000, configuredMaxOutputTokens: 1024, tokenScale: 0.5
+        )
+        #expect(unscaled.droppedTurnCount == 2)
+        #expect(scaled.droppedTurnCount == 0)
+        // The request reports the estimate before scaling, for calibration.
+        #expect(scaled.estimatedInputTokens == 1002)
     }
 
     @Test func outputReachingTheContextKeepsHistory() {
@@ -110,7 +140,7 @@ struct ChatRequestBuilderTests {
     }
 
     @Test func trimsOldestTurnsToFitContext() {
-        // Each text turn costs 500 tokens (1000 UTF-8 bytes / 2); an image costs 1024.
+        // Each text turn costs 250 tokens (1000 ASCII characters / 4); an image costs 1024.
         let text = String(repeating: "x", count: 1000)
         let turns = [
             ChatTurn(role: .user, text: text, attachments: ["old.jpg"]),
@@ -120,18 +150,18 @@ struct ChatRequestBuilderTests {
             ChatTurn(role: .user, text: "newest " + text),
         ]
         let images = ["old.jpg": Data([1])]
-        // All five turns are 3527 input tokens; with 1024 output they fit in 10000 but not in 3600.
+        // All five turns are 2276 input tokens; with 1024 output they fit in 10000 but not in 2500.
         let full = build(turns, contextWindow: 10_000, configured: 1024, images: images)
         #expect(full.droppedTurnCount == 0)
         #expect(input(full).count == 5)
 
-        let trimmed = build(turns, contextWindow: 3600, configured: 1024, images: images)
+        let trimmed = build(turns, contextWindow: 2500, configured: 1024, images: images)
         #expect(trimmed.droppedTurnCount == 2)
         #expect(input(trimmed).count == 3)
         #expect((parts(input(trimmed)[0]).first?["text"] as? String) == text)
         #expect(trimmed.body["max_output_tokens"] as? Int == 1024)
 
-        let onlyLast = build(turns, contextWindow: 1200, configured: 1024, images: images)
+        let onlyLast = build(turns, contextWindow: 1000, configured: 1024, images: images)
         #expect(onlyLast.droppedTurnCount == 4)
         #expect(input(onlyLast).count == 1)
         #expect((parts(input(onlyLast)[0]).first?["text"] as? String)?.hasPrefix("newest") == true)
@@ -140,7 +170,8 @@ struct ChatRequestBuilderTests {
         let tooLong = build(turns, contextWindow: 100, configured: 1024, images: images)
         #expect(tooLong.droppedTurnCount == 4)
         #expect(input(tooLong).count == 1)
-        #expect(tooLong.body["max_output_tokens"] as? Int == 1)
+        // The server, not the estimate, decides how much output still fits.
+        #expect(tooLong.body["max_output_tokens"] as? Int == 50)
     }
 
     @Test func extraDropsRemoveOneMoreExchange() {

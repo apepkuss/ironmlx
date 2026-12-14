@@ -4,9 +4,9 @@ import Foundation
 enum ResponsesStreamEvent: Equatable, Sendable {
     case reasoningDelta(String)
     case textDelta(String)
-    case completed(outputTokens: Int?, reasoningTokens: Int?)
+    case completed(outputTokens: Int?, reasoningTokens: Int?, inputTokens: Int? = nil)
     case failed(message: String)
-    case incomplete(reason: String?, outputTokens: Int?)
+    case incomplete(reason: String?, outputTokens: Int?, inputTokens: Int? = nil)
 
     var isTerminal: Bool {
         switch self {
@@ -77,7 +77,8 @@ struct ResponsesStreamParser {
             let details = usage?["output_tokens_details"] as? [String: Any]
             return .completed(
                 outputTokens: (usage?["output_tokens"] as? NSNumber)?.intValue,
-                reasoningTokens: (details?["reasoning_tokens"] as? NSNumber)?.intValue
+                reasoningTokens: (details?["reasoning_tokens"] as? NSNumber)?.intValue,
+                inputTokens: (usage?["input_tokens"] as? NSNumber)?.intValue
             )
         case "response.failed":
             let error = response?["error"] as? [String: Any]
@@ -87,7 +88,8 @@ struct ResponsesStreamParser {
             let usage = response?["usage"] as? [String: Any]
             return .incomplete(
                 reason: details?["reason"] as? String,
-                outputTokens: (usage?["output_tokens"] as? NSNumber)?.intValue
+                outputTokens: (usage?["output_tokens"] as? NSNumber)?.intValue,
+                inputTokens: (usage?["input_tokens"] as? NSNumber)?.intValue
             )
         default:
             return nil

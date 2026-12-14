@@ -110,6 +110,14 @@ final class ChatSessionController {
     static let fallbackContextWindow = 32_768
     /// `api_error.rs` code for `SchedulerError::RequestTooLarge` (HTTP 413).
     static let contextOverflowCode = "request_token_capacity_exceeded"
+    /// One message may hold about 4 characters per token of the context the
+    /// chat knows (code averages about 4 per token), but never less than the
+    /// original 100 000 characters.
+    static let minimumMessageCharacters = 100_000
+    static let messageCharactersPerContextToken = 4
+
+    /// Smallest text estimate whose server count recalibrates `tokenScales`.
+    static let calibrationMinimumEstimate = 1024
     /// The model a request names is not served. `/v1/responses` answers
     /// `model_not_found` (HTTP 404, `ApiError::engine_resolution` for
     /// `EngineRegistryError::UnknownModel`/`ModelDisabled`, api_error.rs);
@@ -168,6 +176,9 @@ final class ChatSessionController {
     /// Context sizes the server reported when it rejected a request; the
     /// server cap can be smaller than the model's own window.
     private var serverContextLimits: [String: Int] = [:]
+    /// Per model: the server's tokenized input count divided by the text
+    /// estimate, from the latest reply or overflow that reported both.
+    private var tokenScales: [String: Double] = [:]
 
     init(
         store: ChatStore,
@@ -484,7 +495,7 @@ final class ChatSessionController {
 
     private enum Outcome {
         case finished
-        case contextOverflow(serverMaxContext: Int?, maxOutputTokens: Int?)
+        case contextOverflow(serverMaxContext: Int?, maxOutputTokens: Int?, inputTokens: Int? = nil)
         /// The server no longer serves the model (see `modelUnavailableCodes`).
         case modelUnavailable
         case failed(ChatError)
@@ -518,15 +529,17 @@ final class ChatSessionController {
                 contextWindow: contextWindow,
                 configuredMaxOutputTokens: outputBudget,
                 minimumDroppedTurns: minimumDropped,
+                tokenScale: tokenScales[model.modelID] ?? 1,
                 loadAttachment: { [store] in store.attachmentData(named: $0) }
             )
-            let outcome = await perform(request, reply: reply)
+            let outcome = await perform(request, modelID: model.modelID, reply: reply)
             guard activeReply === reply else { return }
             switch outcome {
             case .finished:
                 return
-            case let .contextOverflow(serverMax, maxOutput):
+            case let .contextOverflow(serverMax, maxOutput, serverInput):
                 if let serverMax { serverContextLimits[model.modelID] = serverMax }
+                let recalibrated = calibrate(model.modelID, request: request, serverInputTokens: serverInput)
                 let smallerWindow = min(contextWindow, serverMax ?? contextWindow)
                 let inputCount = (request.body["input"] as? [[String: Any]])?.count ?? 0
                 let historyLeft = inputCount > 1
@@ -542,6 +555,9 @@ final class ChatSessionController {
                     // tokenized input gives an exact limit without discarding
                     // the last question or changing the model's saved settings.
                     outputBudget = smallerOutput
+                    minimumDropped = request.droppedTurnCount
+                } else if recalibrated {
+                    // The retry trims with the corrected estimate.
                     minimumDropped = request.droppedTurnCount
                 } else {
                     minimumDropped = request.droppedTurnCount + 1
@@ -559,7 +575,34 @@ final class ChatSessionController {
         fail(reply, .contextOverflow)
     }
 
-    private func perform(_ request: ChatRequest, reply: ActiveReply) async -> Outcome {
+    /// Characters the page accepts in one message for the current model; the
+    /// server still decides whether the tokenized message fits.
+    var maxMessageCharacters: Int {
+        guard case let .ready(info) = modelState else { return Self.minimumMessageCharacters }
+        let window = min(info.contextWindow, serverContextLimits[info.modelID] ?? .max)
+        return min(
+            ChatPageMessage.maxTextLength,
+            max(Self.minimumMessageCharacters, window * Self.messageCharactersPerContextToken)
+        )
+    }
+
+    /// Records how the server's token count compares with the text estimate,
+    /// so later requests for the model trim history and size the output from
+    /// real lengths. Returns whether the scale moved enough to matter.
+    @discardableResult
+    private func calibrate(_ modelID: String, request: ChatRequest, serverInputTokens: Int?) -> Bool {
+        // Short requests are mostly chat-template overhead and say little
+        // about how the text tokenizes.
+        guard let serverInputTokens, serverInputTokens > 0,
+              request.estimatedInputTokens >= Self.calibrationMinimumEstimate
+        else { return false }
+        let scale = min(4, max(0.25, Double(serverInputTokens) / Double(request.estimatedInputTokens)))
+        let previous = tokenScales[modelID] ?? 1
+        tokenScales[modelID] = scale
+        return abs(scale - previous) > 0.01
+    }
+
+    private func perform(_ request: ChatRequest, modelID: String, reply: ActiveReply) async -> Outcome {
         let body: Data
         do {
             body = try JSONSerialization.data(withJSONObject: request.body)
@@ -593,11 +636,13 @@ final class ChatSessionController {
                     case let .textDelta(delta):
                         reply.received(text: delta, at: time)
                         await coalescer.append(event)
-                    case let .completed(outputTokens, _):
+                    case let .completed(outputTokens, _, inputTokens):
+                        calibrate(modelID, request: request, serverInputTokens: inputTokens)
                         await coalescer.append(event)
                         complete(reply, outputTokens: outputTokens, end: time)
                         return .finished
-                    case let .incomplete(_, outputTokens):
+                    case let .incomplete(_, outputTokens, inputTokens):
+                        calibrate(modelID, request: request, serverInputTokens: inputTokens)
                         // Hit the output budget: keep what arrived, marked as cut off.
                         await coalescer.append(event)
                         complete(reply, outputTokens: outputTokens, end: time, truncated: true)
@@ -698,7 +743,8 @@ final class ChatSessionController {
             let details = error?["details"] as? [String: Any]
             return .contextOverflow(
                 serverMaxContext: (details?["server_max_context_tokens"] as? NSNumber)?.intValue,
-                maxOutputTokens: (details?["max_allowed_output_tokens"] as? NSNumber)?.intValue
+                maxOutputTokens: (details?["max_allowed_output_tokens"] as? NSNumber)?.intValue,
+                inputTokens: (details?["input_tokens"] as? NSNumber)?.intValue
             )
         }
         if let code, modelUnavailableCodes.contains(code) {

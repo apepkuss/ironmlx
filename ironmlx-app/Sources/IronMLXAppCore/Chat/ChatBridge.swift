@@ -26,7 +26,11 @@ enum ChatPageMessage: Equatable {
     static let maxImages = 4
     /// A data URL of a 20 MB image, the page's own limit, plus base64 overhead.
     static let maxImageURLLength = 28 * 1024 * 1024
-    static let maxTextLength = 200_000
+    /// Upper bound on one message in UTF-16 units, as the page counts them,
+    /// whatever the model: 4 characters per
+    /// token of a 2M-token context. The page applies the model's own limit
+    /// (`ChatSessionController.maxMessageCharacters`).
+    static let maxTextLength = 8 * 1024 * 1024
 
     init?(body: Any) {
         guard let body = body as? [String: Any], let type = body["type"] as? String else { return nil }
@@ -39,7 +43,7 @@ enum ChatPageMessage: Equatable {
         case "dismissUpgrade": self = .dismissUpgrade
         case "openDashboardModels": self = .openDashboardModels
         case "send":
-            guard let text = body["text"] as? String, text.count <= Self.maxTextLength else { return nil }
+            guard let text = body["text"] as? String, text.utf16.count <= Self.maxTextLength else { return nil }
             let images = body["images"] as? [Any] ?? []
             guard images.count <= Self.maxImages else { return nil }
             var urls: [String] = []

@@ -187,3 +187,27 @@ test('a switch refused for memory points at unpinning the current model', () => 
   assert.match(plain.$('.notice').textContent, /没能切换到 Qwen3.6 35B，仍在使用 Qwen3.5 4B。/);
   assert.doesNotMatch(plain.$('.notice').textContent, /固定/);
 });
+
+test('long user messages are collapsed with a toggle', () => {
+  const page = loadChat();
+  page.state();
+  const long = 'a'.repeat(1990) + 'TAIL' + 'b'.repeat(8006);
+  page.receive({ type: 'conversation', id: 'long', turns: [
+    { role: 'user', text: long, images: [] },
+    { role: 'user', text: '短问题', images: [] },
+  ] });
+  page.flush();
+  const bubbles = page.$$('.ububble');
+  assert.equal(bubbles[0].classList.contains('long'), true);
+  assert.equal(bubbles[1].classList.contains('long'), false, 'short messages are unchanged');
+  const body = bubbles[0].querySelector('.ulong-text');
+  assert.equal(body.textContent.length, 2000, 'only the start is shown');
+  assert.match(bubbles[0].querySelector('.ulong-size').textContent, /共 10,000 字/);
+  const toggle = bubbles[0].querySelector('.ulong-toggle');
+  assert.equal(toggle.textContent, '展开全文');
+  toggle.click();
+  assert.equal(body.textContent, long);
+  assert.equal(toggle.textContent, '收起');
+  toggle.click();
+  assert.equal(body.textContent.length, 2000);
+});

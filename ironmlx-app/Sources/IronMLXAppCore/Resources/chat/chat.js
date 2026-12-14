@@ -10,8 +10,12 @@
   var STRINGS = w.CHAT_I18N || {};
   var MAX_IMAGES = 4;
   var MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-  // UTF-16 units; ChatBridge refuses more than 200 000 characters.
+  // UTF-16 units. The App sends the current model's limit with each state
+  // (about 4 characters per context token); this is the floor it never goes
+  // below. ChatBridge refuses anything over 8 Mi characters.
   var MAX_TEXT_LENGTH = 100000;
+  // Longer user messages show their start and a toggle to show them in full.
+  var COLLAPSED_TEXT_LENGTH = 2000;
   var AUTO_LANGUAGES = ['python', 'javascript', 'typescript', 'rust', 'swift', 'bash', 'json', 'go', 'java', 'c', 'cpp'];
   var LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
   var LEVEL_KEYS = { off: 'thinkOff', low: 'thinkLow', medium: 'thinkMedium', high: 'thinkHigh', minimal: 'thinkMinimal', xhigh: 'thinkXhigh', max: 'thinkMax' };
@@ -767,8 +771,9 @@
     var text = String(ui.input.value || '').trim();
     var images = S.attachments.map(function (item) { return item.src; }).filter(Boolean);
     if (!text && !images.length) return;
-    if (text.length > MAX_TEXT_LENGTH) {
-      setErrorNotice(t('tooLong'));
+    var limit = Math.max(MAX_TEXT_LENGTH, Number(S.maxTextLength) || 0);
+    if (text.length > limit) {
+      setErrorNotice(t('tooLong', { limit: limit.toLocaleString(S.lang) }));
       return;
     }
     ui.input.value = '';
@@ -905,8 +910,28 @@
       });
       row.appendChild(imgs);
     }
-    if (text) row.appendChild(el('div', 'ububble', text));
+    if (text) row.appendChild(text.length > COLLAPSED_TEXT_LENGTH ? collapsedBubble(text) : el('div', 'ububble', text));
     return row;
+  }
+
+  // A long paste (a file, a codebase) would fill the thread; show its start,
+  // its length and a toggle. The full text is put in only when expanded.
+  function collapsedBubble(text) {
+    var bubble = el('div', 'ububble long');
+    var body = el('div', 'ulong-text', text.slice(0, COLLAPSED_TEXT_LENGTH));
+    var foot = el('div', 'ulong-foot');
+    var size = el('span', 'ulong-size', t('longMessage', { count: text.length.toLocaleString(S.lang) }));
+    var toggle = button('ulong-toggle');
+    toggle.textContent = t('expandMessage');
+    on(toggle, 'click', function () {
+      var open = !bubble.classList.contains('open');
+      bubble.classList.toggle('open', open);
+      body.textContent = open ? text : text.slice(0, COLLAPSED_TEXT_LENGTH);
+      toggle.textContent = t(open ? 'collapseMessage' : 'expandMessage');
+    });
+    foot.append(size, toggle);
+    bubble.append(body, foot);
+    return bubble;
   }
 
   function assistantRow() {
@@ -1358,6 +1383,7 @@
     S.reasoning = message.reasoning || null;
     S.choice = normalizeChoice(message.reasoningChoice);
     S.vision = Boolean(message.supportsVision);
+    S.maxTextLength = Number(message.maxTextLength) || MAX_TEXT_LENGTH;
     if (message.generating === true && !S.generating) {
       // After a reload the reply that is still running keeps its Stop button.
       if (!S.pending) startPending();

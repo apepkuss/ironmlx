@@ -38,7 +38,7 @@ struct ResponsesStreamParserTests {
             .reasoningDelta("Let me think"),
             .textDelta("你好"),
             .textDelta(", world"),
-            .completed(outputTokens: 42, reasoningTokens: 7),
+            .completed(outputTokens: 42, reasoningTokens: 7, inputTokens: 12),
         ])
     }
 
@@ -49,7 +49,7 @@ struct ResponsesStreamParserTests {
             events += parser.feed(Data([byte]))
         }
         #expect(events.count == 4)
-        #expect(events.last == .completed(outputTokens: 42, reasoningTokens: 7))
+        #expect(events.last == .completed(outputTokens: 42, reasoningTokens: 7, inputTokens: 12))
     }
 
     @Test func parsesFailedAndIncomplete() {

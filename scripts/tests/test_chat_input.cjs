@@ -229,3 +229,16 @@ test('Inkling exposes every native effort and restores extended choices', () => 
   page.state({ reasoning, reasoningChoice: 'xhigh' });
   assert.equal(page.$('#think .tog').textContent, '思考 · 极高 ▾');
 });
+
+test('message length limit follows the model context', () => {
+  const page = loadChat();
+  page.state();
+  page.send('x'.repeat(100001));
+  assert.equal(page.sent('send').length, 0, 'without a model limit the floor is 100 000 characters');
+  assert.match(page.$('.notice').textContent, /当前模型最多 100,000 字/);
+
+  page.state({ maxTextLength: 4194304 });
+  page.send('x'.repeat(4000000));
+  assert.equal(page.sent('send').length, 1, 'a 1M-token context takes a 4M-character paste');
+  assert.equal(page.last('send').text.length, 4000000);
+});

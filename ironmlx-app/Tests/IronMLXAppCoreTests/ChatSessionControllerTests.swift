@@ -40,8 +40,8 @@ private func reasoning(_ delta: String, at time: Double) -> StreamStep {
     StreamStep(time: time, data: sse("response.reasoning_text.delta", #""delta":"\#(delta)","item_id":"r","output_index":0,"content_index":0"#))
 }
 
-private func completed(outputTokens: Int, reasoningTokens: Int = 0, at time: Double) -> StreamStep {
-    StreamStep(time: time, data: sse("response.completed", #""response":{"status":"completed","usage":{"input_tokens":3,"output_tokens":\#(outputTokens),"output_tokens_details":{"reasoning_tokens":\#(reasoningTokens)},"total_tokens":9}}"#))
+private func completed(outputTokens: Int, reasoningTokens: Int = 0, inputTokens: Int = 3, at time: Double) -> StreamStep {
+    StreamStep(time: time, data: sse("response.completed", #""response":{"status":"completed","usage":{"input_tokens":\#(inputTokens),"output_tokens":\#(outputTokens),"output_tokens_details":{"reasoning_tokens":\#(reasoningTokens)},"total_tokens":9}}"#))
 }
 
 /// The 413 body `api_error.rs` writes for `SchedulerError::RequestTooLarge`.
@@ -49,13 +49,14 @@ private func overflowBody(serverMax: Int) -> String {
     #"{"error":{"message":"request requires 9000 total tokens","type":"invalid_request_error","param":null,"code":"request_token_capacity_exceeded","details":{"required_total_tokens":9000,"input_tokens":4904,"requested_max_output_tokens":4096,"server_max_context_tokens":\#(serverMax),"max_allowed_output_tokens":0}}}"#
 }
 
-/// Fills more than half of a 4096-token context, so its output budget is what
-/// the estimate leaves: 4096 - 4200 / 2 = 1996.
-private let longPrompt = String(repeating: "x", count: 4200)
+/// Seems to fill more than half of a 4096-token context (8400 characters ≈
+/// 2100 tokens); the request still asks for the full 2048-token budget and
+/// leaves the limit to the server.
+private let longPrompt = String(repeating: "x", count: 8400)
 
 /// The rendered `longPrompt` needs 2110 tokens, more than the estimate.
 private func longPromptOverflowBody(allowedOutput: Int = 1986) -> String {
-    #"{"error":{"message":"request requires 4106 total tokens: 2110 input tokens + 1996 maximum output tokens; the server maximum context capacity is 4096 tokens (Dashboard → MAX CONTEXT TOKENS). Reduce request max_tokens to \#(allowedOutput) or less, or increase MAX CONTEXT TOKENS in the Dashboard.","type":"invalid_request_error","code":"request_token_capacity_exceeded","details":{"required_total_tokens":4106,"input_tokens":2110,"requested_max_output_tokens":1996,"server_max_context_tokens":4096,"max_allowed_output_tokens":\#(allowedOutput)}}}"#
+    #"{"error":{"message":"request requires 4158 total tokens: 2110 input tokens + 2048 maximum output tokens; the server maximum context capacity is 4096 tokens (Dashboard → MAX CONTEXT TOKENS). Reduce request max_tokens to \#(allowedOutput) or less, or increase MAX CONTEXT TOKENS in the Dashboard.","type":"invalid_request_error","code":"request_token_capacity_exceeded","details":{"required_total_tokens":4158,"input_tokens":2110,"requested_max_output_tokens":2048,"server_max_context_tokens":4096,"max_allowed_output_tokens":\#(allowedOutput)}}}"#
 }
 
 private final class FakeTransport: ChatResponsesTransport, @unchecked Sendable {
@@ -505,7 +506,7 @@ struct ChatSessionControllerTests {
 
         let requests = harness.transport.requests
         #expect(requests.count == 2)
-        #expect(requests.first?["max_output_tokens"] as? Int == 1996)
+        #expect(requests.first?["max_output_tokens"] as? Int == 2048)
         #expect(requests.last?["max_output_tokens"] as? Int == 1986)
         #expect(requests.map(inputCount) == [1, 1])
         #expect(harness.trimmed.isEmpty)
@@ -515,7 +516,7 @@ struct ChatSessionControllerTests {
         #expect(saved.turns.map(\.text) == [longPrompt, "IRONMLX_CHAT_OK"])
     }
 
-    @Test(arguments: [0, -1, 1996, 3000])
+    @Test(arguments: [0, -1, 2048, 3000])
     func doesNotRetryAnUnusableServerOutputBudget(allowedOutput: Int) async {
         let harness = Harness(loaded: [chatModel(starterModel, contextWindow: 4096)])
         await harness.open()
@@ -544,6 +545,34 @@ struct ChatSessionControllerTests {
         #expect(harness.transport.requests.last?["max_output_tokens"] as? Int == 1986)
         #expect(harness.errors.isEmpty)
         #expect(harness.finished.last?.text == "fits")
+    }
+
+    @Test(arguments: [(4096, 100_000), (32_768, 131_072), (1_048_576, 4_194_304)])
+    func messageLengthLimitFollowsTheContext(contextWindow: Int, characters: Int) async {
+        let harness = Harness(loaded: [chatModel(starterModel, contextWindow: contextWindow)])
+        await harness.open()
+        #expect(harness.controller.maxMessageCharacters == characters)
+    }
+
+    @Test func serverTokenCountsKeepLongHistoryForFollowUps() async {
+        // 24000 characters estimate 6000 tokens, too many to keep beside a
+        // 4096-token output in 8192; the server counts 3000.
+        let pasted = String(repeating: "x", count: 24_000)
+        let harness = Harness(loaded: [chatModel(starterModel, contextWindow: 8192)])
+        await harness.open()
+        harness.transport.enqueue(.stream([text("summary", at: 0.1), completed(outputTokens: 1, inputTokens: 3000, at: 0.2)]))
+        harness.transport.enqueue(.stream([text("answer", at: 0.1), completed(outputTokens: 1, inputTokens: 3010, at: 0.2)]))
+
+        await harness.controller.send(text: pasted, imagePaths: [])
+        await harness.controller.send(text: "follow up", imagePaths: [])
+
+        let requests = harness.transport.requests
+        #expect(requests.count == 2)
+        #expect(requests.first?["max_output_tokens"] as? Int == 4096)
+        #expect(requests.map(inputCount) == [1, 3])
+        #expect(harness.trimmed.isEmpty)
+        #expect(harness.errors.isEmpty)
+        #expect(harness.finished.last?.text == "answer")
     }
 
     @Test func reducedOutputBudgetStillRetriesOnlyOnce() async {
