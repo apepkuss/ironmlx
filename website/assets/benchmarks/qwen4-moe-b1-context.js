@@ -30,7 +30,7 @@ window.IRONMLX_BENCHMARKS["qwen4-moe-b1-context"] = {
   {
    "key": "ironmlx-greedy",
    "app": "ironmlx",
-   "name": "IronMLX dev (5b7254984)",
+   "name": "IronMLX 0.7.0",
    "series": 0,
    "variant": "greedy",
    "labels": true,
@@ -589,7 +589,7 @@ window.IRONMLX_BENCHMARKS["qwen4-moe-b1-context"] = {
   {
    "key": "ironmlx-sample",
    "app": "ironmlx",
-   "name": "IronMLX dev (5b7254984)",
+   "name": "IronMLX 0.7.0",
    "series": 0,
    "variant": "sample",
    "labels": false,

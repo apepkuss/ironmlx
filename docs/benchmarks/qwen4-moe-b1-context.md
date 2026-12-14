@@ -7,7 +7,7 @@
 
 The B1 single-request comparison benchmarks IronMLX against a leading inference application on Apple Silicon. It has two purposes: to help developers identify IronMLX's strengths and weaknesses and set the direction for further optimization, and to show users how IronMLX actually performs so they can judge whether it fits their use case.
 
-This page covers the Qwen4-35B-A3B mixture-of-experts model with one request at a time and an output limit of 256 tokens, at six input lengths: a short question (51–94 tokens, 62 at the median), about 4K, 30K, 128K and 256K tokens, and about 1M tokens (1,047,575). Both applications use the model's MTP head for speculative decoding, and every length is measured with greedy decoding and with sampling. The applications in this comparison are oMLX 0.8.6rc2 and a release build of IronMLX's development branch. See [Applications and configuration](#applications-and-configuration) for details on each. For the test environment setup, test method, and other details, see [Method](#method).
+This page covers the Qwen4-35B-A3B mixture-of-experts model with one request at a time and an output limit of 256 tokens, at six input lengths: a short question (51–94 tokens, 62 at the median), about 4K, 30K, 128K and 256K tokens, and about 1M tokens (1,047,575). Both applications use the model's MTP head for speculative decoding, and every length is measured with greedy decoding and with sampling. The applications in this comparison are oMLX 0.8.6rc2 and IronMLX 0.7.0. See [Applications and configuration](#applications-and-configuration) for details on each. For the test environment setup, test method, and other details, see [Method](#method).
 
 ## Summary
 
@@ -138,7 +138,7 @@ With greedy decoding both applications produce the same kind of answer and IronM
 
 | Application | Source | Configuration |
 |---|---|---|
-| IronMLX dev (5b7254984) | Release build (`cargo build --release`) of development-branch commit `5b7254984` with MLX `1179c47e`, the MLX revision of the release pipeline; server binary SHA-256 `e635c81a…` frozen for the whole test | Started as the app starts it (`--model-manifest`, MTP enabled), which applies the sampling defaults of the model's `generation_config.json`; `MLX_ENABLE_TF32=0`. The context is the machine default (262,144 tokens on this Mac) for the first five lengths and `--max-cache-cap 1048576` for the 1M requests |
+| IronMLX 0.7.0 | Release build (`cargo build --release`) of commit `5b7254984` with MLX `1179c47e`, the MLX revision pinned for releases; server binary SHA-256 `e635c81a…` frozen for the whole test. The `v0.7.0` tag (`17c313798`) differs from this commit only in version numbers, changes to the app's built-in chat, and a fix to the reported cached-token count; the inference code is the same | Started as the app starts it (`--model-manifest`, MTP enabled), which applies the sampling defaults of the model's `generation_config.json`; `MLX_ENABLE_TF32=0`. The context is the machine default (262,144 tokens on this Mac) for the first five lengths and `--max-cache-cap 1048576` for the 1M requests |
 | oMLX 0.8.6rc2 | Notarized app from the GitHub release (`oMLX-0.8.6rc2-macos26-27.dmg`, bundling MLX 0.32.5) | `omlx-cli serve --no-cache --max-concurrent-requests 1`; model settings `trust_remote_code` and `mtp_enabled` only. Its default context is the model's 1,048,576 tokens. Its optional 8-bit activation prefill is off by default and stayed off: none of its server logs shows `oQ A8 prefill kernels enabled` |
 
 Both applications compute with the same precision (4-bit weights, 16-bit activations). Reusable cross-request prefix caching is off for both.
@@ -164,7 +164,7 @@ Both applications read the same files on disk. oMLX additionally loads the model
 
 The conclusions on this page apply only under the conditions described in [Method](#method). The following are not covered by this test or need to be kept in mind:
 
-- **A pre-release IronMLX.** The IronMLX build is a release build of a development commit, not a tagged release.
+- **IronMLX measured from a source build.** The IronMLX numbers come from a release build of commit `5b7254984`, not from the 0.7.0 app package. The `v0.7.0` tag changes no inference code relative to that commit.
 - **A hot Mac at long lengths.** Most requests at 128K and above ran under high thermal pressure for both applications, and the results include that slowdown. In round 1 both applications were 4–9% faster at 128K than in rounds 2 and 3; the ratio between them stayed the same.
 - **One request at a time.** Concurrent requests, batching, and multi-user traffic are not covered.
 - **Sampling compares different text.** With sampling each application generates its own text, so decode speeds at the same length can differ because of the content alone.
