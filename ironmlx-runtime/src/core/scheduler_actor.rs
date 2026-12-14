@@ -1699,7 +1699,7 @@ where
             .unwrap_or(NeuralExactAction::Exact);
         let stats_before = sched.mtp_stats().unwrap_or_default();
         let events = if action == NeuralExactAction::Exact
-            && sched.speculative_batch_active_fresh_eligible()
+            && sched.speculative_batch_active_fresh_eligible(model.supports_rowwise_mtp_sampling())
             && sched.native_mtp_fresh_exact_verify_eligible(model, self.cfg)?
         {
             counters.mtp_prefill_count.fetch_add(1, Ordering::Relaxed);
@@ -1880,7 +1880,7 @@ where
         model: &M,
         counters: &SchedulerActorMtpCounters,
     ) -> Result<Vec<StepEvent>> {
-        let events = if sched.speculative_batch_active_fresh_eligible()
+        let events = if sched.speculative_batch_active_fresh_eligible(false)
             && sched.native_mtp_fresh_exact_verify_eligible(model, self.neural.cfg)?
         {
             counters.mtp_prefill_count.fetch_add(1, Ordering::Relaxed);
@@ -2263,7 +2263,7 @@ impl SchedulerActorMtpMode<ironmlx_lm::models::Gemma4Model> for SchedulerActorGe
             .unwrap_or(NeuralExactAction::Exact);
         let stats_before = sched.gemma4_drafter_stats().unwrap_or_default();
         let events = if action == NeuralExactAction::Exact
-            && sched.speculative_batch_active_fresh_eligible()
+            && sched.speculative_batch_active_fresh_eligible(false)
         {
             counters.mtp_prefill_count.fetch_add(1, Ordering::Relaxed);
             let drafter = self.drafter.blocking_lock();

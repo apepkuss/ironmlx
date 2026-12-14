@@ -1213,6 +1213,8 @@ struct LoadedModelInfo {
     pinned: bool,
     max_position_embeddings: i32,
     mtp_enabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    mtp_disabled_for_memory: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     mtp_model_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1272,7 +1274,8 @@ impl From<EngineLoadedModelInfo> for LoadedModelInfo {
             is_default: info.is_default,
             pinned: info.pinned,
             max_position_embeddings: info.max_position_embeddings,
-            mtp_enabled: info.mtp_model_dir.is_some(),
+            mtp_enabled: info.mtp_model_dir.is_some() && !info.mtp_disabled_for_memory,
+            mtp_disabled_for_memory: info.mtp_disabled_for_memory,
             mtp_model_dir: info.mtp_model_dir,
             mtp_draft_tokens: info.mtp_draft_tokens,
             prompt_lookup_enabled: info.prompt_lookup.is_some(),
@@ -2192,6 +2195,7 @@ mod tests {
     fn loaded_models_report_their_scheduler_configuration() {
         use ironmlx_runtime::core::scheduler_resolution::SchedulerProfileKind;
         let info = |scheduler_profile| EngineLoadedModelInfo {
+            mtp_disabled_for_memory: false,
             paging: None,
             ane: ironmlx_runtime::core::runtime_health::AneModelHealth::for_model(
                 ironmlx_core::ane::Model::Other,
@@ -2244,6 +2248,7 @@ mod tests {
     fn loaded_models_report_reasoning_capability() {
         use ironmlx_lm::core::native_output::NativeOutputDialect;
         let info = |dialect| EngineLoadedModelInfo {
+            mtp_disabled_for_memory: false,
             paging: None,
             ane: ironmlx_runtime::core::runtime_health::AneModelHealth::for_model(
                 ironmlx_core::ane::Model::Other,
@@ -2301,6 +2306,7 @@ mod tests {
         active_stats.set_parked_requests(2);
         active_stats.record_error();
         let mut info = EngineLoadedModelInfo {
+            mtp_disabled_for_memory: false,
             paging: None,
             ane: ironmlx_runtime::core::runtime_health::AneModelHealth::for_model(
                 ironmlx_core::ane::Model::Other,

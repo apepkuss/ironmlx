@@ -228,6 +228,10 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         Ok(())
     }
 
+    fn supports_rowwise_mtp_sampling(&self) -> bool {
+        !self.qwen4_m5.is_enabled() && !self.native_paged_batching_enabled()
+    }
+
     fn has_parallel_mtp_verifier(&self) -> bool {
         self.qwen4_m5.is_enabled() && self.layer_major_verify
     }

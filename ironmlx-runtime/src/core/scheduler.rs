@@ -368,6 +368,7 @@ struct MtpSingleWindowConfig {
 }
 
 struct MtpSingleWindowState<'a> {
+    cache: &'a mut [LayerCache],
     stats: &'a mut MtpSpeculativeStats,
     row: &'a mut SchedulerMtpRowState,
     observations: Option<&'a mut Vec<CanonicalMtpWindowObservation>>,
@@ -9268,7 +9269,7 @@ impl<M: Model> Scheduler<M> {
                 .all(|state| state.finished)
     }
 
-    pub(crate) fn speculative_batch_active_fresh_eligible(&self) -> bool {
+    pub(crate) fn speculative_batch_active_fresh_eligible(&self, rowwise_sampling: bool) -> bool {
         let mut saw_active = false;
         let mut active = 0usize;
         let mut all_greedy = true;
@@ -9280,7 +9281,7 @@ impl<M: Model> Scheduler<M> {
             }
             all_greedy &= state.sampler.is_pipelinable();
         }
-        saw_active && (active == 1 || all_greedy)
+        saw_active && (active == 1 || all_greedy || rowwise_sampling)
     }
 
     fn native_mtp_exact_verify_eligible_for_shape(
@@ -15403,7 +15404,7 @@ impl<M: Model> Scheduler<M> {
         model: &M,
         mtp: &M::MtpHead,
         projection: MtpTargetProjection,
-        observations: Option<&mut Vec<CanonicalMtpWindowObservation>>,
+        mut observations: Option<&mut Vec<CanonicalMtpWindowObservation>>,
     ) -> Result<()>
     where
         M: MtpSpeculativeModel,
@@ -15411,6 +15412,63 @@ impl<M: Model> Scheduler<M> {
         if rows_to_fill.is_empty() {
             return Ok(());
         }
+        // The batched verifier below resolves greedy tokens. A sampling
+        // request must instead verify against its own target distribution,
+        // with its own history, constraint and PRNG position.
+        let mut greedy_rows = Vec::new();
+        let rows_to_fill = if model.supports_rowwise_mtp_sampling()
+            && rows_to_fill.iter().any(|&row| {
+                self.slots[row]
+                    .as_ref()
+                    .is_some_and(|s| !s.sampler.is_pipelinable())
+            }) {
+            for &row_idx in rows_to_fill {
+                let slot = self.slots[row_idx].as_ref().context("MTP slot absent")?;
+                if slot.sampler.is_pipelinable() {
+                    greedy_rows.push(row_idx);
+                    continue;
+                }
+                let compact = self
+                    .cache_rows
+                    .iter()
+                    .position(|&r| r == row_idx)
+                    .context("sampled MTP row missing from cache layout")?;
+                let cache = self.cache.as_deref().context("sampled MTP cache absent")?;
+                let (cap, dtype) = cache_cap_and_dtype(cache)?;
+                let bits = self.kv_cache_turboquant_bits_for_rows(&[row_idx])?;
+                let mut single =
+                    self.make_model_cache_for_rows(model, &[row_idx], cap, dtype, bits)?;
+                adopt_cache_row_layers(&mut single, cache, 0, compact, "sampled MTP input")?;
+                self.fill_mtp_window_single_with_state(
+                    row_idx,
+                    MtpSingleWindowConfig {
+                        speculative: cfg,
+                        projection,
+                    },
+                    model,
+                    mtp,
+                    MtpSingleWindowState {
+                        cache: &mut single,
+                        stats,
+                        row: row_states
+                            .get_mut(&row_idx)
+                            .context("sampled MTP row state absent")?,
+                        observations: reborrow_mtp_window_observations(&mut observations),
+                    },
+                )?;
+                let cache = self
+                    .cache
+                    .as_deref_mut()
+                    .context("sampled MTP cache absent")?;
+                adopt_cache_row_layers(cache, &single, compact, 0, "sampled MTP output")?;
+            }
+            if greedy_rows.is_empty() {
+                return Ok(());
+            }
+            &greedy_rows
+        } else {
+            rows_to_fill
+        };
         let window_started = Instant::now();
         let max_supported_draft_tokens = cfg.max_draft_tokens;
         let stats_before_batch = stats.clone();
@@ -16525,6 +16583,10 @@ impl<M: Model> Scheduler<M> {
             .rows
             .remove(&row_idx)
             .ok_or_else(|| anyhow!("fill_mtp_window_single: row MTP state absent"))?;
+        let mut cache = self
+            .cache
+            .take()
+            .context("fill_mtp_window_single: main cache absent")?;
         let result = self.fill_mtp_window_single_with_state(
             row_idx,
             MtpSingleWindowConfig {
@@ -16534,11 +16596,13 @@ impl<M: Model> Scheduler<M> {
             model,
             mtp,
             MtpSingleWindowState {
+                cache: &mut cache,
                 stats: &mut mtp_state.stats,
                 row: &mut row_state,
                 observations: observation,
             },
         );
+        self.cache = Some(cache);
         mtp_state.rows.insert(row_idx, row_state);
         self.mtp_state = Some(mtp_state);
         result
@@ -16556,6 +16620,7 @@ impl<M: Model> Scheduler<M> {
         M: MtpSpeculativeModel,
     {
         let MtpSingleWindowState {
+            cache,
             stats,
             row: row_state,
             observations,
@@ -16669,13 +16734,8 @@ impl<M: Model> Scheduler<M> {
         };
         let pre_window_hidden = row_state.last_hidden.clone();
 
-        let base_snapshot = (draft_budget > 0).then(|| {
-            let cache = self
-                .cache
-                .as_ref()
-                .expect("main cache was initialized before MTP decode");
-            cache.iter().map(LayerCache::snapshot).collect::<Vec<_>>()
-        });
+        let base_snapshot =
+            (draft_budget > 0).then(|| cache.iter().map(LayerCache::snapshot).collect::<Vec<_>>());
         // A constrained window reads its draft back before the verify
         // forward, so the grammar computes the target's masks on another
         // thread while this one builds and encodes the verify.
@@ -16714,16 +16774,12 @@ impl<M: Model> Scheduler<M> {
         // drafted position whose result needs cross-shape verification.
         let _verify_qmm = (draft_budget > 0).then(ironmlx_lm::nn::verify_qmm_scope);
         let verified_hidden = {
-            let cache = self
-                .cache
-                .as_mut()
-                .ok_or_else(|| anyhow!("fill_mtp_window_single: main cache absent"))?;
             model.forward_text_hidden(
                 &verify_arr,
                 &verify_pos_ids,
                 None,
                 None,
-                Some(cache.as_mut_slice()),
+                Some(cache),
                 mlx::StreamOrDevice::default(),
             )?
         };
@@ -16940,16 +16996,12 @@ impl<M: Model> Scheduler<M> {
             let accepted_position_ids = slice_position_ids_prefix(&verify_pos_ids, accepted_len)?;
             let rollback_start = Instant::now();
             let accepted_hidden = {
-                let cache = self
-                    .cache
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("fill_mtp_window_single: main cache absent"))?;
                 let base_snapshot = base_snapshot
                     .as_ref()
                     .ok_or_else(|| anyhow!("fill_mtp_window_single: rollback snapshot absent"))?;
                 rollback_main_cache_to_accepted_prefix(
                     model,
-                    cache.as_mut_slice(),
+                    cache,
                     base_snapshot,
                     MainCacheRollbackInput {
                         accepted_by_row: &[(0, accepted_len)],
@@ -26609,6 +26661,10 @@ mod tests {
     impl MtpSpeculativeModel for ScriptedMtpSchedulerModel {
         type MtpHead = FakeMtpHead;
 
+        fn supports_rowwise_mtp_sampling(&self) -> bool {
+            true
+        }
+
         fn load_mtp_head(
             &self,
             _loader: &ironmlx_lm::core::loader::Loader,
@@ -26955,11 +27011,11 @@ mod tests {
             .admit(mtp_req(vec![1, 2], 4))
             .expect("admit text greedy");
 
-        assert!(scheduler.speculative_batch_active_fresh_eligible());
+        assert!(scheduler.speculative_batch_active_fresh_eligible(false));
     }
 
     #[test]
-    fn speculative_batch_eligibility_accepts_sampled_b1_and_rejects_sampled_b2() {
+    fn sampled_batches_require_rowwise_support_beyond_b1() {
         let mut vl_scheduler = Scheduler::<ScriptedMtpSchedulerModel>::new(
             1,
             16,
@@ -26968,7 +27024,7 @@ mod tests {
         .expect("scheduler");
         let vl = mtp_vl_req(vec![1, 248056, 2], 4);
         vl_scheduler.admit(vl).expect("admit vl");
-        assert!(vl_scheduler.speculative_batch_active_fresh_eligible());
+        assert!(vl_scheduler.speculative_batch_active_fresh_eligible(false));
 
         let mut sampling_scheduler = Scheduler::<ScriptedMtpSchedulerModel>::new(
             1,
@@ -26979,7 +27035,7 @@ mod tests {
         let mut sampled = mtp_req(vec![1, 2], 4);
         sampled.sampler = Sampler::greedy().with_temperature(0.7);
         sampling_scheduler.admit(sampled).expect("admit sampled");
-        assert!(sampling_scheduler.speculative_batch_active_fresh_eligible());
+        assert!(sampling_scheduler.speculative_batch_active_fresh_eligible(false));
 
         let mut sampled_b2_scheduler = Scheduler::<ScriptedMtpSchedulerModel>::new(
             2,
@@ -26992,7 +27048,8 @@ mod tests {
             sampled.sampler = Sampler::greedy().with_temperature(0.7).with_seed(seed);
             sampled_b2_scheduler.admit(sampled).expect("admit sampled");
         }
-        assert!(!sampled_b2_scheduler.speculative_batch_active_fresh_eligible());
+        assert!(!sampled_b2_scheduler.speculative_batch_active_fresh_eligible(false));
+        assert!(sampled_b2_scheduler.speculative_batch_active_fresh_eligible(true));
     }
 
     #[test]
@@ -30941,6 +30998,55 @@ mod tests {
 
     /// A sampled row leaves MTP prefill with the generator state its first
     /// token left behind, not with its seed's untouched state.
+    #[test]
+    #[serial(mlx_metal)]
+    fn mtp_sampled_rows_match_single_request_windows_and_rng() -> anyhow::Result<()> {
+        let scheduler = |width| {
+            Scheduler::<ScriptedMtpSchedulerModel>::new(
+                width,
+                32768,
+                crate::core::memory_budget::test_meta_qwen35(),
+            )
+        };
+        let request = |row: usize| {
+            let mut req = mtp_req(vec![1; 2 + row], 3);
+            req.sampler = Sampler::greedy()
+                .with_temperature(0.7)
+                .with_seed(7 + row as u64);
+            req
+        };
+        let mut batch = scheduler(2)?;
+        batch.admit(request(0))?;
+        batch.admit(request(1))?;
+        let model = ScriptedMtpSchedulerModel::new_with_first_token_calls(
+            3,
+            2,
+            vec![4, 6],
+            vec![vec![4, 5], vec![6, 7]],
+        );
+        let cfg = MtpSpeculativeConfig::new(1, Sampler::greedy())?;
+        batch.prefill_admitted_mtp_batch(&model, &FakeMtpHead, cfg)?;
+        let first = batch.step_mtp_batch(&model, &FakeMtpHead)?;
+        let second = batch.step_mtp_batch(&model, &FakeMtpHead)?;
+        let stats = batch.mtp_stats().unwrap();
+        assert_eq!(stats.exact_sampling_windows, 2);
+        assert_eq!(stats.accepted_draft_tokens, 2);
+        for (row, token) in [4, 6].into_iter().enumerate() {
+            let mut single = scheduler(1)?;
+            single.admit(request(row))?;
+            let model =
+                ScriptedMtpSchedulerModel::new(3, vec![token], vec![vec![token, token + 1]]);
+            single.prefill_admitted_mtp_single(&model, &FakeMtpHead, cfg)?;
+            assert_eq!([first[row].token, second[row].token], [token, token + 1]);
+            assert_eq!(batch.prng_key_for_row(row)?, single.prng_key_for_row(0)?);
+            assert_eq!(
+                cache_row_cached_len(batch.cache.as_ref().unwrap(), row)?,
+                cache_row_cached_len(single.cache.as_ref().unwrap(), 0)?
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     #[serial(mlx_metal)]
     fn mtp_batch_prefill_commits_the_row_prng_state() {

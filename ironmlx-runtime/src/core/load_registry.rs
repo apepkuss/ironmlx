@@ -603,6 +603,15 @@ impl LoadTracker {
         });
     }
 
+    /// Record the effective variant and prioritize the reason it changed
+    /// over advisory profile messages. Leave the requested fingerprint intact.
+    pub(crate) fn loaded_without_mtp(&self, warning: LoadWarning) {
+        self.shared.with_entry(&self.load_id, |entry, _| {
+            entry.activity.variant = LoadVariant::Plain;
+            entry.warning = Some(warning);
+        });
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.observer.is_cancelled()
     }

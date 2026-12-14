@@ -7,7 +7,7 @@ use ironmlx_lm::models::{qwen4_exp, qwen4_moe};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-fn read_model_type(path: &Path) -> Result<String> {
+pub(crate) fn read_model_type(path: &Path) -> Result<String> {
     let config: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
     Ok(config["model_type"].as_str().unwrap_or_default().to_owned())

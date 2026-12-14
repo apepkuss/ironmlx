@@ -83,6 +83,20 @@ impl ModelManagementOutcome {
         loaded_models: Vec<EngineLoadedModelInfo>,
         warning: Option<ModelLoadWarning>,
     ) -> Self {
+        let warning = if matches!(
+            status,
+            ModelManagementStatus::Loaded | ModelManagementStatus::Reloaded
+        ) && loaded_models
+            .iter()
+            .any(|info| Some(&info.id) == model.as_ref() && info.mtp_disabled_for_memory)
+        {
+            Some(ModelLoadWarning::new(
+                super::engine_pool::MTP_MEMORY_WARNING_CODE,
+                super::engine_pool::mtp_memory_warning().message,
+            ))
+        } else {
+            warning
+        };
         Self {
             status,
             model,

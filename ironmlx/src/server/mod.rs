@@ -434,7 +434,7 @@ where
     ))
 }
 
-async fn serve_inner<M>(
+pub(crate) async fn serve_inner<M>(
     state: AppState<M>,
     network_config: security::ServerNetworkConfig,
 ) -> Result<()>

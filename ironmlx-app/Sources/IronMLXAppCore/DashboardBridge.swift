@@ -3121,9 +3121,10 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                    let current = response.loadedModels.first(where: { $0.id == loaded.id })?.paging {
                     if previous.instanceId == current.instanceId {
                         response.status = "sampling_updated"
-                    } else if previous.mode == "full", current.mode == "ssd" {
+                    } else if previous.mode == "full", current.mode == "ssd",
+                              response.warningCode != "mtp_disabled_for_memory" {
                         response.warningCode = "qwen4_experts_paged"
-                        response.warning = "Qwen4 experts now use SSD. The M5 path and MTP are inactive."
+                        response.warning = "Qwen4 experts now use SSD. The M5 path is inactive."
                     }
                 }
                 let json = try Self.jsonString(response)

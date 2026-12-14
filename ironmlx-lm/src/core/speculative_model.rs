@@ -61,6 +61,13 @@ pub trait MtpSpeculativeModel: Model {
     /// supports a wider batch. The configured scheduler capacity still applies.
     const MTP_ADMISSION_BATCH_LIMIT: Option<usize> = None;
 
+    /// Allow independent exact sampling windows for multiple requests.
+    /// Requires a row-isolated target cache and single-row verification
+    /// equivalent to the model's normal batched decode.
+    fn supports_rowwise_mtp_sampling(&self) -> bool {
+        false
+    }
+
     fn load_mtp_head(&self, loader: &Loader) -> Result<Self::MtpHead>;
 
     fn make_mtp_cache(

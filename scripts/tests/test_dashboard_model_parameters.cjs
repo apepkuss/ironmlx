@@ -68,10 +68,23 @@ test('sampling updates and degraded reloads report the effective result', () => 
   page.onModelParamsReloaded(JSON.stringify({
     success: true, status: 'reloaded', warning_code: 'qwen4_experts_paged', warning: 'SSD',
   }));
+  page.clearServerBanner = () => {};
+  vm.runInContext(extract('onModelLoaded', 'localizeErrorResult'), page);
+  const fallback = JSON.stringify({
+    success: true, status: 'reloaded', warning_code: 'mtp_disabled_for_memory', warning: 'memory',
+  });
+  page.onModelParamsReloaded(fallback);
+  page.onModelLoaded(fallback, 'qwen');
   assert.deepEqual(notices, [
     ['采样参数已生效。', 'success'],
-    ['Qwen4 专家权重已改用 SSD，M5 专用通道和 MTP 已停用。', 'info'],
+    ['Qwen4 专家权重已改用 SSD，M5 专用通道已停用。', 'info'],
+    [I18N['zh-Hans'].warn_mtp_disabled_for_memory, 'warn'],
+    [I18N['zh-Hans'].warn_mtp_disabled_for_memory, 'warn'],
   ]);
+  for (const lang of ['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko']) {
+    assert.match(I18N[lang].mtp_memory_badge, /MTP/);
+    assert.match(I18N[lang].warn_mtp_disabled_for_memory, /MTP/);
+  }
 });
 
 test('model parameter help explains the three capacity fields in each language', () => {

@@ -22,6 +22,16 @@ function page(lang = 'en', extra = {}) {
 }
 
 // The page's `const` state is not a property of the context; read it through the script scope.
+test('status distinguishes a memory fallback from a user choosing plain decode', () => {
+  const window = { __RUNTIME_MODELS__: [{ id: 'qwen', mtp_disabled_for_memory: true }] };
+  const p = page('zh-Hans', { window });
+  const model = { id: 'qwen', state: 'loaded', mode: 'normal' };
+  assert.match(p.statusModelView(model, 'zh-Hans', 0).detail, /MTP 已自动关闭（内存不足）/);
+  assert.doesNotMatch(p.statusModelView({ ...model, mode: 'mtp' }, 'zh-Hans', 0).detail, /内存不足/);
+  window.__RUNTIME_MODELS__ = [{ id: 'qwen', mtp_enabled: false }];
+  assert.doesNotMatch(p.statusModelView(model, 'zh-Hans', 0).detail, /内存不足/);
+});
+
 function pageState(p) {
   return vm.runInContext('statusPageState', p);
 }

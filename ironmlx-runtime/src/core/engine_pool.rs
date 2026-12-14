@@ -166,7 +166,10 @@ pub struct EngineLoadedModelInfo {
     pub is_default: bool,
     pub pinned: bool,
     pub max_position_embeddings: i32,
+    /// Requested draft settings survive a temporary memory fallback. The
+    /// next load (including an idle reload) must try the requested variant.
     pub mtp_model_dir: Option<String>,
+    pub mtp_disabled_for_memory: bool,
     pub mtp_draft_tokens: Option<usize>,
     pub prompt_lookup: Option<PromptLookupConfig>,
     /// Native reasoning contract of the loaded chat template; `None` when the
@@ -515,6 +518,7 @@ enum EngineSlotState {
         load_attempts: u64,
     },
     Loaded {
+        mtp_disabled_for_memory: bool,
         engine: Arc<EngineVariant>,
         /// Created once per load: re-publishing the same source tells the
         /// metrics hub the engine (and its prefix-cache totals) is unchanged.
@@ -1894,11 +1898,15 @@ impl EnginePoolState {
             let loaded = {
                 let state = slot.state.lock().await;
                 match &*state {
-                    EngineSlotState::Loaded { engine, .. } => Some(engine.clone()),
+                    EngineSlotState::Loaded {
+                        engine,
+                        mtp_disabled_for_memory,
+                        ..
+                    } => Some((engine.clone(), *mtp_disabled_for_memory)),
                     _ => None,
                 }
             };
-            let Some(engine) = loaded else {
+            let Some((engine, mtp_disabled_for_memory)) = loaded else {
                 continue;
             };
             let health = engine.loaded_health();
@@ -1990,6 +1998,7 @@ impl EnginePoolState {
                 is_default: default_model.as_deref() == Some(id.as_str()),
                 max_position_embeddings: health.max_position_embeddings(),
                 pinned: slot.is_pinned(),
+                mtp_disabled_for_memory,
                 mtp_model_dir: slot
                     .model
                     .mtp
@@ -2427,10 +2436,10 @@ impl EnginePoolInner {
                     if snapshot.pressure_level != PressureLevel::Normal
                         || verdict == super::flash_load::WaitVerdict::Expired
                     {
-                        bail!(
-                            "process memory governor rejected model load `{target_id}` while waiting for memory to recover: first={first_error}; retry={retry_error}; pressure={:?}",
+                        return Err(anyhow::Error::new(retry_error).context(format!(
+                            "process memory governor rejected model load `{target_id}` while waiting for memory to recover: first={first_error}; pressure={:?}",
                             snapshot.pressure_level
-                        );
+                        )));
                     }
                 }
             }
@@ -2819,8 +2828,14 @@ impl EngineSlot {
                 engine,
                 metrics_source,
                 last_used_unix_ms,
+                mtp_disabled_for_memory,
                 ..
             } => {
+                let mode = if *mtp_disabled_for_memory {
+                    Some(ModelMode::Normal)
+                } else {
+                    mode
+                };
                 self.metrics.set_loaded(
                     id,
                     kind,
@@ -3203,95 +3218,114 @@ impl EngineSlot {
         mut settler: SlotLoadSettler,
         trigger: EngineLoadTrigger,
     ) -> Result<EngineLease> {
-        tracker.enter_stage(LoadStage::PreparingMemory);
+        // Keep one load ID, cancellation token, replacement rollback and gate.
+        // Only the effective configuration of the retry loses its draft.
+        let mut effective = std::borrow::Cow::Borrowed(&self.model);
+        let (engine, snapshot_use_lease, sequence_limit, ngram_table, load_attempts) = loop {
+            tracker.enter_stage(LoadStage::PreparingMemory);
+            let mut admitted = false;
+            let attempt: Result<_> = async {
+                tracker.checkpoint()?;
+                let (load_reservation, flash_plan) =
+                    pool.ensure_capacity_for(&effective, tracker).await?;
+                admitted = true;
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(hook) = pool.test_load_hook() {
+                    hook.pause(TestLoadPause::AfterPreparingMemory).await;
+                }
+                tracker.checkpoint()?;
+                let load_attempts = {
+                    let mut state = self.state.lock().await;
+                    let load_attempts = state.load_attempts().saturating_add(1);
+                    *state = EngineSlotState::Loading {
+                        started_unix_ms: unix_time_ms(),
+                        load_attempts,
+                    };
+                    self.publish_metrics_state(&state);
+                    self.notify.notify_waiters();
+                    load_attempts
+                };
 
-        let (load_reservation, flash_plan) =
-            match pool.ensure_capacity_for(&self.model, tracker).await {
-                Ok(reservation) => reservation,
+                let sequence_limit = flash_plan
+                    .as_ref()
+                    .and_then(super::flash_load::FlashPlan::sequence_limit);
+                let ngram_table = flash_plan
+                    .as_ref()
+                    .and_then(super::flash_load::FlashPlan::ngram_table);
+                let snapshot_use_lease =
+                    ModelSnapshotUseLease::acquire(&effective.path)?.map(Arc::new);
+                #[cfg(any(test, feature = "test-support"))]
+                let engine = match pool.test_load_hook() {
+                    Some(hook) => hook.load(&effective, tracker).await,
+                    None => {
+                        load_engine_variant(&effective, &self.runtime, tracker, flash_plan).await
+                    }
+                }?;
+                #[cfg(not(any(test, feature = "test-support")))]
+                let engine =
+                    load_engine_variant(&effective, &self.runtime, tracker, flash_plan).await?;
+                before_engine_start(tracker)?;
+                pool.check_memory_limits_after_load(&effective.id, &engine)
+                    .await?;
+                #[cfg(any(test, feature = "test-support"))]
+                diagnostic_model_load_pressure_pulse();
+                if let Some(reservation) = load_reservation {
+                    reservation.commit();
+                }
+                Ok((
+                    engine,
+                    snapshot_use_lease,
+                    sequence_limit,
+                    ngram_table,
+                    load_attempts,
+                ))
+            }
+            .await;
+            match attempt {
+                Ok(loaded) => break loaded,
+                Err(error)
+                    if !tracker.is_cancelled() && can_retry_without_mtp(&effective, &error) =>
+                {
+                    // The failed engine, lease and reservation have been dropped.
+                    tracing::warn!(model = %effective.id, %error, "Qwen4 MTP does not fit; retrying this load without MTP");
+                    effective.to_mut().mtp = None;
+                    if admitted {
+                        mlx::transforms::clear_cache();
+                    }
+                }
                 Err(error) => {
-                    let message = format!("{error:#}");
                     let load_attempts = self.state.lock().await.load_attempts();
-                    settler
-                        .settle(
-                            EngineSlotState::Unloaded {
-                                reason: EngineUnloadReason::CapacityRejected,
-                                last_error: Some(message),
-                                changed_unix_ms: unix_time_ms(),
-                                load_attempts,
-                            },
-                            SlotLoadOutcome::failed(&error),
-                        )
-                        .await;
+                    if is_load_cancelled(&error) {
+                        settler.settle_cancelled().await;
+                    } else if admitted {
+                        settler.settle_failed(load_attempts, &error).await;
+                    } else {
+                        settler
+                            .settle(
+                                EngineSlotState::Unloaded {
+                                    reason: EngineUnloadReason::CapacityRejected,
+                                    last_error: Some(format!("{error:#}")),
+                                    changed_unix_ms: unix_time_ms(),
+                                    load_attempts,
+                                },
+                                SlotLoadOutcome::failed(&error),
+                            )
+                            .await;
+                    }
                     return Err(error);
                 }
-            };
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(hook) = pool.test_load_hook() {
-            hook.pause(TestLoadPause::AfterPreparingMemory).await;
-        }
-        if let Err(error) = tracker.checkpoint() {
-            drop(load_reservation);
-            settler.settle_cancelled().await;
-            return Err(error);
-        }
-
-        let load_attempts = {
-            let mut state = self.state.lock().await;
-            let load_attempts = state.load_attempts().saturating_add(1);
-            *state = EngineSlotState::Loading {
-                started_unix_ms: unix_time_ms(),
-                load_attempts,
-            };
-            self.publish_metrics_state(&state);
-            self.notify.notify_waiters();
-            load_attempts
+            }
         };
-
-        let sequence_limit = flash_plan
-            .as_ref()
-            .and_then(super::flash_load::FlashPlan::sequence_limit);
+        let mtp_disabled_for_memory = self.model.mtp.is_some() && effective.mtp.is_none();
+        if mtp_disabled_for_memory {
+            tracker.loaded_without_mtp(mtp_memory_warning());
+        }
         if let Some(report) = &sequence_limit {
             tracker.add_warning(sequence_limit_warning(report));
         }
-        let ngram_table = flash_plan
-            .as_ref()
-            .and_then(super::flash_load::FlashPlan::ngram_table);
         if let Some(warning) = ngram_table.as_ref().and_then(ngram_table_fallback_warning) {
             tracker.add_warning(warning);
         }
-        let snapshot_use_lease = match ModelSnapshotUseLease::acquire(&self.model.path) {
-            Ok(lease) => lease.map(Arc::new),
-            Err(error) => {
-                drop(load_reservation);
-                settler.settle_failed(load_attempts, &error).await;
-                return Err(error);
-            }
-        };
-        #[cfg(any(test, feature = "test-support"))]
-        let loaded = match pool.test_load_hook() {
-            Some(hook) => hook.load(&self.model, tracker).await,
-            None => load_engine_variant(&self.model, &self.runtime, tracker, flash_plan).await,
-        };
-        #[cfg(not(any(test, feature = "test-support")))]
-        let loaded = load_engine_variant(&self.model, &self.runtime, tracker, flash_plan).await;
-        // Every engine passes this point before it counts as loaded, so an
-        // accepted cancel never ends in a loaded slot.
-        let loaded = loaded.and_then(|engine| {
-            before_engine_start(tracker)?;
-            Ok(engine)
-        });
-        let engine = match loaded {
-            Ok(engine) => engine,
-            Err(error) => {
-                drop(load_reservation);
-                if is_load_cancelled(&error) {
-                    settler.settle_cancelled().await;
-                } else {
-                    settler.settle_failed(load_attempts, &error).await;
-                }
-                return Err(error);
-            }
-        };
         tracing::info!(
             model_id = %self.model.id,
             ane_family = self.ane_model.as_str(),
@@ -3299,19 +3333,6 @@ impl EngineSlot {
             ane_reason = ironmlx_core::ane::reason(self.ane_model),
             "model ANE execution policy"
         );
-        if let Err(error) = pool
-            .check_memory_limits_after_load(&self.model.id, &engine)
-            .await
-        {
-            drop(load_reservation);
-            settler.settle_failed(load_attempts, &error).await;
-            return Err(error);
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        diagnostic_model_load_pressure_pulse();
-        if let Some(reservation) = load_reservation {
-            reservation.commit();
-        }
         *self
             .ngram_table
             .lock()
@@ -3336,6 +3357,7 @@ impl EngineSlot {
         settler
             .settle(
                 EngineSlotState::Loaded {
+                    mtp_disabled_for_memory,
                     metrics_source: engine.metrics_source(),
                     engine,
                     snapshot_use_lease,
@@ -3562,6 +3584,25 @@ impl EngineSlot {
             loaded,
         }
     }
+}
+
+pub const MTP_MEMORY_WARNING_CODE: &str = "mtp_disabled_for_memory";
+
+pub fn mtp_memory_warning() -> LoadWarning {
+    LoadWarning {
+        code: MTP_MEMORY_WARNING_CODE.to_owned(),
+        message: "Not enough memory for MTP. The model loaded without it. Your setting is unchanged. Free memory or reduce the context size and reload to try again.".to_owned(),
+    }
+}
+
+fn can_retry_without_mtp(model: &EngineModelConfig, error: &anyhow::Error) -> bool {
+    let Some(mtp) = &model.mtp else {
+        return false;
+    };
+    super::load_error::is_load_memory_shortfall(error)
+        && super::flash_load::read_model_type(&model.path).is_ok_and(|kind| kind == "qwen4_moe")
+        && super::model_validation::validate_mtp_pair(&model.path, &mtp.model_dir, mtp.draft_tokens)
+            .is_ok_and(|pair| pair.compatible)
 }
 
 /// Flash models keep their text weights resident with a lease of their own
@@ -4587,19 +4628,6 @@ async fn load_engine_variant(
             let mut qwen4_runtime = runtime.clone();
             qwen4_runtime.kv_cache_turboquant_bits = None;
             qwen4_runtime.active_kv_offload = crate::core::cache::ActiveKvOffloadConfig::disabled();
-            // Drafts pay off only with the M5 layer-major verifier. Elsewhere
-            // verifying a draft costs as much as decoding it, so MTP would
-            // only add its weights and per-row state.
-            let mtp_config = mtp_config.filter(|_| {
-                let verifier = model_impl.has_parallel_mtp_verifier();
-                if !verifier {
-                    tracing::warn!(
-                        model = %model.id,
-                        "Qwen4 MTP not loaded: this configuration has no parallel draft verifier"
-                    );
-                }
-                verifier
-            });
             if let Some(mtp) = mtp_config {
                 let state = build_mtp_causal_state(
                     model_impl,
@@ -6811,6 +6839,113 @@ mod tests {
                     let _ = std::fs::remove_dir_all(dir);
                 }
             }
+        }
+
+        async fn qwen4_fixture(limit_gib: usize) -> anyhow::Result<Fixture> {
+            let mut runtime = runtime_config();
+            runtime.memory_limits.model_memory_limit_bytes = Some(limit_gib << 30);
+            let pool = EnginePoolState::new_dynamic(runtime, Some(1))?;
+            let hook = pool.install_test_load_hook();
+            let path = write_minimal_model_config("qwen4_moe");
+            std::fs::write(
+                path.join("config.json"),
+                include_bytes!("../../../ironmlx-lm/tests/fixtures/qwen4_moe/config.json"),
+            )?;
+            let mut header = serde_json::to_vec(&serde_json::json!({
+                "model.embed_tokens.weight": {"dtype":"U8","shape":[8],"data_offsets":[0,8]},
+                "model.layers.0.mlp.switch_mlp.gate_proj.weight": {"dtype":"U8","shape":[65536],"data_offsets":[8,65544]},
+                "mtp.fc_hidden.weight": {"dtype":"U8","shape":[8],"data_offsets":[65544,65552]},
+                "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": {"dtype":"U8","shape":[8],"data_offsets":[65552,65560]}
+            }))?;
+            header.resize(header.len().next_multiple_of(8), b' ');
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header);
+            bytes.resize(bytes.len() + 65560, 0);
+            std::fs::write(path.join("model.safetensors"), bytes)?;
+            let mut config = model_config("alpha", &path, EngineLoadPolicy::Lazy);
+            config.capabilities = super::EngineModelCapabilities::for_architecture(
+                super::ModelArchitecture::Qwen4Moe,
+                false,
+            );
+            config.mtp = Some(EngineMtpSettings {
+                model_dir: path.clone(),
+                draft_tokens: Some(2),
+            });
+            let fixture = Fixture {
+                pool,
+                hook,
+                config,
+                dirs: vec![path],
+            };
+            fixture
+                .pool
+                .register_dynamic_model(fixture.config.clone(), false, None)
+                .await?;
+            Ok(fixture)
+        }
+
+        #[tokio::test]
+        async fn qwen4_mtp_fallback_is_scoped_to_one_load() -> anyhow::Result<()> {
+            // At this fixture's B1/1024 shape the ordinary plan needs <2 GiB,
+            // while keeping the verification state needs >3 GiB.
+            let fixture = qwen4_fixture(2).await?;
+            let pool = &fixture.pool;
+            pool.load_model("alpha").await?;
+            let loaded = pool.loaded_model_infos().await;
+            assert!(loaded[0].mtp_disabled_for_memory);
+            assert_eq!(loaded[0].mtp_draft_tokens, Some(2));
+            assert_eq!(fixture.hook.loads_started(), 1);
+            let activity = pool.load_registry().list().pop().unwrap();
+            assert_eq!(
+                activity.variant,
+                crate::core::load_registry::LoadVariant::Plain
+            );
+            assert_eq!(
+                activity.warning_code.as_deref(),
+                Some("mtp_disabled_for_memory")
+            );
+            assert_eq!(
+                activity.config_fingerprint,
+                super::super::engine_model_config_fingerprint(&fixture.config)
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn qwen4_mtp_only_retries_allocation_failure_once() -> anyhow::Result<()> {
+            let fixture = qwen4_fixture(6).await?;
+            fixture
+                .hook
+                .fail_with(Some(|| anyhow::anyhow!("bad weight shape")));
+            fixture
+                .pool
+                .load_model("alpha")
+                .await
+                .expect_err("corrupt weights");
+            assert_eq!(fixture.hook.loads_started(), 1);
+            fixture.hook.fail_with(Some(|| {
+                mlx::Error::Mlx("Metal out of memory".into()).into()
+            }));
+            fixture
+                .pool
+                .load_model("alpha")
+                .await
+                .expect_err("both attempts out of memory");
+            assert_eq!(fixture.hook.loads_started(), 3);
+            assert!(fixture.pool.loaded_model_infos().await.is_empty());
+            assert!(fixture
+                .pool
+                .load_registry()
+                .list()
+                .iter()
+                .all(|load| load.warning_code.is_none()));
+
+            fixture.hook.fail_with(None);
+            fixture.pool.load_model("alpha").await?;
+            let loaded = fixture.pool.loaded_model_infos().await;
+            assert!(!loaded[0].mtp_disabled_for_memory);
+            assert_eq!(loaded[0].mtp_draft_tokens, Some(2));
+            Ok(())
         }
 
         /// A registered, unloaded model "alpha" whose loads run the test load

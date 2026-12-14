@@ -1029,6 +1029,9 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
     public var maxPositionEmbeddings: Int
     public var pinned: Bool
     public var mtpEnabled: Bool
+    /// The path and draft count describe the saved request, even when
+    /// memory allowed only a plain engine for this load.
+    public var mtpDisabledForMemory: Bool = false
     public var mtpModelDir: String?
     public var mtpDraftTokens: Int?
     public var dflash2: HealthzSnapshot.DFlash2Info?
@@ -1134,6 +1137,7 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
         case maxPositionEmbeddings = "max_position_embeddings"
         case pinned
         case mtpEnabled = "mtp_enabled"
+        case mtpDisabledForMemory = "mtp_disabled_for_memory"
         case mtpModelDir = "mtp_model_dir"
         case mtpDraftTokens = "mtp_draft_tokens"
         case dflash2
@@ -1180,6 +1184,7 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
         self.isDefault = try container.decode(Bool.self, forKey: .isDefault)
         self.maxPositionEmbeddings = try container.decode(Int.self, forKey: .maxPositionEmbeddings)
         self.pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        self.mtpDisabledForMemory = try container.decodeIfPresent(Bool.self, forKey: .mtpDisabledForMemory) ?? false
         self.mtpEnabled = try container.decodeIfPresent(Bool.self, forKey: .mtpEnabled) ?? false
         self.mtpModelDir = try container.decodeIfPresent(String.self, forKey: .mtpModelDir)
         self.mtpDraftTokens = try container.decodeIfPresent(Int.self, forKey: .mtpDraftTokens)
@@ -1242,6 +1247,7 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
         try container.encode(maxPositionEmbeddings, forKey: .maxPositionEmbeddings)
         try container.encode(pinned, forKey: .pinned)
         try container.encode(mtpEnabled, forKey: .mtpEnabled)
+        if mtpDisabledForMemory { try container.encode(true, forKey: .mtpDisabledForMemory) }
         try container.encodeIfPresent(mtpModelDir, forKey: .mtpModelDir)
         try container.encodeIfPresent(mtpDraftTokens, forKey: .mtpDraftTokens)
         try container.encodeIfPresent(dflash2, forKey: .dflash2)

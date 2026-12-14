@@ -3,7 +3,7 @@
 //! either resident or served by a separately bounded cache.
 use super::{
     config::FlashTextConfig,
-    text_model::{ExpertPagingOptions, FlashVerifyOrder, Qwen4ExecutionOptions, Qwen4TextModel},
+    text_model::{ExpertPagingOptions, Qwen4ExecutionOptions, Qwen4TextModel},
 };
 use crate::core::{
     residency::{
@@ -334,26 +334,15 @@ impl Qwen4LoadPlan {
                 .context("Flash active-state disk estimate overflow")?;
             ensure!(disk <= config.disk_bytes, "Flash active-state disk quota cannot fit configured context/concurrency: required={disk}, quota={}", config.disk_bytes);
         }
-        // MTP loads only beside the M5 layer-major verifier; without it
-        // the draft weights and their M5 tables are never built. A GPU that
-        // cannot run the M5 path plans without them from the start, so its
-        // request state is planned at the undrafted cost.
-        let draft_bytes = if request.execution.verify_order == FlashVerifyOrder::Layer
-            && super::qwen4_m5::Qwen4M5Profile::for_model(true)?.is_enabled()
-        {
-            request.draft_bytes
-        } else {
-            0
-        };
+        // Both execution paths load the embedded draft when requested.
+        // Only the optional M5 projection tables depend on the GPU profile.
+        let draft_bytes = request.draft_bytes;
         let tiered = request.active_pages.is_some();
-        let sequence_bytes_for = |draft: bool| -> Result<u64> {
-            let (per_token, fixed_per_sequence) = request_cache_cost(tiered, draft);
-            (request.max_cache_cap as u64)
-                .checked_mul(per_token)
-                .and_then(|n| n.checked_add(fixed_per_sequence))
-                .context("Flash cache envelope overflow")
-        };
-        let sequence_bytes = sequence_bytes_for(draft_bytes != 0)?;
+        let (per_token, fixed_per_sequence) = request_cache_cost(tiered, draft_bytes != 0);
+        let sequence_bytes = (request.max_cache_cap as u64)
+            .checked_mul(per_token)
+            .and_then(|n| n.checked_add(fixed_per_sequence))
+            .context("Flash cache envelope overflow")?;
         // The K/V a chunk appends, as the governor counts it.
         let kv_per_token = qwen4_persistent_bytes_per_token(&cfg);
         // One chunk (or layer-major window) as the governor plans it at the
@@ -386,19 +375,6 @@ impl Qwen4LoadPlan {
             temporary_bytes: temporary,
         };
         let mut residency=budget.plan().context("Flash memory plan rejected: use auto/ssd expert residency or reduce Max Sequences/context capacity; fixed weights, request state, vision/draft and temporary work must still fit")?;
-        // The draft loads only on the M5 path, which needs every expert
-        // resident: a paged plan never holds it. Plan the paged layout
-        // (windows and expert cache) without it.
-        if residency.mode == ExpertResidency::Ssd && budget.draft_bytes != 0 {
-            let mut undrafted = budget.clone();
-            undrafted.draft_bytes = 0;
-            undrafted.sequence_bytes = sequence_bytes_for(false)?;
-            let plan = undrafted.plan()?;
-            if plan.mode == ExpertResidency::Ssd {
-                budget = undrafted;
-                residency = plan;
-            }
-        }
         // Paged experts prefill in layer-major windows: plan one whole
         // window, or the scheduler shrinks each against the expert cache.
         // Where it does not fit, the plan keeps the chunk and windows shrink.
@@ -503,19 +479,6 @@ impl Qwen4LoadPlan {
                 m5_projection_bytes = 0;
             }
         }
-        // Off the M5 path there is no parallel verifier, so MTP is not loaded.
-        if budget.draft_bytes != 0 && !m5.is_enabled() {
-            budget.draft_bytes = 0;
-            budget.sequence_bytes = sequence_bytes_for(false)?;
-            // On an M5 whose experts page, a plan that now keeps every
-            // expert resident would need the whole planning again (the M5
-            // path, no layer-major windows): keep the paged one, which
-            // still fits.
-            let undrafted = budget.plan()?;
-            if undrafted.mode == residency.mode {
-                residency = undrafted;
-            }
-        }
         // The table takes only what experts, the M5 weights and the MTP
         // tables leave: it never shrinks the expert cache or drops them.
         let ngram_table = if ngram_table_resident_capable(&cfg, ple_tables)? {
@@ -584,7 +547,7 @@ impl Qwen4LoadPlan {
             ple_staging_bytes: 16 * MIB as usize,
             qsa_scratch_bytes: usize::try_from(scratch)?,
             prefill_peak: prefill_peak(layer_major_rows, kv_per_token as usize),
-            request_cache_cost: request_cache_cost(tiered, budget.draft_bytes != 0),
+            request_cache_cost: (per_token, fixed_per_sequence),
             prefill_temporary_bytes: budget.temporary_bytes,
             paging,
             execution: request.execution,
@@ -1036,6 +999,59 @@ mod tests {
     fn checkpoint_accepts(root: &serde_json::Value) -> bool {
         let cfg = super::super::config::from_root(root).unwrap();
         validate_checkpoint(root, &cfg).is_ok()
+    }
+
+    #[test]
+    fn ordinary_load_accounts_for_draft_weights_and_request_state() -> Result<()> {
+        use super::super::text_model::FlashVerifyOrder;
+        use std::fs;
+        use std::io::Write;
+
+        // Only the tensor inventory is needed for planning. Force SSD experts
+        // so this exercises the ordinary path even on an M5 host.
+        let root = std::env::temp_dir().join(format!("ironmlx-plan-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        fs::write(root.join("config.json"), serde_json::to_vec(&qwen4_root())?)?;
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "model.embed_tokens.weight": {"dtype":"U8","shape":[8],"data_offsets":[0,8]},
+            "model.layers.0.mlp.switch_mlp.gate_proj.weight": {
+                "dtype":"U8","shape":[65536],"data_offsets":[8,65544]
+            }
+        }))?;
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut file = fs::File::create(root.join("model.safetensors"))?;
+        file.write_all(&(header.len() as u64).to_le_bytes())?;
+        file.write_all(&header)?;
+        file.set_len(8 + header.len() as u64 + 65544)?;
+        drop(file);
+
+        let mut request = Qwen4LoadRequest::new(32 * GIB, 2, 4096, 512, 0);
+        request.expert_residency = ExpertResidency::Ssd;
+        let plain = Qwen4LoadPlan::inspect(&root, &request)?;
+        request.draft_bytes = 256 * MIB;
+        let drafted = Qwen4LoadPlan::inspect(&root, &request)?;
+        request.execution.verify_order = FlashVerifyOrder::Token;
+        let serial = Qwen4LoadPlan::inspect(&root, &request)?;
+        request.usable_bytes = plain.residency.peak_bytes;
+        request.max_sequences = 1;
+        request.draft_bytes = request.usable_bytes;
+        let over_budget = Qwen4LoadPlan::inspect(&root, &request);
+        fs::remove_dir_all(root)?;
+
+        assert_eq!(plain.request_cache_cost, request_cache_cost(false, false));
+        let (per_token, fixed) = request_cache_cost(false, true);
+        let extra = 256 * MIB
+            + 2 * ((per_token - plain.request_cache_cost.0) * 4096 + fixed
+                - plain.request_cache_cost.1);
+        for plan in [drafted, serial] {
+            assert_eq!(plan.request_cache_cost, (per_token, fixed));
+            assert_eq!(
+                plan.residency.peak_bytes,
+                plain.residency.peak_bytes + extra
+            );
+        }
+        assert!(over_budget.is_err());
+        Ok(())
     }
 
     #[test]

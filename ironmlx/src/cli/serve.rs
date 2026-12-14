@@ -16,6 +16,9 @@ use ironmlx_lm::core::vision::DenseVlMethods;
 use ironmlx_lm::models::dflash2::DFlash2Target;
 use ironmlx_runtime::core::cache::prefix_store::DEFAULT_PAGED_PREFIX_CACHE_BLOCK_SIZE;
 use ironmlx_runtime::core::engine_pool::LoadStageTimer;
+use ironmlx_runtime::core::engine_state::{
+    build_mtp_app_state, build_plain_app_state, build_prompt_lookup_app_state,
+};
 use ironmlx_runtime::core::load_registry::{
     LoadBegin, LoadHandle, LoadKind, LoadObserver, LoadRegistry, LoadStage, LoadTracker,
     LoadTriggerKind, LoadVariant, WeightComponent,
@@ -1033,6 +1036,23 @@ fn single_model_id(args: &ServeArgs) -> Result<String> {
         .context("--model is required when --model-manifest is not set")
 }
 
+// Direct `serve --model` bypasses the engine pool. Use the same Qwen4
+// generation defaults here, independently of whether the draft is loaded.
+fn single_model_sampling_defaults(
+    args: &ServeArgs,
+    tokenizer: &Tokenizer,
+) -> Result<ironmlx_runtime::core::runtime_config::SamplingDefaults> {
+    if tokenizer.uses_qwen4_chat() {
+        let dir = args
+            .model
+            .as_deref()
+            .context("missing Qwen4 model directory")?;
+        ironmlx_runtime::core::model_management::read_generation_sampling_defaults(Path::new(dir))
+    } else {
+        Ok(Default::default())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_with_model<M>(
     model: M,
@@ -1076,8 +1096,10 @@ where
             config.max_bytes
         );
     }
+    let network = args.resolved_network_config()?;
+    let defaults = single_model_sampling_defaults(args, &tokenizer)?;
     let runtime = serve_runtime()?;
-    if let Some(cfg) = prompt_lookup {
+    let mut state = if let Some(cfg) = prompt_lookup {
         tracing::info!(
             min_ngram = cfg.min_ngram,
             max_ngram = cfg.max_ngram,
@@ -1087,12 +1109,11 @@ where
             cross_request = cfg.cross_request,
             "ironmlx serve: PromptLookup enabled"
         );
-        runtime.block_on(server::serve_with_prompt_lookup(
+        runtime.block_on(build_prompt_lookup_app_state(
             model,
             cfg,
             tokenizer,
             model_id,
-            args.resolved_network_config()?,
             scheduler_config.prefill_chunk_size,
             scheduler_config.b_max,
             scheduler_config.admission_deadline_ms,
@@ -1100,20 +1121,19 @@ where
             scheduler_config.max_cache_cap,
             scheduler_config.decode_cadence_mid_chunk_cap,
             args.kv_quant.turboquant_bits(),
-            paged_prefix_cache,
-            prefix_lru_cache,
-            active_kv_offload,
             scheduler_runtime_profile,
             args.scheduler_autotune_report,
             vision_input,
+            paged_prefix_cache,
+            prefix_lru_cache,
             static_memory_estimate,
+            active_kv_offload,
         ))
     } else {
-        runtime.block_on(server::serve(
+        runtime.block_on(build_plain_app_state(
             model,
             tokenizer,
             model_id,
-            args.resolved_network_config()?,
             scheduler_config.prefill_chunk_size,
             scheduler_config.b_max,
             scheduler_config.admission_deadline_ms,
@@ -1121,15 +1141,17 @@ where
             scheduler_config.max_cache_cap,
             scheduler_config.decode_cadence_mid_chunk_cap,
             args.kv_quant.turboquant_bits(),
-            paged_prefix_cache,
-            prefix_lru_cache,
-            active_kv_offload,
             scheduler_runtime_profile,
             args.scheduler_autotune_report,
             vision_input,
+            paged_prefix_cache,
+            prefix_lru_cache,
             static_memory_estimate,
+            active_kv_offload,
         ))
-    }
+    }?;
+    state.sampling_defaults = defaults;
+    runtime.block_on(server::serve_inner(state, network))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1181,15 +1203,16 @@ where
             config.max_bytes
         );
     }
+    let network = args.resolved_network_config()?;
+    let defaults = single_model_sampling_defaults(args, &tokenizer)?;
     let runtime = serve_runtime()?;
-    runtime.block_on(server::serve_with_mtp(
+    let mut state = runtime.block_on(build_mtp_app_state(
         model,
         mtp,
         mtp_config.draft_tokens,
         prompt_lookup,
         tokenizer,
         model_id,
-        args.resolved_network_config()?,
         scheduler_config.prefill_chunk_size,
         scheduler_config.b_max,
         scheduler_config.admission_deadline_ms,
@@ -1197,14 +1220,16 @@ where
         scheduler_config.max_cache_cap,
         scheduler_config.decode_cadence_mid_chunk_cap,
         args.kv_quant.turboquant_bits(),
-        paged_prefix_cache,
-        prefix_lru_cache,
-        active_kv_offload,
         scheduler_runtime_profile,
         args.scheduler_autotune_report,
         vision_input,
+        paged_prefix_cache,
+        prefix_lru_cache,
         static_memory_estimate,
-    ))
+        active_kv_offload,
+    ))?;
+    state.sampling_defaults = defaults;
+    runtime.block_on(server::serve_inner(state, network))
 }
 
 /// The DFlash2 server during its startup load. Its listeners are bound and
@@ -2028,19 +2053,32 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             load_timer,
         );
     }
-    let flash_plan = flash_load_plan(
-        &args,
-        &model_dir,
-        architecture,
-        resolved_scheduler.scheduler_config,
-        if architecture == ironmlx_lm::models::ModelArchitecture::Qwen4Moe
-            && args.mtp_model_dir.is_some()
+    let qwen4_mtp = architecture == ironmlx_lm::models::ModelArchitecture::Qwen4Moe
+        && args.mtp_model_dir.is_some();
+    let draft_bytes = if qwen4_mtp {
+        ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(&model_dir)?
+    } else {
+        0
+    };
+    let plan = |bytes| {
+        flash_load_plan(
+            &args,
+            &model_dir,
+            architecture,
+            resolved_scheduler.scheduler_config,
+            bytes,
+        )
+    };
+    let (flash_plan, mtp_disabled_for_memory) = match plan(draft_bytes) {
+        Err(error)
+            if qwen4_mtp && ironmlx_runtime::core::load_error::is_load_memory_shortfall(&error) =>
         {
-            ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(&model_dir)?
-        } else {
-            0
-        },
-    )?;
+            // Still validate the requested pair below before serving anything.
+            tracing::warn!(%error, "Qwen4 MTP does not fit; retrying this load without MTP");
+            (plan(0)?, true)
+        }
+        result => (result?, false),
+    };
     if let Some(plan) = &flash_plan {
         ironmlx_runtime::core::scheduler_resolution::limit_scheduler_b_max(
             &mut resolved_scheduler,
@@ -2072,6 +2110,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         loader.config_raw_value(),
         resolved_scheduler.scheduler_config,
     )?;
+    let mtp_config = mtp_config.filter(|_| !mtp_disabled_for_memory);
     if apply_adaptive_mtp_scheduler_defaults(
         &args,
         architecture,
@@ -2284,18 +2323,6 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             // Qwen4 pages its own history; the generic active-KV offload does not apply.
             let mut qwen4_args = args.clone();
             qwen4_args.active_kv_offload = false;
-            // Drafts pay off only with the M5 layer-major verifier. Elsewhere
-            // verifying a draft costs as much as decoding it, so MTP would
-            // only add its weights and per-row state.
-            let mtp_config = mtp_config.filter(|_| {
-                let verifier = model.has_parallel_mtp_verifier();
-                if !verifier {
-                    tracing::warn!(
-                        "Qwen4 MTP not loaded: this configuration has no parallel draft verifier"
-                    );
-                }
-                verifier
-            });
             if let Some(mtp) = mtp_config {
                 return serve_with_mtp_model(
                     model,

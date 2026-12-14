@@ -144,6 +144,41 @@ fn classified(code: &'static str, message: impl Into<String>) -> ClassifiedLoadE
     }
 }
 
+/// Retry only positive memory signals, never the human-readable admin
+/// classification (which also matches arbitrary file names and contexts).
+pub fn is_load_memory_shortfall(error: &anyhow::Error) -> bool {
+    use super::process_memory::MemoryReservationError;
+    if error.is::<LoadCancelled>() {
+        return false;
+    }
+    if error.is::<ironmlx_lm::core::residency::InsufficientMemory>()
+        || matches!(
+            error.downcast_ref::<MemoryReservationError>(),
+            Some(MemoryReservationError::InsufficientHeadroom { .. })
+        )
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory)
+    {
+        return true;
+    }
+    // MLX exposes allocation failures as C++ exception messages. Only
+    // inspect the runtime exception itself, never its surrounding context.
+    if let Some(mlx::Error::Mlx(message)) = error.downcast_ref::<mlx::Error>() {
+        let message = message.to_ascii_lowercase();
+        return [
+            "out of memory",
+            "std::bad_alloc",
+            "failed to allocate memory",
+            "insufficient memory",
+            "mtlcommandbuffererroroutofmemory",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason));
+    }
+    false
+}
+
 /// The code and user-facing message for a load error.
 pub fn classify_load_error(error: &anyhow::Error) -> ClassifiedLoadError {
     if let Some(request) = error.downcast_ref::<RequestLoadFailed>() {
@@ -192,6 +227,12 @@ pub fn classify_load_error(error: &anyhow::Error) -> ClassifiedLoadError {
         return classified(
             TOTAL_MEMORY_LIMIT_EXCEEDED_CODE,
             TOTAL_MEMORY_LIMIT_EXCEEDED_MESSAGE,
+        );
+    }
+    if is_load_memory_shortfall(error) {
+        return classified(
+            GPU_MEMORY_INSUFFICIENT_CODE,
+            GPU_MEMORY_INSUFFICIENT_MESSAGE,
         );
     }
     if lower.contains("memory budget") {
@@ -251,6 +292,25 @@ mod tests {
         let classified = classify_load_error(&anyhow::Error::from(unknown));
         assert_eq!(classified.code, None);
         assert_eq!(classified.message, "disk on fire");
+    }
+
+    #[test]
+    fn mtp_retry_requires_a_memory_error_not_a_matching_context() {
+        use crate::core::process_memory::MemoryReservationError;
+        let runtime = anyhow::Error::new(mlx::Error::Mlx("Metal out of memory".into()));
+        assert!(is_load_memory_shortfall(&runtime.context("loading MTP")));
+        for error in [
+            anyhow::anyhow!("invalid tensor").context("out of memory/model.safetensors"),
+            anyhow::anyhow!("Flash active-state disk quota cannot fit configured context"),
+            anyhow::anyhow!("engine pool capacity reached"),
+            anyhow::Error::new(MemoryReservationError::TelemetryUnavailable {
+                purpose: "model_load",
+            }),
+            anyhow::Error::new(mlx::Error::Mlx("invalid tensor shape".into())),
+            anyhow::Error::new(LoadCancelled),
+        ] {
+            assert!(!is_load_memory_shortfall(&error), "{error:#}");
+        }
     }
 
     #[test]

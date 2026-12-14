@@ -23,6 +23,12 @@ pub enum ExpertResidency {
     Ssd,
 }
 
+/// A valid load cannot fit in the available RAM. Invalid geometry, cache
+/// configuration, disk quota and arithmetic errors must not trigger a retry.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InsufficientMemory(pub String);
+
 #[derive(Clone, Debug)]
 pub struct ResidencyRequest {
     pub mode: ExpertResidency,
@@ -138,15 +144,17 @@ impl ResidencyRequest {
         }
         if self.mode == ExpertResidency::Full {
             let available = self.usable_bytes.saturating_sub(non_expert_for(1)?);
-            return Err(anyhow!(
+            return Err(InsufficientMemory(format!(
                 "full expert residency requires {} bytes, remaining budget with one sequence is {available}",
                 self.expert_weight_bytes
-            ));
+            )).into());
         }
         ensure!(
             non_expert <= self.usable_bytes,
-            "non-expert working set requires {non_expert} bytes, usable budget is {}",
-            self.usable_bytes
+            InsufficientMemory(format!(
+                "non-expert working set requires {non_expert} bytes, usable budget is {}",
+                self.usable_bytes
+            ))
         );
         let available = self.usable_bytes - non_expert;
         ensure!(
@@ -162,11 +170,18 @@ impl ResidencyRequest {
             .unwrap_or(available)
             .min(available)
             .min(self.expert_weight_bytes);
-        ensure!(
-            cache >= self.minimum_expert_bytes,
-            "expert cache budget {cache} is below the minimum working set {}",
-            self.minimum_expert_bytes
-        );
+        if cache < self.minimum_expert_bytes {
+            let message = format!(
+                "expert cache budget {cache} is below the minimum working set {}",
+                self.minimum_expert_bytes
+            );
+            ensure!(
+                self.expert_cache_limit_bytes
+                    .is_none_or(|limit| limit >= self.minimum_expert_bytes),
+                message
+            );
+            return Err(InsufficientMemory(message).into());
+        }
         Ok(ResidencyPlan {
             mode: ExpertResidency::Ssd,
             non_expert_bytes: non_expert,

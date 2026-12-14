@@ -795,9 +795,9 @@ impl EnginePoolMemoryLimits {
     ) -> Result<()> {
         if let Some(limit) = self.model_memory_limit_bytes {
             if loaded_model_bytes > limit {
-                bail!(
+                return Err(ironmlx_lm::core::residency::InsufficientMemory(format!(
                     "engine pool model memory limit exceeded: model={model_id} loaded_model_bytes={loaded_model_bytes} > limit={limit}"
-                );
+                )).into());
             }
         }
         Ok(())
@@ -806,9 +806,9 @@ impl EnginePoolMemoryLimits {
     pub fn check_total_memory_limit(&self, model_id: &str, mlx_active_bytes: usize) -> Result<()> {
         if let Some(limit) = self.total_memory_limit_bytes {
             if mlx_active_bytes > limit {
-                bail!(
+                return Err(ironmlx_lm::core::residency::InsufficientMemory(format!(
                     "engine pool total memory limit exceeded: model={model_id} mlx_active_bytes={mlx_active_bytes} > limit={limit}"
-                );
+                )).into());
             }
         }
         Ok(())
