@@ -165,6 +165,12 @@ html[data-theme="dark"] .docs-benchmark-page {
   stroke-width: 1;
 }
 
+/* Log axes: unlabelled gridlines at 2 and 5 within each decade. */
+.bench-chart .grid.minor {
+  stroke-dasharray: 2 3;
+  opacity: 0.6;
+}
+
 .bench-chart .whisker {
   stroke-width: 2;
   stroke-linecap: round;
@@ -252,6 +258,11 @@ html[data-theme="dark"] .docs-benchmark-page {
 
 .bench-chart .series-line.dashed {
   stroke-dasharray: 5 5;
+}
+
+/* The sampling variant of a series (scaling figure): dotted line, the same color. */
+.bench-chart .series-line.dotted {
+  stroke-dasharray: 0.5 5;
 }
 
 .bench-chart .series-line.series-0 {

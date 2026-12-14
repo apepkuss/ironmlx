@@ -5,7 +5,8 @@
 // A data set with ttft_unit "s" keeps its first-token values in ms but shows them in seconds.
 // The timeline grid is every 2 s for short timelines and coarser for long ones.
 // A B4 data set with x_metric "prefill_tps" shows batch prefill speed in place of batch throughput.
-// A data set with mode "scaling" (one application across input lengths) uses the scaling figure only.
+// A data set with mode "scaling" (lines over input lengths) uses the scaling figure only; it may set x_scale "even",
+// panels (metric keys), y_log (keys drawn on a log axis), and per series an application color and a decoding variant.
 (() => {
   const registry = window.IRONMLX_BENCHMARKS || {};
   const zh = document.documentElement.lang.startsWith("zh");
@@ -315,11 +316,19 @@
   // Input-length scaling (mode "scaling"): one panel per metric in a two-by-two grid (speeds on top, time to
   // first token and memory below), one line per model over the prompt lengths.
   // Points marked `reference` come from another page's runs and are drawn hollow, joined by a dashed segment.
+  // Optional data fields: `panels` picks and orders the metric panels; `x_scale: "even"` spaces the measured lengths
+  // evenly (for lengths far apart, such as 62 to 1M tokens); `y_log` lists panels drawn on a log axis (gridlines at 1, 2, 5 per decade). A series may set
+  // `series` (color index; default its position), `variant` ("greedy" solid, "sample" dotted and smaller markers,
+  // named in the legend and tooltip), and `labels: false` to leave its points without value labels.
   // Every point carries its value in its line's color, placed at the first nearby position that clears the
   // lines, the markers, the other labels, and the axes; the tooltip adds the range over the rounds.
   const S = zh ? {
     panels: [["prefill_tps", "prefill 速度（tok/s）", "tok/s", 0], ["decode_tps", "解码速度（tok/s）", "tok/s", 1],
       ["ttft_s", "首字时间（s）", "s", 2], ["memory_gib", "服务时内存峰值（GiB）", "GiB", 1]],
+    extra: { e2e_s: ["完成时间（s）", "s", 2] },
+    logAxis: "，对数轴",
+    variants: { greedy: "贪心", sample: "采样" },
+    variantKey: "实线：贪心；点线：采样",
     axis: "输入长度（token）",
     reference: "空心点：30K 对比页中的 IronMLX 结果",
     input: "输入",
@@ -330,6 +339,10 @@
   } : {
     panels: [["prefill_tps", "Prefill speed (tok/s)", "tok/s", 0], ["decode_tps", "Decode speed (tok/s)", "tok/s", 1],
       ["ttft_s", "Time to first token (s)", "s", 2], ["memory_gib", "Peak memory while serving (GiB)", "GiB", 1]],
+    extra: { e2e_s: ["Completion time (s)", "s", 2] },
+    logAxis: ", log scale",
+    variants: { greedy: "greedy", sample: "sampling" },
+    variantKey: "Solid: greedy; dotted: sampling",
     axis: "Input length (tokens)",
     reference: "Hollow points: IronMLX results from the 30K comparison pages",
     input: "Input",
@@ -340,16 +353,30 @@
   };
   const scaling = (host, data) => {
     host.classList.add("bench-panel");
-    host.appendChild(legend(data.models.map((model, i) => `<i class="key-dot series-${i}"></i>${model.name}`).concat(S.reference)));
+    const known = Object.fromEntries(S.panels.map((p) => [p[0], p]).concat(Object.entries(S.extra).map(([k, v]) => [k, [k, ...v]])));
+    const logY = new Set(data.y_log || []);
+    const panels = (data.panels || S.panels.map((p) => p[0])).map((k) => {
+      const [, title, unit, digits] = known[k];
+      return [k, logY.has(k) ? title.replace(/[)）]$/, (c) => `${S.logAxis}${c}`) : title, unit, digits];
+    });
+    const color = (model, i) => (model.series ?? i);
+    const label = (model) => (model.variant ? `${model.name} · ${S.variants[model.variant]}` : model.name);
+    const apps = [...new Map(data.models.map((model, i) => [color(model, i), model.name])).entries()];
+    const hasReference = data.models.some((model) => model.points.some((pt) => pt.reference));
+    const hasVariants = data.models.some((model) => model.variant);
+    host.appendChild(legend(apps.map(([c, name]) => `<i class="key-dot series-${c}"></i>${name}`)
+      .concat(hasVariants ? [S.variantKey] : [], hasReference ? [S.reference] : [])));
     const chart = html("div", "bench-chart");
     host.appendChild(chart);
     // Panels two per row; the x axis runs over the measured lengths with room on both sides for labels.
     const cols = 2, panelW = 380, panelH = 250, W = panelW * cols, m = { l: 48, r: 14, t: 34, b: 50 }, pad = { l: 52, r: 36 };
-    const H = panelH * Math.ceil(S.panels.length / cols) + 28;
+    const H = panelH * Math.ceil(panels.length / cols) + 28;
     const lengths = [...new Map(data.models.flatMap((model) => model.points.map((pt) => [pt.prompt_tokens, pt.length]))).entries()]
       .sort((a, b) => a[0] - b[0]);
-    const xMin = lengths[0][0], xMax = lengths[lengths.length - 1][0];
-    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": S.panels.map((p) => p[1]).join(" / ") });
+    const even = data.x_scale === "even";
+    const xv = (v) => (even ? lengths.findIndex(([tokens]) => tokens === v) : v);
+    const xMin = xv(lengths[0][0]), xMax = xv(lengths[lengths.length - 1][0]);
+    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": panels.map((p) => p[1]).join(" / ") });
     // In the document from the start, so that label sizes can be measured while placing them.
     chart.appendChild(svg);
     const tip = tooltip(host);
@@ -372,13 +399,25 @@
       return false;
     };
     const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
-    S.panels.forEach(([key, title, unit, digits], p) => {
+    panels.forEach(([key, title, unit, digits], p) => {
       const ox = (p % cols) * panelW, oy = Math.floor(p / cols) * panelH;
       const left = ox + m.l, top = oy + m.t, bottom = oy + panelH - m.b;
       const width = panelW - m.l - m.r;
-      const [yMax, yStep] = niceMax(Math.max(...data.models.flatMap((model) => model.points.map((pt) => pt[key].median))) * 1.12);
-      const sx = (v) => left + pad.l + (v - xMin) / (xMax - xMin) * (width - pad.l - pad.r);
-      const sy = (v) => bottom - v / yMax * (bottom - top);
+      const values = data.models.flatMap((model) => model.points.map((pt) => pt[key].median));
+      const sx = (v) => left + pad.l + (xv(v) - xMin) / (xMax - xMin) * (width - pad.l - pad.r);
+      let sy, ticks;
+      if (logY.has(key)) {
+        // Whole decades around the data, with gridlines at 1, 2 and 5 and labels at the decades only.
+        const lo = 10 ** Math.floor(Math.log10(Math.min(...values))), hi = 10 ** Math.ceil(Math.log10(Math.max(...values)));
+        sy = (v) => bottom - (Math.log10(v) - Math.log10(lo)) / (Math.log10(hi) - Math.log10(lo)) * (bottom - top);
+        ticks = [];
+        for (let d = lo; d <= hi * 1.0001; d *= 10) [1, 2, 5].forEach((f) => { if (d * f <= hi * 1.0001) ticks.push([d * f, f === 1]); });
+      } else {
+        const [yMax, yStep] = niceMax(Math.max(...values) * 1.12);
+        sy = (v) => bottom - v / yMax * (bottom - top);
+        ticks = [];
+        for (let v = 0; v <= yMax + 1e-9; v += yStep) ticks.push([v, true]);
+      }
       text(svg, ox + 10, top - 16, title, { class: "axis-title" });
       // Tick labels are obstacles for the value labels, which may use the free space between them.
       const markers = [];
@@ -386,30 +425,31 @@
         const b = node.getBBox();
         markers.push({ x: b.x - 2, y: b.y - 1, width: b.width + 4, height: b.height + 2 });
       };
-      for (let v = 0; v <= yMax + 1e-9; v += yStep) {
-        el("line", { x1: left, x2: left + width, y1: sy(v), y2: sy(v), class: "grid" }, svg);
-        tick(text(svg, left - 6, sy(v) + 4, fmt(v, 0), { "text-anchor": "end" }));
-      }
+      ticks.forEach(([v, labelled]) => {
+        el("line", { x1: left, x2: left + width, y1: sy(v), y2: sy(v), class: labelled ? "grid" : "grid minor" }, svg);
+        if (labelled) tick(text(svg, left - 6, sy(v) + 4, fmt(v, v > 0 && v < 1 ? Math.ceil(-Math.log10(v) - 1e-9) : 0), { "text-anchor": "end" }));
+      });
       lengths.forEach(([tokens, label]) => tick(text(svg, sx(tokens), bottom + 30, label, { "text-anchor": "middle" })));
       const segments = [];
       const labels = [];
-      data.models.forEach((model, i) => {
+      data.models.forEach((model, n) => {
+        const i = color(model, n), dotted = model.variant === "sample";
         const g = el("g", {}, svg);
         model.points.slice(1).forEach((pt, j) => {
           const prev = model.points[j];
           segments.push([sx(prev.prompt_tokens), sy(prev[key].median), sx(pt.prompt_tokens), sy(pt[key].median)]);
           el("line", {
             x1: sx(prev.prompt_tokens), y1: sy(prev[key].median), x2: sx(pt.prompt_tokens), y2: sy(pt[key].median),
-            class: `series-line series-${i}${prev.reference ? " dashed" : ""}`,
+            class: `series-line series-${i}${prev.reference ? " dashed" : ""}${dotted ? " dotted" : ""}`,
           }, g);
         });
         model.points.forEach((pt) => {
           const cx = sx(pt.prompt_tokens), cy = sy(pt[key].median);
-          el("circle", { cx, cy, r: 5, class: `series-mark series-${i}${pt.reference ? " hollow" : ""}` }, g);
+          el("circle", { cx, cy, r: dotted ? 3.5 : 5, class: `series-mark series-${i}${pt.reference ? " hollow" : ""}` }, g);
           markers.push({ x: cx - 7, y: cy - 7, width: 14, height: 14 });
-          labels.push({ cx, cy, i, value: fmt(pt[key].median, digits) });
+          if (model.labels !== false) labels.push({ cx, cy, i, value: fmt(pt[key].median, digits) });
           const hit = el("circle", { cx, cy, r: 14, class: "hit" }, g);
-          const content = `<strong>${model.name}</strong>`
+          const content = `<strong>${label(model)}</strong>`
             + tipRow(S.input, `${fmt(pt.prompt_tokens, 0)} ${S.tokens}`)
             + tipRow(S.median(pt.rounds), `${fmt(pt[key].median, digits)} ${unit}`)
             + tipRow(S.range, `${fmt(pt[key].range[0], digits)}–${fmt(pt[key].range[1], digits)}`)

@@ -99,7 +99,11 @@ and the scatter axis, for long-prompt pages whose first tokens take seconds. The
 longer than 24 s, so it keeps about ten lines. A B4 data file with
 `x_metric: "prefill_tps"` (long prompts, where the batch time is mostly prefill)
 plots batch prefill speed instead of batch throughput on the `scatter` x axis and
-shows it in place of batch throughput in the `kpis` cards. In a results table whose
+shows it in place of batch throughput in the `kpis` cards. A `scaling` data file (lines over input
+lengths) may set `x_scale: "even"` to space far-apart lengths evenly, `panels` to choose and order the metric
+panels (including `e2e_s`, completion time), and `y_log` to draw listed panels on a log axis; each series may set
+`series` (application color), `variant` (`greedy` solid, `sample` dotted, named in the legend and tooltip), and
+`labels: false` to leave its points unlabelled. In a results table whose
 header has an IronMLX column, `benchmarks.js` tints that column and shades each
 bold body cell (the best value of its row): deeper in the IronMLX column, grey
 elsewhere; mark the best value in bold in the Markdown. Each
