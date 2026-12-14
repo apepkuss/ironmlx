@@ -4,12 +4,14 @@ use ironmlx_runtime::core::engine_pool::*;
 
 use crate::Result;
 use axum::{
+    body::{Body, HttpBody},
     extract::{Extension, Multipart, Path, State},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde::Serialize;
+use tokio_stream::StreamExt;
 
 /// Server composition of network settings and transport-independent runtime options.
 #[derive(Debug, Clone)]
@@ -74,33 +76,57 @@ impl EngineRoutedRequest for images::ImagesEditRequest {
     }
 }
 
+/// Each call takes the lease and keeps it for as long as the reply runs
+/// (`hold_while_streaming`).
 pub(crate) trait EngineLeaseHttpAdapter {
-    async fn openai_chat_completions(&self, req: openai::ChatRequest) -> Response;
-    async fn openai_responses(&self, req: responses::ResponsesRequest) -> Response;
-    async fn openai_images_generations(&self, req: images::ImagesGenerationRequest) -> Response;
-    async fn openai_images_edits(&self, req: images::ImagesEditRequest) -> Response;
-    async fn anthropic_messages(&self, req: anthropic::MessagesRequest) -> Response;
+    async fn openai_chat_completions(self, req: openai::ChatRequest) -> Response;
+    async fn openai_responses(self, req: responses::ResponsesRequest) -> Response;
+    async fn openai_images_generations(self, req: images::ImagesGenerationRequest) -> Response;
+    async fn openai_images_edits(self, req: images::ImagesEditRequest) -> Response;
+    async fn anthropic_messages(self, req: anthropic::MessagesRequest) -> Response;
 }
 impl EngineLeaseHttpAdapter for EngineLease {
-    async fn openai_chat_completions(&self, req: openai::ChatRequest) -> Response {
-        self.engine().openai_chat_completions(req).await
+    async fn openai_chat_completions(self, req: openai::ChatRequest) -> Response {
+        let response = self.engine().openai_chat_completions(req).await;
+        hold_while_streaming(self, response)
     }
 
-    async fn openai_responses(&self, req: responses::ResponsesRequest) -> Response {
-        self.engine().openai_responses(req).await
+    async fn openai_responses(self, req: responses::ResponsesRequest) -> Response {
+        let response = self.engine().openai_responses(req).await;
+        hold_while_streaming(self, response)
     }
 
-    async fn openai_images_generations(&self, req: images::ImagesGenerationRequest) -> Response {
-        self.engine().openai_images_generations(req).await
+    async fn openai_images_generations(self, req: images::ImagesGenerationRequest) -> Response {
+        let response = self.engine().openai_images_generations(req).await;
+        hold_while_streaming(self, response)
     }
 
-    async fn openai_images_edits(&self, req: images::ImagesEditRequest) -> Response {
-        self.engine().openai_images_edits(req).await
+    async fn openai_images_edits(self, req: images::ImagesEditRequest) -> Response {
+        let response = self.engine().openai_images_edits(req).await;
+        hold_while_streaming(self, response)
     }
 
-    async fn anthropic_messages(&self, req: anthropic::MessagesRequest) -> Response {
-        self.engine().anthropic_messages(req).await
+    async fn anthropic_messages(self, req: anthropic::MessagesRequest) -> Response {
+        let response = self.engine().anthropic_messages(req).await;
+        hold_while_streaming(self, response)
     }
+}
+
+/// A streamed reply is still being generated after its handler has returned.
+/// Its body keeps `guard`, the request's engine lease, until the stream ends
+/// or the client goes away; otherwise the model counts as idle while it is
+/// working and can be unloaded under the request. A reply whose length is
+/// known is complete already and gives the lease back at once.
+fn hold_while_streaming<G: Send + 'static>(guard: G, response: Response) -> Response {
+    if response.body().size_hint().exact().is_some() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let chunks = body.into_data_stream().map(move |chunk| {
+        let _held = &guard;
+        chunk
+    });
+    Response::from_parts(parts, Body::from_stream(chunks))
 }
 
 fn apply_default_output_budget(request: &mut responses::ResponsesRequest, default: Option<usize>) {
@@ -555,6 +581,61 @@ struct OpenAiModelInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_reply_keeps_its_lease_until_the_stream_ends() {
+        use std::sync::atomic::Ordering;
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<&'static str, std::io::Error>>(1);
+        let streamed = Response::new(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ));
+
+        // The handler returns here; the reply has not produced anything yet.
+        let response = hold_while_streaming(DropFlag(released.clone()), streamed);
+        assert!(!released.load(Ordering::SeqCst));
+
+        let mut chunks = response.into_body().into_data_stream();
+        tx.send(Ok("data: first\n\n")).await.expect("send");
+        let first = chunks.next().await.expect("chunk").expect("data");
+        assert_eq!(&first[..], b"data: first\n\n");
+        assert!(!released.load(Ordering::SeqCst));
+
+        drop(tx);
+        assert!(chunks.next().await.is_none());
+        drop(chunks);
+        assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropped_stream_and_complete_reply_give_the_lease_back() {
+        use std::sync::atomic::Ordering;
+        // The client went away mid-stream.
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_tx, rx) = tokio::sync::mpsc::channel::<Result<&'static str, std::io::Error>>(1);
+        let streamed = Response::new(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ));
+        let response = hold_while_streaming(DropFlag(released.clone()), streamed);
+        assert!(!released.load(Ordering::SeqCst));
+        drop(response);
+        assert!(released.load(Ordering::SeqCst));
+
+        // A reply that is already complete keeps its body and length.
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let response =
+            hold_while_streaming(DropFlag(released.clone()), Response::new(Body::from("{}")));
+        assert!(released.load(Ordering::SeqCst));
+        assert_eq!(response.body().size_hint().exact(), Some(2));
+    }
 
     #[test]
     fn per_model_output_budget_applies_only_when_responses_request_omits_it() {

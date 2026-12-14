@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -237,6 +237,9 @@ struct EngineSlot {
     model: EngineModelConfig,
     runtime: EngineRuntimeOptions,
     active_requests: Arc<AtomicUsize>,
+    /// When a request last gave back its lease; the idle time counts from
+    /// here once it is later than the state's `last_used_unix_ms`.
+    last_released_unix_ms: AtomicU64,
     pinned: AtomicBool,
     state: Mutex<EngineSlotState>,
     notify: Notify,
@@ -783,7 +786,9 @@ pub struct TestEngine {
 pub struct EngineLease {
     engine: Arc<EngineVariant>,
     default_max_output_tokens: Option<usize>,
-    active_requests: Option<Arc<AtomicUsize>>,
+    /// The slot a request counts as active on, until this lease is dropped.
+    /// A reply that is still streaming must keep its lease.
+    request_slot: Option<Arc<EngineSlot>>,
     _snapshot_use_lease: Option<Arc<ModelSnapshotUseLease>>,
 }
 
@@ -797,13 +802,13 @@ impl EngineLease {
     fn new(
         engine: Arc<EngineVariant>,
         default_max_output_tokens: Option<usize>,
-        active_requests: Option<Arc<AtomicUsize>>,
+        request_slot: Option<Arc<EngineSlot>>,
         snapshot_use_lease: Option<Arc<ModelSnapshotUseLease>>,
     ) -> Self {
         Self {
             engine,
             default_max_output_tokens,
-            active_requests,
+            request_slot,
             _snapshot_use_lease: snapshot_use_lease,
         }
     }
@@ -881,8 +886,8 @@ impl Drop for ModelSnapshotUseLease {
 
 impl Drop for EngineLease {
     fn drop(&mut self) {
-        if let Some(active_requests) = &self.active_requests {
-            active_requests.fetch_sub(1, Ordering::SeqCst);
+        if let Some(slot) = &self.request_slot {
+            slot.request_finished();
         }
     }
 }
@@ -2567,7 +2572,7 @@ impl EnginePoolInner {
             if slot.active_requests.load(Ordering::SeqCst) == 0 && Arc::strong_count(engine) == 1 {
                 candidates.push(EvictionCandidate {
                     id: id.clone(),
-                    last_used_unix_ms: *last_used_unix_ms,
+                    last_used_unix_ms: slot.idle_since(*last_used_unix_ms),
                 });
             }
         }
@@ -2628,6 +2633,7 @@ impl EngineSlot {
             model,
             runtime,
             active_requests: Arc::new(AtomicUsize::new(0)),
+            last_released_unix_ms: AtomicU64::new(0),
             pinned: AtomicBool::new(pinned),
             state: Mutex::new(EngineSlotState::Unloaded {
                 reason: EngineUnloadReason::Startup,
@@ -2672,7 +2678,8 @@ impl EngineSlot {
                     metrics_source.clone(),
                     Some(engine.model_weight_bytes() as u64),
                 );
-                self.metrics.set_last_used(id, *last_used_unix_ms);
+                self.metrics
+                    .set_last_used(id, self.idle_since(*last_used_unix_ms));
                 self.metrics.set_ttl_unloadable(id, self.ttl_unloadable());
             }
             EngineSlotState::Failed { last_error, .. }
@@ -2806,7 +2813,7 @@ impl EngineSlot {
                         request_count,
                         ..
                     } => {
-                        let active_requests = if trigger == EngineLoadTrigger::Request {
+                        let request_slot = if trigger == EngineLoadTrigger::Request {
                             let now = unix_time_ms();
                             *last_used_unix_ms = now;
                             if self.metrics_attached.load(Ordering::SeqCst) {
@@ -2814,14 +2821,14 @@ impl EngineSlot {
                             }
                             *request_count = request_count.saturating_add(1);
                             self.active_requests.fetch_add(1, Ordering::SeqCst);
-                            Some(self.active_requests.clone())
+                            Some(self.clone())
                         } else {
                             None
                         };
                         return Ok(EngineLease::new(
                             engine.clone(),
                             self.model.default_max_output_tokens,
-                            active_requests,
+                            request_slot,
                             snapshot_use_lease.clone(),
                         ));
                     }
@@ -3122,14 +3129,14 @@ impl EngineSlot {
         global_process_memory_governor().sample_process();
         let now = unix_time_ms();
         let engine = Arc::new(engine);
-        let active_requests = (trigger == EngineLoadTrigger::Request).then(|| {
+        let request_slot = (trigger == EngineLoadTrigger::Request).then(|| {
             self.active_requests.fetch_add(1, Ordering::SeqCst);
-            self.active_requests.clone()
+            self.clone()
         });
         let lease = EngineLease::new(
             engine.clone(),
             self.model.default_max_output_tokens,
-            active_requests,
+            request_slot,
             snapshot_use_lease.clone(),
         );
         settler
@@ -3149,6 +3156,23 @@ impl EngineSlot {
         Ok(lease)
     }
 
+    /// A request gave back its lease: it no longer counts as active, and the
+    /// model's idle time starts over.
+    fn request_finished(&self) {
+        let now = unix_time_ms();
+        self.last_released_unix_ms.fetch_max(now, Ordering::SeqCst);
+        self.active_requests.fetch_sub(1, Ordering::SeqCst);
+        if self.metrics_attached.load(Ordering::SeqCst) {
+            self.metrics.set_last_used(&self.model.id, now);
+        }
+    }
+
+    /// When the model was last busy: the later of its last request's start
+    /// (`last_used_unix_ms`) and the last lease given back.
+    fn idle_since(&self, last_used_unix_ms: u64) -> u64 {
+        last_used_unix_ms.max(self.last_released_unix_ms.load(Ordering::SeqCst))
+    }
+
     async fn model_ttl_candidate(&self, id: &str) -> ModelTtlCandidate {
         let snapshot = self.runtime_snapshot().await;
         ModelTtlCandidate {
@@ -3156,7 +3180,9 @@ impl EngineSlot {
             state: snapshot.state,
             active_requests: self.active_requests.load(Ordering::SeqCst),
             pinned: self.is_pinned(),
-            last_used_unix_ms: snapshot.last_used_unix_ms,
+            last_used_unix_ms: snapshot
+                .last_used_unix_ms
+                .map(|last_used| self.idle_since(last_used)),
         }
     }
 
@@ -3176,7 +3202,7 @@ impl EngineSlot {
         else {
             return false;
         };
-        if now_unix_ms.saturating_sub(*last_used_unix_ms) < ttl_ms
+        if now_unix_ms.saturating_sub(self.idle_since(*last_used_unix_ms)) < ttl_ms
             || self.active_requests.load(Ordering::SeqCst) > 0
         {
             return false;
@@ -6355,6 +6381,7 @@ mod tests {
             model: model_config("alpha", &model_dir, EngineLoadPolicy::Lazy),
             runtime: runtime_config(),
             active_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            last_released_unix_ms: std::sync::atomic::AtomicU64::new(0),
             pinned: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(EngineSlotState::Draining {
                 flash_peak_bytes: 0,
@@ -7600,6 +7627,38 @@ mod tests {
             pool.set_model_pinned("alpha", false).await.expect("unpin");
             let unpinned = metrics_model(&pool, "alpha").expect("listed");
             assert!(unpinned.idle_unload_unix_ms.is_some());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[serial_test::serial(model_load_governor)]
+        async fn idle_unload_counts_from_the_end_of_the_last_request() {
+            let fixture = fixture(false).await;
+            let pool = fixture.pool.clone();
+            let ttl = Duration::from_millis(500);
+            pool.metrics_hub().set_model_ttl(Some(ttl));
+            let (_, lease) = pool.resolve_engine(Some("alpha")).await.expect("request");
+            let slot = pool.inner.slots.lock().await["alpha"].clone();
+            let at_start = metrics_model(&pool, "alpha")
+                .expect("listed")
+                .idle_unload_unix_ms
+                .expect("idle unload time");
+
+            // The request outlasts the idle limit and keeps its model.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(!slot.unload_if_ttl_expired(super::unix_time_ms(), ttl).await);
+
+            // Once it ends, the idle time starts over.
+            drop(lease);
+            assert!(!slot.unload_if_ttl_expired(super::unix_time_ms(), ttl).await);
+            let at_end = metrics_model(&pool, "alpha")
+                .expect("listed")
+                .idle_unload_unix_ms
+                .expect("idle unload time");
+            assert!(at_end >= at_start + 600, "{at_start} -> {at_end}");
+            assert!(
+                slot.unload_if_ttl_expired(super::unix_time_ms() + 1_000, ttl)
+                    .await
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
