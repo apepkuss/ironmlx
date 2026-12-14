@@ -4,9 +4,13 @@
   "unix_ms": 1763280000000,
   "backend": { "version": "0.5.0", "started_unix_ms": 1763268480000, "device_name": "Apple M5 Max" },
   "health": { "status": "degraded", "degraded_reasons": ["scheduler_queue_high"] },
-  "activity": { "state": "generating", "active_requests": 2, "prefilling_requests": 0, "queued_requests": 1 },
+  "activity": {
+    "state": "generating", "active_requests": 2, "prefilling_requests": 1, "queued_requests": 1,
+    "prefill_progress": { "done_tokens": 477184, "total_tokens": 1018148 }
+  },
   "performance": {
     "live_decode_tokens_per_second": 42.8,
+    "live_prefill_tokens_per_second": 1950.0,
     "prefill_tokens_per_second": 1840.0,
     "decode_tokens_per_second": 44.1,
     "ttft_ms": 312.0,

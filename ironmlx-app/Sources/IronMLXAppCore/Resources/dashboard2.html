@@ -615,6 +615,8 @@
     font-weight: 500;
     color: var(--ds-text-2);
   }
+  .ds-status-prefill-progress { display: flex; flex: none; max-width: none; margin-top: 4px; }
+  .ds-status-prefill-progress .ds-progress-fill { background: var(--ds-data-prefill); }
   .ds-status-tile-text { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; font-size: 18px; line-height: 1.5; }
   .ds-status-title-group { display: inline-flex; align-items: center; gap: 12px; }
   .ds-status-trend .ds-seg { font-weight: 400; }
@@ -4593,6 +4595,10 @@
           <div class="ds-tile">
             <span class="ds-tile-label" data-i18n="status_tile_prefill">Prefill</span>
             <span class="ds-tile-value"><span id="status-tile-prefill">&mdash;</span><span class="ds-status-unit">tok/s</span></span>
+            <div class="ds-progress ds-status-prefill-progress" id="status-prefill-progress" hidden>
+              <span class="ds-progress-track"><span class="ds-progress-fill" id="status-prefill-progress-fill"></span></span>
+              <span class="ds-progress-pct" id="status-prefill-progress-text"></span>
+            </div>
           </div>
           <div class="ds-tile">
             <span class="ds-tile-label" data-i18n="status_tile_ttft">Time to first token</span>
@@ -18827,6 +18833,18 @@
     }
   }
 
+  // Token counts up to millions in a tile's width: 477.2K, 47.72万.
+  function formatStatusCompact(value, lang) {
+    const number = statusNumber(value);
+    if (number === null) return STATUS_DASH;
+    try {
+      return new Intl.NumberFormat(STATUS_NUMBER_LOCALES[statusLang(lang)] || 'en-US',
+        { notation: 'compact', maximumSignificantDigits: 4 }).format(number);
+    } catch (error) {
+      return String(Math.round(number));
+    }
+  }
+
   function formatStatusDecimal(value) {
     const number = statusNumber(value);
     return number === null ? STATUS_DASH : number.toFixed(1);
@@ -18891,7 +18909,9 @@
 
   function statusTiles(snapshot, lang) {
     if (!snapshot || typeof snapshot !== 'object') {
-      return { decode: STATUS_DASH, prefill: STATUS_DASH, ttft: STATUS_DASH, requests: STATUS_DASH };
+      return {
+        decode: STATUS_DASH, prefill: STATUS_DASH, ttft: STATUS_DASH, requests: STATUS_DASH, prefillProgress: null,
+      };
     }
     const performance = statusObject(snapshot.performance);
     const activity = statusObject(snapshot.activity);
@@ -18899,14 +18919,34 @@
     const decode = activity.state === 'generating' && live !== null
       ? live
       : statusNumber(performance.decode_tokens_per_second);
+    // While a prefill runs the tile follows it; the figure of the requests that
+    // finished in the window would be minutes old, or the warm-up's.
+    const prefillProgress = statusPrefillProgress(activity, lang);
+    const prefill = prefillProgress
+      ? performance.live_prefill_tokens_per_second
+      : performance.prefill_tokens_per_second;
     return {
       decode: formatStatusDecimal(decode),
-      prefill: formatStatusInteger(performance.prefill_tokens_per_second, lang),
+      prefill: formatStatusInteger(prefill, lang),
+      prefillProgress,
       ttft: formatStatusInteger(performance.ttft_ms, lang),
       requests: statusText('status_requests_value', lang, {
         active: statusNumber(activity.active_requests) || 0,
         queued: statusNumber(activity.queued_requests) || 0,
       }),
+    };
+  }
+
+  // Prompt tokens the running prefills have read, of all they have to read.
+  function statusPrefillProgress(activity, lang) {
+    const progress = statusObject(statusObject(activity).prefill_progress);
+    const done = statusNumber(progress.done_tokens);
+    const total = statusNumber(progress.total_tokens);
+    if (done === null || total === null || total <= 0) return null;
+    const percent = Math.max(0, Math.min(100, Math.floor(done / total * 100)));
+    return {
+      percent,
+      text: formatStatusCompact(done, lang) + ' / ' + formatStatusCompact(total, lang) + ' · ' + percent + '%',
     };
   }
 
@@ -18945,22 +18985,21 @@
     while (list.length > capacity) list.shift();
   }
 
-  // Mirrors the backend roll-up: throughput re-divides token totals by the window,
-  // TTFT and prefill are weighted by first tokens, counts add up, gauges take the max.
+  // Mirrors the backend roll-up: decode and prefill re-divide token totals by the
+  // window, TTFT is weighted by first tokens, counts add up, gauges take the max.
   function statusAggregate(t, windowMs, children) {
     const point = {
-      t, decode_tps: 0, prefill_tps: null, ttft_ms: null, output_tokens: 0, first_tokens: 0,
+      t, decode_tps: 0, prefill_tps: 0, ttft_ms: null, output_tokens: 0, prefill_tokens: 0, first_tokens: 0,
       requests_started: 0, requests_finished: 0, active_max: 0, queued_max: 0,
       process_bytes: 0, kv_cache_bytes: 0, mlx_cache_bytes: 0, ceiling_bytes: 0,
     };
     let ttftSum = 0;
-    let prefillInput = 0;
     children.forEach(child => {
       const firstTokens = statusNumber(child.first_tokens) || 0;
       const ttft = statusNumber(child.ttft_ms);
-      const prefill = statusNumber(child.prefill_tps);
       const childTtftSum = ttft !== null && firstTokens > 0 ? ttft * firstTokens : 0;
       point.output_tokens += statusNumber(child.output_tokens) || 0;
+      point.prefill_tokens += statusNumber(child.prefill_tokens) || 0;
       point.first_tokens += firstTokens;
       point.requests_started += statusNumber(child.requests_started) || 0;
       point.requests_finished += statusNumber(child.requests_finished) || 0;
@@ -18969,13 +19008,10 @@
       });
       point.ceiling_bytes = statusNumber(child.ceiling_bytes) || 0;
       ttftSum += childTtftSum;
-      if (prefill !== null && childTtftSum > 0) prefillInput += prefill * childTtftSum / 1000;
     });
     point.decode_tps = point.output_tokens / (windowMs / 1000);
-    if (point.first_tokens > 0) {
-      point.ttft_ms = ttftSum / point.first_tokens;
-      point.prefill_tps = ttftSum > 0 ? prefillInput / (ttftSum / 1000) : null;
-    }
+    point.prefill_tps = point.prefill_tokens / (windowMs / 1000);
+    if (point.first_tokens > 0) point.ttft_ms = ttftSum / point.first_tokens;
     return point;
   }
 
@@ -19342,6 +19378,14 @@
       const unit = element.nextElementSibling;
       if (unit && unit.classList && unit.classList.contains('ds-status-unit')) unit.hidden = value === STATUS_DASH;
     });
+    const progress = statusEl('status-prefill-progress');
+    if (!progress) return;
+    progress.hidden = !tiles.prefillProgress;
+    if (!tiles.prefillProgress) return;
+    const fill = statusEl('status-prefill-progress-fill');
+    const text = statusEl('status-prefill-progress-text');
+    if (fill) fill.style.width = tiles.prefillProgress.percent + '%';
+    if (text && text.textContent !== tiles.prefillProgress.text) text.textContent = tiles.prefillProgress.text;
   }
 
   function statusIsUnloading(modelId, nowMs) {

@@ -81,22 +81,43 @@ public struct RuntimeMetricsSnapshot: Decodable, Equatable, Sendable {
         }
     }
 
+    /// Prompt tokens the running prefills have read, of all they have to read.
+    public struct PrefillProgress: Decodable, Equatable, Sendable {
+        public var doneTokens: Int
+        public var totalTokens: Int
+
+        public init(doneTokens: Int, totalTokens: Int) {
+            self.doneTokens = doneTokens
+            self.totalTokens = totalTokens
+        }
+
+        /// 0...100, rounded down so 100 means done; nil without a total.
+        public var percent: Int? {
+            guard totalTokens > 0 else { return nil }
+            return min(100, max(0, doneTokens * 100 / totalTokens))
+        }
+    }
+
     public struct Activity: Decodable, Equatable, Sendable {
         public var state: RuntimeActivityState
         public var activeRequests: Int
         public var prefillingRequests: Int
         public var queuedRequests: Int
+        /// Absent when no running prefill reports its progress.
+        public var prefillProgress: PrefillProgress?
 
         public init(
             state: RuntimeActivityState = .unknown,
             activeRequests: Int = 0,
             prefillingRequests: Int = 0,
-            queuedRequests: Int = 0
+            queuedRequests: Int = 0,
+            prefillProgress: PrefillProgress? = nil
         ) {
             self.state = state
             self.activeRequests = activeRequests
             self.prefillingRequests = prefillingRequests
             self.queuedRequests = queuedRequests
+            self.prefillProgress = prefillProgress
         }
 
         public init(from decoder: any Decoder) throws {
@@ -105,12 +126,13 @@ public struct RuntimeMetricsSnapshot: Decodable, Equatable, Sendable {
                 state: try c.decodeIfPresent(RuntimeActivityState.self, forKey: .state) ?? .unknown,
                 activeRequests: try c.decodeIfPresent(Int.self, forKey: .activeRequests) ?? 0,
                 prefillingRequests: try c.decodeIfPresent(Int.self, forKey: .prefillingRequests) ?? 0,
-                queuedRequests: try c.decodeIfPresent(Int.self, forKey: .queuedRequests) ?? 0
+                queuedRequests: try c.decodeIfPresent(Int.self, forKey: .queuedRequests) ?? 0,
+                prefillProgress: try c.decodeIfPresent(PrefillProgress.self, forKey: .prefillProgress)
             )
         }
 
         private enum CodingKeys: String, CodingKey {
-            case state, activeRequests, prefillingRequests, queuedRequests
+            case state, activeRequests, prefillingRequests, queuedRequests, prefillProgress
         }
     }
 

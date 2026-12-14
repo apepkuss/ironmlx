@@ -29,9 +29,12 @@ pub struct HistoryPoint {
     /// Bucket start, unix ms.
     pub t: u64,
     pub decode_tps: f64,
-    pub prefill_tps: Option<f64>,
+    /// Prompt tokens prefilled in the bucket over its length, as `decode_tps`
+    /// is for output tokens: a prefill shows while it runs.
+    pub prefill_tps: f64,
     pub ttft_ms: Option<f64>,
     pub output_tokens: u64,
+    pub prefill_tokens: u64,
     /// Requests whose first token fell in the bucket.
     pub first_tokens: u64,
     pub requests_started: u64,
@@ -42,8 +45,6 @@ pub struct HistoryPoint {
     pub kv_cache_bytes: u64,
     pub mlx_cache_bytes: u64,
     pub ceiling_bytes: u64,
-    #[serde(skip)]
-    pub prefill_input_tokens: u64,
     #[serde(skip)]
     pub ttft_sum_ms: f64,
 }
@@ -186,9 +187,10 @@ fn aggregate(t: u64, window_ms: u64, children: &[HistoryPoint]) -> HistoryPoint 
     let mut point = HistoryPoint {
         t,
         decode_tps: 0.0,
-        prefill_tps: None,
+        prefill_tps: 0.0,
         ttft_ms: None,
         output_tokens: 0,
+        prefill_tokens: 0,
         first_tokens: 0,
         requests_started: 0,
         requests_finished: 0,
@@ -198,11 +200,11 @@ fn aggregate(t: u64, window_ms: u64, children: &[HistoryPoint]) -> HistoryPoint 
         kv_cache_bytes: 0,
         mlx_cache_bytes: 0,
         ceiling_bytes: 0,
-        prefill_input_tokens: 0,
         ttft_sum_ms: 0.0,
     };
     for child in children {
         point.output_tokens += child.output_tokens;
+        point.prefill_tokens += child.prefill_tokens;
         point.first_tokens += child.first_tokens;
         point.requests_started += child.requests_started;
         point.requests_finished += child.requests_finished;
@@ -212,31 +214,20 @@ fn aggregate(t: u64, window_ms: u64, children: &[HistoryPoint]) -> HistoryPoint 
         point.kv_cache_bytes = point.kv_cache_bytes.max(child.kv_cache_bytes);
         point.mlx_cache_bytes = point.mlx_cache_bytes.max(child.mlx_cache_bytes);
         point.ceiling_bytes = child.ceiling_bytes;
-        point.prefill_input_tokens += child.prefill_input_tokens;
         point.ttft_sum_ms += child.ttft_sum_ms;
     }
     point.decode_tps = point.output_tokens as f64 / (window_ms as f64 / 1000.0);
+    point.prefill_tps = point.prefill_tokens as f64 / (window_ms as f64 / 1000.0);
     set_latency_fields(&mut point);
     point
 }
 
 fn set_latency_fields(point: &mut HistoryPoint) {
-    if point.first_tokens == 0 {
-        point.prefill_tps = None;
-        point.ttft_ms = None;
-        return;
-    }
-    point.ttft_ms = Some(point.ttft_sum_ms / point.first_tokens as f64);
-    point.prefill_tps = if point.ttft_sum_ms > 0.0 {
-        Some(point.prefill_input_tokens as f64 / (point.ttft_sum_ms / 1000.0))
-    } else {
-        None
-    };
+    point.ttft_ms = (point.first_tokens > 0).then(|| point.ttft_sum_ms / point.first_tokens as f64);
 }
 
 struct Inner {
     first_tokens: u64,
-    prefill_input_tokens: u64,
     ttft_sum_ms: f64,
     requests_finished: u64,
     active_max: u64,
@@ -255,7 +246,6 @@ impl Inner {
     fn new() -> Self {
         Self {
             first_tokens: 0,
-            prefill_input_tokens: 0,
             ttft_sum_ms: 0.0,
             requests_finished: 0,
             active_max: 0,
@@ -282,6 +272,7 @@ impl Inner {
 
 pub struct RuntimeActivityRecorder {
     output_tokens: AtomicU64,
+    prefill_tokens: AtomicU64,
     requests_started: AtomicU64,
     inner: Mutex<Inner>,
     events: broadcast::Sender<ActivityEvent>,
@@ -292,6 +283,7 @@ impl RuntimeActivityRecorder {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Arc::new(Self {
             output_tokens: AtomicU64::new(0),
+            prefill_tokens: AtomicU64::new(0),
             requests_started: AtomicU64::new(0),
             inner: Mutex::new(Inner::new()),
             events,
@@ -306,14 +298,18 @@ impl RuntimeActivityRecorder {
         self.output_tokens.fetch_add(tokens, Ordering::Relaxed);
     }
 
+    /// Prompt tokens a running prefill has put in its cache.
+    pub fn record_prefill_tokens(&self, tokens: u64) {
+        self.prefill_tokens.fetch_add(tokens, Ordering::Relaxed);
+    }
+
     pub fn record_request_started(&self) {
         self.requests_started.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_first_token(&self, input_tokens: u64, ttft: Duration) {
+    pub fn record_first_token(&self, ttft: Duration) {
         let mut inner = self.lock();
         inner.first_tokens += 1;
-        inner.prefill_input_tokens += input_tokens;
         inner.ttft_sum_ms += ttft.as_secs_f64() * 1000.0;
     }
 
@@ -368,23 +364,26 @@ impl RuntimeActivityRecorder {
         let span_ms = previous_start
             .map_or(BUCKET_MS, |last| bucket_start_unix_ms.saturating_sub(last))
             .max(BUCKET_MS);
-        let (output_tokens, requests_started) = if stale {
+        let (output_tokens, prefill_tokens, requests_started) = if stale {
             (
                 self.output_tokens.load(Ordering::Relaxed),
+                self.prefill_tokens.load(Ordering::Relaxed),
                 self.requests_started.load(Ordering::Relaxed),
             )
         } else {
             (
                 self.output_tokens.swap(0, Ordering::Relaxed),
+                self.prefill_tokens.swap(0, Ordering::Relaxed),
                 self.requests_started.swap(0, Ordering::Relaxed),
             )
         };
         let mut point = HistoryPoint {
             t: bucket_start_unix_ms,
             decode_tps: output_tokens as f64 / (span_ms as f64 / 1000.0),
-            prefill_tps: None,
+            prefill_tps: prefill_tokens as f64 / (span_ms as f64 / 1000.0),
             ttft_ms: None,
             output_tokens,
+            prefill_tokens,
             first_tokens: inner.first_tokens,
             requests_started,
             requests_finished: inner.requests_finished,
@@ -394,7 +393,6 @@ impl RuntimeActivityRecorder {
             kv_cache_bytes: inner.kv_cache_bytes,
             mlx_cache_bytes: inner.mlx_cache_bytes,
             ceiling_bytes: sample.ceiling_bytes,
-            prefill_input_tokens: inner.prefill_input_tokens,
             ttft_sum_ms: inner.ttft_sum_ms,
         };
         set_latency_fields(&mut point);
@@ -402,7 +400,6 @@ impl RuntimeActivityRecorder {
             return point;
         }
         inner.first_tokens = 0;
-        inner.prefill_input_tokens = 0;
         inner.ttft_sum_ms = 0.0;
         inner.requests_finished = 0;
         inner.active_max = 0;
@@ -480,17 +477,22 @@ mod tests {
     fn close_bucket_computes_rates() {
         let recorder = RuntimeActivityRecorder::new();
         recorder.record_output_tokens(500);
-        recorder.record_first_token(1000, Duration::from_millis(500));
-        recorder.record_first_token(3000, Duration::from_millis(1500));
+        recorder.record_prefill_tokens(8192);
+        recorder.record_prefill_tokens(2048);
+        recorder.record_first_token(Duration::from_millis(500));
+        recorder.record_first_token(Duration::from_millis(1500));
         let point = recorder.close_bucket(0, ActivitySample::default());
         assert_eq!(point.decode_tps, 100.0);
-        assert_eq!(point.prefill_tps, Some(2000.0));
+        // A running prefill shows in its own buckets, before any first token.
+        assert_eq!(point.prefill_tokens, 10_240);
+        assert_eq!(point.prefill_tps, 2048.0);
         assert_eq!(point.ttft_ms, Some(1000.0));
         assert_eq!(point.first_tokens, 2);
 
         let empty = recorder.close_bucket(5000, ActivitySample::default());
         assert_eq!(empty.decode_tps, 0.0);
-        assert_eq!(empty.prefill_tps, None);
+        assert_eq!(empty.prefill_tps, 0.0);
+        assert_eq!(empty.prefill_tokens, 0);
         assert_eq!(empty.ttft_ms, None);
         assert_eq!(empty.output_tokens, 0);
         assert_eq!(empty.first_tokens, 0);
@@ -554,7 +556,8 @@ mod tests {
     #[test]
     fn five_minute_tier_rolls_up_from_thirty_second_points() {
         let recorder = RuntimeActivityRecorder::new();
-        recorder.record_first_token(600, Duration::from_millis(300));
+        recorder.record_first_token(Duration::from_millis(300));
+        recorder.record_prefill_tokens(600_000);
         for i in 0..60 {
             close_with_tokens(&recorder, i * 5000, 30);
         }
@@ -564,7 +567,8 @@ mod tests {
         assert_eq!(m5[0].output_tokens, 1800);
         assert_eq!(m5[0].decode_tps, 6.0);
         assert_eq!(m5[0].ttft_ms, Some(300.0));
-        assert_eq!(m5[0].prefill_tps, Some(2000.0));
+        assert_eq!(m5[0].prefill_tokens, 600_000);
+        assert_eq!(m5[0].prefill_tps, 2000.0);
     }
 
     #[test]
@@ -679,7 +683,7 @@ mod tests {
     #[test]
     fn history_json_shape() {
         let recorder = RuntimeActivityRecorder::new();
-        recorder.record_first_token(10, Duration::from_millis(5));
+        recorder.record_first_token(Duration::from_millis(5));
         recorder.close_bucket(0, ActivitySample::default());
         let value = serde_json::to_value(recorder.history()).unwrap();
         assert_eq!(value["schema_version"], 1);
@@ -690,9 +694,10 @@ mod tests {
             assert!(value["points"][tier].is_array(), "{tier}");
         }
         let point = &value["points"]["5s"][0];
-        assert!(point.get("prefill_input_tokens").is_none());
         assert!(point.get("ttft_sum_ms").is_none());
         assert!(point.get("decode_tps").is_some());
+        assert_eq!(point["prefill_tps"], 0.0);
+        assert_eq!(point["prefill_tokens"], 0);
         let recent = serde_json::to_value(recorder.recent()).unwrap();
         assert_eq!(recent["schema_version"], 1);
     }

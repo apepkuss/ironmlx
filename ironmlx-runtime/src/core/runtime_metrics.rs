@@ -24,7 +24,8 @@ use crate::core::runtime_health::{
     SchedulerHealthCollector,
 };
 use crate::core::runtime_usage::{
-    ModelRuntimeUsageCounters, ModelRuntimeUsageSnapshot, PrefixCacheUsageSnapshot,
+    ModelRuntimeUsageCounters, ModelRuntimeUsageSnapshot, PrefillProgressSnapshot,
+    PrefixCacheUsageSnapshot,
 };
 
 const BYTE_CHANGE_THRESHOLD: u64 = 64 * 1024 * 1024;
@@ -73,11 +74,18 @@ pub struct ActivityView {
     pub active_requests: u64,
     pub prefilling_requests: u64,
     pub queued_requests: u64,
+    /// Prompt tokens of the running prefills: done and in all. Absent when
+    /// none reports its progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_progress: Option<PrefillProgressSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PerformanceView {
     pub live_decode_tokens_per_second: Option<f64>,
+    /// Speed of the running prefills; `prefill_tokens_per_second` is the
+    /// requests finished in the window.
+    pub live_prefill_tokens_per_second: Option<f64>,
     pub prefill_tokens_per_second: Option<f64>,
     pub decode_tokens_per_second: Option<f64>,
     pub ttft_ms: Option<f64>,
@@ -237,6 +245,8 @@ pub(crate) fn build_snapshot(
     let mut any_loading = false;
     let mut any_failed = false;
     let mut live_sum: Option<f64> = None;
+    let mut live_prefill_sum: Option<f64> = None;
+    let mut prefill_progress: Option<PrefillProgressSnapshot> = None;
     let mut prefix = retired_prefix;
     let mut scheduler_reasons: Vec<HealthDegradedReason> = Vec::new();
     // Language model with the most completed requests in its window.
@@ -269,6 +279,16 @@ pub(crate) fn build_snapshot(
                     .and_then(|u| u.performance.live_decode_tokens_per_second);
                 if let Some(rate) = live {
                     *live_sum.get_or_insert(0.0) += rate;
+                }
+                if let Some(usage) = &reading.usage {
+                    if let Some(rate) = usage.performance.live_prefill_tokens_per_second {
+                        *live_prefill_sum.get_or_insert(0.0) += rate;
+                    }
+                    if let Some(progress) = usage.prefill_progress {
+                        let sum = prefill_progress.get_or_insert_with(Default::default);
+                        sum.done_tokens += progress.done_tokens;
+                        sum.total_tokens += progress.total_tokens;
+                    }
                 }
                 for reason in scheduler_degraded_reasons(
                     reading.queued_requests as usize,
@@ -341,6 +361,7 @@ pub(crate) fn build_snapshot(
     let window = window_best.and_then(|(_, reading)| reading.usage.as_ref());
     let performance = PerformanceView {
         live_decode_tokens_per_second: live_sum,
+        live_prefill_tokens_per_second: live_prefill_sum,
         prefill_tokens_per_second: window.and_then(|u| u.performance.prefill_tokens_per_second),
         decode_tokens_per_second: window.and_then(|u| u.performance.decode_tokens_per_second),
         ttft_ms: window.and_then(|u| u.performance.ttft_ms),
@@ -371,6 +392,7 @@ pub(crate) fn build_snapshot(
             active_requests,
             prefilling_requests,
             queued_requests,
+            prefill_progress,
         },
         performance,
         memory: MemoryView {
@@ -409,6 +431,7 @@ pub(crate) fn is_meaningful_change(
     let speed = |v| quantize(v, 10.0);
     let (pp, np) = (&prev.performance, &next.performance);
     if speed(pp.live_decode_tokens_per_second) != speed(np.live_decode_tokens_per_second)
+        || speed(pp.live_prefill_tokens_per_second) != speed(np.live_prefill_tokens_per_second)
         || speed(pp.prefill_tokens_per_second) != speed(np.prefill_tokens_per_second)
         || speed(pp.decode_tokens_per_second) != speed(np.decode_tokens_per_second)
         || quantize(pp.ttft_ms, 1.0) != quantize(np.ttft_ms, 1.0)
@@ -1105,6 +1128,54 @@ mod tests {
     }
 
     #[test]
+    fn running_prefills_report_progress_and_speed() {
+        let prefilling = |done, total, rate| {
+            let mut reading = lm_reading(1, 0);
+            let usage = reading.usage.as_mut().unwrap();
+            usage.prefill_progress = Some(PrefillProgressSnapshot {
+                done_tokens: done,
+                total_tokens: total,
+            });
+            usage.performance.live_prefill_tokens_per_second = rate;
+            reading
+        };
+        let (a, b) = (
+            prefilling(400_000, 1_000_000, Some(2000.0)),
+            prefilling(1000, 9000, None),
+        );
+        let snap = build(&[
+            entry("a", "causal", ModelState::Loaded, Some(&a)),
+            entry("b", "causal", ModelState::Loaded, Some(&b)),
+        ]);
+        assert_eq!(
+            snap.activity.prefill_progress,
+            Some(PrefillProgressSnapshot {
+                done_tokens: 401_000,
+                total_tokens: 1_009_000,
+            })
+        );
+        assert_eq!(
+            snap.performance.live_prefill_tokens_per_second,
+            Some(2000.0)
+        );
+
+        let idle = lm_reading(0, 0);
+        let snap = build(&[entry("a", "causal", ModelState::Loaded, Some(&idle))]);
+        assert_eq!(snap.activity.prefill_progress, None);
+        assert_eq!(snap.performance.live_prefill_tokens_per_second, None);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert!(json["activity"].get("prefill_progress").is_none());
+
+        // Progress alone moves the snapshot on.
+        let later = prefilling(402_048, 1_000_000, Some(2000.0));
+        let (first, second) = (
+            build(&[entry("a", "causal", ModelState::Loaded, Some(&a))]),
+            build(&[entry("a", "causal", ModelState::Loaded, Some(&later))]),
+        );
+        assert!(is_meaningful_change(&first, &second));
+    }
+
+    #[test]
     fn non_language_activity_counts_as_generating_without_speed() {
         let reading = ModelMetricsReading {
             active_requests: 1,
@@ -1364,11 +1435,16 @@ mod tests {
             activity: ActivityView {
                 state: ActivityState::Generating,
                 active_requests: 2,
-                prefilling_requests: 0,
+                prefilling_requests: 1,
                 queued_requests: 1,
+                prefill_progress: Some(PrefillProgressSnapshot {
+                    done_tokens: 477_184,
+                    total_tokens: 1_018_148,
+                }),
             },
             performance: PerformanceView {
                 live_decode_tokens_per_second: Some(42.8),
+                live_prefill_tokens_per_second: Some(1950.0),
                 prefill_tokens_per_second: Some(1840.0),
                 decode_tokens_per_second: Some(44.1),
                 ttft_ms: Some(312.0),

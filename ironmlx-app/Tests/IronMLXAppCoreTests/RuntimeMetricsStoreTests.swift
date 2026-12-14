@@ -8,12 +8,13 @@ private func glanceSnapshot(
     reasons: [String] = [],
     activity: RuntimeActivityState = .idle,
     liveSpeed: Double? = nil,
-    startedUnixMs: Int64 = 0
+    startedUnixMs: Int64 = 0,
+    prefillProgress: RuntimeMetricsSnapshot.PrefillProgress? = nil
 ) -> RuntimeMetricsSnapshot {
     RuntimeMetricsSnapshot(
         backend: .init(version: "0.5.0", startedUnixMs: startedUnixMs, deviceName: "Apple M5 Max"),
         health: .init(status: health, degradedReasons: reasons),
-        activity: .init(state: activity),
+        activity: .init(state: activity, prefillProgress: prefillProgress),
         performance: .init(liveDecodeTokensPerSecond: liveSpeed)
     )
 }
@@ -76,6 +77,18 @@ func menuBarReadoutRoundsSpeedAndHidesWhenDisabled() {
     let prefilling = connectedStore(glanceSnapshot(activity: .prefilling))
     #expect(prefilling.menuBarReadout(language: "en", enabled: true) == "Prefill")
     #expect(prefilling.menuBarReadout(language: "zh-Hans", enabled: true) == "预填充")
+    // A long prefill shows how far it is, in the menu bar and as the card's and HUD's title.
+    let halfway = glanceSnapshot(
+        activity: .prefilling, prefillProgress: .init(doneTokens: 477_184, totalTokens: 1_018_148)
+    )
+    #expect(connectedStore(halfway).menuBarReadout(language: "zh-Hans", enabled: true) == "预填充 46%")
+    #expect(RuntimeStatusCardStatus.live(halfway).title(language: "zh-Hans") == "预填充中 46%")
+    #expect(RuntimeStatusCardStatus.live(halfway).title(language: "en") == "Prefilling 46%")
+    #expect(
+        RuntimeStatusCardStatus.live(glanceSnapshot(activity: .prefilling)).title(language: "en") == "Prefilling"
+    )
+    #expect(RuntimeMetricsSnapshot.PrefillProgress(doneTokens: 5, totalTokens: 0).percent == nil)
+    #expect(RuntimeMetricsSnapshot.PrefillProgress(doneTokens: 999, totalTokens: 1000).percent == 99)
 
     #expect(connectedStore(glanceSnapshot(activity: .idle)).menuBarReadout(language: "en", enabled: true) == nil)
 }

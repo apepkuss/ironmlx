@@ -64,8 +64,8 @@ function snapshot(overrides = {}) {
 
 function point(t, outputTokens = 0, extra = {}) {
   return Object.assign({
-    t, decode_tps: outputTokens / 5, prefill_tps: null, ttft_ms: null,
-    output_tokens: outputTokens, first_tokens: 0, requests_started: 0, requests_finished: 0,
+    t, decode_tps: outputTokens / 5, prefill_tps: 0, ttft_ms: null,
+    output_tokens: outputTokens, prefill_tokens: 0, first_tokens: 0, requests_started: 0, requests_finished: 0,
     active_max: 0, queued_max: 0, process_bytes: 100, kv_cache_bytes: 10,
     mlx_cache_bytes: 5, ceiling_bytes: 1000,
   }, extra);
@@ -168,6 +168,63 @@ test('tiles use live decode while generating', () => {
   assert.equal(zh.requests, '0 进行中 · 3 排队');
 });
 
+test('prefill tile shows live speed and progress while a prefill runs', () => {
+  const p = page();
+  const prefilling = p.statusTiles(snapshot({
+    activity: {
+      state: 'prefilling', active_requests: 1, prefilling_requests: 1, queued_requests: 0,
+      prefill_progress: { done_tokens: 477184, total_tokens: 1018148 },
+    },
+    performance: {
+      live_decode_tokens_per_second: null, live_prefill_tokens_per_second: 1950.4,
+      prefill_tokens_per_second: 190, decode_tokens_per_second: null, ttft_ms: null, window_seconds: 60,
+    },
+  }), 'en');
+  assert.equal(prefilling.prefill, '1,950', 'the running prefill, not the last finished request');
+  assert.deepEqual({ ...prefilling.prefillProgress }, { percent: 46, text: '477.2K / 1.018M · 46%' });
+  const zh = p.statusTiles(snapshot({
+    activity: {
+      state: 'generating', active_requests: 2, prefilling_requests: 1, queued_requests: 0,
+      prefill_progress: { done_tokens: 477184, total_tokens: 1018148 },
+    },
+  }), 'zh-Hans');
+  assert.equal(zh.prefillProgress.text, '47.72万 / 101.8万 · 46%', 'shown beside a decoding request too');
+  // Before its first speed sample a running prefill has no finished request to show.
+  const starting = p.statusTiles(snapshot({
+    activity: {
+      state: 'prefilling', active_requests: 1, prefilling_requests: 1, queued_requests: 0,
+      prefill_progress: { done_tokens: 0, total_tokens: 9000 },
+    },
+    performance: { live_prefill_tokens_per_second: null, prefill_tokens_per_second: 190 },
+  }), 'en');
+  assert.equal(starting.prefill, '—');
+  assert.equal(starting.prefillProgress.percent, 0);
+  // Nothing prefilling: the finished requests' figure, no progress.
+  const idle = p.statusTiles(snapshot({
+    performance: { live_prefill_tokens_per_second: null, prefill_tokens_per_second: 1840.4 },
+  }), 'en');
+  assert.equal(idle.prefill, '1,840');
+  assert.equal(idle.prefillProgress, null);
+  assert.equal(p.statusTiles(null, 'en').prefillProgress, null);
+  // A total that is missing or zero is not a progress.
+  const broken = p.statusTiles(snapshot({
+    activity: { state: 'prefilling', prefilling_requests: 1, prefill_progress: { done_tokens: 5, total_tokens: 0 } },
+  }), 'en');
+  assert.equal(broken.prefillProgress, null);
+});
+
+test('prefill is drawn as a line through the buckets it runs in', () => {
+  const p = page();
+  const series = p.trendSeries([
+    point(0), point(5000, 0, { prefill_tps: 2048, prefill_tokens: 10240 }),
+    point(10000, 0, { prefill_tps: 1900, prefill_tokens: 9500 }), point(15000, 40),
+  ], 'throughput', 5000);
+  assert.deepEqual(Array.from(series.prefill, entry => entry.v), [0, 2048, 1900, 0]);
+  // History from a backend that did not report prefilled tokens has no value to draw.
+  const old = p.trendSeries([point(0, 0, { prefill_tps: null })], 'throughput', 5000);
+  assert.equal(old.prefill[0].v, null);
+});
+
 test('gap over two buckets breaks the line', () => {
   const p = page();
   const series = p.trendSeries([point(0, 50), point(5000, 50), point(20000, 50)], 'throughput', 5000);
@@ -205,7 +262,7 @@ test('local rollup matches backend rule', () => {
   const state = p.createHistoryState();
   for (let i = 0; i < 6; i++) {
     p.mergeHistoryPoint(state, point(i * 5000, 50, i === 2
-      ? { first_tokens: 2, ttft_ms: 250, prefill_tps: 2000, process_bytes: 400 }
+      ? { first_tokens: 2, ttft_ms: 250, prefill_tps: 12000, prefill_tokens: 60000, process_bytes: 400 }
       : {}));
   }
   assert.equal(state.points['30s'].length, 1);
@@ -215,7 +272,8 @@ test('local rollup matches backend rule', () => {
   assert.equal(coarse.output_tokens, 300);
   assert.equal(coarse.first_tokens, 2);
   assert.equal(coarse.ttft_ms, 250);
-  assert.equal(coarse.prefill_tps, 2000);
+  assert.equal(coarse.prefill_tokens, 60000);
+  assert.equal(coarse.prefill_tps, 2000, 'prefilled tokens over the window, as decode');
   assert.equal(coarse.process_bytes, 400);
   // A new window closes the open one even when slots are missing.
   const sparse = p.createHistoryState();

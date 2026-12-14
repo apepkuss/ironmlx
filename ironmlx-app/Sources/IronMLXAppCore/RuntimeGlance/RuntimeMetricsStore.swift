@@ -120,7 +120,11 @@ public final class RuntimeMetricsStore {
             }
             return "\(Int(speed.rounded())) t/s"
         case .prefilling:
-            return GlanceText.localized(.prefillShort, language: language)
+            let label = GlanceText.localized(.prefillShort, language: language)
+            guard let percent = snapshot.activity.prefillProgress?.percent else {
+                return label
+            }
+            return "\(label) \(percent)%"
         case .idle, .loading, .unknown:
             return nil
         }

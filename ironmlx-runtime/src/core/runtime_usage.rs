@@ -21,12 +21,25 @@ pub struct PrefixCacheUsageSnapshot {
 
 const PERFORMANCE_WINDOW: Duration = Duration::from_secs(60);
 const PERFORMANCE_SAMPLE_LIMIT: usize = 20;
+/// The shortest span a running prefill's speed is measured over: chunks can
+/// be a few tokens or take seconds.
+const PREFILL_RATE_SPAN: Duration = Duration::from_secs(2);
+
+/// Prompt tokens of the requests being prefilled: how many are in their
+/// caches (restored prefixes included) out of how many there are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct PrefillProgressSnapshot {
+    pub done_tokens: u64,
+    pub total_tokens: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ModelRuntimePerformanceSnapshot {
     pub window_seconds: u64,
     pub completed_requests: usize,
     pub live_decode_tokens_per_second: Option<f64>,
+    /// Speed of the prefills running now, over their last few seconds.
+    pub live_prefill_tokens_per_second: Option<f64>,
     pub prefill_tokens_per_second: Option<f64>,
     pub decode_tokens_per_second: Option<f64>,
     pub session_decode_tokens_per_second: Option<f64>,
@@ -39,6 +52,7 @@ impl Default for ModelRuntimePerformanceSnapshot {
             window_seconds: PERFORMANCE_WINDOW.as_secs(),
             completed_requests: 0,
             live_decode_tokens_per_second: None,
+            live_prefill_tokens_per_second: None,
             prefill_tokens_per_second: None,
             decode_tokens_per_second: None,
             session_decode_tokens_per_second: None,
@@ -54,6 +68,9 @@ pub struct ModelRuntimeUsageSnapshot {
     pub output_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix_cache: Option<PrefixCacheUsageSnapshot>,
+    /// Absent when no request is being prefilled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_progress: Option<PrefillProgressSnapshot>,
     pub performance: ModelRuntimePerformanceSnapshot,
 }
 
@@ -69,6 +86,16 @@ struct ModelRuntimePerformanceSample {
 struct ActiveDecodeRequest {
     first_token_at: Instant,
     decode_tokens: u64,
+}
+
+/// One request's prefill, as the scheduler reports it chunk by chunk.
+#[derive(Debug, Clone, Copy)]
+struct PrefillRow {
+    done_tokens: u64,
+    total_tokens: u64,
+    span_started_at: Instant,
+    span_done_tokens: u64,
+    tokens_per_second: Option<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +133,8 @@ pub struct ModelRuntimeUsageCounters {
     request_waker: OnceLock<Arc<Notify>>,
     activity: OnceLock<ActivityLink>,
     decode_state: Mutex<ModelRuntimeDecodeState>,
+    /// Requests in prefill, by scheduler request id.
+    prefill_rows: Mutex<HashMap<u64, PrefillRow>>,
     performance_samples: Mutex<VecDeque<ModelRuntimePerformanceSample>>,
 }
 
@@ -145,6 +174,104 @@ impl ModelRuntimeUsageCounters {
         if let Some(link) = self.activity.get() {
             link.recorder.record_output_tokens(tokens);
         }
+    }
+
+    fn prefill_rows(&self) -> MutexGuard<'_, HashMap<u64, PrefillRow>> {
+        self.prefill_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record_prefill_tokens(&self, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        if let Some(link) = self.activity.get() {
+            link.recorder.record_prefill_tokens(tokens);
+        }
+    }
+
+    /// The scheduler is about to run a prefill chunk of request `id`:
+    /// `done_tokens` of its `total_tokens` prompt tokens are in its cache
+    /// (a restored prefix included) and the chunk runs to `chunk_end_tokens`.
+    /// Tokens are counted as prefilled once the next chunk shows them done;
+    /// the last chunk's as it starts, since nothing reports its end.
+    pub fn record_prefill_chunk(
+        &self,
+        id: u64,
+        done_tokens: u64,
+        chunk_end_tokens: u64,
+        total_tokens: u64,
+    ) {
+        self.record_prefill_chunk_at(
+            id,
+            done_tokens,
+            chunk_end_tokens,
+            total_tokens,
+            Instant::now(),
+        );
+    }
+
+    fn record_prefill_chunk_at(
+        &self,
+        id: u64,
+        done_tokens: u64,
+        chunk_end_tokens: u64,
+        total_tokens: u64,
+        now: Instant,
+    ) {
+        let done_tokens = done_tokens.min(total_tokens);
+        let mut rows = self.prefill_rows();
+        let row = rows.entry(id).or_insert(PrefillRow {
+            done_tokens,
+            total_tokens,
+            span_started_at: now,
+            span_done_tokens: done_tokens,
+            tokens_per_second: None,
+        });
+        let mut prefilled = done_tokens.saturating_sub(row.done_tokens);
+        row.done_tokens = row.done_tokens.max(done_tokens);
+        row.total_tokens = total_tokens;
+        let span = now.saturating_duration_since(row.span_started_at);
+        if span >= PREFILL_RATE_SPAN {
+            row.tokens_per_second =
+                tokens_per_second(row.done_tokens.saturating_sub(row.span_done_tokens), span);
+            row.span_started_at = now;
+            row.span_done_tokens = row.done_tokens;
+        }
+        if chunk_end_tokens >= total_tokens {
+            prefilled += total_tokens.saturating_sub(row.done_tokens);
+            rows.remove(&id);
+        }
+        drop(rows);
+        self.record_prefill_tokens(prefilled);
+    }
+
+    /// Request `id` left the scheduler; a prefill cut short stops counting.
+    pub fn finish_prefill(&self, id: u64) {
+        self.prefill_rows().remove(&id);
+    }
+
+    fn prefill_snapshot(&self) -> (Option<PrefillProgressSnapshot>, Option<f64>) {
+        let rows = self.prefill_rows();
+        if rows.is_empty() {
+            return (None, None);
+        }
+        let progress = rows
+            .values()
+            .fold(PrefillProgressSnapshot::default(), |sum, row| {
+                PrefillProgressSnapshot {
+                    done_tokens: sum.done_tokens + row.done_tokens,
+                    total_tokens: sum.total_tokens + row.total_tokens,
+                }
+            });
+        let rate = rows
+            .values()
+            .filter_map(|row| row.tokens_per_second)
+            .fold(None, |sum: Option<f64>, rate| {
+                Some(sum.unwrap_or(0.0) + rate)
+            });
+        (Some(progress), rate)
     }
 
     /// `endpoint` is the API path the request came in on, shown in the
@@ -227,6 +354,7 @@ impl ModelRuntimeUsageCounters {
     ) -> ModelRuntimeUsageSnapshot {
         let input_tokens = self.input_tokens.load(Ordering::Relaxed);
         let output_tokens = self.output_tokens.load(Ordering::Relaxed);
+        let (prefill_progress, live_prefill_tokens_per_second) = self.prefill_snapshot();
         ModelRuntimeUsageSnapshot {
             cumulative_tokens: input_tokens.saturating_add(output_tokens),
             input_tokens,
@@ -235,7 +363,11 @@ impl ModelRuntimeUsageCounters {
                 hit_tokens: self.prefix_cache_hit_tokens.load(Ordering::Relaxed),
                 eligible_tokens: self.prefix_cache_eligible_tokens.load(Ordering::Relaxed),
             }),
-            performance: self.performance_snapshot_at(now),
+            prefill_progress,
+            performance: ModelRuntimePerformanceSnapshot {
+                live_prefill_tokens_per_second,
+                ..self.performance_snapshot_at(now)
+            },
         }
     }
 
@@ -286,6 +418,7 @@ impl ModelRuntimeUsageCounters {
             window_seconds: PERFORMANCE_WINDOW.as_secs(),
             completed_requests,
             live_decode_tokens_per_second,
+            live_prefill_tokens_per_second: None,
             prefill_tokens_per_second,
             decode_tokens_per_second,
             session_decode_tokens_per_second,
@@ -396,10 +529,8 @@ impl ModelRuntimeRequestTracker {
                 .decoding_requests
                 .fetch_add(1, Ordering::Relaxed);
             if let Some(link) = self.counters.activity.get() {
-                link.recorder.record_first_token(
-                    self.input_tokens,
-                    now.saturating_duration_since(self.started_at),
-                );
+                link.recorder
+                    .record_first_token(now.saturating_duration_since(self.started_at));
             }
         }
         let first_token_at = *self.first_token_at.get_or_insert(now);
@@ -546,6 +677,85 @@ fn median(values: impl Iterator<Item = f64>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_progress_and_tokens_follow_the_scheduler_chunks() {
+        let counters = Arc::new(ModelRuntimeUsageCounters::default());
+        let recorder = RuntimeActivityRecorder::new();
+        counters.attach_activity(recorder.clone(), Arc::from("m"));
+        let closed = |t| {
+            recorder
+                .close_bucket(t, crate::core::runtime_activity::ActivitySample::default())
+                .prefill_tokens
+        };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(counters.snapshot(false).prefill_progress, None);
+
+        // 100 of 10 000 prompt tokens came from the prefix cache: done, but
+        // not prefilled.
+        counters.record_prefill_chunk_at(7, 100, 2148, 10_000, at(0));
+        let first = counters.snapshot(false);
+        assert_eq!(
+            first.prefill_progress,
+            Some(PrefillProgressSnapshot {
+                done_tokens: 100,
+                total_tokens: 10_000
+            })
+        );
+        assert_eq!(first.performance.live_prefill_tokens_per_second, None);
+        assert_eq!(closed(0), 0);
+
+        // Each later chunk shows the one before it done; the speed is taken
+        // over at least two seconds.
+        counters.record_prefill_chunk_at(7, 2148, 4196, 10_000, at(1000));
+        assert_eq!(closed(5000), 2048);
+        counters.record_prefill_chunk_at(7, 4196, 6244, 10_000, at(2000));
+        let running = counters.snapshot(false);
+        assert_eq!(running.prefill_progress.unwrap().done_tokens, 4196);
+        assert_eq!(
+            running.performance.live_prefill_tokens_per_second,
+            Some(2048.0)
+        );
+
+        // The last chunk counts as it starts and ends the prefill.
+        counters.record_prefill_chunk_at(7, 6244, 10_000, 10_000, at(3000));
+        assert_eq!(closed(10_000), 2048 + 2048 + 3756);
+        let done = counters.snapshot(false);
+        assert_eq!(done.prefill_progress, None);
+        assert_eq!(done.performance.live_prefill_tokens_per_second, None);
+    }
+
+    #[test]
+    fn prefills_add_up_and_stop_when_their_request_leaves() {
+        let counters = ModelRuntimeUsageCounters::default();
+        let now = Instant::now();
+        // A prompt shorter than a chunk is never listed.
+        counters.record_prefill_chunk_at(1, 0, 500, 500, now);
+        assert_eq!(counters.snapshot(false).prefill_progress, None);
+
+        counters.record_prefill_chunk_at(2, 0, 2048, 8000, now);
+        counters.record_prefill_chunk_at(3, 1000, 3048, 4000, now);
+        assert_eq!(
+            counters.snapshot(false).prefill_progress,
+            Some(PrefillProgressSnapshot {
+                done_tokens: 1000,
+                total_tokens: 12_000
+            })
+        );
+        // Cancelled mid-prefill.
+        counters.finish_prefill(2);
+        assert_eq!(
+            counters
+                .snapshot(false)
+                .prefill_progress
+                .unwrap()
+                .total_tokens,
+            4000
+        );
+        counters.finish_prefill(3);
+        assert_eq!(counters.snapshot(false).prefill_progress, None);
+    }
     use crate::core::runtime_activity::{ActivitySample, RequestOutcome, RuntimeActivityRecorder};
 
     #[test]
@@ -684,6 +894,7 @@ mod tests {
                     hit_tokens: 5,
                     eligible_tokens: 5,
                 }),
+                prefill_progress: None,
                 performance: ModelRuntimePerformanceSnapshot::default(),
             }
         );

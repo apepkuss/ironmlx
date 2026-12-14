@@ -25,7 +25,13 @@ enum RuntimeStatusCardStatus: Equatable {
     }
 
     /// The top line: the backend state, or the activity for live data. Shared with the HUD.
+    /// A prefill that reports its progress shows how far it is: "Prefilling 46%".
     func title(language: String) -> String {
+        if case let .live(snapshot) = self, snapshot.activity.state == .prefilling,
+           let percent = snapshot.activity.prefillProgress?.percent
+        {
+            return "\(GlanceText.localized(.statePrefilling, language: language)) \(percent)%"
+        }
         let key: GlanceText = switch self {
         case .notRunning: .backendNotRunning
         case .starting: .stateStarting

@@ -6727,6 +6727,10 @@ pub struct Scheduler<M: Model> {
     /// Chunked/mid-admission helpers must borrow that scope, not wait on it.
     cold_materialization_scope: Option<crate::core::process_memory::MaterializationComponents>,
     runtime_usage: Arc<crate::core::runtime_usage::ModelRuntimeUsageCounters>,
+    /// Where prefill progress is reported when not to `runtime_usage`: a
+    /// temporary scheduler prefills a row of its parent under the same
+    /// request id, and that prefill is the parent model's.
+    prefill_progress_usage: Option<Arc<crate::core::runtime_usage::ModelRuntimeUsageCounters>>,
     governor_admission_reservations: HashMap<RequestId, AdmissionReservation>,
     _marker: PhantomData<fn(&M) -> ()>,
 }
@@ -6886,6 +6890,7 @@ impl<M: Model> Scheduler<M> {
             runtime_usage: Arc::new(
                 crate::core::runtime_usage::ModelRuntimeUsageCounters::default(),
             ),
+            prefill_progress_usage: None,
             governor_admission_reservations: HashMap::new(),
             _marker: PhantomData,
         })
@@ -6960,6 +6965,14 @@ impl<M: Model> Scheduler<M> {
         runtime_usage: Arc<crate::core::runtime_usage::ModelRuntimeUsageCounters>,
     ) {
         self.runtime_usage = runtime_usage;
+    }
+
+    fn prefill_progress_usage(
+        &self,
+    ) -> &Arc<crate::core::runtime_usage::ModelRuntimeUsageCounters> {
+        self.prefill_progress_usage
+            .as_ref()
+            .unwrap_or(&self.runtime_usage)
     }
 
     fn begin_cold_materialization(
@@ -7236,6 +7249,7 @@ impl<M: Model> Scheduler<M> {
     ) -> Result<Option<crate::core::process_memory::PrefillChunkPlan>> {
         for &id in ids {
             self.settle_materialized_admission(id, kv_len);
+            self.report_prefill_chunk(id, requested_tokens, kv_len);
         }
         let own = ids
             .iter()
@@ -7243,6 +7257,28 @@ impl<M: Model> Scheduler<M> {
             .map(|admission| admission.reservation.bytes())
             .sum();
         self.plan_prefill_chunk_owned(requested_tokens, kv_len, ids.len(), own)
+    }
+
+    /// Every prefill path plans each of its chunks, so this is where a
+    /// running prefill reports how far it is: `kv_len` prompt tokens are in
+    /// request `id`'s cache and the chunk about to run reaches `kv_len +
+    /// requested_tokens`.
+    fn report_prefill_chunk(&self, id: RequestId, requested_tokens: usize, kv_len: usize) {
+        let Some(prompt_tokens) = self
+            .slots
+            .iter()
+            .flatten()
+            .find(|state| state.id == id)
+            .map(|state| state.prompt_ids.len())
+        else {
+            return;
+        };
+        self.prefill_progress_usage().record_prefill_chunk(
+            id.0,
+            kv_len as u64,
+            kv_len.saturating_add(requested_tokens) as u64,
+            prompt_tokens as u64,
+        );
     }
 
     /// A prefix restored in place from immutable blocks is resident: those
@@ -7652,6 +7688,7 @@ impl<M: Model> Scheduler<M> {
         if let Some(governor) = self.process_memory_governor.as_ref() {
             scheduler.enable_process_memory_governor(Arc::clone(governor));
         }
+        scheduler.prefill_progress_usage = Some(Arc::clone(self.prefill_progress_usage()));
         Ok(scheduler)
     }
 
@@ -9106,6 +9143,7 @@ impl<M: Model> Scheduler<M> {
             .iter()
             .position(|s| matches!(s, Some(r) if r.id == id))
             .ok_or_else(|| anyhow!("request id {} not found", id.0))?;
+        self.prefill_progress_usage().finish_prefill(id.0);
         let completed_history = self.slots[row_idx]
             .as_ref()
             .and_then(completed_prompt_lookup_history);
@@ -9990,6 +10028,9 @@ impl<M: Model> Scheduler<M> {
     /// 3a continues across batches.
     pub fn evict_all(&mut self) -> Result<()> {
         let _ = self.discard_b1_greedy_pipeline()?;
+        for state in self.slots.iter().flatten() {
+            self.prefill_progress_usage().finish_prefill(state.id.0);
+        }
         let completed_histories = self
             .slots
             .iter()
@@ -24603,6 +24644,63 @@ mod tests {
         let cache = cache.lock().unwrap();
         assert_eq!(cache.len(), 2, "no more is taken than the level needs");
         assert!(cache.contains(&specs[0]) && !cache.contains(&specs[1]));
+    }
+
+    #[test]
+    fn planning_prefill_chunks_reports_progress_until_the_request_leaves() {
+        use crate::core::runtime_usage::PrefillProgressSnapshot;
+        let meta = crate::core::memory_budget::test_meta_qwen35();
+        let mut scheduler =
+            Scheduler::<FinishedPhaseFakeModel>::new(2, 32768, meta).expect("scheduler");
+        let progress = |scheduler: &Scheduler<FinishedPhaseFakeModel>| {
+            scheduler.runtime_usage.snapshot(false).prefill_progress
+        };
+        let long = scheduler.admit(mk_req((0..6000).collect())).expect("long");
+        let short = scheduler.admit(mk_req(vec![1, 2, 3, 4])).expect("short");
+        assert_eq!(progress(&scheduler), None);
+
+        // A prompt that fits one chunk is never listed.
+        scheduler
+            .plan_prefill_chunk_for(short, 4, 0)
+            .expect("plan short");
+        assert_eq!(progress(&scheduler), None);
+
+        scheduler
+            .plan_prefill_chunk_for(long, 2048, 0)
+            .expect("plan long");
+        scheduler
+            .plan_prefill_chunk_for(long, 2048, 2048)
+            .expect("plan long");
+        assert_eq!(
+            progress(&scheduler),
+            Some(PrefillProgressSnapshot {
+                done_tokens: 2048,
+                total_tokens: 6000,
+            })
+        );
+
+        // A row prefilled in a temporary scheduler, as MTP rows are, is
+        // still this model's prefill.
+        let mut temp = scheduler
+            .temp_scheduler_with_parent_budget::<FinishedPhaseFakeModel>()
+            .expect("temp");
+        temp.next_id = long.0;
+        let temp_id = temp.admit(mk_req((0..6000).collect())).expect("temp row");
+        assert_eq!(temp_id, long);
+        temp.plan_prefill_chunk_for(temp_id, 1952, 4096)
+            .expect("plan in temp");
+        assert_eq!(
+            progress(&scheduler),
+            None,
+            "its last chunk ends the prefill"
+        );
+        temp.plan_prefill_chunk_for(temp_id, 2048, 2048)
+            .expect("plan in temp");
+        assert_eq!(progress(&scheduler).unwrap().total_tokens, 6000);
+
+        // Cancelled before its last chunk.
+        scheduler.evict(long).expect("evict");
+        assert_eq!(progress(&scheduler), None);
     }
 
     #[test]
