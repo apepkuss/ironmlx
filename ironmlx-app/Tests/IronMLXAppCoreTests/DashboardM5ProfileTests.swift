@@ -573,15 +573,17 @@ private func snapshot(_ webView: WKWebView, named name: String) async throws {
       const cache = document.getElementById('cfg-cache-enable');
       const dir = document.getElementById('cfg-cache-dir');
       const cold = document.getElementById('cfg-cold-cache');
+      // The limit follows Auto by default: its slider is off, the Auto switch is what is enabled.
+      const auto = document.getElementById('cfg-cold-cache-auto');
       const shown = id => !document.getElementById(id).hidden;
-      const out = { defaultCache: cache.checked, defaultDir: dir.value, defaultColdEnabled: !cold.disabled,
-        defaultNote: shown('ssd-requires-dir') };
+      const out = { defaultCache: cache.checked, defaultDir: dir.value, defaultColdEnabled: !auto.disabled,
+        defaultAuto: auto.checked && cold.disabled, defaultNote: shown('ssd-requires-dir') };
       dir.value = ''; dir.dispatchEvent(new Event('input'));
-      out.blank = { coldDisabled: cold.disabled, note: shown('ssd-requires-dir'), desc: shown('cold-cache-desc'),
+      out.blank = { coldDisabled: cold.disabled && auto.disabled, note: shown('ssd-requires-dir'), desc: shown('cold-cache-desc'),
         inactive: document.getElementById('cold-cache-row').classList.contains('is-inactive'),
         hotEnabled: !document.getElementById('cfg-hot-cache-auto').disabled, cacheOn: cache.checked };
       dir.value = '/tmp/ssd'; dir.dispatchEvent(new Event('input'));
-      out.restored = { coldEnabled: !cold.disabled, note: shown('ssd-requires-dir') };
+      out.restored = { coldEnabled: !auto.disabled, note: shown('ssd-requires-dir') };
       dir.value = ''; dir.dispatchEvent(new Event('input'));
       return JSON.stringify(out);
     })()
@@ -591,6 +593,7 @@ private func snapshot(_ webView: WKWebView, named name: String) async throws {
     #expect(state["defaultCache"] as? Bool == true)
     #expect((state["defaultDir"] as? String)?.isEmpty == false)
     #expect(state["defaultColdEnabled"] as? Bool == true)
+    #expect(state["defaultAuto"] as? Bool == true)
     #expect(state["defaultNote"] as? Bool == false)
     let blank = try #require(state["blank"] as? [String: Any])
     for key in ["coldDisabled", "note", "inactive", "hotEnabled", "cacheOn"] {
