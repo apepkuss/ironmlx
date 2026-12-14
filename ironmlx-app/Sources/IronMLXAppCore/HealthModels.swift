@@ -470,6 +470,24 @@ public struct BackendPagingInfo: Codable, Equatable, Sendable {
 
 /// Process-wide optional snapshot; older backends omit this field.
 public struct PrefixPersistenceInfo: Codable, Equatable, Sendable {
+    public struct DiskQuota: Codable, Equatable, Sendable {
+        public var automatic: Bool
+        public var baseBytes: UInt64
+        public var effectiveBytes: UInt64
+        public var estimatedBytes: UInt64
+        public var observedBytes: UInt64
+        public var recommendedBytes: UInt64
+        public var availableBytes: UInt64?
+        public var lastReason: String?
+        enum CodingKeys: String, CodingKey {
+            case automatic
+            case baseBytes = "base_bytes", effectiveBytes = "effective_bytes"
+            case estimatedBytes = "estimated_bytes", observedBytes = "observed_bytes"
+            case recommendedBytes = "recommended_bytes", availableBytes = "available_bytes"
+            case lastReason = "last_reason"
+        }
+    }
+    public var diskQuota: DiskQuota?
     public struct Profile: Codable, Equatable, Sendable {
         public var tier: String
         public var budgetBytes: UInt64
@@ -497,6 +515,7 @@ public struct PrefixPersistenceInfo: Codable, Equatable, Sendable {
     public var throttled: Bool
     enum CodingKeys: String, CodingKey {
         case profile, scope, throttled
+        case diskQuota = "disk_quota"
         case pendingJobs = "pending_jobs", reservedPeakBytes = "reserved_peak_bytes", frozenBytes = "frozen_bytes"
         case queuedTotal = "queued_total", committedTotal = "committed_total", skippedTotal = "skipped_total"
         case cancelledTotal = "cancelled_total", failedTotal = "failed_total"

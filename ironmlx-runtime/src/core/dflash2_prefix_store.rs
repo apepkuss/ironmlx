@@ -677,6 +677,7 @@ struct OtherIdentity {
 }
 
 pub(crate) struct DFlash2DiskStore {
+    pub(crate) disk_quota: Option<super::cache::disk_quota::DiskQuota>,
     root: PathBuf,
     max_bytes: Option<u64>,
     entries: Vec<DiskArtifact>,
@@ -710,6 +711,7 @@ impl DFlash2DiskStore {
             let _ = file.set_modified(SystemTime::now());
         }
         let mut store = Self {
+            disk_quota: None,
             others: other_identities(&dir.join(DFLASH2_STORE_DIR), &root),
             root,
             max_bytes,
@@ -902,6 +904,11 @@ impl DFlash2DiskStore {
         if self.entries.iter().any(|entry| entry.key == key) {
             return Ok(None);
         }
+        if let Some(quota) = &self.disk_quota {
+            quota
+                .admit(&self.root, save.payload_bytes())
+                .map_err(|reason| anyhow::anyhow!("DFlash2 SSD prefix save skipped: {reason}"))?;
+        }
         let (parent_kv, parent_context, parent_window) = match &save.parent {
             Some(parent) => {
                 let parent = self
@@ -931,6 +938,20 @@ impl DFlash2DiskStore {
         if self.entries.iter().any(|entry| entry.key == written.key) {
             written.discard();
             return Ok(());
+        }
+        if let Some(quota) = &self.disk_quota {
+            // A continuation writes only its tail, but retaining it requires
+            // the complete chain of ranges. Admit it before evicting its parent.
+            let bytes = written
+                .meta
+                .range_files()
+                .iter()
+                .flat_map(|(_, ranges)| ranges.iter())
+                .fold(written.own_bytes, |total, r| total.saturating_add(r.bytes));
+            if !quota.fits_artifact(bytes as usize) {
+                written.discard();
+                anyhow::bail!("DFlash2 prefix exceeds SSD quota");
+            }
         }
         if let Err(error) = self.install(&written) {
             self.collect_ranges();
@@ -1009,7 +1030,12 @@ impl DFlash2DiskStore {
     /// used artifacts, never `keep` or one a restore is reading. `false` when
     /// that is not enough.
     fn evict_to_limit(&mut self, keep: Option<&str>) -> bool {
-        let Some(max_bytes) = self.max_bytes else {
+        let Some(max_bytes) = self
+            .disk_quota
+            .as_ref()
+            .map(|q| q.limit() as u64)
+            .or(self.max_bytes)
+        else {
             return true;
         };
         loop {

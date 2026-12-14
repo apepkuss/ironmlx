@@ -122,6 +122,8 @@ pub struct PrefixPersistenceStats {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct PrefixPersistenceSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_quota: Option<super::disk_quota::QuotaSnapshot>,
     pub profile: PrefixSaveProfile,
     #[serde(flatten)]
     pub stats: PrefixPersistenceStats,
@@ -333,6 +335,7 @@ pub fn snapshot() -> PrefixPersistenceSnapshot {
     let mut stats = c.state.lock().expect("prefix state").stats.clone();
     stats.reserved_peak_bytes = stats.frozen_bytes;
     PrefixPersistenceSnapshot {
+        disk_quota: super::disk_quota::snapshot(),
         profile: c.profile,
         stats,
     }
@@ -662,7 +665,7 @@ pub(crate) fn observe_request(
         s.last_pressure = Some(Instant::now());
     }
 }
-fn available_disk(root: &Path) -> Option<(u64, u64)> {
+pub(super) fn available_disk(root: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -715,6 +718,14 @@ pub fn save(
         "adaptive persistence requires a complete Flash prefix"
     );
     if mode == PrefixSaveMode::Sync {
+        if let Some(quota) = &store.disk_quota {
+            if let Err(reason) = quota.admit(store.root(), size) {
+                let mut s = c.state.lock().expect("prefix state");
+                s.stats.last_mode = "sync".into();
+                skip(&mut s, reason, &spec.model_id);
+                return Ok(None);
+            }
+        }
         // Sync also budgets its reusable buffer and largest possible compact copy.
         global_process_memory_governor().refresh_process();
         let _lease = match global_process_memory_governor()
@@ -839,12 +850,19 @@ pub fn save(
         skip(&mut s, "disk_telemetry", &spec.model_id);
         return Ok(None);
     };
-    if free < (size as u64).saturating_add(64 * MIB as u64)
-        || store
+    let admission = match &store.disk_quota {
+        Some(quota) => quota.check(size, Some(free as usize)).map(drop),
+        None if free < (size as u64).saturating_add(64 * MIB as u64) => Err("disk_space"),
+        None if store
             .max_bytes()
-            .is_some_and(|max| size.saturating_add(MIB) > max)
-    {
-        skip(&mut s, "disk_budget", &spec.model_id);
+            .is_some_and(|max| size.saturating_add(MIB) > max) =>
+        {
+            Err("disk_quota")
+        }
+        None => Ok(()),
+    };
+    if let Err(reason) = admission {
+        skip(&mut s, reason, &spec.model_id);
         return Ok(None);
     }
     if s.last_volume != Some(volume)

@@ -324,6 +324,11 @@ pub struct ServeArgs {
     #[arg(long = "ssd-prefix-cache-max-gb")]
     pub ssd_prefix_cache_max_gb: Option<usize>,
 
+    /// Treat --ssd-prefix-cache-max-gb as an automatic starting size.
+    /// Adapt to the active models and available space on the cache volume.
+    #[arg(long, requires_all = ["ssd_prefix_cache_max_gb", "paged_prefix_cache_dir"])]
+    pub ssd_prefix_cache_auto: bool,
+
     /// Flash prefix persistence: auto (default) writes in the background with a
     /// hardware-adaptive memory budget, so replies do not wait for the disk;
     /// sync waits for the durable commit. Cache enable settings still apply.
@@ -428,7 +433,19 @@ pub(crate) fn resolve_paged_prefix_cache_config(
         ),
         None => PagedPrefixCacheConfig::memory_only(model_id.to_string(), block_size, max_pages),
     }
-    .map(|config| Some(config.with_save_mode(args.prefix_save_mode)))
+    .map(|mut config| {
+        config.disk_quota = prefix_disk_quota(args, config.max_disk_bytes);
+        Some(config.with_save_mode(args.prefix_save_mode))
+    })
+}
+
+fn prefix_disk_quota(
+    args: &ServeArgs,
+    limit: Option<usize>,
+) -> Option<ironmlx_runtime::core::cache::disk_quota::DiskQuota> {
+    limit.map(|base| {
+        ironmlx_runtime::core::cache::disk_quota::DiskQuota::new(base, args.ssd_prefix_cache_auto)
+    })
 }
 
 fn resolve_ssd_prefix_cache_max_bytes(args: &ServeArgs) -> Result<Option<usize>> {
@@ -464,6 +481,7 @@ pub(crate) fn resolve_engine_paged_prefix_cache_settings(
             root,
             block_size,
             max_pages: args.paged_prefix_cache_max_pages,
+            disk_quota: prefix_disk_quota(args, max_disk_bytes),
             max_disk_bytes,
         },
     ))
@@ -506,11 +524,12 @@ fn resolve_dflash2_prefix_disk_config(
         .model
         .as_ref()
         .context("DFlash2 prefix disk cache requires --model")?;
+    let limit = resolve_ssd_prefix_cache_max_bytes(args)?;
     Ok(Some(
         ironmlx_runtime::core::cache::DFlash2PrefixDiskConfig {
+            disk_quota: prefix_disk_quota(args, limit),
             dir: paged_prefix_cache_root(dir, ironmlx_runtime::core::data_root::data_root)?,
-            max_bytes: resolve_ssd_prefix_cache_max_bytes(args)?
-                .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX)),
+            max_bytes: limit.map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX)),
             model_dir: expand_home_path(Path::new(model_dir))?,
         },
     ))
@@ -2563,6 +2582,7 @@ mod scheduler_profile_tests {
             paged_prefix_cache_max_pages: None,
             prefix_save_mode: Default::default(),
             ssd_prefix_cache_max_gb: None,
+            ssd_prefix_cache_auto: false,
             prefix_lru_cache_max_bytes: None,
             model_ttl_minutes: None,
             active_kv_offload: false,

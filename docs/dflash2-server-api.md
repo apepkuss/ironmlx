@@ -189,7 +189,15 @@ Its own prefix cache uses dense K/V. Set `--prefix-lru-cache-max-bytes` for an
 in-memory budget; optionally add `--paged-prefix-cache-dir` to persist compatible
 entries in a separate DFlash2 store across restarts. The directory requires an
 explicit memory budget and does not enable paged attention. Use
-`--ssd-prefix-cache-max-gb` to bound the disk store. The memory cache can shrink
+`--ssd-prefix-cache-max-gb` for a fixed limit in GiB. Add `--ssd-prefix-cache-auto`
+to use that value as a starting point. In Auto, the server estimates the size
+of one prefix at the configured context length and revises the limit as it
+observes larger saves. It targets 20% headroom, subject to the volume's free
+space, a 10 GiB reserve, and a 100 GiB cap. The limit allocates no space in
+advance. Inspect `prefix_persistence.disk_quota` in `/healthz` for the effective
+limit and the reason a write was skipped.
+
+The memory cache can shrink
 under pressure and to admit requests. Flash-Next entries hold each layer's complete state, so they share no K/V with each other. See the [0.5.0 changes](release-notes/0.5.0.md).
 
 ## Health metrics

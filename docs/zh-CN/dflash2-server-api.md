@@ -248,7 +248,13 @@ HTTP transport、严格字段校验、错误 envelope 与断连语义见
 独立路径的前缀缓存使用 dense K/V。通过 `--prefix-lru-cache-max-bytes` 设置内存预算；
 可另加 `--paged-prefix-cache-dir`，在独立的 DFlash2 存储中持久化兼容条目，供重启后
 复用。配置目录必须显式设置内存预算，不会启用 paged attention。
-`--ssd-prefix-cache-max-gb` 可限制磁盘存储容量。内存缓存会在压力下或为请求准入腾出
+`--ssd-prefix-cache-max-gb` 指定固定上限，单位为 GiB。加上 `--ssd-prefix-cache-auto`
+后，该值作为自动配额的起点。服务按有效上下文长度估算单份完整前缀的大小，
+遇到更大的实际快照时动态调整配额，目标是预留 20% 余量。自动配额受磁盘可用空间、
+10 GiB 保留空间和 100 GiB 上限约束，不会预先占用磁盘。在 `/healthz` 的
+`prefix_persistence.disk_quota` 中可以查看生效配额和跳过写入的原因。
+
+内存缓存会在压力下或为请求准入腾出
 空间而缩减。Flash-Next 的条目保存每层的完整状态，条目之间不共享 K/V。详见 [0.5.0 变更](release-notes/0.5.0.md)。
 
 这些限制用于保持 DFlash2 路径的 cache 所有权、数值正确性与性能资格独立，不会静默

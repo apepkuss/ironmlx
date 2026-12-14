@@ -984,12 +984,18 @@ fn open_prefix_disk_writer(
             &draft_config.dflash_config.target_layer_ids,
             usize::try_from(draft_config.sliding_window - 1)?,
         )?;
-        let store = DFlash2DiskStore::open(&config.dir, &identity, config.max_bytes)?;
+        let limit = config
+            .disk_quota
+            .as_ref()
+            .map(|q| q.limit() as u64)
+            .or(config.max_bytes);
+        let mut store = DFlash2DiskStore::open(&config.dir, &identity, limit)?;
+        store.disk_quota = config.disk_quota.clone();
         let snapshot = store.snapshot();
         tracing::info!(
             dir = %config.dir.display(),
             identity = %identity.key(),
-            max_bytes = ?config.max_bytes,
+            max_bytes = ?limit,
             entries = snapshot.entries,
             bytes = snapshot.bytes,
             discarded = snapshot.invalid,
@@ -1251,6 +1257,9 @@ where
         hit_tokens: Arc::clone(&prefix_cache_hit_tokens),
     };
     let prefix_cache_disk_counters = crate::core::runtime_health::DFlash2PrefixDiskCounters {
+        disk_quota: prefix_cache_disk
+            .as_ref()
+            .and_then(|(config, _)| config.disk_quota.clone()),
         max_bytes: prefix_cache_disk
             .as_ref()
             .and_then(|(config, _)| config.max_bytes),

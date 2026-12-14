@@ -700,10 +700,22 @@ mod tests {
         match cli.command {
             Command::Serve(args) => {
                 assert_eq!(args.ssd_prefix_cache_max_gb, Some(10));
+                assert!(!args.ssd_prefix_cache_auto);
                 assert_eq!(args.paged_prefix_cache_max_pages, None);
             }
             other => panic!("expected Serve command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn serve_ssd_prefix_cache_auto_requires_a_directory_and_base() {
+        let mut args = vec!["ironmlx", "serve", "--ssd-prefix-cache-auto"];
+        assert!(Cli::try_parse_from(&args).is_err());
+        args.extend(["--ssd-prefix-cache-max-gb", "22"]);
+        assert!(Cli::try_parse_from(&args).is_err());
+        args.extend(["--paged-prefix-cache-dir", "/tmp/prefix-cache"]);
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(cli.command, Command::Serve(args) if args.ssd_prefix_cache_auto));
     }
 
     #[test]

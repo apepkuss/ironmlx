@@ -146,6 +146,21 @@ pub trait Model {
         configured
     }
 
+    /// One stored prefix, excluding temporary workspace and concurrent rows.
+    /// The effective metadata already reflects the selected KV representation.
+    fn prefix_disk_cost(&self, meta: &ModelMeta, mtp: bool) -> CacheCost {
+        let mut cost = meta.cache_cost();
+        if mtp {
+            // Estimate one extra draft attention layer and the last hidden row.
+            let layer = meta.uniform_kv_bytes_per_token() / meta.num_hidden_layers.max(1) as usize;
+            cost.bytes_per_token = cost.bytes_per_token.saturating_add(layer);
+            cost.fixed_bytes_per_sequence = cost
+                .fixed_bytes_per_sequence
+                .saturating_add(2 * meta.hidden_size.max(0) as usize);
+        }
+        cost
+    }
+
     /// Architecture-specific reservation including recurrent/auxiliary state
     /// and transactional overlap. None preserves the ordinary GQA estimate.
     fn scheduler_cache_cost() -> Option<(usize, usize)>

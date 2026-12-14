@@ -242,7 +242,7 @@ pub(crate) trait SchedulerActorSpawner<M>
 where
     M: Model + DenseVlMethods + Send + 'static,
 {
-    fn paged_prefix_cache_enabled(&self) -> bool;
+    fn paged_prefix_cache(&self) -> Option<&PagedPrefixCacheConfig>;
 
     fn prompt_lookup_config(&self) -> Option<crate::core::prompt_lookup::PromptLookupConfig> {
         None
@@ -271,8 +271,8 @@ impl<M> SchedulerActorSpawner<M> for PlainSchedulerActorSpawner
 where
     M: Model + DenseVlMethods + Send + 'static,
 {
-    fn paged_prefix_cache_enabled(&self) -> bool {
-        self.paged_prefix_cache.is_some()
+    fn paged_prefix_cache(&self) -> Option<&PagedPrefixCacheConfig> {
+        self.paged_prefix_cache.as_ref()
     }
 
     fn spawn(
@@ -379,8 +379,8 @@ pub(crate) struct Gemma4DrafterSchedulerActorSpawner {
 }
 
 impl SchedulerActorSpawner<ironmlx_lm::models::Gemma4Model> for Gemma4DrafterSchedulerActorSpawner {
-    fn paged_prefix_cache_enabled(&self) -> bool {
-        self.paged_prefix_cache.is_some()
+    fn paged_prefix_cache(&self) -> Option<&PagedPrefixCacheConfig> {
+        self.paged_prefix_cache.as_ref()
     }
 
     fn prompt_lookup_config(&self) -> Option<crate::core::prompt_lookup::PromptLookupConfig> {
@@ -457,8 +457,8 @@ where
     M: Model + DenseVlMethods + MtpSpeculativeModel + Send + 'static,
     M::MtpHead: Send + 'static,
 {
-    fn paged_prefix_cache_enabled(&self) -> bool {
-        self.paged_prefix_cache.is_some()
+    fn paged_prefix_cache(&self) -> Option<&PagedPrefixCacheConfig> {
+        self.paged_prefix_cache.as_ref()
     }
 
     fn prompt_lookup_config(&self) -> Option<crate::core::prompt_lookup::PromptLookupConfig> {
@@ -534,8 +534,8 @@ impl<M> SchedulerActorSpawner<M> for PromptLookupSchedulerActorSpawner
 where
     M: Model + DenseVlMethods + Send + 'static,
 {
-    fn paged_prefix_cache_enabled(&self) -> bool {
-        self.paged_prefix_cache.is_some()
+    fn paged_prefix_cache(&self) -> Option<&PagedPrefixCacheConfig> {
+        self.paged_prefix_cache.as_ref()
     }
 
     fn prompt_lookup_config(&self) -> Option<crate::core::prompt_lookup::PromptLookupConfig> {
@@ -953,7 +953,7 @@ where
         let guard = model.lock().await;
         // Paged storage holds every layer's K/V from position 0. A model
         // that keeps its K/V dense caches a sliding-window layer's window.
-        if scheduler_actor_spawner.paged_prefix_cache_enabled()
+        if scheduler_actor_spawner.paged_prefix_cache().is_some()
             && !guard.prefix_cache_keeps_dense_kv()
         {
             guard.keep_full_kv_history();
@@ -965,6 +965,18 @@ where
             kv_cache_turboquant_bits.and_then(|bits| guard.turboquant_cache_cost(bits))
         {
             meta.cache_cost = Some(cost);
+        }
+        if let Some(config) = scheduler_actor_spawner.paged_prefix_cache() {
+            if let (Some(root), Some(quota)) = (&config.root, &config.disk_quota) {
+                let cap = max_cache_cap.min(meta.max_position_embeddings.max(0) as usize);
+                let cost = guard.prefix_disk_cost(&meta, mtp_health_draft_tokens.is_some());
+                quota.plan(
+                    root,
+                    cost.bytes_per_token
+                        .saturating_mul(cap)
+                        .saturating_add(cost.fixed_bytes_per_sequence),
+                );
+            }
         }
         meta
     };
@@ -1003,7 +1015,7 @@ where
         );
     }
 
-    let paged_prefix_cache_enabled = scheduler_actor_spawner.paged_prefix_cache_enabled();
+    let paged_prefix_cache_enabled = scheduler_actor_spawner.paged_prefix_cache().is_some();
     let prompt_lookup_config = scheduler_actor_spawner.prompt_lookup_config();
     let prompt_lookup_enabled = prompt_lookup_config.is_some();
     let scheduler_handle = scheduler_actor_spawner.spawn(
@@ -1239,6 +1251,19 @@ where
         tensor_batching,
     ) = {
         let guard = model.lock().await;
+        if let Some(config) = &prefix_cache_disk {
+            if let Some(quota) = &config.disk_quota {
+                let meta = guard.model_meta();
+                let cap = max_cache_cap.min(meta.max_position_embeddings.max(0) as usize);
+                let cost = guard.prefix_disk_cost(&meta, false);
+                quota.plan(
+                    &config.dir,
+                    cost.bytes_per_token
+                        .saturating_mul(cap)
+                        .saturating_add(cost.fixed_bytes_per_sequence),
+                );
+            }
+        }
         let capabilities = guard.dflash2_verify_capabilities();
         let batched_execution = capabilities.certifies_batched_execution();
         let tensor_batching = capabilities.certifies_tensor_batching();

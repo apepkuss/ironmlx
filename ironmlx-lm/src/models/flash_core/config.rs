@@ -72,6 +72,28 @@ fn default_seed() -> u64 {
 }
 
 impl FlashTextConfig {
+    /// QSA stores K, V, index keys and compressed summaries. Linear layers
+    /// persist one recurrent matrix and a convolution tail per sequence.
+    pub(crate) fn prefix_disk_cost(&self, mtp: bool) -> crate::core::model::CacheCost {
+        let linear = self
+            .layer_types
+            .iter()
+            .filter(|t| t.as_str() == "linear_attention")
+            .count();
+        let sparse = self.layer_types.len() - linear + usize::from(mtp);
+        let kv = 4 * self.num_key_value_heads as usize * self.head_dim as usize;
+        let index = 2 * self.indexer_kv_heads as usize * self.indexer_head_dim as usize;
+        let keys = self.linear_num_key_heads as usize * self.linear_key_head_dim as usize;
+        let values = self.linear_num_value_heads as usize * self.linear_value_head_dim as usize;
+        let state = 4 * self.linear_key_head_dim as usize * values;
+        let conv = 2 * (keys * 2 + values) * (self.linear_conv_kernel_dim - 1).max(0) as usize;
+        crate::core::model::CacheCost {
+            bytes_per_token: sparse
+                * (kv + index + index / self.indexer_compress_ratio.max(1) as usize),
+            fixed_bytes_per_sequence: linear * (state + conv),
+        }
+    }
+
     /// Parse a checkpoint `config.json` whose root and text `model_type` are
     /// the ones the calling model expects.
     pub fn parse(

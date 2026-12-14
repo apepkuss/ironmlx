@@ -40,6 +40,7 @@ public struct BackendLaunchOptions: Equatable {
     public var pagedPrefixCacheDir: String?
     public var prefixLruCacheMaxBytes: Int?
     public var ssdPrefixCacheMaxGB: Int?
+    public var ssdPrefixCacheAuto = false
     public var prefixSaveMode: String?
     public var activeKvOffload: Bool
     /// M5 DFlash2 profile (`--m5-dflash2-profile auto`); false passes `off`.
@@ -135,6 +136,7 @@ public struct BackendLaunchOptions: Equatable {
             memoryLimitTotalGB: config.memLimitTotal,
             memoryLimitModelGB: config.memLimitModel
         )
+        self.ssdPrefixCacheAuto = prefixCacheDir != nil && config.coldCache == nil
     }
 
     public static func normalizedKVQuant(_ value: String?) -> String? {
@@ -315,6 +317,7 @@ public struct BackendLaunchConfiguration: Equatable {
             if let pagedPrefixCacheDir = options.pagedPrefixCacheDir, options.prefixLruCacheMaxBytes != nil {
                 arguments += ["--paged-prefix-cache-dir", pagedPrefixCacheDir]
                 appendIntegerFlag("--ssd-prefix-cache-max-gb", options.ssdPrefixCacheMaxGB, to: &arguments)
+                if options.ssdPrefixCacheAuto { arguments.append("--ssd-prefix-cache-auto") }
                 if options.pagedPrefixCacheDir != nil { arguments += ["--prefix-save-mode", options.prefixSaveMode ?? "auto"] }
             }
             if !options.m5DFlash2Profile {
@@ -340,6 +343,7 @@ public struct BackendLaunchConfiguration: Equatable {
         }
         appendIntegerFlag("--prefix-lru-cache-max-bytes", options.prefixLruCacheMaxBytes, to: &arguments)
         appendIntegerFlag("--ssd-prefix-cache-max-gb", options.ssdPrefixCacheMaxGB, to: &arguments)
+        if options.ssdPrefixCacheAuto { arguments.append("--ssd-prefix-cache-auto") }
         if options.pagedPrefixCacheDir != nil { arguments += ["--prefix-save-mode", options.prefixSaveMode ?? "auto"] }
         appendIntegerFlag("--max-loaded-models", options.maxLoadedModels, to: &arguments)
         appendIntegerFlag("--model-ttl-minutes", options.modelTtlMinutes, to: &arguments)

@@ -39,6 +39,7 @@ pub use wp8::{PagedPrefixSegmentedLoadResult, PrefixSegmentLookup};
 
 #[derive(Debug, Clone)]
 pub struct PagedPrefixStore {
+    pub(super) disk_quota: Option<crate::core::cache::disk_quota::DiskQuota>,
     root: PathBuf,
     max_bytes: Option<usize>,
 }
@@ -81,6 +82,7 @@ pub struct PagedPrefixCacheConfig {
     pub block_size: i32,
     pub max_pages: i32,
     pub max_disk_bytes: Option<usize>,
+    pub disk_quota: Option<crate::core::cache::disk_quota::DiskQuota>,
     pub save_mode: super::prefix_save::PrefixSaveMode,
     /// Where a chat prompt's next turn diverges: a prompt ending in its
     /// template's generation suffix is saved without it (see
@@ -115,6 +117,7 @@ impl PagedPrefixCacheConfig {
             block_size,
             max_pages,
             max_disk_bytes,
+            disk_quota: None,
             save_mode: Default::default(),
             turn_boundary: None,
             continues_whole_prompt: false,
@@ -138,6 +141,7 @@ impl PagedPrefixCacheConfig {
             max_disk_bytes: None,
             turn_boundary: None,
             continues_whole_prompt: false,
+            disk_quota: None,
             save_mode: Default::default(),
         };
         config.validate()?;
@@ -175,9 +179,11 @@ impl PagedPrefixCacheConfig {
 
     /// The SSD store, when this cache has one.
     pub fn store(&self) -> Option<PagedPrefixStore> {
-        self.root
-            .as_ref()
-            .map(|root| PagedPrefixStore::new(root).with_optional_max_bytes(self.max_disk_bytes))
+        self.root.as_ref().map(|root| PagedPrefixStore {
+            root: root.clone(),
+            max_bytes: self.max_disk_bytes,
+            disk_quota: self.disk_quota.clone(),
+        })
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -207,6 +213,7 @@ impl PagedPrefixCacheConfig {
 /// `dflash2` subdirectory of `dir`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DFlash2PrefixDiskConfig {
+    pub disk_quota: Option<crate::core::cache::disk_quota::DiskQuota>,
     pub dir: PathBuf,
     /// Bytes the store may hold; unlimited when `None`.
     pub max_bytes: Option<u64>,
@@ -2217,6 +2224,7 @@ impl PagedPrefixStore {
     pub fn new(root: impl AsRef<Path>) -> Self {
         Self {
             root: root.as_ref().to_path_buf(),
+            disk_quota: None,
             max_bytes: None,
         }
     }
@@ -2226,9 +2234,14 @@ impl PagedPrefixStore {
         self
     }
 
-    fn with_optional_max_bytes(mut self, max_bytes: Option<usize>) -> Self {
-        self.max_bytes = max_bytes;
-        self
+    fn write_limit(&self, bytes: usize) -> Result<Option<usize>> {
+        match &self.disk_quota {
+            Some(quota) => quota
+                .admit(&self.root, bytes)
+                .map(Some)
+                .map_err(|reason| anyhow::anyhow!("SSD prefix save skipped: {reason}")),
+            None => Ok(self.max_bytes),
+        }
     }
 
     pub fn key_for(spec: &PagedPrefixKeySpec) -> String {
@@ -2353,7 +2366,8 @@ impl PagedPrefixStore {
         writer: impl FnOnce(&Path) -> Result<Option<String>>,
     ) -> Result<String> {
         self.validate_spec(spec)?;
-        if let Some(max) = self.max_bytes {
+        let limit = self.write_limit(spec.payload_bytes())?;
+        if let Some(max) = limit {
             anyhow::ensure!(
                 spec.payload_bytes() <= max,
                 "prefix payload exceeds disk quota"
@@ -2398,7 +2412,7 @@ impl PagedPrefixStore {
                     control.check(0)?;
                     fs::File::open(tmp_dir.join(name))?.sync_all()?;
                 }
-                if let Some(limit) = self.max_bytes {
+                if let Some(limit) = limit {
                     let bytes = fs::read_dir(&tmp_dir)?.try_fold(
                         0u64,
                         |sum, entry| -> std::io::Result<_> {
@@ -2436,7 +2450,7 @@ impl PagedPrefixStore {
         })?;
         #[cfg(unix)]
         fs::File::open(&self.root)?.sync_all()?;
-        if let Some(max_bytes) = self.max_bytes {
+        if let Some(max_bytes) = limit {
             self.evict_to_disk_capacity(&key, max_bytes)?;
         }
         Ok(key)

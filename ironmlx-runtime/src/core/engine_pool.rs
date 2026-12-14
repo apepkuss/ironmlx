@@ -4926,6 +4926,7 @@ fn inkling_dspark_prefix_disk(
     prefix_lru_cache?;
     Some(crate::core::cache::DFlash2PrefixDiskConfig {
         dir: paged.root.clone()?,
+        disk_quota: paged.disk_quota.clone(),
         max_bytes: paged
             .max_disk_bytes
             .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX)),
@@ -5594,6 +5595,7 @@ mod tests {
             inkling_dspark_prefix_disk(Some(&ssd), Some(&memory), &model),
             Some(crate::core::cache::DFlash2PrefixDiskConfig {
                 dir: PathBuf::from("/cache"),
+                disk_quota: None,
                 max_bytes: Some(4 << 30),
                 model_dir: PathBuf::from("/models/inkling"),
             })

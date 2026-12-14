@@ -1,6 +1,7 @@
 //! Per-layer cache types for inference. See P2 spec § 1 for scope.
 
 pub mod active_kv;
+pub mod disk_quota;
 pub mod prefix_save;
 pub mod prefix_store;
 pub(crate) mod prefix_stream;

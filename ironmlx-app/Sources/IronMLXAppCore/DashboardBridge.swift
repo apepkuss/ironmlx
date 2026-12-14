@@ -2742,7 +2742,11 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         config.memModel = intValue(object, "mem_model") ?? config.memModel
         config.hotCache = intValue(object, "hot_cache") ?? config.hotCache
         config.prefixSaveMode = stringValue(object, "prefix_save_mode") ?? config.prefixSaveMode
-        config.coldCache = intValue(object, "cold_cache") ?? config.coldCache
+        if boolValue(object, "cold_cache_auto") == true {
+            config.coldCache = nil
+        } else {
+            config.coldCache = intValue(object, "cold_cache") ?? config.coldCache
+        }
         config.cacheEnable = boolValue(object, "cache_enable") ?? config.cacheEnable
         config.cacheDir = stringValue(object, "cache_dir") ?? config.cacheDir
         config.kvQuant = stringValue(object, "kv_quant") ?? config.kvQuant

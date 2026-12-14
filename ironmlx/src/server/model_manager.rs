@@ -3285,6 +3285,7 @@ mod tests {
             paged_prefix_cache_max_pages: None,
             prefix_save_mode: Default::default(),
             ssd_prefix_cache_max_gb: None,
+            ssd_prefix_cache_auto: false,
             prefix_lru_cache_max_bytes: None,
             model_ttl_minutes: None,
             active_kv_offload: false,

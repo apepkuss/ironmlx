@@ -833,15 +833,7 @@ pub(crate) fn scheduler_prefill_peak(
 }
 
 pub(crate) fn qwen4_persistent_bytes_per_token(cfg: &FlashTextConfig) -> u64 {
-    let sparse = cfg
-        .layer_types
-        .iter()
-        .filter(|kind| kind.as_str() != "linear_attention")
-        .count() as u64
-        + 1;
-    let kv = 4 * cfg.num_key_value_heads as u64 * cfg.head_dim as u64;
-    let index = 2 * cfg.indexer_kv_heads as u64 * cfg.indexer_head_dim as u64;
-    sparse * (kv + index + index / cfg.indexer_compress_ratio.max(1) as u64)
+    cfg.prefix_disk_cost(true).bytes_per_token as u64
 }
 
 /// Request-state reservation: Qwen4's own attention history, or the tiered
@@ -1061,6 +1053,12 @@ mod tests {
         let root = qwen4_root();
         let cfg = super::super::config::from_root(&root).unwrap();
         assert_eq!(qwen4_persistent_bytes_per_token(&cfg), 26_048);
+        let draft = cfg.prefix_disk_cost(true);
+        let plain = cfg.prefix_disk_cost(false);
+        assert!(draft.bytes_per_token > plain.bytes_per_token);
+        assert!(draft.fixed_bytes_per_sequence > 0);
+        // A stored sequence excludes the in-flight verifier copies.
+        assert!(draft.bytes_per_token < model_cache_cost(false).0 as usize);
         assert_eq!(
             model_cache_cost(false),
             (42_328, FLASH_FIXED_BYTES_PER_SEQUENCE)

@@ -37,3 +37,31 @@ test('Flash active state reports aggregate RAM separately from per-layer and gat
     assert(output.includes(vm.runInContext('I18N[lang].paging_active_state',c)));assert(output.includes(vm.runInContext('I18N[lang].paging_active_help',c)));
   }
 });
+
+test('SSD quota and volume warnings are distinct and clear after recovery in every language', () => {
+  const c = page();
+  const current = {}, warning = {};
+  c.document = { getElementById: id => ({'ssd-quota-current': current, 'ssd-quota-warning': warning})[id] };
+  const gib = 1024 ** 3;
+  for (const lang of ['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko']) {
+    c.currentLang = lang;
+    c.quota = {automatic: true, base_bytes: 22*gib, effective_bytes: 31*gib,
+      estimated_bytes: 25.5*gib, observed_bytes: 0, recommended_bytes: 31*gib};
+    const render = () => vm.runInContext('renderDiskQuota(quota)', c);
+    render();
+    assert.match(current.textContent, /22 GiB.*31 GiB/);
+    assert.equal(warning.hidden, true);
+    c.quota.automatic = false;
+    c.quota.effective_bytes = 22*gib;
+    render();
+    assert.match(warning.textContent, /22 GiB.*31 GiB/);
+    c.quota.last_reason = 'disk_space';
+    render();
+    assert.equal(warning.textContent, vm.runInContext('I18N[currentLang].ssd_space_warning', c));
+    assert.equal(warning.hidden, false);
+    c.quota = null;
+    render();
+    assert.equal(warning.hidden, true);
+    assert.equal(current.hidden, true);
+  }
+});

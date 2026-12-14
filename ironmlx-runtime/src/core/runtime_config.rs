@@ -762,6 +762,7 @@ pub struct EnginePagedPrefixCacheSettings {
     pub block_size: i32,
     pub max_pages: Option<i32>,
     pub max_disk_bytes: Option<usize>,
+    pub disk_quota: Option<crate::core::cache::disk_quota::DiskQuota>,
 }
 
 #[derive(Debug, Clone)]
@@ -847,7 +848,10 @@ impl EngineRuntimeOptions {
                 max_pages,
             ),
         }
-        .map(|config| Some(config.with_save_mode(settings.save_mode)))
+        .map(|mut config| {
+            config.disk_quota = settings.disk_quota.clone();
+            Some(config.with_save_mode(settings.save_mode))
+        })
     }
 
     pub(crate) fn prefix_lru_cache_config(

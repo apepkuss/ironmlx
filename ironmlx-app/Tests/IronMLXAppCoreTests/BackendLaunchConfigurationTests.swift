@@ -655,3 +655,19 @@ private func dflash2LaunchArguments(config appConfig: AppConfig) -> [String] {
     let roundtrip = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(app))
     #expect(roundtrip.prefixSaveMode == "auto")
 }
+
+@Test func ssdCacheAutoAndManualAtTheSameLimitRemainDistinct() {
+    for manual in [nil, 22] as [Int?] {
+        let config = AppConfig(coldCache: manual, cacheEnable: true, cacheDir: "/tmp/cache")
+        let options = BackendLaunchOptions(config: config, availableDiskBytes: { _ in
+            220 * BackendLaunchOptions.bytesPerGigabyte
+        })
+        let args = BackendLaunchConfiguration(
+            executableURL: URL(fileURLWithPath: "/tmp/ironmlx"),
+            host: "127.0.0.1", port: 9068, options: options
+        ).arguments
+        #expect(argumentValue("--ssd-prefix-cache-max-gb", in: args) == "22")
+        #expect(args.contains("--ssd-prefix-cache-auto") == (manual == nil))
+        #expect(dflash2CacheLaunchArguments(config: config).contains("--ssd-prefix-cache-auto") == (manual == nil))
+    }
+}

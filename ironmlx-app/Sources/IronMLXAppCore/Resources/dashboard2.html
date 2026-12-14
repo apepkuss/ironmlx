@@ -1169,6 +1169,7 @@
   #page-settings .toggle input:disabled + .toggle-slider { cursor: default; }
 
   #page-settings .slider-row { gap: 8px; }
+  #cold-cache-row .slider-row[hidden] { display: none; }
   #page-settings .slider-row input[type="range"] { background: var(--ds-control-track); }
   #page-settings .slider-row input[type="range"]::-webkit-slider-thumb {
     background: var(--ds-blue);
@@ -4643,6 +4644,7 @@
           <div class="ds-card">
             <div class="ds-card-title"><span data-i18n="status_memory">Memory</span></div>
             <div id="status-memory"></div>
+            <div class="ds-status-note" id="ssd-quota-warning" aria-live="polite" hidden></div>
           </div>
         </div>
 
@@ -6036,14 +6038,20 @@
               <button type="button" class="profile-help-trigger" aria-describedby="cold-cache-help-tooltip" aria-label="Cold cache help">?</button>
               <span class="profile-help-tooltip profile-help-tooltip-fixed" id="cold-cache-help-tooltip" role="tooltip">
                 <span class="profile-help-tooltip-title" data-i18n="cold_cache_help_title">How SSD cache works</span>
-                <span class="profile-help-tooltip-body" data-i18n="cold_cache_help_body">Keeps prefix cache data on local SSD so repeated long prompts skip prefill. The default and the maximum follow the free disk space.</span>
+                <span class="profile-help-tooltip-body" data-i18n="cold_cache_help_body">Keeps prefix cache data on local SSD. Auto adjusts to free space, context length and saved size, aiming for 20% headroom. Manual limits stay fixed.</span>
               </span>
             </span>
           </div>
           <div class="settings-row-desc" id="cold-cache-desc" data-i18n="cold_cache_desc">Limits SSD Prefix Cache disk usage.</div>
           <div class="settings-row-desc" id="ssd-requires-dir" data-i18n="ssd_requires_dir" hidden>SSD cache is off while the SSD cache directory is empty.</div>
         </div>
-        <div class="settings-row-right"><div class="slider-row"><input type="range" min="1" max="10" value="10" id="cfg-cold-cache"><span class="slider-value">10GB</span></div></div>
+        <div class="settings-row-right"><div class="settings-control-column">
+          <div class="settings-control-main">
+            <label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" checked style="accent-color:var(--ds-blue);" id="cfg-cold-cache-auto"> <span data-i18n="auto">Auto</span></label>
+            <div class="slider-row"><input type="range" min="1" max="10" value="10" id="cfg-cold-cache"><span class="slider-value">10 GiB</span></div>
+          </div>
+          <div class="settings-inline-hint" id="ssd-quota-current" aria-live="polite" hidden></div>
+        </div></div>
       </div>
       <div class="settings-row ds-sub-row" id="prefix-save-mode-row">
         <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="prefix_save_mode">Flash prefix saving</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="prefix_save_help">Adaptive (default) writes to disk in the background, so replies do not wait for the save; under memory pressure it may skip one. Sync waits until each save is on disk. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache.</div><div class="settings-row-desc" id="prefix-persistence-status" aria-live="polite"></div></div>
@@ -7407,7 +7415,14 @@
       mem_limit_total: "Total memory limit", mem_limit_total_desc: "Limits total memory used by the backend service, including models, KV Cache, and runtime overhead. Set 0 for auto.",
       mem_limit_model: "Model memory limit", mem_limit_model_desc: "Limits total memory used by loaded model weights. Set 0 for no limit.",
       hot_cache: "Memory cache limit", hot_cache_desc: "In-memory prefix cache for frequent requests.", hot_cache_help_title: "How the memory cache works", hot_cache_help_body: "Keeps frequently used prompt prefixes in memory. Auto sizes the limit from system unified memory, up to 8GB; turn Auto off to set your own limit.",
-      cold_cache: "SSD cache limit", cold_cache_desc: "Limits SSD Prefix Cache disk usage.", cold_cache_help_title: "How SSD cache works", cold_cache_help_body: "Keeps prefix cache data on local SSD so repeated long prompts skip prefill. The default and the maximum follow the free disk space.",
+      cold_cache: "SSD cache limit", cold_cache_desc: "Limits SSD Prefix Cache disk usage.", cold_cache_help_title: "How SSD cache works", cold_cache_help_body: "Keeps prefix cache data on local SSD. Auto adjusts to free space, context length and saved size, aiming for 20% headroom. Manual limits stay fixed.",
+      ssd_auto_limit: "Auto · {base} GiB baseline · {limit} GiB active",
+      ssd_manual_limit: "Manual · {limit} GiB active",
+      ssd_auto_warning: "The safe SSD limit of {limit} GiB may not fit the full prefix. Free disk space to speed up follow-ups.",
+      ssd_manual_warning: "The {limit} GiB limit may not fit the full prefix. Try Auto or {need} GiB if space permits.",
+      ssd_space_warning: "Too little free disk space to save the prefix. Follow-ups may take longer.",
+      prefix_reason_disk_quota: "SSD cache limit exceeded",
+      prefix_reason_disk_space: "Insufficient free disk space",
       prefix_save_mode: "Flash prefix saving",
       prefix_save_help: "Adaptive (default) writes to disk in the background, so replies do not wait for the save; under memory pressure it may skip one. Sync waits until each save is on disk. Applies to Flash ordinary and DFlash2 paths and follows Prefix cache.",
       prefix_save_sync: "Sync (fallback)",
@@ -8305,7 +8320,14 @@
       mem_limit_total: "总内存上限", mem_limit_total_desc: "限制后端服务可使用的总内存，包括模型、KV Cache 和运行时开销。设为 0 表示自动。",
       mem_limit_model: "模型内存上限", mem_limit_model_desc: "限制已加载模型权重占用的总内存。设为 0 表示不限制。",
       hot_cache: "内存缓存上限", hot_cache_desc: "用于频繁访问的前缀缓存。", hot_cache_help_title: "内存缓存的作用", hot_cache_help_body: "把常用的提示词前缀保存在内存中。自动模式按系统统一内存估算，上限为 8GB；关闭【自动】可自行设定。",
-      cold_cache: "SSD 缓存上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁盘占用。", cold_cache_help_title: "SSD 缓存的作用", cold_cache_help_body: "把前缀缓存数据保存到本地 SSD，重复的长提示词可省去预填充。默认值和最大值随磁盘可用空间调整。",
+      cold_cache: "SSD 缓存上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁盘占用。", cold_cache_help_title: "SSD 缓存的作用", cold_cache_help_body: "SSD 自动配额按剩余空间、上下文长度和实际保存大小调整，尽量为完整前缀预留 20% 余量。手动配额固定。",
+      ssd_auto_limit: "自动 · 基础 {base} GiB · 当前 {limit} GiB",
+      ssd_manual_limit: "手动 · 当前 {limit} GiB",
+      ssd_auto_warning: "受磁盘空间或安全上限限制，当前 {limit} GiB 可能存不下完整前缀。追问可能变慢。",
+      ssd_manual_warning: "当前 {limit} GiB 配额可能存不下完整前缀。建议启用自动配额，或在空间允许时调至 {need} GiB。",
+      ssd_space_warning: "磁盘可用空间不足，前缀未保存，追问可能变慢。",
+      prefix_reason_disk_quota: "SSD 缓存配额不足",
+      prefix_reason_disk_space: "磁盘可用空间不足",
       prefix_save_mode: "Flash 前缀保存",
       prefix_save_help: "自适应（默认）在后台写盘，回复不必等待保存完成；内存紧张时可能跳过个别保存。同步模式等每次保存写入磁盘后再继续。适用于 Flash 普通和 DFlash2 路径，受“前缀缓存”开关控制。",
       prefix_save_sync: "同步（回退）",
@@ -9206,7 +9228,14 @@
       mem_limit_total: "總記憶體上限", mem_limit_total_desc: "限制後端服務可使用的總記憶體，包括模型、KV Cache 和執行階段開銷。設為 0 表示自動。",
       mem_limit_model: "模型記憶體上限", mem_limit_model_desc: "限制已載入模型權重占用的總記憶體。設為 0 表示不限制。",
       hot_cache: "記憶體快取上限", hot_cache_desc: "用於頻繁存取的前綴快取。", hot_cache_help_title: "記憶體快取的作用", hot_cache_help_body: "把常用的提示詞前綴保存在記憶體中。自動模式依系統統一記憶體估算，上限為 8GB；關閉「自動」可自行設定。",
-      cold_cache: "SSD 快取上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁碟占用。", cold_cache_help_title: "SSD 快取的作用", cold_cache_help_body: "把前綴快取資料保存到本機 SSD，重複的長提示詞可省去預填充。預設值和最大值隨磁碟可用空間調整。",
+      cold_cache: "SSD 快取上限", cold_cache_desc: "限制 SSD Prefix Cache 的最大磁碟占用。", cold_cache_help_title: "SSD 快取的作用", cold_cache_help_body: "SSD 自動配額依可用空間、上下文長度和實際儲存大小調整，盡量為完整前綴預留 20% 餘量。手動配額固定。",
+      ssd_auto_limit: "自動 · 基礎 {base} GiB · 目前 {limit} GiB",
+      ssd_manual_limit: "手動 · 目前 {limit} GiB",
+      ssd_auto_warning: "受磁碟空間或安全上限限制，目前 {limit} GiB 可能無法儲存完整前綴，追問可能變慢。",
+      ssd_manual_warning: "目前 {limit} GiB 可能無法儲存完整前綴。建議啟用自動配額，或在空間允許時調至 {need} GiB。",
+      ssd_space_warning: "磁碟可用空間不足，前綴未儲存，追問可能變慢。",
+      prefix_reason_disk_quota: "SSD 快取配額不足",
+      prefix_reason_disk_space: "磁碟可用空間不足",
       prefix_save_mode: "Flash 前綴儲存",
       prefix_save_help: "自適應（預設）於背景寫入磁碟，回覆不必等待儲存完成；記憶體吃緊時可能略過個別儲存。同步模式等每次儲存寫入磁碟後再繼續。適用於 Flash 一般與 DFlash2 路徑，受「前綴快取」開關控制。",
       prefix_save_sync: "同步（回退）",
@@ -10107,7 +10136,14 @@
       mem_limit_total: "合計メモリ上限", mem_limit_total_desc: "バックエンドサービスが使用できる総メモリを制限します（モデル、KV Cache、ランタイムオーバーヘッドを含む）。0で自動。",
       mem_limit_model: "モデルメモリ上限", mem_limit_model_desc: "ロード済みモデル重みが使用する総メモリを制限します。0で制限なし。",
       hot_cache: "メモリキャッシュ上限", hot_cache_desc: "頻繁に利用されるプレフィックスキャッシュです。", hot_cache_help_title: "メモリキャッシュの役割", hot_cache_help_body: "よく使うプロンプトの先頭部分をメモリに保持します。自動ではシステム統合メモリから上限を見積もり、最大 8GB です。「自動」をオフにすると自分で設定できます。",
-      cold_cache: "SSDキャッシュ上限", cold_cache_desc: "SSD Prefix Cache の最大ディスク使用量です。", cold_cache_help_title: "SSD キャッシュの役割", cold_cache_help_body: "プレフィックスキャッシュのデータをローカル SSD に保存し、繰り返される長いプロンプトのプレフィルを省きます。既定値と最大値はディスクの空き容量に応じて調整されます。",
+      cold_cache: "SSDキャッシュ上限", cold_cache_desc: "SSD Prefix Cache の最大ディスク使用量です。", cold_cache_help_title: "SSD キャッシュの役割", cold_cache_help_body: "SSD 自動上限は空き容量、コンテキスト長、実際の保存量に応じて調整し、可能なら 20% の余裕を確保します。手動上限は固定です。",
+      ssd_auto_limit: "自動 · 基準 {base} GiB · 現在 {limit} GiB",
+      ssd_manual_limit: "手動 · 現在 {limit} GiB",
+      ssd_auto_warning: "安全上限または空き容量により、現在の {limit} GiB では全体を保存できず、次の回答に時間がかかる場合があります。",
+      ssd_manual_warning: "{limit} GiB では不足する可能性があります。自動に切り替えるか、空き容量があれば {need} GiB に増やしてください。",
+      ssd_space_warning: "空き容量不足で保存できません。次の回答に時間がかかる場合があります。",
+      prefix_reason_disk_quota: "SSD キャッシュの上限超過",
+      prefix_reason_disk_space: "ディスクの空き容量不足",
       prefix_save_mode: "Flash プレフィックス保存",
       prefix_save_help: "自動調整（既定）はバックグラウンドでディスクに保存するため、応答は保存の完了を待ちません。メモリが逼迫しているときは保存を見送ることがあります。同期は保存がディスクに書き込まれるまで待ちます。Flash の通常／DFlash2 経路に適用し、「プレフィックスキャッシュ」の設定に従います。",
       prefix_save_sync: "同期（フォールバック）",
@@ -11008,7 +11044,14 @@
       mem_limit_total: "전체 메모리 상한", mem_limit_total_desc: "백엔드 서비스가 사용할 수 있는 총 메모리를 제한합니다(모델, KV Cache, 런타임 오버헤드 포함). 0은 자동입니다.",
       mem_limit_model: "모델 메모리 상한", mem_limit_model_desc: "로드된 모델 가중치가 사용하는 총 메모리를 제한합니다. 0은 제한 없음입니다.",
       hot_cache: "메모리 캐시 한도", hot_cache_desc: "자주 사용하는 프리픽스 캐시입니다.", hot_cache_help_title: "메모리 캐시 역할", hot_cache_help_body: "자주 쓰는 프롬프트 앞부분을 메모리에 보관합니다. 자동은 시스템 통합 메모리를 기준으로 한도를 정하며 최대 8GB입니다. '자동'을 끄면 직접 설정할 수 있습니다.",
-      cold_cache: "SSD 캐시 한도", cold_cache_desc: "SSD Prefix Cache의 최대 디스크 사용량입니다.", cold_cache_help_title: "SSD 캐시 역할", cold_cache_help_body: "프리픽스 캐시 데이터를 로컬 SSD에 저장해 반복되는 긴 프롬프트의 프리필을 줄입니다. 기본값과 최대값은 디스크 여유 공간에 맞춰 조정됩니다.",
+      cold_cache: "SSD 캐시 한도", cold_cache_desc: "SSD Prefix Cache의 최대 디스크 사용량입니다.", cold_cache_help_title: "SSD 캐시 역할", cold_cache_help_body: "SSD 자동 한도는 여유 공간, 컨텍스트 길이와 저장 크기에 따라 조정되며 가능한 경우 20%의 여유를 둡니다. 수동 한도는 고정됩니다.",
+      ssd_auto_limit: "자동 · 기본 {base} GiB · 현재 {limit} GiB",
+      ssd_manual_limit: "수동 · 현재 {limit} GiB",
+      ssd_auto_warning: "여유 공간 또는 안전 한도로 인해 {limit} GiB에 전체 프리픽스를 저장하지 못해 후속 응답이 느려질 수 있습니다.",
+      ssd_manual_warning: "현재 {limit} GiB로는 부족할 수 있습니다. 자동 설정을 사용하거나 여유 공간이 있다면 {need} GiB로 늘리세요.",
+      ssd_space_warning: "디스크 여유 공간이 부족하여 저장하지 못했습니다. 후속 응답이 느려질 수 있습니다.",
+      prefix_reason_disk_quota: "SSD 캐시 한도 초과",
+      prefix_reason_disk_space: "디스크 여유 공간 부족",
       prefix_save_mode: "Flash 프리픽스 저장",
       prefix_save_help: "적응형(기본값)은 백그라운드에서 디스크에 저장하므로 응답이 저장 완료를 기다리지 않습니다. 메모리가 부족하면 일부 저장을 건너뛸 수 있습니다. 동기는 저장이 디스크에 기록될 때까지 기다립니다. Flash 일반 및 DFlash2 경로에 적용되며 '프리픽스 캐시' 설정을 따릅니다.",
       prefix_save_sync: "동기 (대체)",
@@ -18317,7 +18360,8 @@
     const normalized = coldCacheCapacity();
     slider.min = String(normalized.min_gb);
     slider.max = String(normalized.max_gb);
-    const clamped = clampColdCacheLimit(slider.value || normalized.default_gb);
+    const auto = document.getElementById('cfg-cold-cache-auto')?.checked;
+    const clamped = clampColdCacheLimit(auto ? normalized.default_gb : (slider.value || normalized.default_gb));
     slider.value = String(clamped);
     slider.dispatchEvent(new Event('input'));
   }
@@ -18361,6 +18405,7 @@
     setNumberInput('cfg-hot-cache', hotCacheAuto ? autoHotCacheSliderValue : appConfig.hot_cache, autoHotCacheSliderValue);
     applyColdCacheCapacity(window.__IRONMLX_COLD_CACHE_CAPACITY__);
     const coldCacheDefault = coldCacheCapacity().default_gb;
+    setCheckboxInput('cfg-cold-cache-auto', !(appConfig.cold_cache > 0), true);
     setNumberInput('cfg-cold-cache', clampColdCacheLimit(appConfig.cold_cache && appConfig.cold_cache > 0 ? appConfig.cold_cache : coldCacheDefault), coldCacheDefault);
     setCheckboxInput('cfg-cache-enable', appConfig.cache_enable, true);
     setSelectInput('cfg-prefix-save-mode', appConfig.prefix_save_mode, 'auto');
@@ -18503,10 +18548,8 @@
     const coldCacheDefault = coldCacheCapacity().default_gb;
     const rawColdCache = numberInputValue('cfg-cold-cache', coldCacheDefault);
     const coldCache = clampColdCacheLimit(rawColdCache);
-    // A limit never chosen stays unset, so it keeps following the free space.
-    const savedColdCache = (window.__IRONMLX_APP_CONFIG__ || {}).cold_cache;
-    const coldCacheChosen = (savedColdCache && savedColdCache > 0) || coldCache !== coldCacheDefault;
-    if (rawColdCache !== coldCache) {
+    const coldCacheChosen = !checkedInputValue('cfg-cold-cache-auto', true);
+    if (coldCacheChosen && rawColdCache !== coldCache) {
       const dict = I18N[currentLang] || I18N.en;
       showToast((dict.cold_cache_too_large || 'SSD cache limit was reduced to {max}GB to fit available disk space.').replace('{max}', coldCache), 'info');
       setNumberInput('cfg-cold-cache', coldCache, coldCache);
@@ -18524,6 +18567,7 @@
       mem_model_auto: memModelAuto,
       mem_model: manualNumberInputValue('cfg-mem-model', 0),
       hot_cache: checkedInputValue('cfg-hot-cache-auto', true) ? 0 : numberInputValue('cfg-hot-cache', 0),
+      cold_cache_auto: !coldCacheChosen,
       cold_cache: coldCacheChosen ? coldCache : undefined,
       prefix_save_mode: (document.getElementById('cfg-prefix-save-mode') || {}).value === 'sync' ? 'sync' : 'auto',
       cache_enable: checkedInputValue('cfg-cache-enable', true),
@@ -18602,7 +18646,7 @@
     'cfg-mem-total', 'cfg-mem-total-auto',
     'cfg-mem-model', 'cfg-mem-model-auto',
     'cfg-hot-cache', 'cfg-hot-cache-auto',
-    'cfg-cold-cache',
+    'cfg-cold-cache', 'cfg-cold-cache-auto',
     'cfg-max-sequences', 'cfg-max-models',
     'cfg-cache-enable', 'cfg-cache-dir', 'cfg-prefix-save-mode', 'cfg-active-kv-offload', 'cfg-m5-dflash2-profile', 'cfg-ane',
     'cfg-kv-quant', 'cfg-model-ttl',
@@ -18615,6 +18659,7 @@
     'cfg-mem-total': 'mem-total', 'cfg-mem-total-auto': 'mem-total',
     'cfg-mem-model': 'mem-model', 'cfg-mem-model-auto': 'mem-model',
     'cfg-hot-cache': 'hot-cache', 'cfg-hot-cache-auto': 'hot-cache',
+    'cfg-cold-cache': 'cold-cache', 'cfg-cold-cache-auto': 'cold-cache',
     'cfg-network-mode': 'network', 'cfg-lan-host': 'network'
   };
   // Changes made here that belong to controls on the Cluster page.
@@ -21125,7 +21170,33 @@
 
   const pagingSamples = new Map();
   const pagingOpen = new Set();
+  function renderDiskQuota(q) {
+    const current = document.getElementById('ssd-quota-current');
+    const warning = document.getElementById('ssd-quota-warning');
+    const d = I18N[currentLang] || I18N.en;
+    const gib = bytes => Math.ceil(Number(bytes || 0) / 1073741824);
+    let label = '', issue = '';
+    if (q) {
+      label = (q.automatic ? d.ssd_auto_limit : d.ssd_manual_limit)
+        .replace('{limit}', gib(q.effective_bytes)).replace('{base}', gib(q.base_bytes));
+      if (q.last_reason === 'disk_space') issue = d.ssd_space_warning;
+      else if (q.last_reason === 'disk_telemetry') issue = d.prefix_reason_disk_telemetry;
+      else if (q.last_reason === 'disk_quota' || Math.max(q.estimated_bytes, q.observed_bytes) > q.effective_bytes) {
+        issue = (q.automatic ? d.ssd_auto_warning : d.ssd_manual_warning)
+          .replace('{limit}', gib(q.effective_bytes)).replace('{need}', gib(q.recommended_bytes));
+      }
+    }
+    if (current) {
+      current.textContent = [label, issue].filter(Boolean).join(' · ');
+      current.hidden = !label;
+    }
+    if (warning) {
+      warning.textContent = issue;
+      warning.hidden = !issue;
+    }
+  }
   function renderPrefixPersistence(p) {
+    renderDiskQuota(p?.disk_quota);
     const el = document.getElementById('prefix-persistence-status');
     if (!el) return;
     if (!p) { el.textContent = ''; return; }
@@ -21939,13 +22010,14 @@
     slider.addEventListener('input', update);
     update();
   }
-  setupCacheSlider('cfg-cold-cache', '1 GB', 'GB');
+  setupCacheSlider('cfg-cold-cache', '1 GiB', ' GiB');
 
   // ── UI coupling: Prefix cache toggle ↔ cache sliders/dir ──
   const cacheEnableToggle = document.getElementById('cfg-cache-enable');
   const hotCacheSlider = document.getElementById('cfg-hot-cache');
   const hotCacheAuto = document.getElementById('cfg-hot-cache-auto');
   const coldCacheSlider = document.getElementById('cfg-cold-cache');
+  const coldCacheAuto = document.getElementById('cfg-cold-cache-auto');
   const cacheDirInput = document.getElementById('cfg-cache-dir');
   let coldCacheCapacityTimer = null;
 
@@ -21984,8 +22056,10 @@
     });
     // The SSD limit applies only to an SSD store, which needs a directory.
     const ssdOn = enabled && cacheDirInput.value.trim() !== '';
-    coldCacheSlider.disabled = !ssdOn;
-    coldCacheSlider.parentElement.style.opacity = ssdOn ? '1' : '0.4';
+    coldCacheAuto.disabled = !ssdOn;
+    coldCacheSlider.disabled = !ssdOn || coldCacheAuto.checked;
+    coldCacheSlider.parentElement.style.opacity = coldCacheSlider.disabled ? '0.5' : '1';
+    coldCacheSlider.parentElement.hidden = coldCacheAuto.checked;
     const coldRow = document.getElementById('cold-cache-row');
     if (coldRow) coldRow.classList.toggle('is-inactive', !ssdOn);
     const ssdNote = document.getElementById('ssd-requires-dir');
@@ -22005,6 +22079,7 @@
       hotCacheAuto.dispatchEvent(new Event('change'));
     }
   });
+  coldCacheAuto.addEventListener('change', syncCacheUI);
   coldCacheSlider.addEventListener('input', syncCacheUI);
   cacheDirInput.addEventListener('change', requestColdCacheCapacity);
   cacheDirInput.addEventListener('blur', requestColdCacheCapacity);

@@ -219,7 +219,18 @@ impl PagedPrefixStore {
             .observability_stats(spec.cached_len)
             .payload_bytes;
         drop(materialized);
-        if let Some(max_bytes) = self.max_bytes {
+        let limit = match &self.disk_quota {
+            Some(quota) if !entry.segments.is_empty() => {
+                let new_bytes = self.segmented_write_bytes(spec, entry, &HashSet::new());
+                Some(
+                    quota
+                        .admit_segmented(&self.root, payload_bytes, new_bytes)
+                        .map_err(|reason| anyhow::anyhow!("SSD prefix save skipped: {reason}"))?,
+                )
+            }
+            _ => self.write_limit(payload_bytes)?,
+        };
+        if let Some(max_bytes) = limit {
             if payload_bytes > max_bytes {
                 anyhow::bail!(
                     "PagedPrefixStore: entry payload_bytes {payload_bytes} exceeds max_bytes {max_bytes}"
@@ -305,7 +316,7 @@ impl PagedPrefixStore {
                     fs::File::open(tmp_dir.join(name))?.sync_all()?;
                 }
                 // The quota counts the whole entry, headers and metadata included.
-                if let Some(limit) = self.max_bytes {
+                if let Some(limit) = limit {
                     anyhow::ensure!(
                         directory_disk_bytes(&tmp_dir)? <= limit as u64,
                         "Flash prefix entry including metadata exceeds disk quota"
@@ -336,7 +347,7 @@ impl PagedPrefixStore {
         if entry.window_refs > 0 {
             self.drop_superseded_window_checkpoints(spec, &key)?;
         }
-        if let Some(max_bytes) = self.max_bytes {
+        if let Some(max_bytes) = limit {
             self.evict_to_disk_capacity(&key, max_bytes)?;
         }
         Ok((key, written))
@@ -449,7 +460,8 @@ impl PagedPrefixStore {
             anyhow::bail!("PagedPrefixStore: segmented entries are whole prefixes");
         }
         self.validate_spec(spec)?;
-        if let Some(max) = self.max_bytes {
+        let limit = self.write_limit(frozen.payload_bytes())?;
+        if let Some(max) = limit {
             anyhow::ensure!(
                 spec.payload_bytes() <= max,
                 "prefix payload exceeds disk quota"
@@ -497,7 +509,7 @@ impl PagedPrefixStore {
                 control.check(0)?;
                 fs::File::open(tmp_dir.join(name))?.sync_all()?;
             }
-            if let Some(limit) = self.max_bytes {
+            if let Some(limit) = limit {
                 anyhow::ensure!(
                     directory_disk_bytes(&tmp_dir)? <= limit as u64,
                     "Flash prefix entry including metadata exceeds disk quota"
@@ -522,7 +534,7 @@ impl PagedPrefixStore {
         })?;
         #[cfg(unix)]
         fs::File::open(&entries_dir)?.sync_all()?;
-        if let Some(max_bytes) = self.max_bytes {
+        if let Some(max_bytes) = limit {
             self.evict_to_disk_capacity(&key, max_bytes)?;
         }
         Ok(key)

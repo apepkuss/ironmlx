@@ -293,6 +293,7 @@ pub struct DFlash2PrefixDiskHealth {
 /// request are visible without another request.
 #[derive(Clone, Default)]
 pub struct DFlash2PrefixDiskCounters {
+    pub(crate) disk_quota: Option<super::cache::disk_quota::DiskQuota>,
     pub(crate) max_bytes: Option<u64>,
     pub(crate) store: Arc<
         std::sync::OnceLock<
@@ -312,7 +313,11 @@ impl DFlash2PrefixDiskCounters {
             .snapshot();
         DFlash2PrefixDiskHealth {
             enabled: true,
-            max_bytes: self.max_bytes,
+            max_bytes: self
+                .disk_quota
+                .as_ref()
+                .map(|q| q.limit() as u64)
+                .or(self.max_bytes),
             entries: snapshot.entries,
             bytes: snapshot.bytes,
             hits: snapshot.hits,

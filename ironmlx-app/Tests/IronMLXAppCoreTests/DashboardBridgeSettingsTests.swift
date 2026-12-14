@@ -1512,3 +1512,13 @@ private actor EmptyDashboardModelStatusClient: DashboardModelStatusFetching {
         throw DashboardModelStatusClientTestError.adminRouteUnavailable
     }
 }
+
+@MainActor
+@Test func dashboardCanReturnToAnAutomaticSSDQuota() throws {
+    let manual = try DashboardBridge.config(applyingSettingsJSON: #"{"cold_cache_auto":false,"cold_cache":22}"#, to: AppConfig())
+    #expect(manual.coldCache == 22)
+    let preserved = try DashboardBridge.config(applyingSettingsJSON: "{}", to: manual)
+    #expect(preserved.coldCache == 22)
+    let auto = try DashboardBridge.config(applyingSettingsJSON: #"{"cold_cache_auto":true}"#, to: manual)
+    #expect(auto.coldCache == nil)
+}

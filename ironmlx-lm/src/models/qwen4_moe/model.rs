@@ -816,6 +816,14 @@ impl Model for Qwen4TextModel {
         true
     }
 
+    fn prefix_disk_cost(
+        &self,
+        _meta: &crate::core::model::ModelMeta,
+        mtp: bool,
+    ) -> crate::core::model::CacheCost {
+        self.config.prefix_disk_cost(mtp)
+    }
+
     fn scheduler_resident_cache_cost(&self) -> Option<(usize, usize)> {
         Some(self.active_cache_cost())
     }
