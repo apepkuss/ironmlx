@@ -613,7 +613,11 @@ private func dflash2LaunchArguments(config appConfig: AppConfig) -> [String] {
     #expect(!dflash2.contains("--ssd-prefix-cache-max-gb"))
     #expect(dflash2.contains("--prefix-lru-cache-max-bytes"))
     // Never set: the default directory, as before.
-    let unset = BackendLaunchOptions(config: AppConfig(cacheEnable: true), physicalMemoryBytes: 128 * gib)
+    let unset = BackendLaunchOptions(
+        config: AppConfig(cacheEnable: true),
+        physicalMemoryBytes: 128 * gib,
+        availableDiskBytes: { _ in 100 * Int(gib) }
+    )
     #expect(unset.pagedPrefixCacheDir == BackendLaunchOptions.defaultPagedPrefixCacheDirectory)
     #expect(unset.ssdPrefixCacheMaxGB == 10)
     #expect(BackendLaunchOptions.ssdPrefixCacheDirectory(nil) == BackendLaunchOptions.defaultPagedPrefixCacheDirectory)
