@@ -14637,6 +14637,8 @@ impl<M: Model> Scheduler<M> {
             let temp_state = temp.slots[0]
                 .as_mut()
                 .ok_or_else(|| anyhow!("temp_mtp_scheduler_for_row: temp slot absent"))?;
+            // The admission reply already holds this request's cache counter.
+            temp_state.cached_prompt_tokens = state.cached_prompt_tokens.clone();
             temp_state.generated_tokens = state.generated_tokens.clone();
             temp_state.real_len = state.real_len;
             temp_state.finished = state.finished;
@@ -26747,6 +26749,8 @@ mod tests {
         let id1 = hit
             .admit(mtp_req(vec![9, 8, 7], 1))
             .expect("admit second hit MTP");
+        let cached0 = hit.cached_prompt_tokens(id0).unwrap();
+        let cached1 = hit.cached_prompt_tokens(id1).unwrap();
         let hit_model =
             ScriptedMtpSchedulerModel::new_with_first_token_calls(5, 2, Vec::new(), Vec::new());
         let hit_cfg = MtpSpeculativeConfig::new(1, Sampler::greedy()).expect("mtp cfg");
@@ -26754,6 +26758,7 @@ mod tests {
             .prefill_admitted_mtp_batch(&hit_model, &FakeMtpHead, hit_cfg)
             .expect("hit MTP batch prefill");
 
+        assert_eq!((cached0.get(), cached1.get()), (3, 2));
         assert_eq!(
             hit_events,
             vec![
