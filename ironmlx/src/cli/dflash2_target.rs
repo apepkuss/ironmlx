@@ -22,6 +22,7 @@ pub(crate) enum DFlash2TargetFamily {
     /// Dense Qwen3.5-family targets (the Qwen3.8 lane and its qualification).
     Qwen35Dense,
     Qwen38FlashNext,
+    Qwen4Affine4,
     /// Qwen3.6-35B-A3B MoE with an exactly qualified affine recipe. Requests
     /// verify one at a time, or as ragged rows of up to four requests when
     /// the M5 profile enables ragged linear batching (never as tensor groups);
@@ -40,6 +41,12 @@ impl DFlash2TargetFamily {
         match architecture {
             ModelArchitecture::Qwen35Dense => Ok(Self::Qwen35Dense),
             ModelArchitecture::Qwen38FlashNext => {ironmlx_lm::models::qwen4_exp::config::from_root(config_raw)?; Ok(Self::Qwen38FlashNext)},
+            ModelArchitecture::Qwen4Moe => {
+                ironmlx_lm::models::qwen4_moe::config::from_root(config_raw)?;
+                anyhow::ensure!(ironmlx_lm::models::qwen4_moe::config::uniform_affine4(config_raw),
+                    "Qwen4 DFlash2 requires the uniform affine 4-bit checkpoint");
+                Ok(Self::Qwen4Affine4)
+            }
             ModelArchitecture::Qwen35Moe => {
                 ironmlx_lm::models::qwen36_moe_dflash2_target_bits(config_raw)
                     .map(|bits| Self::Qwen36Moe { bits })
@@ -61,6 +68,7 @@ impl DFlash2TargetFamily {
         match self {
             Self::Qwen35Dense => M5ProfileTarget::Qwen35Dense,
             Self::Qwen38FlashNext => M5ProfileTarget::Qwen38FlashNext,
+            Self::Qwen4Affine4 => M5ProfileTarget::Unqualified,
             Self::Qwen36Moe { .. } => M5ProfileTarget::Qwen36Moe,
         }
     }
@@ -70,7 +78,7 @@ impl DFlash2TargetFamily {
         match (self, profile_active) {
             (Self::Qwen35Dense, true) => ironmlx_core::m5_profile::DFLASH2_TREE_MAX_NODES,
             (Self::Qwen36Moe { .. }, true) => ironmlx_core::m5_profile::MOE_DFLASH2_TREE_MAX_NODES,
-            (Self::Qwen38FlashNext, _) | (_, false) => 0,
+            (Self::Qwen38FlashNext | Self::Qwen4Affine4, _) | (_, false) => 0,
         }
     }
 
@@ -86,6 +94,10 @@ impl DFlash2TargetFamily {
         }
         match self {
             Self::Qwen35Dense => Ok(requested.unwrap_or(DENSE_DEFAULT_DRAFT_BITS)),
+            Self::Qwen4Affine4 => {
+                anyhow::ensure!(requested.unwrap_or(0)==0,"Qwen4 DFlash2 requires a BF16 draft (--dflash2-draft-bits 0)");
+                Ok(0)
+            },
             Self::Qwen38FlashNext => {anyhow::ensure!(requested.unwrap_or(0)==0,"Flash-Next currently requires its BF16 DFlash2 draft (--dflash2-draft-bits 0)");Ok(0)},
             Self::Qwen36Moe { .. } => match requested.unwrap_or(MOE_DEFAULT_DRAFT_BITS) {
                 bits @ (0 | 4) => Ok(bits),
@@ -102,6 +114,12 @@ impl DFlash2TargetFamily {
         tree_max_nodes: Option<usize>,
         position_keyed_sampling: bool,
     ) -> Result<()> {
+        if self == Self::Qwen4Affine4 {
+            anyhow::ensure!(
+                tree_max_nodes.unwrap_or(0) == 0 && !position_keyed_sampling,
+                "Qwen4 DFlash2 requires linear verification without position-keyed sampling"
+            );
+        }
         if self == Self::Qwen38FlashNext {
             anyhow::ensure!(
                 tree_max_nodes.unwrap_or(0) == 0 && !position_keyed_sampling,
@@ -134,6 +152,7 @@ impl DFlash2TargetFamily {
             let target = match self {
                 Self::Qwen36Moe { bits } => format!("Qwen3.6 MoE affine{bits}"),
                 Self::Qwen38FlashNext => "Qwen3.8 Flash-Next affine4g32".to_owned(),
+                Self::Qwen4Affine4 => "Qwen4 affine4g64".to_owned(),
                 Self::Qwen35Dense => unreachable!(),
             };
             let certified = model.dflash2_verify_capabilities().flat_tree_max_nodes;
@@ -163,6 +182,7 @@ impl DFlash2TargetFamily {
             let target = match self {
                 Self::Qwen36Moe { bits } => format!("Qwen3.6 MoE affine{bits}"),
                 Self::Qwen38FlashNext => "Qwen3.8 Flash-Next affine4g32".to_owned(),
+                Self::Qwen4Affine4 => "Qwen4 affine4g64".to_owned(),
                 Self::Qwen35Dense => unreachable!(),
             };
             let capabilities = model.dflash2_verify_capabilities();
@@ -232,6 +252,22 @@ pub(crate) fn model_dir_dflash2_family(model_dir: &Path) -> Option<DFlash2Target
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_dflash2_excludes_mixed_mtp_and_unqualified_drafts() {
+        let mut raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ironmlx-lm/tests/fixtures/qwen4_moe/config.json"
+        ))
+        .unwrap();
+        let family = DFlash2TargetFamily::detect(ModelArchitecture::Qwen4Moe, &raw).unwrap();
+        assert_eq!(family, DFlash2TargetFamily::Qwen4Affine4);
+        assert_eq!(family.resolve_draft_bits(None).unwrap(), 0);
+        assert!(family.resolve_draft_bits(Some(4)).is_err());
+        assert!(family.ensure_execution_scope(Some(8), false).is_err());
+        raw["quantization"]["language_model.lm_head"] =
+            serde_json::json!({"bits":6,"group_size":64,"mode":"affine"});
+        assert!(DFlash2TargetFamily::detect(ModelArchitecture::Qwen4Moe, &raw).is_err());
+    }
 
     #[test]
     fn flash_scope_keeps_author_bf16_draft_and_linear_verification() {

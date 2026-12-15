@@ -194,7 +194,12 @@ fn ensure_dflash2_generation_supported(
         ));
     }
     let family = DFlash2TargetFamily::detect(architecture, config_raw)?;
-    if !args.images.is_empty() && family != DFlash2TargetFamily::Qwen38FlashNext {
+    if !args.images.is_empty()
+        && !matches!(
+            family,
+            DFlash2TargetFamily::Qwen38FlashNext | DFlash2TargetFamily::Qwen4Affine4
+        )
+    {
         return Err(anyhow!(
             "--dflash2-model-dir is text-only and cannot be combined with --image"
         ));
@@ -775,6 +780,11 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
                 &loader,
                 ironmlx_runtime::core::resident_weights::ResidentWeightsMode::Auto,
             )?;
+            if let Some(family) = dflash2_family {
+                return run_generation_with_dflash2_model(
+                    &model, family, &tokenizer, &loader, model_type, &args,
+                );
+            }
             if let Some(draft_dir) = &args.mtp_model_dir {
                 let validation = ironmlx_runtime::core::model_validation::validate_mtp_pair(
                     &model_dir,

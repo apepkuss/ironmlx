@@ -1342,3 +1342,54 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
         ModelLoadParameters.maxCacheCap(
             for: targetID, scanner: scanner, parameterStore: parameters, activeKvOffloadEnabled: true) == nil)
 }
+
+@Test func qwen4AffinePairsOnlyWithItsCausalDraft() throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let targetID = "mlx-community/Qwen4-35B-A3B-4bit"
+    let draftID = "incoai/Qwen4-35B-A3B-DFlash2"
+    let target = """
+        {"model_type":"qwen4_moe","quantization":{"mode":"affine","bits":4,"group_size":64},
+        "text_config":{"hidden_size":2048,"num_hidden_layers":40,"hc_count":4,
+          "num_experts":256,"num_experts_per_tok":8,"num_attention_heads":16,
+          "num_key_value_heads":2,"head_dim":256,"vocab_size":248320,"mtp_num_hidden_layers":1,
+          "max_position_embeddings":1048576,"rms_norm_eps":0.000001,
+          "rope_parameters":{"rope_theta":10000000}}}
+        """
+    let draft = dflash2DraftConfig(hiddenSize: 2048)
+        .replacingOccurrences(of: "17408", with: "6144")
+        .replacingOccurrences(of: "262144", with: "1048576")
+        .replacingOccurrences(of: #""num_target_layers": 64"#, with: #""num_target_layers": null"#)
+        .replacingOccurrences(of: #""is_causal": false"#, with: #""is_causal": true"#)
+        .replacingOccurrences(of: #""num_attention_heads": 32"#, with: #""num_attention_heads": 16"#)
+        .replacingOccurrences(of: #""num_key_value_heads": 8"#, with: #""num_key_value_heads": 2"#)
+        .replacingOccurrences(of: "248070", with: "248077")
+        .replacingOccurrences(of: "[5, 19, 33, 47, 61]", with: "[19, 23, 27, 31, 35]")
+    let mixedID = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+    for id in [targetID, mixedID] {
+        let config = id == targetID ? target : target.replacingOccurrences(
+            of: #""group_size":64"#, with: #""group_size":64,"language_model.lm_head":{"bits":6,"group_size":64,"mode":"affine"}"#)
+        try writeVerifiedTestSnapshot(root: root, repoID: id, files: [
+            "config.json": Data(config.utf8), "model.safetensors": Data("weights".utf8),
+            id == targetID ? "tokenizer.json" : "tiktoken.model": Data("{}".utf8),
+            "tokenizer_config.json": Data("{}".utf8)
+        ])
+    }
+    let folder = try writeSnapshot(root: root, repoID: draftID, configJSON: draft)
+    var manifest = try ModelSnapshotVerifier().loadManifest(at: folder)
+    manifest.compatibility.downloadOnly = true
+    manifest.compatibility.artifactRole = ModelArtifactRole.dflash2Drafter
+    try ModelDownloadStore(rootURL: root).writeManifest(manifest, to: folder)
+    try writeSnapshot(root: root, repoID: "wrong/taps", configJSON:
+        draft.replacingOccurrences(of: "[19, 23", with: "[18, 23"))
+    try writeSnapshot(root: root, repoID: "wrong/noncausal", configJSON:
+        draft.replacingOccurrences(of: "true", with: "false").replacingOccurrences(of: "null", with: "40"))
+    let models = LocalModelScanner(rootURL: root).scan()
+    let model = try #require(models.first { $0.id == targetID })
+    #expect(model.readiness?.isLoadable == true)
+    #expect(model.capabilities?.supportsMtp == false)
+    #expect(model.dflash2?.candidates.map(\.id) == [draftID])
+    #expect(model.dflash2?.draftBitsOptions == [0])
+    let existing = try #require(models.first { $0.id == mixedID })
+    #expect(existing.dflash2 == nil)
+}

@@ -276,7 +276,8 @@ impl Qwen4TextModel {
         });
         let deferred = self.qwen4_m5.is_enabled()
             && batch == 1
-            && (2..=4).contains(&seq)
+            && ((2..=4).contains(&seq)
+                || (self.dflash_instance.is_some() && (5..=8).contains(&seq)))
             && mode.is_verify()
             && self.layer_major_verify
             && lengths.is_none()
@@ -401,13 +402,15 @@ impl Qwen4TextModel {
                 rows[row].layers.push(state);
             }
         }
-        // A single unpadded row with no captures already has an atomic
-        // forward. Holding a second cache snapshot here forces MLX to copy
-        // all of its QSA histories on every append.
-        if batch == 1 && lengths[0] == seq && !mode.is_verify() && capture_layers.is_empty() {
+        // forward_inputs_on owns rollback for an unpadded row. Avoid
+        // retaining a second snapshot of every QSA history during prefill.
+        if batch == 1
+            && lengths[0] == seq
+            && !mode.is_verify()
+            && (capture_layers.is_empty() || self.dflash_instance.is_some())
+        {
             let row = &mut rows[0];
             let result = (|| {
-                let context_hidden = Array::zeros([1, seq, 0], Dtype::Bfloat16)?;
                 let output = self.forward_inputs_on(
                     &tokens,
                     row,
@@ -416,6 +419,15 @@ impl Qwen4TextModel {
                     embeddings,
                     target,
                 )?;
+                let context_hidden = if output.captures.is_empty() {
+                    Array::zeros([1, seq, 0], Dtype::Bfloat16)?
+                } else {
+                    mlx::ops::shape::concatenate_on(
+                        &output.captures.iter().collect::<Vec<_>>(),
+                        -1,
+                        target,
+                    )?
+                };
                 Ok(DFlash2TargetOutput {
                     hidden: output.hidden,
                     context_hidden,
@@ -661,17 +673,26 @@ impl Qwen4TextModel {
                         row_embeddings.as_ref(),
                         target,
                     )?;
-                    row_hidden.push(output.hidden);
                     let context = if output.captures.is_empty() {
                         Array::zeros([1, len, 0], Dtype::Bfloat16)?
                     } else {
                         let refs: Vec<&Array> = output.captures.iter().collect();
                         mlx::ops::shape::concatenate_on(&refs, -1, target)?
                     };
-                    row_context.push(context);
                     for (index, captured) in captured.into_iter().enumerate() {
                         prefixes[index][row] = captured;
                     }
+                    if deferred && self.dflash_instance.is_some() {
+                        // A complete B1 window needs no padding or row joins.
+                        // The DFlash2 consumer schedules projection and acceptance
+                        // on the same stream before reading the accepted prefix.
+                        return Ok(DFlash2TargetOutput {
+                            hidden: output.hidden,
+                            context_hidden: context,
+                        });
+                    }
+                    row_hidden.push(output.hidden);
+                    row_context.push(context);
                 } else {
                     let chunks: Vec<&[u32]> = if mode.is_verify() {
                         input.chunks(1).collect()
@@ -786,6 +807,10 @@ impl Qwen4TextModel {
                 pool.config.cache_bytes, pool.config.pack_bytes
             )
         });
+        if self.dflash_instance.is_some() {
+            return format!("qwen4-moe-mlx-lm-v1{active};quant={quant};m5={};experts_paged={};layer_verify={};native_batch={};artifact={}",
+                self.qwen4_m5.status().as_str(),self.expert_paging_enabled(),self.layer_major_verify,self.native_paged_batching_enabled(),self.artifact_identity);
+        }
         format!("qwen38-flash-next-vl-v5{active};mlx=65383d68c;numeric-base=a8f66b590;rope=reference-power;quant={quant};capture=completed-hc-mean;ple=bounded-ssd;experts={};dispatch=source-e512;prefill=scheduler-image-tail-v1;verify={};paging-batch={};prefix=v1;artifact={}",
             if self.expert_paging_enabled(){"bounded-ssd"}else{"resident"},if self.layer_major_verify{"layer-major-q1"}else{"token-major-q1"},if self.native_paged_batching_enabled(){"native"}else{"row"}, self.artifact_identity)
     }

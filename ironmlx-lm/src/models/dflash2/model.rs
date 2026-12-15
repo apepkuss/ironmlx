@@ -784,7 +784,8 @@ impl NativeDraft {
             });
             let context_after =
                 cache.layers[0].len_after_append(target_hidden.shape().as_slice()[1]);
-            masks.push(build_block_mask(
+            masks.push(proposal_mask(
+                self.config.is_causal,
                 input_dims[1],
                 context_after,
                 self.config.sliding_window,
@@ -944,7 +945,8 @@ impl NativeDraft {
             .hidden_norm
             .forward_on(&self.fc.forward_on(target_hidden, target)?, target)?;
         let context_after = cache.layers[0].len_after_append(hidden_dims[1]);
-        let mask = build_block_mask(
+        let mask = proposal_mask(
+            self.config.is_causal,
             input_dims[1],
             context_after,
             self.config.sliding_window,
@@ -1023,9 +1025,24 @@ pub(super) fn build_block_mask(
     dtype: Dtype,
     target: StreamOrDevice,
 ) -> Result<Array> {
+    proposal_mask(false, query_len, context_len, sliding_window, dtype, target)
+}
+
+fn proposal_mask(
+    causal: bool,
+    query_len: i32,
+    context_len: i32,
+    sliding_window: i32,
+    dtype: Dtype,
+    target: StreamOrDevice,
+) -> Result<Array> {
     let key_len = context_len + query_len;
     let mut values = vec![0.0_f32; (query_len * key_len) as usize];
     for query in 0..query_len {
+        if causal {
+            let start = (query * key_len + context_len + query + 1) as usize;
+            values[start..((query + 1) * key_len) as usize].fill(f32::NEG_INFINITY);
+        }
         for key in 0..context_len {
             if context_len + query - key >= sliding_window {
                 values[(query * key_len + key) as usize] = f32::NEG_INFINITY;
@@ -1179,6 +1196,26 @@ mod tests {
             .to_vec::<f32>()
             .expect("read candidate");
         assert_eq!(reference, candidate, "{label}");
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn qwen4_causal_draft_clips_both_window_edges() {
+        let mask = proposal_mask(true, 3, 4, 4, Dtype::Float32, StreamOrDevice::default())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        for (i, v) in mask.into_iter().enumerate() {
+            let (q, k) = (i / 7, i % 7);
+            assert_eq!(
+                v,
+                if (q + 1..=q + 4).contains(&k) {
+                    0.0
+                } else {
+                    f32::NEG_INFINITY
+                }
+            );
+        }
     }
 
     #[test]

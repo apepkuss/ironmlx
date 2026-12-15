@@ -141,6 +141,7 @@ pub struct FlashHiddenOutput {
 pub(crate) type GroupPrefixes = Vec<Vec<Vec<LayerSnapshot>>>;
 type GroupOutput = (Vec<FlashHiddenOutput>, GroupPrefixes);
 pub struct Qwen4TextModel {
+    pub(super) dflash_instance: Option<crate::models::dflash2::DFlash2Instance>,
     embedding: Embedding,
     layers: Vec<Layer>,
     pub(super) mixer: HyperConnection,
@@ -327,7 +328,22 @@ impl Qwen4TextModel {
         qwen4_m5: Qwen4M5Profile,
         resident_weights: crate::core::residency::ResidentWeightsMode,
     ) -> Result<Self> {
-        let cfg = super::config::from_root(loader.config_raw_value())?;
+        let mut cfg = super::config::from_root(loader.config_raw_value())?;
+        cfg.folded_norms = super::config::uniform_affine4(loader.config_raw_value());
+        let root = if cfg.folded_norms {
+            ensure!(
+                files
+                    .info("model.layers.1.ple.ple_embedding.ngram_embedding.0.weight")
+                    .is_some()
+                    && files
+                        .info("model.layers.0.attn_hyper_connection.input_mix_weight_down.weight")
+                        .is_some_and(|t| t.shape == [260, 1024]),
+                "Qwen4 affine-4 needs the per-head MLX-LM layout"
+            );
+            ""
+        } else {
+            "language_model."
+        };
         let layer_major_verify = execution.verify_order == FlashVerifyOrder::Layer;
         let qualified =
             native_batch_qualified(ironmlx_core::m5_profile::hardware_architecture().as_deref());
@@ -360,7 +376,7 @@ impl Qwen4TextModel {
                         "paged Flash experts require matching gate/up/down quantization"
                     );
                     tables.push(ExpertTableSpec {
-                        prefix: format!("language_model.{prefix}"),
+                        prefix: format!("{root}{prefix}"),
                         experts: cfg.num_experts as u32,
                         hidden: cfg.hidden_size,
                         intermediate: cfg.moe_intermediate_size,
@@ -413,7 +429,7 @@ impl Qwen4TextModel {
                     let width = cfg.ple_embed_dim as usize / address.heads();
                     let rows = PleRows::new(
                         Arc::clone(&files),
-                        &format!("language_model.{prefix}.ple.ple_embedding.ngram_embedding"),
+                        &format!("{root}{prefix}.ple.ple_embedding.ngram_embedding"),
                         address,
                         width,
                         ple_cache_bytes,
@@ -594,6 +610,9 @@ impl Qwen4TextModel {
         Ok(Self {
             vision,
             vision_config,
+            dflash_instance: cfg
+                .folded_norms
+                .then(crate::models::dflash2::DFlash2Instance::new),
             embedding: Embedding::from_loader(loader, "model.embed_tokens")?,
             layers,
             mixer: HyperConnection::from_weights(
@@ -896,8 +915,12 @@ impl Qwen4TextModel {
             crate::core::paging_stats::PagingPhase::Verify,
         );
         let seq = device_ids.map_or(tokens.len() as i32, |a| a.shape().as_slice()[1]);
+        let wide = self.dflash_instance.is_some() && (5..=8).contains(&seq);
         if device_ids.is_some() {
-            ensure!((1..=4).contains(&seq), "invalid device verifier window");
+            ensure!(
+                (1..=4).contains(&seq) || wide,
+                "invalid device verifier window"
+            );
             self.validate_window(seq, cache, capture_layers)?;
         } else {
             self.validate_request(tokens, cache, capture_layers)?;
@@ -923,7 +946,7 @@ impl Qwen4TextModel {
             let mut prefixes: Vec<Vec<LayerSnapshot>> =
                 (0..self.layers.len()).map(|_| Vec::new()).collect();
             let mut submitted = SubmittedGroup(None);
-            let _batch = (self.qwen4_m5.is_enabled() && (2..=4).contains(&seq))
+            let _batch = (self.qwen4_m5.is_enabled() && ((2..=4).contains(&seq) || wide))
                 .then(crate::nn::product_stable_qmm::q1_batch_scope);
             for (index, state) in cache.layers.iter_mut().enumerate() {
                 let layer = &self.layers[index];
@@ -936,6 +959,7 @@ impl Qwen4TextModel {
                 if let Some(ids) = device_ids.filter(|_| {
                     host_tokens.is_empty()
                         && ((!linear_ready && !sparse_ready)
+                            || (layer.ple.is_some() && wide)
                             || (layer.ple.is_some()
                                 && self
                                     .resident_ple_bytes
@@ -957,7 +981,7 @@ impl Qwen4TextModel {
                     &mut *state,
                 ) {
                     (Some(block), _, Attention::Linear(_), LayerState::Linear { gdn, ple })
-                        if (2..=4).contains(&seq)
+                        if ((2..=4).contains(&seq) || wide)
                             && matches!(target, StreamOrDevice::Default)
                             && gdn.offsets()[0] > 0 =>
                     {
@@ -969,16 +993,25 @@ impl Qwen4TextModel {
                             if lookup.is_some() {
                                 pending_histories.push((index, state.history.clone()));
                             }
-                            let x = &hyper
-                                + &ple.forward_collect_on(
-                                    &hyper,
-                                    tokens,
+                            // The PLE projections and convolution follow the same
+                            // row partition. Tile two consumes tile one's n-gram
+                            // and convolution history, even on partial acceptance.
+                            let y = verify_tiles(&hyper, wide, target, |h, start, end| {
+                                let input = if wide {
+                                    &tokens[start as usize..end as usize]
+                                } else {
+                                    tokens
+                                };
+                                let x = h + &ple.forward_collect_on(
+                                    h,
+                                    input,
                                     lookup.map(|_| &ids),
                                     state,
                                     Some(&mut states),
                                     target,
                                 )?;
-                            let y = block.forward(&x, gdn, Some(&mut prefixes[index]))?;
+                                block.forward(&x, gdn, Some(&mut prefixes[index]))
+                            })?;
                             for (snapshot, ple) in prefixes[index].iter_mut().zip(states) {
                                 if let LayerSnapshot::Linear(_, state) = snapshot {
                                     *state = Some(ple);
@@ -986,21 +1019,35 @@ impl Qwen4TextModel {
                             }
                             y
                         } else {
-                            block.forward(&hyper, gdn, Some(&mut prefixes[index]))?
+                            verify_tiles(&hyper, wide, target, |x, _, _| {
+                                block.forward(x, gdn, Some(&mut prefixes[index]))
+                            })?
                         }
                     }
                     (_, Moe::Qwen4M5(moe), Attention::Sparse(attn), LayerState::Sparse(cache))
-                        if (2..=4).contains(&seq) && self.active_pages.is_none() =>
+                        if ((2..=4).contains(&seq) || wide) && self.active_pages.is_none() =>
                     {
                         let _linear = crate::nn::product_stable_qmm::scope();
-                        let branch = layer.attn_hc.branch_on(&hyper, target)?;
-                        let y =
-                            attn.forward_window_on(&branch.input, cache, positions, true, target)?;
-                        let mlp = layer.mlp_hc.after_branch_on(&branch, &y, target)?;
-                        let _scope = crate::nn::moe_fast_path::scope();
-                        {
-                            moe.forward_branch_on(&mlp, target, index as i32)?
-                        }
+                        verify_tiles(&hyper, wide, target, |x, first, end| {
+                            let part = if wide {
+                                positions
+                                    .map(|p| p.slice(&[0, 0, first][..], &[3, 1, end][..]))
+                                    .transpose()?
+                            } else {
+                                None
+                            };
+                            let branch = layer.attn_hc.branch_on(x, target)?;
+                            let y = attn.forward_window_on(
+                                &branch.input,
+                                cache,
+                                part.as_ref().or(positions),
+                                true,
+                                target,
+                            )?;
+                            let mlp = layer.mlp_hc.after_branch_on(&branch, &y, target)?;
+                            let _scope = crate::nn::moe_fast_path::scope();
+                            moe.forward_branch_on(&mlp, target, index as i32)
+                        })?
                     }
                     _ => {
                         let mut outputs = Vec::new();
@@ -1034,17 +1081,20 @@ impl Qwen4TextModel {
                         mlx::ops::shape::concatenate_on(&refs, 1, target)?
                     }
                 };
-                if capture_layers.binary_search(&index).is_ok() {
-                    captures.push(capture_hc_mean_on(
-                        &hyper,
-                        self.config.hc_count,
-                        self.config.hidden_size,
-                        target,
-                    )?);
+                let capture = capture_layers.binary_search(&index).is_ok();
+                if capture {
+                    captures.push(self.capture_layer_on(index, &hyper, target)?);
                 }
                 if index % 4 == 3 || (device_ids.is_some() && index == 0) {
                     if self.qwen4_m5.is_enabled() {
-                        mlx::transforms::async_eval(&[&hyper])?;
+                        // All five Qwen4 draft taps end a four-layer group.
+                        // Submit each mix with its producer instead of waiting
+                        // for the last layer and evaluating the taps one by one.
+                        if capture && self.dflash_instance.is_some() && device_ids.is_some() {
+                            mlx::transforms::async_eval(&[&hyper, captures.last().unwrap()])?;
+                        } else {
+                            mlx::transforms::async_eval(&[&hyper])?;
+                        }
                         submitted.0 = Some(hyper.clone());
                     } else {
                         hyper.eval()?;
@@ -1090,11 +1140,11 @@ impl Qwen4TextModel {
                     ple.history = history;
                 }
             }
-            if device_ids.is_none() || !captures.is_empty() {
+            if device_ids.is_none() || (!captures.is_empty() && self.dflash_instance.is_none()) {
                 hidden.eval()?;
-            }
-            for capture in &captures {
-                capture.eval()?;
+                for capture in &captures {
+                    capture.eval()?;
+                }
             }
             submitted.0 = None;
             cache.position += seq;
@@ -1580,12 +1630,7 @@ impl Qwen4TextModel {
                 let refs: Vec<_> = parts.iter().collect();
                 let joined = mlx::ops::shape::concatenate_on(&refs, 1, target)?;
                 if captures.binary_search(&index).is_ok() {
-                    captured[r].push(capture_hc_mean_on(
-                        &joined,
-                        self.config.hc_count,
-                        self.config.hidden_size,
-                        target,
-                    )?);
+                    captured[r].push(self.capture_layer_on(index, &joined, target)?);
                 }
                 if index % 4 == 3 {
                     joined.eval()?;
@@ -1862,12 +1907,7 @@ impl Qwen4TextModel {
                 LayerOutput::Open(branch, output) => open = Some((branch, output)),
             }
             if captured {
-                captures.push(capture_hc_mean_on(
-                    &hyper,
-                    self.config.hc_count,
-                    self.config.hidden_size,
-                    target,
-                )?);
+                captures.push(self.capture_layer_on(index, &hyper, target)?);
             }
             // Submit bounded subgraphs; do not retain a 48-layer lazy graph.
             // An open layer's expert output is the last thing it computed.
@@ -1978,8 +2018,7 @@ impl Qwen4TextModel {
                     target,
                 )?;
                 if captured {
-                    let capture =
-                        capture_hc_mean_on(&hyper, self.config.hc_count, hidden_size, target)?;
+                    let capture = self.capture_layer_on(index, &hyper, target)?;
                     capture.eval()?;
                     captures[chunk].push(capture);
                 }
@@ -2006,6 +2045,29 @@ impl Qwen4TextModel {
             .collect::<Result<Vec<_>>>()?;
         cache.position += tokens.len() as i32;
         Ok(FlashHiddenOutput { hidden, captures })
+    }
+
+    fn capture_layer_on(
+        &self,
+        index: usize,
+        hyper: &Array,
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        if self.dflash_instance.is_some() {
+            // The draft's layer i reads the pre-attention mix of i+1.
+            let next = self
+                .layers
+                .get(index + 1)
+                .context("Qwen4 draft tap past last HC mix")?;
+            // Match the launch geometry of the following GDN layer. A wide
+            // QMM here rounds differently from its batched Q1 projections.
+            let wide = crate::nn::product_stable_qmm::q1_batch_armed()
+                && (5..=8).contains(&hyper.shape().as_slice()[1]);
+            return verify_tiles(hyper, wide, target, |x, _, _| {
+                Ok(next.attn_hc.branch_on(x, target)?.input)
+            });
+        }
+        capture_hc_mean_on(hyper, self.config.hc_count, self.config.hidden_size, target)
     }
 
     pub(crate) fn embed_on(&self, ids: &Array, target: StreamOrDevice) -> Result<Array> {
@@ -2053,6 +2115,31 @@ impl Drop for SubmittedGroup {
             let _ = group.eval();
         }
     }
+}
+
+/// B1 DFlash2 verifies up to eight positions. Two consecutive windows
+/// keep each pass inside the 2–4 row M5 kernels. State advances in order
+/// within a layer, and the single prefix list spans both windows.
+fn verify_tiles(
+    x: &Array,
+    wide: bool,
+    target: StreamOrDevice,
+    mut run: impl FnMut(&Array, i32, i32) -> Result<Array>,
+) -> Result<Array> {
+    let n = x.shape().as_slice()[1];
+    if !wide {
+        return run(x, 0, n);
+    }
+    let width = x.shape().as_slice()[2];
+    let mid = (n + 1) / 2;
+    let slice = |a, b| x.slice(&[0, a, 0][..], &[1, b, width][..]);
+    let left = run(&slice(0, mid)?, 0, mid)?;
+    let right = run(&slice(mid, n)?, mid, n)?;
+    Ok(mlx::ops::shape::concatenate_on(
+        &[&left, &right],
+        1,
+        target,
+    )?)
 }
 
 /// `auto` runs native paged batches on Apple GPU generation 17 (M5 family) or

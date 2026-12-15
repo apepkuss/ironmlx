@@ -63,7 +63,12 @@ impl HyperWeights {
         // Activations share the checkpoint weight dtype.
         let dtype = weight.dtype();
         Ok(Self {
-            norm: math::GroupedRms::new(&weight, cfg.hidden_size, cfg.rms_norm_eps)?,
+            norm: math::GroupedRms::from_checkpoint(
+                &weight,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+                cfg.folded_norms,
+            )?,
             down,
             down_inject: None,
             final_projection: false,

@@ -657,6 +657,11 @@ fn engine_model_capabilities_from_config(
         caps.supports_speculative_decoding = true;
     }
     if architecture == ModelArchitecture::Qwen4Moe
+        && ironmlx_lm::models::qwen4_moe::config::uniform_affine4(config)
+    {
+        caps.supports_speculative_decoding = true;
+    }
+    if architecture == ModelArchitecture::Qwen4Moe
         && config["text_config"]["mtp_num_hidden_layers"] == 1
         && ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(model_dir).is_ok()
     {

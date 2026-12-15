@@ -89,6 +89,10 @@ fn validate_dflash2_draft_metadata(config: &serde_json::Value) -> Result<()> {
     let hidden_size = positive_integer(config, "hidden_size")?;
     let vocab_size = positive_integer(config, "vocab_size")?;
     let _num_hidden_layers = positive_integer(config, "num_hidden_layers")?;
+    if config["is_causal"] == true {
+        crate::models::dflash2::DFlash2Config::parse(config)?;
+        return Ok(());
+    }
     // A draft may write the key as null and leave its target's depth to the
     // runtime. That is a draft this version does not run, not a broken one:
     // the "unsupported DFlash2 configuration:" prefix lets a client still
@@ -599,6 +603,7 @@ impl Loader {
         )
         .with_context(|| format!("parsing {}", config_path.display()))?;
 
+        let uniform_qwen4 = crate::models::qwen4_moe::config::uniform_affine4(&config_raw);
         #[cfg(unix)]
         if let SanitizeMode::FlashText {
             resident_budget_bytes,
@@ -612,7 +617,7 @@ impl Loader {
             let files = crate::core::tensor_file::ModelTensorFiles::open(model_dir)?;
             let bytes = files
                 .tensors()
-                .filter(|(key, _)| flash_resident_tensor(key, paged_experts))
+                .filter(|(key, _)| flash_resident_tensor(key, paged_experts, uniform_qwen4))
                 .try_fold(0u64, |n, (_, info)| n.checked_add(info.bytes()))
                 .context("Flash resident weight bytes overflow")?;
             anyhow::ensure!(bytes <= resident_budget_bytes,
@@ -659,7 +664,16 @@ impl Loader {
         match sanitize_mode {
             #[cfg(unix)]
             SanitizeMode::FlashText { paged_experts, .. } => {
-                tensors.retain(|key, _| flash_resident_tensor(key, paged_experts));
+                if uniform_qwen4 {
+                    anyhow::ensure!(
+                        !tensors
+                            .keys()
+                            .any(|k| k.starts_with("language_model.") || k.starts_with("mtp.")),
+                        "mixed Qwen4 layouts"
+                    );
+                    crate::models::qwen4_moe::normalize_text(&mut tensors)?;
+                }
+                tensors.retain(|key, _| flash_resident_tensor(key, paged_experts, uniform_qwen4));
                 Self::sanitize(&mut tensors, &config_raw, false)?;
             }
             SanitizeMode::Embedding {
@@ -708,7 +722,12 @@ impl Loader {
             }
             SanitizeMode::DFlash2Draft => Self::sanitize_dflash2_draft(&mut tensors, &config_raw)?,
             // Text sanitizing never rewrites encoder tensors.
-            SanitizeMode::VisionOnly => tensors.retain(|key, _| is_vision_tensor_key(key)),
+            SanitizeMode::VisionOnly => {
+                tensors.retain(|key, _| is_vision_tensor_key(key));
+                if uniform_qwen4 {
+                    crate::models::qwen4_moe::normalize_vision(&mut tensors)?;
+                }
+            }
         }
         if matches!(
             config_raw
@@ -1082,9 +1101,14 @@ fn tensor_bytes(tensor: &Array) -> usize {
 }
 
 #[cfg(unix)]
-fn flash_resident_tensor(key: &str, paged_experts: bool) -> bool {
-    key.starts_with("language_model.")
-        && !key.contains(".ngram_embedding.")
+fn flash_resident_tensor(key: &str, paged_experts: bool, uniform_qwen4: bool) -> bool {
+    let text = if uniform_qwen4 {
+        (key.starts_with("model.") && !key.starts_with("model.vision_tower."))
+            || key.starts_with("lm_head.")
+    } else {
+        key.starts_with("language_model.")
+    };
+    text && !key.contains(".ngram_embedding.")
         && !key.contains("mtp.")
         && (!paged_experts || !key.contains(".mlp.switch_mlp."))
 }

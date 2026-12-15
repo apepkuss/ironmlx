@@ -7,7 +7,9 @@ pub use super::flash_core::history;
 #[cfg(unix)]
 pub use super::flash_core::{cache, layer_state};
 pub mod hyper;
+mod layout;
 use super::flash_core::index_scores;
+pub(crate) use layout::{normalize_text, normalize_vision};
 pub mod math;
 #[cfg(unix)]
 mod model;
@@ -46,6 +48,8 @@ use super::flash_core::qsa_kernel;
 
 pub mod mtp;
 
+#[cfg(unix)]
+mod dflash2;
 mod draft_alignment;
 
 /// Most pixels a Qwen4 MoE input image keeps by default (8192 image tokens),

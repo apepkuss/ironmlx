@@ -13599,7 +13599,7 @@
     const blockSize = document.getElementById('modal-dflash2-block-size');
     const draftBits = document.getElementById('modal-dflash2-draft-bits');
     const tensorBatchMaxWidth = document.getElementById('modal-dflash2-tensor-batch-max-width');
-    const tensorBatchApplicable = dflash2.target_family !== 'qwen38_flash_next';
+    const tensorBatchApplicable = !['qwen38_flash_next', 'qwen4_affine4'].includes(dflash2.target_family);
     const tensorBatchPlaceholderKey = tensorBatchApplicable ? 'auto_default_4' : 'runtime_not_applicable';
     tensorBatchMaxWidth.dataset.i18nPlaceholder = tensorBatchPlaceholderKey;
     tensorBatchMaxWidth.placeholder = dict[tensorBatchPlaceholderKey]
@@ -14579,7 +14579,8 @@
       const isDrafter = ['assistant', 'drafter'].includes(entry.category);
       const noteKey = selected && selected.noteKey ? selected.noteKey : isDrafter ? entry.noteKey : null;
       const mainModel = entry.noteKey === 'catalog_note_dflash'
-        ? (entry.hfRepo.includes('Flash-Next') ? 'Qwen 3.8 Flash-Next' : entry.hfRepo.includes('Qwen3.6-35B-A3B') ? 'Qwen 3.6 35B A3B' : 'Qwen 3.8 27B')
+        ? (entry.hfRepo.includes('Qwen4-35B-A3B') ? 'Qwen4 35B A3B (Affine 4-bit)'
+          : entry.hfRepo.includes('Flash-Next') ? 'Qwen 3.8 Flash-Next' : entry.hfRepo.includes('Qwen3.6-35B-A3B') ? 'Qwen 3.6 35B A3B' : 'Qwen 3.8 27B')
         : entry.noteKey === 'catalog_note_mtp' || entry.noteKey === 'catalog_note_gemma_assistant'
           ? entry.name.replace(/\s+(MTP|Assistant)$/, '') : null;
       const providers = [{ name: 'huggingface', repo: selected ? selected.hfRepo : '' }];

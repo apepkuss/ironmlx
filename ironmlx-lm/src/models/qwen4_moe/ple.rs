@@ -46,10 +46,11 @@ impl PleLayer {
             .checked_mul(dilation)
             .context("PLE history overflow")?;
         let grouped = |name: &str| {
-            GroupedRms::new(
+            GroupedRms::from_checkpoint(
                 source.tensor(&format!("{prefix}.{name}.weight"))?,
                 cfg.hidden_size,
                 cfg.rms_norm_eps,
+                cfg.folded_norms,
             )
         };
         Ok(Self {

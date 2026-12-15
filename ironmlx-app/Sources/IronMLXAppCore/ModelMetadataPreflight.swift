@@ -31,7 +31,12 @@ public struct ModelMetadataPreflightResult: Decodable, Equatable, Sendable {
         case "decision": return ["tokenizer/tokenizer.json"]
         case ModelArtifactRole.imageGeneration: return ["processor/tokenizer.json"]
         default:
-            if modelType == "qwen4_moe" { return ["tiktoken.model", "tokenizer_config.json"] }
+            if modelType == "qwen4_moe" {
+                let uniform = quantization?.bits == 4 && quantization?.groupSize == 64
+                    && quantization?.mode == "affine" && quantization?.overrideCount == 0
+                return [uniform && !availablePaths.contains("tiktoken.model") ? "tokenizer.json" : "tiktoken.model",
+                        "tokenizer_config.json"]
+            }
             if modelType == "nemotron_diarization" { return ["config.json"] }
             if ["qwen3_asr", "qwen3_tts"].contains(modelType) {
                 let tokenizerPaths = availablePaths.contains("tokenizer.json")

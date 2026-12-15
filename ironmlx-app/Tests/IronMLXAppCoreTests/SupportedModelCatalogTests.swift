@@ -10,7 +10,7 @@ struct SupportedModelCatalogTests {
     @MainActor
     func bootstrapContainsBundledCatalog() throws {
         let catalog = try SupportedModelCatalog.bundled()
-        #expect(catalog.entries.count == 70)
+        #expect(catalog.entries.count == 72)
         let script = try DashboardWindowController.bootstrapScript(config: AppConfig(), route: .status)
         let context = JSContext()!
         context.evaluateScript("var window = {};\n" + script)
@@ -55,7 +55,11 @@ struct SupportedModelCatalogTests {
     func quantizationGroups() throws {
         let catalog = try SupportedModelCatalog.bundled()
         let groups = Dictionary(grouping: catalog.entries, by: \.modelId)
-        #expect(groups.count == 38)
+        #expect(groups.count == 39)
+        let qwen4 = try #require(groups["qwen4-35b-a3b"])
+        #expect(qwen4.map(\.variantLabel) == ["oQ4e · MTP", "Affine · 4 bit"])
+        #expect(qwen4.filter { $0.capabilities.contains("mtp") }.map(\.id) == ["qwen4-35b-a3b-oq4e-mtp"])
+        #expect(groups["dflash2-qwen4-35b-a3b"]?.map(\.hfRepo) == ["incoai/Qwen4-35B-A3B-DFlash2"])
         #expect(groups["qwen35-2b"]?.map(\.variantLabel) == ["Affine · 4 bit", "Affine · 5 bit", "Affine · 6 bit", "OptiQ · 4 bit"])
         #expect(groups["qwen38-27b"]?.map(\.variantLabel) == ["Affine · 4 bit", "Affine · 8 bit"])
         for entries in groups.values {

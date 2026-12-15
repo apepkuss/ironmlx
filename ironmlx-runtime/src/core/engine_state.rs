@@ -1229,6 +1229,10 @@ where
     M: Model + DenseVlMethods + ironmlx_lm::models::dflash2::DFlash2Target + Send + 'static,
 {
     let is_dspark = draft.is_inkling_dspark();
+    // Deferred vision weights can serve the first image even before the
+    // encoder is resident. Both the processor and the target must support it.
+    let supports_vision =
+        vision_input.validate_image_input().is_ok() && model.dflash2_supports_images();
     let checkpoint_block_size = usize::try_from(draft.config().dflash_config.block_size)
         .context("DFlash2 checkpoint block_size")?;
     let block_size =
@@ -1450,6 +1454,7 @@ where
             dflash2_handle.prefix_cache_hit_tokens.clone(),
             dflash2_handle.runtime_usage.clone(),
         )
+        .with_vision_support(supports_vision)
         .with_prefix_cache_disk(dflash2_handle.prefix_cache_disk.clone())
         .with_ragged_linear(dflash2_handle.ragged_linear.clone()),
         prompt_lookup: health::PromptLookupHealthConfig::disabled(),

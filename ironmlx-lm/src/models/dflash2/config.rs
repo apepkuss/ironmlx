@@ -100,10 +100,71 @@ impl From<&crate::models::flash_core::config::FlashTextConfig> for DFlash2Target
 
 impl DFlash2Config {
     pub fn from_loader(loader: &Loader) -> Result<Self> {
-        let config: Self = serde_json::from_value(loader.config_raw_value().clone())
-            .context("deserializing DFlash2 config.json")?;
+        Self::parse(loader.config_raw_value())
+    }
+
+    pub(crate) fn parse(raw: &serde_json::Value) -> Result<Self> {
+        let mut value = raw.clone();
+        let inferred = value
+            .get("num_target_layers")
+            .is_some_and(serde_json::Value::is_null);
+        // Fill in a candidate depth only for deserialization. No caller
+        // observes the inferred value before the complete recipe matches.
+        if inferred {
+            value["num_target_layers"] = 40.into();
+        }
+        let config: Self =
+            serde_json::from_value(value).context("deserializing DFlash2 config.json")?;
+        anyhow::ensure!(
+            !inferred || config.is_qwen4_draft(),
+            "unsupported DFlash2 configuration: num_target_layers is not stated"
+        );
         config.validate()?;
+        if config.is_qwen4_draft() {
+            // The native draft always uses its target's embedding and full
+            // vocabulary. Extra checkpoint flags must not change that graph.
+            for (field, expected) in [
+                ("has_embed_tokens", serde_json::json!(false)),
+                ("draft_vocab_size", serde_json::json!(config.vocab_size)),
+                ("tie_word_embeddings", serde_json::json!(false)),
+                (
+                    "block_size",
+                    serde_json::json!(config.dflash_config.block_size),
+                ),
+            ] {
+                anyhow::ensure!(
+                    raw.get(field).is_none_or(|v| v == &expected),
+                    "unsupported Qwen4 draft {field}"
+                );
+            }
+        }
         Ok(config)
+    }
+
+    /// The SpecForge Qwen4 recipe omits target depth. Its five taps
+    /// are outputs of full-attention layers, read through the next HC mix.
+    pub fn is_qwen4_draft(&self) -> bool {
+        let d = &self.dflash_config;
+        self.is_causal
+            && self.num_target_layers == 40
+            && self.num_hidden_layers == 5
+            && self.hidden_size == 2048
+            && self.intermediate_size == 6144
+            && self.vocab_size == 248320
+            && self.max_position_embeddings == 1048576
+            && self.sliding_window == 2048
+            && self.num_attention_heads == 16
+            && self.num_key_value_heads == 2
+            && self.head_dim == 128
+            && self.rope_parameters.rope_theta == 10_000_000.0
+            && self.rms_norm_eps == 1e-6
+            && d.target_layer_ids == [19, 23, 27, 31, 35]
+            && d.block_size == 8
+            && d.mask_token_id == 248077
+            && d.conv_group_size == 16
+            && d.conv_kernel_size == 2
+            && d.selector_rank == 256
+            && d.selector_top_k == 16
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -134,7 +195,7 @@ impl DFlash2Config {
         if self.attention_bias {
             return Err(anyhow!("DFlash2 attention_bias=true is unsupported"));
         }
-        if self.is_causal {
+        if self.is_causal && !self.is_qwen4_draft() {
             return Err(anyhow!(
                 "DFlash2 first execution path requires non-causal block attention"
             ));
@@ -366,6 +427,30 @@ mod tests {
         let mut wrong = target.clone();
         wrong.hc_count = 2;
         assert!(draft.ensure_flash_next_compatible(&wrong).is_err());
+    }
+
+    #[test]
+    fn qwen4_causal_depth_requires_the_whole_recipe() {
+        let raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_moe/dflash2.json"
+        ))
+        .unwrap();
+        let draft = DFlash2Config::parse(&raw).unwrap();
+        assert!(draft.is_qwen4_draft());
+        assert_eq!(draft.num_target_layers, 40);
+        assert_eq!(draft.context_width().unwrap(), 10240);
+        for (key, val) in [
+            ("num_target_layers", 39.into()),
+            ("is_causal", false.into()),
+            ("num_attention_heads", 32.into()),
+        ] {
+            let mut bad = raw.clone();
+            bad[key] = val;
+            assert!(DFlash2Config::parse(&bad).is_err(), "{key}");
+        }
+        let mut wrong = raw;
+        wrong["dflash_config"]["target_layer_ids"][0] = 18.into();
+        assert!(DFlash2Config::parse(&wrong).is_err());
     }
 
     fn official_config() -> DFlash2Config {

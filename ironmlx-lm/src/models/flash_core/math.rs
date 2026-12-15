@@ -50,6 +50,15 @@ pub struct GroupedRms {
 
 impl GroupedRms {
     pub fn new(weight: &Array, group: i32, eps: f32) -> Result<Self> {
+        Self::from_checkpoint(weight, group, eps, false)
+    }
+
+    pub(crate) fn from_checkpoint(
+        weight: &Array,
+        group: i32,
+        eps: f32,
+        folded: bool,
+    ) -> Result<Self> {
         ensure!(
             group > 0 && eps.is_finite() && eps > 0.0,
             "invalid grouped RMS configuration"
@@ -61,8 +70,12 @@ impl GroupedRms {
         };
         let target = StreamOrDevice::default();
         let raw_weight = weight.astype_on(Dtype::Float32, target)?;
-        let gamma = add_on(&raw_weight, &scalar(1.0, &raw_weight, target)?, target)?
-            .reshape_on([width / group, group], target)?;
+        let gamma = if folded {
+            raw_weight
+        } else {
+            add_on(&raw_weight, &scalar(1.0, &raw_weight, target)?, target)?
+        }
+        .reshape_on([width / group, group], target)?;
         gamma.eval()?;
         Ok(Self {
             gamma,

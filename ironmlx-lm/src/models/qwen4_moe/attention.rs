@@ -175,10 +175,11 @@ impl QsaAttention {
     ) -> Result<Self> {
         let linear = |name| Linear::from_loader(source, &format!("{prefix}.{name}"));
         let norm = |name, group| {
-            GroupedRms::new(
+            GroupedRms::from_checkpoint(
                 source.tensor(&format!("{prefix}.{name}.weight"))?,
                 group,
                 cfg.rms_norm_eps,
+                cfg.folded_norms,
             )
         };
         let rope = &cfg.rope_parameters;
@@ -191,7 +192,7 @@ impl QsaAttention {
         ];
         let joint_projection = if projections.iter().all(|linear| {
             linear.quantized_parts().is_some_and(|parts| {
-                parts.bits == 8
+                (parts.bits == 8 || (cfg.folded_norms && parts.bits == 4))
                     && parts.group_size == 64
                     && parts.mode == crate::core::weights::QuantMode::Affine
                     && parts.weight.dtype() == Dtype::Uint32

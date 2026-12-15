@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-04",
+  "updatedAt": "2026-12-15",
   "starter": {
     "tiers": [
       {
@@ -823,6 +823,32 @@
       "variantLabel": "oQ4e · MTP"
     },
     {
+      "id": "qwen4-35b-a3b-4bit",
+      "name": "Qwen4 35B A3B",
+      "parameters": "35B",
+      "weightFormat": "Affine 4-bit",
+      "weightBytes": 32154957785,
+      "downloadBytes": 32179112232,
+      "category": "vision",
+      "capabilities": [
+        "text",
+        "vision",
+        "reasoning",
+        "tools"
+      ],
+      "status": "compatible",
+      "noteKey": null,
+      "hfRepo": "mlx-community/Qwen4-35B-A3B-4bit",
+      "msRepo": null,
+      "metadataRevision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+      "evidence": [
+        "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/tree/8f55c0174eea7d6ee46ccaefdc1b59b219800209"
+      ],
+      "msMetadataRevision": null,
+      "modelId": "qwen4-35b-a3b",
+      "variantLabel": "Affine · 4 bit"
+    },
+    {
       "id": "gemma4-e2b-4bit",
       "name": "Gemma 4 E2B IT",
       "parameters": "E2B",
@@ -1473,6 +1499,29 @@
       ],
       "msMetadataRevision": null,
       "modelId": "dflash2-qwen38-flash-next",
+      "variantLabel": "BF16"
+    },
+    {
+      "id": "dflash2-qwen4-35b-a3b-bf16",
+      "name": "Qwen4 35B A3B DFlash2",
+      "parameters": null,
+      "weightFormat": "BF16",
+      "weightBytes": 790326328,
+      "downloadBytes": 790328400,
+      "category": "assistant",
+      "capabilities": [
+        "assistant"
+      ],
+      "status": "compatible",
+      "noteKey": "catalog_note_dflash",
+      "hfRepo": "incoai/Qwen4-35B-A3B-DFlash2",
+      "msRepo": null,
+      "metadataRevision": "c5a9152602aa9af9165e518f1df3aa09688217fe",
+      "evidence": [
+        "https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/tree/c5a9152602aa9af9165e518f1df3aa09688217fe"
+      ],
+      "msMetadataRevision": null,
+      "modelId": "dflash2-qwen4-35b-a3b",
       "variantLabel": "BF16"
     },
     {

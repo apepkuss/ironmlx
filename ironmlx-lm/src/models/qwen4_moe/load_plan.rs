@@ -263,7 +263,10 @@ impl Qwen4LoadPlan {
         let mut vision = 0u64;
         let mut ple_tables = 0u64;
         for (name, info) in files.tensors() {
-            if name.starts_with("vision_tower.") || name.starts_with("visual.") {
+            if name.starts_with("vision_tower.")
+                || name.starts_with("visual.")
+                || name.starts_with("model.vision_tower.")
+            {
                 vision = vision
                     .checked_add(info.bytes())
                     .context("Flash vision bytes overflow")?;
@@ -421,7 +424,9 @@ impl Qwen4LoadPlan {
         let mut m5_projection_bytes = 0u64;
         let mut m5_headroom_bytes = 0u64;
         let mut m5_required_bytes = 0u64;
-        if m5.is_enabled() {
+        // Uniform affine-4 already stores both projections in a single
+        // buffer. The split shares that storage and uses no MTP tables.
+        if m5.is_enabled() && !super::config::uniform_affine4(&root) {
             // The M5 profile adds one joined copy of each branch HC down and
             // injection projection. Attention projections are joined on every
             // profile and their split views share the joined buffer.

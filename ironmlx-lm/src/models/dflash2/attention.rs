@@ -357,6 +357,7 @@ fn slice_seq(array: &Array, from: i32, to: i32, target: StreamOrDevice) -> Resul
 }
 
 pub(super) struct DFlash2Attention {
+    causal: bool,
     input_projections: DFlash2InputProjections,
     o_proj: Linear,
     q_norm: RmsNorm,
@@ -436,6 +437,7 @@ impl DFlash2Attention {
             DFlash2InputProjections::Separate { q, k, v }
         };
         Ok(Self {
+            causal: cfg.is_causal,
             input_projections,
             o_proj: load_linear(loader, &format!("{prefix}.o_proj"), draft_bits)?,
             q_norm: RmsNorm::from_loader(loader, &format!("{prefix}.q_norm"), cfg.rms_norm_eps)?,
@@ -612,14 +614,19 @@ impl DFlash2Attention {
         // GQA heads x block rows (the masked vector kernel rereads them per
         // row); query row r sees keys from the window start + r, as `mask`.
         let context_after = keys.shape().as_slice()[2] - query_len;
-        let window = mlx::fast::window_attention_on(
-            &q,
-            &keys,
-            &values,
-            self.scale,
-            context_after - cache.max_size(),
-            target,
-        )?;
+        // The unmasked proposal kernel only clips the left edge.
+        let window = if self.causal {
+            None
+        } else {
+            mlx::fast::window_attention_on(
+                &q,
+                &keys,
+                &values,
+                self.scale,
+                context_after - cache.max_size(),
+                target,
+            )?
+        };
         let output = match window {
             Some(output) => output,
             None => mlx::fast::scaled_dot_product_attention_on(
@@ -890,7 +897,8 @@ impl DFlash2Attention {
         };
         // One fused attention dispatch for every row when all keys sit inside
         // the sliding window (no key is masked).
-        let fused = contexts.len() <= 4
+        let fused = !self.causal
+            && contexts.len() <= 4
             && d == 128
             && q.dtype() == mlx::Dtype::Bfloat16
             && caches
