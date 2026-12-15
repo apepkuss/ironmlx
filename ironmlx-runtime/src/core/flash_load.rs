@@ -347,7 +347,7 @@ pub(crate) struct FlashPlanRequest<'a> {
 }
 
 impl FlashPlanRequest<'_> {
-    fn inspect(&self, available: usize) -> Result<FlashPlan> {
+    pub(super) fn inspect(&self, available: usize) -> Result<FlashPlan> {
         inspect_offload_on_demand(
             self.active.enabled,
             || ActivePagesConfig::for_memory(self.active.root.join("flash"), available as u64),

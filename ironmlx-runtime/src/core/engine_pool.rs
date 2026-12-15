@@ -2316,6 +2316,15 @@ impl EnginePoolInner {
                 active: &self.runtime.active_kv_offload,
                 ngram_table: model.ngram_table,
             };
+            // A synthetic load can exercise the real planner with a fixed budget
+            // without reserving the plan's GiBs against the test host's Metal limit.
+            #[cfg(test)]
+            if let Some(bytes) = self
+                .test_load_hook()
+                .and_then(|hook| hook.flash_budget_bytes.get().copied())
+            {
+                return Ok((None, Some(request.inspect(bytes)?)));
+            }
             let mut admission = request.admission();
             // The load shows as preparing memory while host memory recovers;
             // a cancel ends the wait.
@@ -5352,6 +5361,8 @@ pub enum TestLoadPause {
 /// and can pause at a [`TestLoadPause`] until released.
 #[cfg(any(test, feature = "test-support"))]
 pub struct TestLoadHook {
+    #[cfg(test)]
+    flash_budget_bytes: std::sync::OnceLock<usize>,
     pause_at: std::sync::Mutex<Option<TestLoadPause>>,
     reached_sender: tokio::sync::mpsc::UnboundedSender<TestLoadPause>,
     reached: Mutex<tokio::sync::mpsc::UnboundedReceiver<TestLoadPause>>,
@@ -5366,6 +5377,8 @@ impl TestLoadHook {
     fn new() -> Self {
         let (reached_sender, reached) = tokio::sync::mpsc::unbounded_channel();
         Self {
+            #[cfg(test)]
+            flash_budget_bytes: std::sync::OnceLock::new(),
             pause_at: std::sync::Mutex::new(None),
             reached_sender,
             reached: Mutex::new(reached),
@@ -6841,11 +6854,10 @@ mod tests {
             }
         }
 
-        async fn qwen4_fixture(limit_gib: usize) -> anyhow::Result<Fixture> {
-            let mut runtime = runtime_config();
-            runtime.memory_limits.model_memory_limit_bytes = Some(limit_gib << 30);
-            let pool = EnginePoolState::new_dynamic(runtime, Some(1))?;
+        async fn qwen4_fixture(budget_gib: usize) -> anyhow::Result<Fixture> {
+            let pool = EnginePoolState::new_dynamic(runtime_config(), Some(1))?;
             let hook = pool.install_test_load_hook();
+            hook.flash_budget_bytes.set(budget_gib << 30).unwrap();
             let path = write_minimal_model_config("qwen4_moe");
             std::fs::write(
                 path.join("config.json"),
@@ -6917,20 +6929,22 @@ mod tests {
             fixture
                 .hook
                 .fail_with(Some(|| anyhow::anyhow!("bad weight shape")));
-            fixture
+            let error = fixture
                 .pool
                 .load_model("alpha")
                 .await
                 .expect_err("corrupt weights");
+            assert!(format!("{error:#}").contains("bad weight shape"));
             assert_eq!(fixture.hook.loads_started(), 1);
             fixture.hook.fail_with(Some(|| {
                 mlx::Error::Mlx("Metal out of memory".into()).into()
             }));
-            fixture
+            let error = fixture
                 .pool
                 .load_model("alpha")
                 .await
                 .expect_err("both attempts out of memory");
+            assert!(format!("{error:#}").contains("Metal out of memory"));
             assert_eq!(fixture.hook.loads_started(), 3);
             assert!(fixture.pool.loaded_model_infos().await.is_empty());
             assert!(fixture
