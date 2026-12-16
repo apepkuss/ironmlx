@@ -904,7 +904,22 @@ impl Model for Gemma4Model {
             input_ids,
             cache.as_deref(),
         );
-        let _position_stable_qmm = exact_turboquant.then(crate::nn::position_stable_qmm::scope);
+        // A packed PromptLookup forward must write the same K/V as repeated
+        // decode steps. A different rounding here also affects later tokens
+        // after the verifier has trimmed a rejected suffix.
+        let packed = self.exact_batched_verify_profile == ExactBatchedVerifyProfile::Standard
+            && crate::nn::verify_qmm::is_armed()
+            && matches!(input_ids.shape().as_slice(), [_, q] if *q > 1);
+        let _stable_linear = packed.then(crate::nn::position_stable_linear::scope);
+        let _stable_qmm = (packed || exact_turboquant).then(crate::nn::position_stable_qmm::scope);
+        // Once the sliding cache is full, its view no longer starts at
+        // position zero. Use absolute offsets to select each query's window.
+        let full_window = packed
+            && cache.as_deref().is_some_and(|layers| {
+                matches!(layers.first(), Some(LayerCache::Full(kv))
+                if kv.offsets().iter().any(|&offset| offset >= self.config().sliding_window))
+            });
+        let _stable_attention = full_window.then(crate::nn::gemma4_verify_attention::scope);
         self.text.forward_on(
             input_ids,
             position_ids,
@@ -916,6 +931,17 @@ impl Model for Gemma4Model {
     }
 
     fn project_hidden_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
+        // The tied output embedding is projected after the verify scope
+        // ends. Keep its reduction shape identical to ordinary [B, 1, H].
+        if self.exact_batched_verify_profile == ExactBatchedVerifyProfile::Standard
+            && matches!(hidden.shape().as_slice(), [_, q, _] if *q > 1)
+        {
+            return crate::models::qwen3_5::speculative::project_positions_isolated_on(
+                hidden,
+                target,
+                |position, target| Gemma4Model::project_hidden_on(self, position, target),
+            );
+        }
         Gemma4Model::project_hidden_on(self, hidden, target)
     }
 

@@ -786,3 +786,68 @@ fn gemma4_k3v4_long_context_scheduler_uses_multi_token_verify_exactly() -> Resul
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires GEMMA4_LONG_CONTEXT_MODEL pointing to Gemma 4 12B 4-bit and an Apple GPU"]
+fn gemma4_prompt_lookup_penalties_match_ordinary_through_eos() -> Result<()> {
+    use ironmlx_runtime::core::prompt_lookup::PromptLookupConfig;
+
+    let dir = default_snapshot_dir().context("missing Gemma 4 12B checkpoint")?;
+    let loader = Loader::open(&dir)?;
+    let tokenizer = Tokenizer::from_loader(&loader)?;
+    let model = Gemma4Model::from_loader(&loader)?;
+    let text = format!(
+        "Repeat the following pattern exactly, no explanation. {}",
+        "red blue green yellow ".repeat(16)
+    );
+    let prompt = tokenizer.render_and_encode_generation_prompt(
+        &[serde_json::json!({"role":"user","content":text})],
+        Some(&serde_json::json!({"enable_thinking":false})),
+    )?;
+    // Keep generating after EOS. The first visible mismatch in the original
+    // request followed the stop token, after a rejected lookup window.
+    let mut request = make_text_request(prompt, 48, PREFILL_STEP_SIZE);
+    request.sampler = Sampler::greedy()
+        .with_frequency_penalty(0.5)
+        .with_presence_penalty(-0.25)
+        .with_repetition_penalty(1.05);
+    let generate = |lookup: bool| -> Result<Vec<u32>> {
+        let mut scheduler = Scheduler::new(1, 4096, model.model_meta())?;
+        let id = scheduler.admit(request.clone())?;
+        scheduler.prefill_admitted(&model)?;
+        // Match the observed first proposal after twelve committed tokens.
+        for _ in 1..12 {
+            scheduler.step(&model)?;
+        }
+        if lookup {
+            scheduler.initialize_prompt_lookup_for_active(PromptLookupConfig::default())?;
+        }
+        for _ in 12..request.max_new_tokens {
+            if lookup {
+                scheduler.step_prompt_lookup(&model)?;
+            } else {
+                scheduler.step(&model)?;
+            }
+        }
+        if lookup {
+            let stats = scheduler
+                .prompt_lookup_stats()
+                .context("missing lookup stats")?;
+            assert!(stats.exact_batched_verify_windows > 0);
+            assert!(stats.accepted_tokens > 0 && stats.rollback_count > 0);
+        }
+        let tokens = scheduler
+            .get(id)
+            .context("missing request")?
+            .generated_tokens
+            .clone();
+        assert_eq!(tokens.len(), request.max_new_tokens);
+        Ok(tokens)
+    };
+    let ordinary = generate(false)?;
+    assert!(ordinary[..ordinary.len() - 1]
+        .iter()
+        .any(|id| tokenizer.eos_token_ids().contains(id)));
+    assert_eq!(generate(true)?, ordinary);
+    Ok(())
+}
