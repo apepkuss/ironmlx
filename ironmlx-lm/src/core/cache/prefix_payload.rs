@@ -448,6 +448,13 @@ impl PagedPrefixEntry {
         stats
     }
 
+    /// Optional arrays not described by the lookup key. Admission and
+    /// snapshot validation must charge exactly the same bytes.
+    pub fn unkeyed_payload_bytes(&self) -> usize {
+        self.mtp_state_bytes()
+            .saturating_add(self.last_logits.as_ref().map_or(0, tensor_payload_bytes))
+    }
+
     /// Bytes of [`Self::mtp_state`], which the key spec does not size.
     pub fn mtp_state_bytes(&self) -> usize {
         self.mtp_state.iter().fold(0usize, |bytes, a| {

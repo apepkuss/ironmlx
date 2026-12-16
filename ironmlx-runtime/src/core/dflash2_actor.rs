@@ -1990,14 +1990,16 @@ where
                         continue;
                     }
                 };
-                for stream in &streams {
-                    worker_runtime_usage.record_prefix_cache_lookup(
-                        stream.metrics().prompt_tokens as u64,
-                        stream.prefix_cache_hit_tokens() as u64,
-                    );
-                    worker_prefix_cache_counters
-                        .hit_tokens
-                        .fetch_add(stream.prefix_cache_hit_tokens() as u64, Ordering::Relaxed);
+                if prefix_cache_enabled {
+                    for stream in &streams {
+                        worker_runtime_usage.record_prefix_cache_lookup(
+                            stream.metrics().prompt_tokens as u64,
+                            stream.prefix_cache_hit_tokens() as u64,
+                        );
+                        worker_prefix_cache_counters
+                            .hit_tokens
+                            .fetch_add(stream.prefix_cache_hit_tokens() as u64, Ordering::Relaxed);
+                    }
                 }
                 worker_prefix_cache_counters.publish(prefix_cache.as_ref());
                 // Prefill and first-token materialization completed while

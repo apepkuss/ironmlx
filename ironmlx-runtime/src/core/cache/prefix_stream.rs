@@ -96,7 +96,11 @@ impl FrozenPrefix {
         }
         let frozen = Self { spec, tensors };
         ensure!(
-            frozen.payload_bytes() == frozen.spec.payload_bytes() + entry.mtp_state_bytes(),
+            frozen.payload_bytes()
+                == frozen
+                    .spec
+                    .payload_bytes()
+                    .saturating_add(entry.unkeyed_payload_bytes()),
             "frozen prefix payload mismatch"
         );
         Ok(Arc::new(frozen))
@@ -259,15 +263,34 @@ mod tests {
     #[serial_test::serial(mlx_metal)]
     fn frozen_snapshot_is_independent_streamed_and_loadable_by_existing_codec() {
         let root = std::env::temp_dir().join(format!("prefix-frozen-{}", uuid::Uuid::new_v4()));
-        let (store, spec, entry) = fixture(&root);
+        let (store, spec, mut entry) = fixture(&root);
+        // Whole-prompt reuse adds the final logits outside the cache key.
+        entry.last_logits = Some(
+            (&[1.0_f32, 2.0, 3.0][..], &[1_i32, 1, 3][..])
+                .try_into()
+                .unwrap(),
+        );
         let control = WriteControl {
             chunk_bytes: 13,
             checkpoint: &|_| Ok(()),
         };
         let frozen = FrozenPrefix::capture(spec.clone(), &entry, &control).unwrap();
+        assert_eq!(
+            frozen.payload_bytes(),
+            entry.observability_stats(spec.cached_len).payload_bytes
+        );
         drop(entry);
         let thawed = frozen.thaw().unwrap();
         assert_eq!(thawed.main_layer_specs(), spec.main_layers);
+        assert_eq!(
+            thawed
+                .last_logits
+                .as_ref()
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap(),
+            [1.0, 2.0, 3.0]
+        );
         store.save_frozen(&frozen, &control).unwrap();
         assert_eq!(
             store.load_observed(&spec).unwrap().status,

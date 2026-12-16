@@ -709,7 +709,9 @@ pub fn save(
 ) -> Result<Option<String>> {
     let c = controller();
     let key = PagedPrefixStore::key_for(spec);
-    let size = spec.payload_bytes().saturating_add(entry.mtp_state_bytes());
+    let size = spec
+        .payload_bytes()
+        .saturating_add(entry.unkeyed_payload_bytes());
     store.validate_capture(spec, entry)?;
     anyhow::ensure!(
         spec.main_layers
