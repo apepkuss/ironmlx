@@ -306,7 +306,7 @@ JSON Schema 契约见[通用约束](#json-schema)。
 | `reasoning_effort` | string | 否 | 原生模板默认值；Inkling 为 `medium` | Qwen3.8 的 low/medium/xhigh；Inkling 的 none/minimal/low/medium/high/xhigh/max；要求匹配模板。 |
 | `chat_template_kwargs` | object | 否 | — | IronMLX 扩展：enable_thinking 等受支持模板参数。 |
 
-两个预算字段均省略或为 null 时，App 与 CLI 多模型服务使用所选模型的 `default_max_output_tokens`（App 的 **MAX OUTPUT TOKENS**），未配置再回退到 256；固定单模型 CLI 服务回退到 256。同时提供两个字段时，两者都必须是正整数，即使首选字段已决定预算。输入加最终输出预算超出有效上下文容量时返回 413；输出预算不会修改 **MAX CONTEXT TOKENS**。两个惩罚参数只影响当前请求，不修改模型默认值；DiffusionGemma 拒绝非零惩罚。
+两个预算字段均省略或为 null 时，App 与 CLI 多模型服务使用所选模型的 `default_max_output_tokens`（App 的 **MAX OUTPUT TOKENS**），未配置再回退到 256；固定单模型 CLI 服务回退到 256。同时提供两个字段时，两者都必须是正整数，即使首选字段已决定预算。因果推理会把输出预算限制在输入后剩余的上下文空间内。若连一个输出 token 都无法容纳，服务返回 413。输出预算不会修改 **MAX CONTEXT TOKENS**。两个惩罚参数只影响当前请求，不修改模型默认值；DiffusionGemma 拒绝非零惩罚。
 
 ### 请求示例
 
@@ -803,7 +803,7 @@ Schema 校验采用 OpenCode 2.2.5 使用的 Draft 2020-12 语义。固定版本
 
 ### 输出预算
 
-输入（包括模板与图片）加请求输出预算必须符合有效上下文容量，超限返回 413 request_token_capacity_exceeded。max_output_tokens/max_tokens 包含思考、正文与工具调用。
+因果推理的输入包括模板与图片。若输入后连一个输出 token 都无法容纳，服务返回 413 `request_token_capacity_exceeded`。若仍有空间，服务会将过大的输出预算缩减到剩余容量。达到缩减后的上限时，响应沿用该协议的长度截断信号。max_output_tokens/max_tokens 包含思考、正文与工具调用。
 
 对于具有精确原生思考模板的 causal Qwen3.5/3.6/3.8 和 Gemma4/Unified，启用思考时会为正文/工具调用预留 min(floor(总输出预算/4),1024) token，另保留原生通道标记空间，其余用于思考。三套协议采用相同策略，不提高总预算，也不自动重试。关闭/不支持思考、DiffusionGemma 或不足以容纳通道标记的小额预算保留原行为。
 
@@ -863,7 +863,7 @@ IronMLX 扩展。客户端应按 HTTP status 和 `error.type` 判断错误类别
 | 404 | `model_not_found` | 未知或被禁用的模型 | 无 |
 | 409 | `load_cancelled`、`load_in_progress` | 所需的模型加载已被取消，或该模型正以其他设置加载；待其结束后重试 | 无 |
 | 413 | `request_body_too_large` | HTTP request body 超过 32 MiB | 无 |
-| 413 | `request_token_capacity_exceeded` | 输入 token 与请求输出预算超过模型上下文容量；`error.details` 提供容量明细 | 无 |
+| 413 | `request_token_capacity_exceeded` | 因果推理的输入未给输出留下空间，`error.details` 提供容量明细 | 无 |
 | 503 | `scheduler_queue_full`、`scheduler_unavailable`、`scheduler_reply_lost` | 调度器暂时不可用 | `5` 秒 |
 | 503 | `memory_budget_exceeded`、`memory_pressure`、`prefill_peak_unsafe`、`vision_prefill_peak_unsafe`、`cold_materialization_unsafe`、`prefix_store_backpressure` | 内存 governor 或存储背压暂时拒绝请求 | `5` 秒 |
 | 503 | `gpu_memory_insufficient`、`max_loaded_models_reached`、`model_memory_limit_exceeded`、`total_memory_limit_exceeded`、`kv_memory_budget_exceeded` | 内存或模型池暂时无法容纳请求所需的模型 | `5` 秒；加载使模型进入 failed 状态时无（见下文） |

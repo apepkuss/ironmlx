@@ -290,7 +290,7 @@ The JSON Schema contract is defined in [Common constraints](#json-schema).
 | `reasoning_effort` | string | No | Native template default; Inkling `medium` | Qwen3.8 low/medium/xhigh; Inkling none/minimal/low/medium/high/xhigh/max; requires matching template. |
 | `chat_template_kwargs` | object | No | — | IronMLX extension: supported template parameters such as enable_thinking. |
 
-When both budget fields are omitted or null, App and CLI multi-model serving use the selected model’s `default_max_output_tokens` (App **MAX OUTPUT TOKENS**), then fall back to 256. Fixed single-model CLI serving falls back to 256. Both supplied fields must be positive integers, even when the preferred field takes precedence. Input plus the effective output budget must fit the context capacity or the server returns 413. These budgets do not change **MAX CONTEXT TOKENS**. Penalties apply only to the current request and do not change model defaults; DiffusionGemma rejects nonzero penalties.
+When both budget fields are omitted or null, App and CLI multi-model serving use the selected model’s `default_max_output_tokens` (App **MAX OUTPUT TOKENS**), then fall back to 256. Fixed single-model CLI serving falls back to 256. Both supplied fields must be positive integers, even when the preferred field takes precedence. For causal inference the server caps the output budget at the space left after the prompt. It returns 413 if the prompt leaves no room for an output token. These budgets do not change **MAX CONTEXT TOKENS**. Penalties apply only to the current request and do not change model defaults; DiffusionGemma rejects nonzero penalties.
 
 ### Request example
 
@@ -731,7 +731,7 @@ Tool arguments and structured final answers use object-oriented API contracts. S
 
 ### Output budgets
 
-Input (including templates and images) plus requested output must fit the effective context capacity; excess returns 413 request_token_capacity_exceeded. max_output_tokens/max_tokens include reasoning, answer text and tool calls.
+For causal inference, input includes templates and images. If the input leaves no room for even one output token, the server returns 413 `request_token_capacity_exceeded`. Otherwise, the server reduces an oversized output budget to fit the remaining context. A reply that reaches the reduced limit uses the same length termination as any other reply that exhausts its budget. max_output_tokens/max_tokens include reasoning, answer text and tool calls.
 
 For causal Qwen3.5/3.6/3.8 and Gemma4/Unified with exact supported reasoning templates, enabled reasoning reserves min(floor(total_output_budget/4),1024) tokens for the answer/tool call plus native framing space. Remaining tokens are available for reasoning. The same policy applies across the three protocols. It does not enlarge the total budget or retry a request. Disabled/unsupported reasoning, DiffusionGemma and budgets too small for the framing retain their existing behavior.
 
