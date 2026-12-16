@@ -9358,6 +9358,22 @@ impl<M: Model> Scheduler<M> {
         saw_active && (active == 1 || all_greedy || rowwise_sampling)
     }
 
+    /// A rolling batch must obey the same sampling restrictions as a fresh
+    /// batch. Without per-row verification, every live row must be greedy.
+    pub(crate) fn rolling_speculative_sampling_eligible(
+        &self,
+        request: &GenerateRequest,
+        rowwise_sampling: bool,
+    ) -> bool {
+        rowwise_sampling
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .filter(|row| !row.finished)
+                .all(|row| request.sampler.is_pipelinable() && row.sampler.is_pipelinable())
+    }
+
     fn native_mtp_exact_verify_eligible_for_shape(
         &self,
         model: &M,
@@ -9520,6 +9536,11 @@ impl<M: Model> Scheduler<M> {
             self.mtp_at_batch_window_boundary(),
             "native MTP rolling qualification requires a batch-window boundary"
         );
+        if !self
+            .rolling_speculative_sampling_eligible(request, model.supports_rowwise_mtp_sampling())
+        {
+            return Ok(false);
+        }
         let active_rows = self
             .slots
             .iter()
@@ -20281,6 +20302,10 @@ impl<M: Model> Scheduler<M> {
                 self.phase
             ));
         }
+        anyhow::ensure!(
+            self.rolling_speculative_sampling_eligible(&req, model.supports_rowwise_mtp_sampling()),
+            "mtp rolling admission requires per-row verification for non-greedy requests"
+        );
         let id = self.admit(req)?;
         let row_idx = self
             .slots
@@ -20972,6 +20997,10 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
                 self.phase
             ));
         }
+        anyhow::ensure!(
+            self.rolling_speculative_sampling_eligible(&req, false),
+            "gemma4_drafter rolling admission requires per-row verification for non-greedy requests"
+        );
         let id = self.admit(req)?;
         let row_idx = self
             .slots
@@ -21530,6 +21559,15 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
                 Err(e)
             }
         }
+    }
+
+    pub(crate) fn retire_gemma4_drafter_at_batch_window_boundary(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.gemma4_drafter_at_batch_window_boundary(),
+            "Gemma4 drafter can retire only at a batch-window boundary"
+        );
+        self.gemma4_drafter_state = None;
+        Ok(())
     }
 
     pub fn gemma4_drafter_at_batch_window_boundary(&self) -> bool {
