@@ -1746,6 +1746,64 @@ fn pack_greedy_acceptance_on(
         .map_err(Into::into)
 }
 
+fn sample_mtp_first_tokens(
+    logits: &Array,
+    sampler: Sampler,
+    prompt: &[u32],
+    prng: &mut Array,
+    constraint: Option<&mut ironmlx_lm::core::constrained::ConstraintSession>,
+) -> Result<Vec<u32>> {
+    let masked = if let Some(constraint) = constraint {
+        let row = slice_logits_row(logits, 0)?;
+        Some(ironmlx_lm::core::constrained::apply_token_mask(
+            &row,
+            &constraint.compute_mask()?,
+        )?)
+    } else {
+        None
+    };
+    if sampler.temperature <= 0.0 && !sampler.is_pipelinable() {
+        let row = masked.as_ref().unwrap_or(logits).reshape([1, -1])?;
+        return ironmlx_core::sampler::greedy_penalized_batch(&sampler, &row, &[prompt]);
+    }
+    match masked {
+        Some(row) => Ok(vec![sampler.sample(&row, prompt, prng)?]),
+        None => sample_logits_positions(logits, sampler, prompt, prng),
+    }
+}
+
+fn resolve_mtp_target_logits(
+    draft_tokens: &[u32],
+    verified_logits: &Array,
+    sampler: Sampler,
+    history: &[u32],
+    prng_state: &mut Array,
+) -> Result<SpeculativeResolution> {
+    if sampler.is_pipelinable() {
+        let verified = sample_logits_positions(verified_logits, sampler, history, prng_state)?;
+        resolve_speculative_tokens(draft_tokens, &verified)
+    } else if sampler.temperature <= 0.0 {
+        // Position i sees the draft prefix up to i. Only rows through
+        // the first mismatch can be committed, so those prefixes are exact.
+        let mut tokens = history.to_vec();
+        tokens.extend_from_slice(draft_tokens);
+        let histories = (history.len()..=tokens.len())
+            .map(|end| &tokens[..end])
+            .collect::<Vec<_>>();
+        let rows = verified_logits.reshape([i32::try_from(histories.len())?, -1])?;
+        let verified = ironmlx_core::sampler::greedy_penalized_batch(&sampler, &rows, &histories)?;
+        resolve_speculative_tokens(draft_tokens, &verified)
+    } else {
+        resolve_exact_deterministic_target_logits(
+            draft_tokens,
+            verified_logits,
+            sampler,
+            history,
+            prng_state,
+        )
+    }
+}
+
 fn resolve_packed_greedy_acceptance(
     packed: &[u32],
     packed_stride: usize,
@@ -9263,7 +9321,7 @@ impl<M: Model> Scheduler<M> {
             return None;
         }
         let state = self.slots.iter().find_map(Option::as_ref)?;
-        (!state.finished && state.generated_tokens.is_empty() && !state.sampler.is_pipelinable())
+        (!state.finished && state.generated_tokens.is_empty() && state.sampler.temperature > 0.0)
             .then(|| NeuralExactRegime::new(source, state.prompt_ids.len(), state.sampler))
     }
 
@@ -14388,16 +14446,13 @@ impl<M: Model> Scheduler<M> {
                 add_elapsed_us(&mut stats.projection_us, projection_start);
                 let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
                 let sampling_start = Instant::now();
-                let first_tokens = if let Some(constraint) = next_constraint.as_mut() {
-                    let row_logits = slice_logits_row(&first_logits, 0)?;
-                    let row_logits = ironmlx_lm::core::constrained::apply_token_mask(
-                        &row_logits,
-                        &constraint.compute_mask()?,
-                    )?;
-                    vec![sampler.sample(&row_logits, &prompt_ids, &mut compact_prng)?]
-                } else {
-                    sample_logits_positions(&first_logits, sampler, &prompt_ids, &mut compact_prng)?
-                };
+                let first_tokens = sample_mtp_first_tokens(
+                    &first_logits,
+                    sampler,
+                    &prompt_ids,
+                    &mut compact_prng,
+                    next_constraint.as_mut(),
+                )?;
                 add_elapsed_us(&mut stats.sampling_us, sampling_start);
                 self.scatter_prng_state_from_rows(&[row_idx], &compact_prng)?;
                 *first_tokens
@@ -16682,7 +16737,8 @@ impl<M: Model> Scheduler<M> {
         // next: where the draft distribution is close to the target's, both
         // pick the same token. The target still samples every position from
         // its own distribution, so the output distribution does not change.
-        let mut coupled = if sampler.is_pipelinable() || draft_budget == 0 {
+        // At zero temperature the target alone needs to apply penalties.
+        let mut coupled = if sampler.temperature <= 0.0 || draft_budget == 0 {
             None
         } else {
             let mut peek = compact_prng.clone();
@@ -16931,7 +16987,9 @@ impl<M: Model> Scheduler<M> {
                 )?;
                 add_elapsed_us(&mut stats.projection_us, projection_start);
                 let sampling_start = Instant::now();
-                let settled = if speculative_masks.is_none() && !sampler.requires_sampling_history()
+                let settled = if sampler.temperature > 0.0
+                    && speculative_masks.is_none()
+                    && !sampler.requires_sampling_history()
                 {
                     // Nothing of the window has been read back yet: the
                     // target's candidates, the uniforms, the draft and the
@@ -16971,7 +17029,7 @@ impl<M: Model> Scheduler<M> {
                     } else {
                         verified_logits
                     };
-                    let resolution = resolve_exact_deterministic_target_logits(
+                    let resolution = resolve_mtp_target_logits(
                         &draft_tokens,
                         &verified_logits,
                         sampler,
@@ -20684,19 +20742,15 @@ impl<M: Model> Scheduler<M> {
         add_elapsed_us(&mut stats.projection_us, projection_start);
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
         let sampling_start = Instant::now();
-        let first_tokens = if let Some(constraint) = self.slots[row_idx]
-            .as_mut()
-            .and_then(|state| state.constraint.as_mut())
-        {
-            let row_logits = slice_logits_row(&first_logits, 0)?;
-            let row_logits = ironmlx_lm::core::constrained::apply_token_mask(
-                &row_logits,
-                &constraint.compute_mask()?,
-            )?;
-            vec![sampler.sample(&row_logits, &prompt_ids, &mut compact_prng)?]
-        } else {
-            sample_logits_positions(&first_logits, sampler, &prompt_ids, &mut compact_prng)?
-        };
+        let first_tokens = sample_mtp_first_tokens(
+            &first_logits,
+            sampler,
+            &prompt_ids,
+            &mut compact_prng,
+            self.slots[row_idx]
+                .as_mut()
+                .and_then(|state| state.constraint.as_mut()),
+        )?;
         add_elapsed_us(&mut stats.sampling_us, sampling_start);
         self.scatter_prng_state_from_rows(&[row_idx], &compact_prng)?;
         let first_token = *first_tokens
@@ -21324,19 +21378,15 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
         add_elapsed_us(&mut stats.projection_us, projection_start);
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
         let sampling_start = Instant::now();
-        let first_tokens = if let Some(constraint) = self.slots[row_idx]
-            .as_mut()
-            .and_then(|state| state.constraint.as_mut())
-        {
-            let row_logits = slice_logits_row(&first_logits, 0)?;
-            let row_logits = ironmlx_lm::core::constrained::apply_token_mask(
-                &row_logits,
-                &constraint.compute_mask()?,
-            )?;
-            vec![sampler.sample(&row_logits, &prompt_ids, &mut compact_prng)?]
-        } else {
-            sample_logits_positions(&first_logits, sampler, &prompt_ids, &mut compact_prng)?
-        };
+        let first_tokens = sample_mtp_first_tokens(
+            &first_logits,
+            sampler,
+            &prompt_ids,
+            &mut compact_prng,
+            self.slots[row_idx]
+                .as_mut()
+                .and_then(|state| state.constraint.as_mut()),
+        )?;
         add_elapsed_us(&mut stats.sampling_us, sampling_start);
         self.scatter_prng_state_from_rows(&[row_idx], &compact_prng)?;
         let first_token = *first_tokens
@@ -22307,19 +22357,15 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
         add_elapsed_us(&mut stats.projection_us, projection_start);
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
         let sampling_start = Instant::now();
-        let first_tokens = if let Some(constraint) = self.slots[row_idx]
-            .as_mut()
-            .and_then(|state| state.constraint.as_mut())
-        {
-            let row_logits = slice_logits_row(&first_logits, 0)?;
-            let row_logits = ironmlx_lm::core::constrained::apply_token_mask(
-                &row_logits,
-                &constraint.compute_mask()?,
-            )?;
-            vec![sampler.sample(&row_logits, &prompt_ids, &mut compact_prng)?]
-        } else {
-            sample_logits_positions(&first_logits, sampler, &prompt_ids, &mut compact_prng)?
-        };
+        let first_tokens = sample_mtp_first_tokens(
+            &first_logits,
+            sampler,
+            &prompt_ids,
+            &mut compact_prng,
+            self.slots[row_idx]
+                .as_mut()
+                .and_then(|state| state.constraint.as_mut()),
+        )?;
         add_elapsed_us(&mut stats.sampling_us, sampling_start);
         self.scatter_prng_state_from_rows(&[row_idx], &compact_prng)?;
         let first_token = *first_tokens.first().ok_or_else(|| {
@@ -23279,7 +23325,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             .min(effective_max_draft_tokens)
             .min(remaining);
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
-        let mut draft_prng = if sampler.is_pipelinable() {
+        let mut draft_prng = if sampler.temperature <= 0.0 {
             None
         } else {
             Some(split_speculative_draft_prng(&mut compact_prng)?)
@@ -23407,19 +23453,13 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
         };
         add_elapsed_us(&mut stats.projection_us, projection_start);
         let sampling_start = Instant::now();
-        let resolution = if sampler.is_pipelinable() {
-            let verified_tokens =
-                sample_logits_positions(&verified_logits, sampler, &history, &mut compact_prng)?;
-            resolve_speculative_tokens(&draft_tokens, &verified_tokens)?
-        } else {
-            resolve_exact_deterministic_target_logits(
-                &draft_tokens,
-                &verified_logits,
-                sampler,
-                &history,
-                &mut compact_prng,
-            )?
-        };
+        let resolution = resolve_mtp_target_logits(
+            &draft_tokens,
+            &verified_logits,
+            sampler,
+            &history,
+            &mut compact_prng,
+        )?;
         add_elapsed_us(&mut stats.sampling_us, sampling_start);
         let accepted_draft_len = resolution.accepted_draft_len;
         let rollback_count = usize::from(resolution.needs_rollback);
@@ -23571,7 +23611,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             } else {
                 output.logits.clone()
             };
-            let (next_token, distribution) = if sampler.is_pipelinable() {
+            let (next_token, distribution) = if sampler.temperature <= 0.0 {
                 sample_draft_logits_position(&logits, sampler, &draft_history, None)?
             } else {
                 sample_draft_logits_position_with_uniform(
@@ -27395,6 +27435,106 @@ mod tests {
         assert_eq!(stats.rollback_count, 0);
         assert_eq!(stats.draft_host_sync_count, 0);
         assert_eq!(stats.verify_accept_host_sync_count, stats.windows);
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn mtp_zero_temperature_penalties_follow_accepted_history_without_rng() -> anyhow::Result<()> {
+        let mut s = Scheduler::<ScriptedMtpSchedulerModel>::new(
+            1,
+            128,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )?;
+        // The scripted winner has logit 100. Token 4 wins by one at
+        // count 49, then loses by one after the first draft is accepted.
+        let sampler = Sampler::greedy()
+            .with_frequency_penalty(2.0)
+            .with_presence_penalty(1.0);
+        let mut request = mtp_req(vec![4; 49], 3);
+        request.stop_token_ids.clear();
+        request.sampler = sampler;
+        let id = s.admit(request)?;
+        assert!(s
+            .fresh_neural_exact_qualification_regime(NeuralExactSource::QwenMtp)
+            .is_none());
+        let key = s.prng_key_for_row(0)?;
+        let model = ScriptedMtpSchedulerModel::new(3, vec![4, 4], vec![vec![4, 4, 5]]);
+        let cfg = MtpSpeculativeConfig::new(2, sampler)?;
+        s.prefill_admitted_mtp_single(&model, &FakeMtpHead, cfg)?;
+        s.step_mtp_single(&model, &FakeMtpHead)?;
+        s.step_mtp_single(&model, &FakeMtpHead)?;
+        // The ordinary configured sampler breaks equal scores toward the last token.
+        assert_eq!(s.get(id).unwrap().generated_tokens, [3, 4, 31]);
+        assert_eq!(s.prng_key_for_row(0)?, key);
+        let stats = s.mtp_stats().unwrap();
+        assert_eq!(stats.drafted_tokens, 2);
+        assert_eq!(stats.accepted_draft_tokens, 1);
+        assert_eq!(stats.rollback_count, 1);
+        assert_eq!(stats.exact_sampling_windows, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires IRONMLX_QWEN4_SNAPSHOT with embedded MTP and an Apple GPU"]
+    #[serial(mlx_metal)]
+    fn qwen4_mtp_zero_temperature_matches_ordinary_token_ids() -> anyhow::Result<()> {
+        use ironmlx_lm::core::{residency::ResidentWeightsMode, tokenizer::Tokenizer};
+        use ironmlx_lm::models::qwen4_moe::{
+            load_plan::{Qwen4LoadPlan, Qwen4LoadRequest},
+            mtp::embedded_weight_bytes,
+        };
+
+        let path = std::path::PathBuf::from(std::env::var("IRONMLX_QWEN4_SNAPSHOT")?);
+        let req = Qwen4LoadRequest::new(92 << 30, 1, 4096, 2048, embedded_weight_bytes(&path)?)
+            .with_environment()?;
+        let plan = Qwen4LoadPlan::inspect(&path, &req)?;
+        let loader = plan.open_loader(&path)?;
+        let model = plan.build_model(&loader, ResidentWeightsMode::Auto)?;
+        let head = model.load_mtp_head(&ironmlx_lm::core::Loader::open_mtp(&path)?)?;
+        let prompt = Tokenizer::from_model_dir(&path)?.encode(
+            "Complete the sequence: red blue red blue red blue red blue",
+            false,
+        )?;
+        let generate = |sampler: Sampler, mtp: bool| -> anyhow::Result<Vec<u32>> {
+            let mut scheduler = Scheduler::new(1, 4096, model.model_meta())?;
+            let mut request = mtp_req(prompt.clone(), 32);
+            request.sampler = sampler;
+            request.stop_token_ids.clear();
+            let id = scheduler.admit(request)?;
+            if mtp {
+                let cfg = MtpSpeculativeConfig::new(2, sampler)?;
+                scheduler.prefill_admitted_mtp_single(&model, &head, cfg)?;
+                for _ in 1..32 {
+                    scheduler.step_mtp_single(&model, &head)?;
+                }
+                assert!(scheduler.mtp_stats().unwrap().drafted_tokens > 0);
+            } else {
+                scheduler.prefill_admitted(&model)?;
+                for _ in 1..32 {
+                    scheduler.step(&model)?;
+                }
+            }
+            let tokens = scheduler.get(id).unwrap().generated_tokens.clone();
+            assert_eq!(tokens.len(), 32);
+            Ok(tokens)
+        };
+        let greedy = Sampler::greedy();
+        for sampler in [
+            greedy,
+            greedy.with_frequency_penalty(0.5),
+            greedy.with_presence_penalty(1.0),
+            greedy.with_repetition_penalty(1.1),
+            greedy
+                .with_frequency_penalty(0.5)
+                .with_presence_penalty(-0.25)
+                .with_repetition_penalty(1.1),
+        ] {
+            let ordinary = generate(sampler, false)?;
+            let accelerated = generate(sampler, true)?;
+            eprintln!("{sampler:?} ordinary={ordinary:?} mtp={accelerated:?}");
+            assert_eq!(accelerated, ordinary, "{sampler:?}");
+        }
+        Ok(())
     }
 
     #[test]
