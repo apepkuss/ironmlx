@@ -12,7 +12,13 @@ use mlx::Array;
 /// instead of being computed. The engine records it while prefilling; the
 /// handle the admission returns reads it once generation has begun.
 #[derive(Debug, Clone, Default)]
-pub struct CachedPromptTokens(Arc<AtomicU32>);
+pub struct CachedPromptTokens(Arc<PrefixUsage>);
+
+#[derive(Debug, Default)]
+struct PrefixUsage {
+    restored: AtomicU32,
+    saved: AtomicU32,
+}
 
 impl CachedPromptTokens {
     pub fn new(tokens: usize) -> Self {
@@ -24,11 +30,27 @@ impl CachedPromptTokens {
     /// Restores that extend an earlier one keep the longest.
     pub fn record(&self, tokens: usize) {
         self.0
+            .restored
             .fetch_max(u32::try_from(tokens).unwrap_or(u32::MAX), Ordering::Relaxed);
     }
 
     pub fn get(&self) -> u32 {
-        self.0.load(Ordering::Relaxed)
+        self.0.restored.load(Ordering::Relaxed)
+    }
+
+    /// A prefix can be saved at several checkpoints and in multiple tiers.
+    /// Count the longest accepted prefix once, excluding restored tokens.
+    pub fn record_save(&self, tokens: usize) {
+        self.0
+            .saved
+            .fetch_max(u32::try_from(tokens).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+
+    pub fn created(&self) -> u32 {
+        self.0
+            .saved
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.get())
     }
 }
 

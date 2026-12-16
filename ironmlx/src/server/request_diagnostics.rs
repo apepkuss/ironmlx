@@ -424,7 +424,7 @@ mod tests {
     fn messages_covers_system_images_tool_results_thinking_and_output() {
         check::<MessagesRequest>(
             json!({
-                "system":[{"type":"text","text":"PRIVATE_PAYLOAD","cache_control":{}}],
+                "system":[{"type":"text","text":"PRIVATE_PAYLOAD","cache_control":{"type":"ephemeral"},"system_extra":true}],
                 "messages":[
                     {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{"PRIVATE_PAYLOAD":true},"extra":true}],"extra":true},
                     {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[{"type":"text","text":"PRIVATE_PAYLOAD","extra":true},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"PRIVATE_PAYLOAD","extra":true},"extra":true}],"extra":true}]}
@@ -435,7 +435,7 @@ mod tests {
                 "output_config":{"format":{"type":"json_schema","schema":{"PRIVATE_PAYLOAD":true},"extra":true},"extra":true}
             }),
             &[
-                "/system/0/cache_control",
+                "/system/0/system_extra",
                 "/messages/0/extra",
                 "/messages/0/content/0/extra",
                 "/messages/1/content/0/extra",

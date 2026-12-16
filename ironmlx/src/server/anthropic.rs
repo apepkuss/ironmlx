@@ -8,6 +8,7 @@
 
 use std::time::Instant;
 
+use super::generation_options::{validate_stop, IronMlxOptions, OutputConfig, Sampling};
 #[cfg(test)]
 use axum::http::header;
 use axum::{
@@ -17,9 +18,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use ironmlx_runtime::core::generation_types::CachedPromptTokens;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
 
 #[cfg(test)]
 use super::image_input::ImageRequestBudget;
@@ -137,23 +138,46 @@ enum AnthropicImageSource {
     Base64 { media_type: String, data: String },
 }
 
+/// Local automatic prefix caching accepts ephemeral hints. No remote TTL
+/// or exact block boundary is promised by the local cache.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: CacheKind,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CacheKind {
+    Ephemeral,
+}
+
 /// Anthropic native content block.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum AnthropicContentPart {
     Text {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
         text: String,
     },
     Image {
         source: AnthropicImageSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     ToolUse {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
         name: String,
         input: serde_json::Value,
     },
     ToolResult {
         tool_use_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
         #[serde(default)]
         content: Option<AnthropicToolResultContent>,
         #[serde(default)]
@@ -192,11 +216,17 @@ enum AnthropicSystemPrompt {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum AnthropicSystemPart {
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct AnthropicToolDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
     name: String,
     #[serde(default)]
     description: Option<String>,
@@ -361,6 +391,8 @@ pub(crate) struct AnthropicMessage {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct MessagesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
     #[serde(default)]
     pub model: Option<String>,
     pub(crate) messages: Vec<AnthropicMessage>,
@@ -383,6 +415,22 @@ pub struct MessagesRequest {
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub ironmlx: Option<IronMlxOptions>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
+    #[serde(default)]
+    pub stop_sequences: Vec<String>,
+    #[serde(default)]
     pub top_k: Option<i32>,
 }
 
@@ -394,22 +442,20 @@ impl MessagesRequest {
     }
 
     fn validate_sampling(&self) -> anyhow::Result<()> {
-        if let Some(temperature) = self.temperature {
-            anyhow::ensure!(
-                temperature.is_finite() && (0.0..=1.0).contains(&temperature),
-                "temperature must be finite and between 0 and 1"
-            );
-        }
-        if let Some(top_p) = self.top_p {
-            anyhow::ensure!(
-                top_p.is_finite() && top_p > 0.0 && top_p <= 1.0,
-                "top_p must be finite and in (0, 1]"
-            );
-        }
-        if let Some(top_k) = self.top_k {
-            anyhow::ensure!(top_k > 0, "top_k must be greater than zero");
-        }
-        Ok(())
+        Sampling::from(self).validate(1.0)?;
+        anyhow::ensure!(
+            matches!(
+                self.service_tier.as_deref(),
+                None | Some("auto" | "standard_only")
+            ),
+            "service_tier must be auto or standard_only"
+        );
+        validate_stop(
+            &self.stop_sequences,
+            self.output_config
+                .as_ref()
+                .is_some_and(|c| c.format.is_some()),
+        )
     }
 
     pub(crate) fn validate_topology_contract(&self) -> anyhow::Result<()> {
@@ -452,9 +498,31 @@ fn default_max_tokens() -> usize {
 #[derive(Debug, Serialize)]
 struct Usage {
     input_tokens: u32,
+    cache_read_input_tokens: u32,
+    cache_creation_input_tokens: u32,
     output_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_tokens_details: Option<OutputTokensDetails>,
+}
+
+impl Usage {
+    fn new(
+        total: u32,
+        cache: &CachedPromptTokens,
+        output_tokens: u32,
+        thinking_tokens: u32,
+    ) -> Self {
+        let read = cache.get().min(total);
+        let created = cache.created().min(total - read);
+        Self {
+            input_tokens: total - read - created,
+            cache_read_input_tokens: read,
+            cache_creation_input_tokens: created,
+            output_tokens,
+            output_tokens_details: (thinking_tokens > 0)
+                .then_some(OutputTokensDetails { thinking_tokens }),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -509,29 +577,7 @@ fn validate_thinking_signature(thinking: &str, signature: &str) -> anyhow::Resul
 }
 
 fn build_sampler(req: &MessagesRequest, defaults: SamplingDefaults) -> Sampler {
-    let mut s = Sampler::greedy();
-    if let Some(t) = req.temperature.or(defaults.temperature) {
-        if t > 0.0 {
-            s = s.with_temperature(t);
-        }
-    }
-    if let Some(p) = req.top_p.or(defaults.top_p) {
-        if p > 0.0 && p <= 1.0 {
-            s = s.with_top_p(p);
-        }
-    }
-    if let Some(k) = req.top_k.or(defaults.top_k) {
-        if k > 0 {
-            s = s.with_top_k(k);
-        }
-    }
-    if let Some(penalty) = defaults.repetition_penalty {
-        if penalty > 0.0 && penalty != 1.0 {
-            s = s.with_repetition_penalty(penalty);
-        }
-    }
-    // Messages requests carry no seed: each samples on its own.
-    s.with_seed(super::openai::fresh_request_seed())
+    Sampling::from(req).build(defaults)
 }
 
 struct ToolResponseContext {
@@ -540,7 +586,7 @@ struct ToolResponseContext {
     constraint_options: ToolConstraintOptions,
     output_schema: Option<serde_json::Value>,
     output_format: StructuredOutputFormat,
-    native_output: Option<NativeOutputDecoderConfig>,
+    native_output: OutputConfig,
 }
 
 impl ToolResponseContext {
@@ -621,7 +667,7 @@ fn system_message(system: AnthropicSystemPrompt) -> ChatMessage {
         AnthropicSystemPrompt::Parts(parts) => parts
             .into_iter()
             .map(|part| match part {
-                AnthropicSystemPart::Text { text } => text,
+                AnthropicSystemPart::Text { text, .. } => text,
             })
             .collect(),
     };
@@ -640,14 +686,15 @@ fn normalize_user_message(content: AnthropicContent) -> anyhow::Result<Vec<ChatM
     let mut ordinary = Vec::new();
     for part in parts {
         match part {
-            AnthropicContentPart::Text { text } => ordinary.push(ContentPart::Text { text }),
-            AnthropicContentPart::Image { source } => ordinary.push(ContentPart::ImageUrl {
+            AnthropicContentPart::Text { text, .. } => ordinary.push(ContentPart::Text { text }),
+            AnthropicContentPart::Image { source, .. } => ordinary.push(ContentPart::ImageUrl {
                 image_url: image_source_to_openai(source),
             }),
             AnthropicContentPart::ToolResult {
                 tool_use_id,
                 content,
                 is_error,
+                ..
             } => {
                 anyhow::ensure!(
                     ordinary.is_empty(),
@@ -697,7 +744,7 @@ fn normalize_assistant_message(content: AnthropicContent) -> anyhow::Result<Chat
     let mut saw_visible_content = false;
     for part in parts {
         match part {
-            AnthropicContentPart::Text { text: delta } => {
+            AnthropicContentPart::Text { text: delta, .. } => {
                 anyhow::ensure!(
                     !saw_tool_use,
                     "assistant text blocks cannot follow a tool_use block"
@@ -705,7 +752,9 @@ fn normalize_assistant_message(content: AnthropicContent) -> anyhow::Result<Chat
                 saw_visible_content = true;
                 text.push_str(&delta);
             }
-            AnthropicContentPart::ToolUse { id, name, input } => {
+            AnthropicContentPart::ToolUse {
+                id, name, input, ..
+            } => {
                 anyhow::ensure!(input.is_object(), "tool_use.input must be a JSON object");
                 saw_visible_content = true;
                 saw_tool_use = true;
@@ -882,9 +931,14 @@ impl MessagesRequest {
             max_completion_tokens: None,
             temperature: self.temperature,
             top_p: self.top_p,
-            frequency_penalty: None,
-            presence_penalty: None,
-            seed: None,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            repetition_penalty: self.repetition_penalty,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            seed: self.seed,
+            ironmlx: self.ironmlx,
+            stop: Some(super::generation_options::Stop::Many(self.stop_sequences)),
             reasoning_effort: None,
             chat_template_kwargs: self.thinking.as_ref().map(|thinking| {
                 let mut kwargs = thinking.template_kwargs(reasoning_effort);
@@ -951,11 +1005,11 @@ pub(crate) fn decode_anthropic_messages(
             AnthropicContent::Parts(ps) => {
                 for p in ps {
                     match p {
-                        AnthropicContentPart::Text { text } => {
+                        AnthropicContentPart::Text { text, .. } => {
                             budget.add_text(&text)?;
                             parts.push(DecodedPart::Text(text));
                         }
-                        AnthropicContentPart::Image { source } => {
+                        AnthropicContentPart::Image { source, .. } => {
                             let AnthropicImageSource::Base64 { media_type, data } = source;
                             let bytes = budget.decode_base64(&media_type, &data)?;
                             parts.push(DecodedPart::Image(bytes));
@@ -996,6 +1050,7 @@ where
     if let Err(error) = req.validate_sampling() {
         return anthropic_error_response(StatusCode::BAD_REQUEST, format!("{error:#}"));
     }
+    let priority = req.ironmlx.unwrap_or_default().priority(None);
     let sampler = build_sampler(&req, state.sampling_defaults);
     let req = match req.into_chat_request_for_dialect(state.tokenizer.native_output_dialect()) {
         Ok(req) => req,
@@ -1119,8 +1174,9 @@ where
             );
         }
     };
+    let native_output = OutputConfig::new(native_output, req.stop);
     let request = GenerateRequest {
-        priority: Default::default(),
+        priority,
         prompt_ids,
         max_new_tokens: max_tokens,
         sampler,
@@ -1201,6 +1257,7 @@ pub(crate) async fn messages_with_gemma4_drafter_state(
     if let Err(error) = req.validate_sampling() {
         return anthropic_error_response(StatusCode::BAD_REQUEST, format!("{error:#}"));
     }
+    let priority = req.ironmlx.unwrap_or_default().priority(None);
     let sampler = build_sampler(&req, state.base.sampling_defaults);
     let req = match req.into_chat_request() {
         Ok(req) => req,
@@ -1326,8 +1383,9 @@ pub(crate) async fn messages_with_gemma4_drafter_state(
             );
         }
     };
+    let native_output = OutputConfig::new(native_output, req.stop);
     let request = GenerateRequest {
-        priority: Default::default(),
+        priority,
         prompt_ids,
         max_new_tokens: max_tokens,
         sampler,
@@ -1396,6 +1454,8 @@ pub(crate) async fn messages_with_gemma4_drafter_state(
 
 #[derive(Debug)]
 struct ParsedToolOutput {
+    cache: CachedPromptTokens,
+    stop_sequence: Option<String>,
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
@@ -1491,15 +1551,18 @@ fn tool_unary_response(
         role: "assistant",
         content,
         model: model_id,
-        stop_reason: Some(output.finish_reason),
-        stop_sequence: None,
-        usage: Usage {
+        stop_reason: Some(if output.stop_sequence.is_some() {
+            "stop_sequence"
+        } else {
+            output.finish_reason
+        }),
+        stop_sequence: output.stop_sequence,
+        usage: Usage::new(
             input_tokens,
-            output_tokens: output.completion_tokens,
-            output_tokens_details: (output.thinking_tokens > 0).then_some(OutputTokensDetails {
-                thinking_tokens: output.thinking_tokens,
-            }),
-        },
+            &output.cache,
+            output.completion_tokens,
+            output.thinking_tokens,
+        ),
     })
     .into_response()
 }
@@ -1524,6 +1587,8 @@ pub(crate) fn collected_response(
         model_id,
         input_tokens,
         ParsedToolOutput {
+            cache: CachedPromptTokens::default(),
+            stop_sequence: None,
             content: output.content.unwrap_or_default(),
             reasoning: output.reasoning,
             tool_calls: output.tool_calls,
@@ -1553,6 +1618,8 @@ fn utf8_fragments(value: &str, max_bytes: usize) -> Vec<&str> {
 }
 
 pub(crate) struct ToolStreamEncoder {
+    cache: CachedPromptTokens,
+    stop_sequence: Option<String>,
     message_id: String,
     model_id: String,
     input_tokens: u32,
@@ -1576,6 +1643,8 @@ impl ToolStreamEncoder {
             message_id,
             model_id,
             input_tokens,
+            cache: CachedPromptTokens::default(),
+            stop_sequence: None,
             next_index: 0,
             open_thinking: None,
             open_text_index: None,
@@ -1599,7 +1668,7 @@ impl ToolStreamEncoder {
                     "model": self.model_id,
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": {"input_tokens": self.input_tokens, "output_tokens": 0}
+                    "usage": Usage::new(self.input_tokens, &self.cache, 0, 0)
                 }
             }),
         )
@@ -1798,19 +1867,22 @@ impl ToolStreamEncoder {
             !self.call_names.is_empty(),
             stop_reason,
         )?;
-        let usage = if thinking_tokens > 0 {
-            serde_json::json!({
-                "output_tokens": output_tokens,
-                "output_tokens_details": {"thinking_tokens": thinking_tokens}
-            })
+        let usage = Usage::new(
+            self.input_tokens,
+            &self.cache,
+            output_tokens,
+            thinking_tokens,
+        );
+        let stop_reason = if self.stop_sequence.is_some() {
+            "stop_sequence"
         } else {
-            serde_json::json!({"output_tokens": output_tokens})
+            stop_reason
         };
         frames.push(format_event(
             "message_delta",
             &serde_json::json!({
                 "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+                "delta": {"stop_reason": stop_reason, "stop_sequence": self.stop_sequence},
                 "usage": usage
             }),
         ));
@@ -1840,21 +1912,6 @@ where
     }
 }
 
-async fn admit_tool_request<M>(
-    state: &AppState<M>,
-    request: GenerateRequest,
-) -> std::result::Result<
-    mpsc::UnboundedReceiver<ironmlx_runtime::core::scheduler::StepEvent>,
-    Response,
->
-where
-    M: Model + DenseVlMethods + Send + 'static,
-{
-    admit_request(state, request)
-        .await
-        .map(|AdmitReply { event_rx, .. }| event_rx)
-}
-
 async fn serve_via_scheduler_tools_unary<M>(
     state: AppState<M>,
     request: GenerateRequest,
@@ -1867,8 +1924,12 @@ where
 {
     let started_at = Instant::now();
     let id = gen_msg_id();
-    let mut event_rx = match admit_tool_request(&state, request).await {
-        Ok(event_rx) => event_rx,
+    let AdmitReply {
+        mut event_rx,
+        cached_prompt_tokens,
+        ..
+    } = match admit_request(&state, request).await {
+        Ok(reply) => reply,
         Err(response) => return response,
     };
     let decoder_config = context.decoder_config();
@@ -1878,9 +1939,9 @@ where
     let mut decoder = match GeneratedOutputDecoder::new_with_native(
         &state.tokenizer,
         Some(decoder_config),
-        native_output,
+        native_output.native,
     ) {
-        Ok(decoder) => decoder,
+        Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
         Err(error) => {
             return anthropic_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1890,6 +1951,8 @@ where
     };
     let mut performance = state.record_request_started(input_tokens, started_at, "/v1/messages");
     let mut output = ParsedToolOutput {
+        cache: CachedPromptTokens::default(),
+        stop_sequence: None,
         content: String::new(),
         reasoning: String::new(),
         tool_calls: Vec::new(),
@@ -1928,7 +1991,7 @@ where
                 format!("{error:#}"),
             );
         }
-        if let Some(reason) = event.finish_reason {
+        if let Some(reason) = decoder.finish_reason(event.finish_reason) {
             model_finish = reason;
             finished = true;
             break;
@@ -1957,6 +2020,8 @@ where
         return anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"));
     }
     performance.complete();
+    output.cache = cached_prompt_tokens;
+    output.stop_sequence = decoder.matched_stop().map(str::to_owned);
     tool_unary_response(id, model_id, input_tokens, output, output_format)
 }
 
@@ -1971,8 +2036,12 @@ where
     M: Model + DenseVlMethods + Send + 'static,
 {
     let started_at = Instant::now();
-    let mut event_rx = match admit_tool_request(&state, request).await {
-        Ok(event_rx) => event_rx,
+    let AdmitReply {
+        mut event_rx,
+        cached_prompt_tokens,
+        ..
+    } = match admit_request(&state, request).await {
+        Ok(reply) => reply,
         Err(response) => return response,
     };
     let decoder_config = context.decoder_config();
@@ -1987,18 +2056,16 @@ where
         let mut decoder = match GeneratedOutputDecoder::new_with_native(
             &tokenizer,
             Some(decoder_config),
-            native_output,
+            native_output.native,
         ) {
-            Ok(decoder) => decoder,
+            Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
             Err(error) => {
                 let _ = tx.send(Ok(format_stream_error(&error))).await;
                 return;
             }
         };
         let mut encoder = ToolStreamEncoder::new(message_id, model_id, input_tokens, output_format);
-        if tx.send(Ok(encoder.message_start())).await.is_err() {
-            return;
-        }
+        encoder.cache = cached_prompt_tokens;
         let mut output_tokens = 0_u32;
         let mut thinking_tokens = 0_u32;
         let mut model_finish = "stop";
@@ -2006,6 +2073,11 @@ where
         while let Some(event) =
             super::api_transport::recv_or_disconnect(&disconnect, &mut event_rx).await
         {
+            // Ordinary and MTP admissions precede prefill. The first event
+            // makes the per-request prefix usage final for message_start.
+            if output_tokens == 0 && tx.send(Ok(encoder.message_start())).await.is_err() {
+                return;
+            }
             if let Some(error) = event.error {
                 let _ = tx
                     .send(Ok(format_stream_error(&anyhow::Error::new(error))))
@@ -2041,7 +2113,7 @@ where
                     return;
                 }
             }
-            if let Some(reason) = event.finish_reason {
+            if let Some(reason) = decoder.finish_reason(event.finish_reason) {
                 model_finish = reason;
                 finished = true;
                 break;
@@ -2071,6 +2143,7 @@ where
                 return;
             }
         }
+        encoder.stop_sequence = decoder.matched_stop().map(str::to_owned);
         let frames = match encoder.finish(&constraint_options, output_tokens, thinking_tokens) {
             Ok(frames) => frames,
             Err(error) => {
@@ -2105,7 +2178,7 @@ where
         model_id,
         input_tokens,
         StructuredOutputFormat::Text,
-        None,
+        OutputConfig::default(),
     )
     .await
 }
@@ -2116,7 +2189,7 @@ async fn serve_via_scheduler_stream_with_output_format<M>(
     model_id: String,
     input_tokens: u32,
     output_format: StructuredOutputFormat,
-    native_output: Option<NativeOutputDecoderConfig>,
+    native_output: OutputConfig,
 ) -> Response
 where
     M: Model + DenseVlMethods + Send + 'static,
@@ -2128,6 +2201,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
         ..
     } = match admit_request(&state, request).await {
         Ok(reply) => reply,
@@ -2143,8 +2217,8 @@ where
 
     tokio::spawn(async move {
         let mut decoder =
-            match GeneratedOutputDecoder::new_with_native(&tokenizer, None, native_output) {
-                Ok(decoder) => decoder,
+            match GeneratedOutputDecoder::new_with_native(&tokenizer, None, native_output.native) {
+                Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
                 Err(error) => {
                     let _ = tx.send(Ok(format_stream_error(&error))).await;
                     return;
@@ -2156,15 +2230,18 @@ where
             input_tokens,
             output_format,
         );
-        if tx.send(Ok(encoder.message_start())).await.is_err() {
-            return;
-        }
+        encoder.cache = cached_prompt_tokens;
         let mut output_tokens: u32 = 0;
         let mut thinking_tokens: u32 = 0;
         let mut finished = false;
         while let Some(ev) =
             super::api_transport::recv_or_disconnect(&disconnect, &mut event_rx).await
         {
+            // Ordinary and MTP admissions precede prefill. The first event
+            // makes the per-request prefix usage final for message_start.
+            if output_tokens == 0 && tx.send(Ok(encoder.message_start())).await.is_err() {
+                return;
+            }
             if let Some(error) = ev.error {
                 let _ = tx
                     .send(Ok(format_stream_error(&anyhow::Error::new(error))))
@@ -2185,7 +2262,7 @@ where
             if ev.finish_reason != Some("stop") && decoder.last_token_was_reasoning() {
                 thinking_tokens += 1;
             }
-            if let Some(reason) = ev.finish_reason {
+            if let Some(reason) = decoder.finish_reason(ev.finish_reason) {
                 match decoder.finish(reason) {
                     Ok(tail) => events.extend(tail),
                     Err(error) => {
@@ -2209,7 +2286,7 @@ where
             }
             output_tokens += 1;
             performance.record_output_tokens(1);
-            if ev.finish_reason.is_some() {
+            if decoder.finish_reason(ev.finish_reason).is_some() {
                 break;
             }
         }
@@ -2218,6 +2295,7 @@ where
             let _ = tx.send(Ok(format_stream_error(&error))).await;
             return;
         }
+        encoder.stop_sequence = decoder.matched_stop().map(str::to_owned);
         let frames = match encoder.finish(
             &ToolConstraintOptions::default(),
             output_tokens,
@@ -2246,7 +2324,7 @@ async fn serve_via_scheduler_unary_with_output_format<M>(
     model_id: String,
     input_tokens: u32,
     output_format: StructuredOutputFormat,
-    native_output: Option<NativeOutputDecoderConfig>,
+    native_output: OutputConfig,
 ) -> Response
 where
     M: Model + DenseVlMethods + Send + 'static,
@@ -2258,6 +2336,7 @@ where
     let AdmitReply {
         request_id: _,
         mut event_rx,
+        cached_prompt_tokens,
         ..
     } = match admit_request(&state, request).await {
         Ok(reply) => reply,
@@ -2267,11 +2346,14 @@ where
 
     // 2. Drain committed tokens through the protocol-neutral decoder.
     let mut decoder =
-        match GeneratedOutputDecoder::new_with_native(&state.tokenizer, None, native_output) {
-            Ok(decoder) => decoder,
+        match GeneratedOutputDecoder::new_with_native(&state.tokenizer, None, native_output.native)
+        {
+            Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
             Err(error) => return generation_err_to_response(error),
         };
     let mut output = ParsedToolOutput {
+        cache: CachedPromptTokens::default(),
+        stop_sequence: None,
         content: String::new(),
         reasoning: String::new(),
         tool_calls: Vec::new(),
@@ -2297,7 +2379,7 @@ where
         if let Err(error) = events.and_then(|events| collect_tool_events(&mut output, events)) {
             return generation_err_to_response(error);
         }
-        if let Some(reason) = ev.finish_reason {
+        if let Some(reason) = decoder.finish_reason(ev.finish_reason) {
             if let Err(error) = decoder
                 .finish(reason)
                 .and_then(|events| collect_tool_events(&mut output, events))
@@ -2315,6 +2397,8 @@ where
     }
     performance.complete();
 
+    output.cache = cached_prompt_tokens;
+    output.stop_sequence = decoder.matched_stop().map(str::to_owned);
     tool_unary_response(id, model_id, input_tokens, output, output_format)
 }
 
@@ -2325,6 +2409,8 @@ mod tests {
     #[test]
     fn anthropic_adapter_rejects_unmapped_typed_output() {
         let mut output = ParsedToolOutput {
+            cache: CachedPromptTokens::default(),
+            stop_sequence: None,
             content: String::new(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
@@ -2388,6 +2474,8 @@ mod tests {
             stop_sequence: None,
             usage: Usage {
                 input_tokens: 3,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
                 output_tokens: 1,
                 output_tokens_details: None,
             },
@@ -2449,13 +2537,30 @@ mod tests {
     }
 
     #[test]
-    fn messages_request_ignores_nonstandard_repetition_penalty() {
-        let request = serde_json::from_value::<MessagesRequest>(serde_json::json!({
-            "messages": [],
-            "repetition_penalty": 1.1
-        }))
-        .unwrap();
-        request.validate_sampling().unwrap();
+    fn messages_usage_counts_restored_and_newly_saved_tokens_only_once() {
+        let cache = CachedPromptTokens::new(30);
+        cache.record_save(45);
+        cache.record_save(70);
+        cache.record_save(55);
+        let usage = Usage::new(80, &cache, 2, 1);
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cache_read_input_tokens,
+                usage.cache_creation_input_tokens
+            ),
+            (10, 30, 40)
+        );
+        let mut stream = ToolStreamEncoder::new(
+            "id".into(),
+            "local".into(),
+            80,
+            StructuredOutputFormat::Text,
+        );
+        stream.cache = cache;
+        let start = String::from_utf8(stream.message_start().to_vec()).unwrap();
+        assert!(start.contains("\"cache_read_input_tokens\":30"));
+        assert!(start.contains("\"cache_creation_input_tokens\":40"));
     }
 
     #[test]
@@ -2923,7 +3028,7 @@ mod tests {
             assert_eq!(parts.len(), 2);
             assert!(matches!(parts[0], AnthropicContentPart::Text { .. }));
             match &parts[1] {
-                AnthropicContentPart::Image { source } => {
+                AnthropicContentPart::Image { source, .. } => {
                     let AnthropicImageSource::Base64 { media_type, data } = source;
                     assert_eq!(media_type, "image/png");
                     assert_eq!(data, "aGVsbG8=");
@@ -3441,6 +3546,8 @@ mod tests {
             events.extend(decoder.finish("length").unwrap());
 
             let mut output = ParsedToolOutput {
+                cache: CachedPromptTokens::default(),
+                stop_sequence: None,
                 content: String::new(),
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
@@ -3589,9 +3696,11 @@ mod parity_tests {
             role: "user".to_string(),
             content: AnthropicContent::Parts(vec![
                 AnthropicContentPart::Text {
+                    cache_control: None,
                     text: "what is this?".to_string(),
                 },
                 AnthropicContentPart::Image {
+                    cache_control: None,
                     source: AnthropicImageSource::Base64 {
                         media_type: "image/jpeg".to_string(),
                         data: b64.to_string(),

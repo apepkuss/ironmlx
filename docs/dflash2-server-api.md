@@ -182,7 +182,7 @@ Both greedy and sampled requests use DFlash2 verification. GreedyVerify preserve
 
 Stateful exact sampling remains the default. `--dflash2-position-keyed-sampling` switches positive-temperature requests to `PositionKeyedV1`, where every draw is a device-side function of seed, absolute output position and token ID after the configured penalties and top-k/top-p/min-p filters. This makes a serial linear window and a drafted/tree window choose the same token at the same position, independent of batch shape. The mode intentionally does not preserve the default sampler's same-seed token sequence.
 
-Public Chat/Responses sampling accepts `temperature` and `top_p`; Messages additionally accepts `top_k`. Omitted fields use checkpoint defaults; the recorded Qwen3.8 setup defaults to `top_k=20`.
+All three APIs accept `temperature`, `top_p`, `top_k`, `min_p`, `seed` and the three penalty controls listed in the [text and vision API](text-vision-api.md). Omitted fields use checkpoint defaults; the recorded Qwen3.8 setup defaults to `top_k=20`.
 A fixed seed promises reproducibility only within the same IronMLX/MLX versions, checkpoint, settings and execution shape, not across versions.
 
 ## HTTP protocols

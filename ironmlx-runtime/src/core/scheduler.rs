@@ -3398,24 +3398,6 @@ fn publish_immutable_prefix_blocks(
     Ok(published)
 }
 
-fn try_restore_paged_prefix_for_prompt(
-    config: Option<&PagedPrefixCacheConfig>,
-    prefix_lru_cache: Option<&PrefixLruCacheHandle>,
-    cache: &mut [LayerCache],
-    prompt_ids: &[u32],
-    fingerprint: &PrefixFingerprint,
-) -> Result<Option<i32>> {
-    try_restore_paged_prefix_for_prompt_row(
-        config,
-        prefix_lru_cache,
-        cache,
-        0,
-        prompt_ids,
-        fingerprint,
-        0,
-    )
-}
-
 /// Where a prompt prefilled from `start` ends its penultimate chunk, the
 /// prefix saved for reuse: before a chat prompt's generation suffix (what
 /// its next turn shares, see [`PagedPrefixCacheConfig::turn_reusable_len`])
@@ -3498,6 +3480,7 @@ fn split_save_is_redundant(
 }
 
 fn try_save_turn_boundary_prefix(
+    usage: &CachedPromptTokens,
     config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     cache: &mut [LayerCache],
@@ -3514,6 +3497,7 @@ fn try_save_turn_boundary_prefix(
         fingerprint,
     ) {
         Ok(Some(key)) => {
+            usage.record_save(prompt_ids.len());
             tracing::debug!("prefix cache turn boundary accepted: row={row} key={key}");
         }
         Ok(None) => {}
@@ -3862,10 +3846,15 @@ fn save_flash_prefix_for_row(
     cached_len: i32,
     save_mode: crate::core::cache::prefix_save::PrefixSaveMode,
     preferred: bool,
+    last_logits: Option<&Array>,
 ) -> Result<Option<String>> {
-    let Some((entry, _)) = prefix_entry_for_row(cache, cache_row)? else {
+    let Some((mut entry, _)) = prefix_entry_for_row(cache, cache_row)? else {
         return Ok(None);
     };
+    if let Some(logits) = last_logits {
+        mlx::transforms::eval(&[logits])?;
+        entry.last_logits = Some(logits.clone());
+    }
     save_flash_prefix_entry(
         store,
         prefix_lru_cache,
@@ -4490,6 +4479,7 @@ fn save_paged_prefix_for_prompt_row(
             cached_len,
             config.save_mode,
             preferred,
+            last_logits,
         );
     }
     let Some((key, permit)) =
@@ -5500,6 +5490,7 @@ fn forward_batched_text_prefill<M: Model>(
 }
 
 fn try_save_batched_text_prefix_row(
+    usage: &CachedPromptTokens,
     prefix_cache_config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     cache: &mut [LayerCache],
@@ -5516,6 +5507,7 @@ fn try_save_batched_text_prefix_row(
         &PrefixFingerprint::text(),
     ) {
         Ok(Some(key)) => {
+            usage.record_save(prompt_ids.len());
             tracing::debug!(
                 "prefix cache batched text boundary accepted ({label}): row={row} key={key}"
             );
@@ -5537,6 +5529,7 @@ fn try_save_batched_text_prefix_row(
 /// positions for a model that derives them from the cache.
 #[allow(clippy::too_many_arguments)]
 fn forward_batched_text_cold_miss_with_paged_prefix<M: Model>(
+    cached_prompt_tokens: &[CachedPromptTokens],
     model: &M,
     cache: &mut [LayerCache],
     prompt_ids: &[Vec<u32>],
@@ -5589,6 +5582,7 @@ fn forward_batched_text_cold_miss_with_paged_prefix<M: Model>(
             continue;
         }
         try_save_batched_text_prefix_row(
+            &cached_prompt_tokens[row],
             prefix_cache_config,
             prefix_lru_cache,
             cache,
@@ -5631,6 +5625,7 @@ fn forward_batched_text_cold_miss_with_paged_prefix<M: Model>(
             continue;
         }
         try_save_batched_text_prefix_row(
+            &cached_prompt_tokens[row],
             prefix_cache_config,
             prefix_lru_cache,
             cache,
@@ -5710,6 +5705,7 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
         .collect();
     if replay_from.iter().all(|&pos| pos == 0) && prompt_ids.iter().all(|ids| ids.len() > 1) {
         match forward_batched_text_cold_miss_with_paged_prefix(
+            cached_prompt_tokens,
             model,
             cache,
             prompt_ids,
@@ -5778,6 +5774,7 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
                     &PrefixFingerprint::text(),
                 ) {
                     Ok(Some(key)) => {
+                        cached_prompt_tokens[row].record_save(split_at[row]);
                         tracing::debug!(
                             "prefix cache batched text prefix accepted: row={row} key={key}"
                         );
@@ -5801,6 +5798,7 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
                         &PrefixFingerprint::text(),
                     ) {
                         Ok(Some(key)) => {
+                            cached_prompt_tokens[row].record_save(ids.len());
                             tracing::debug!(
                                 "paged SSD prefix cache saved batched text prompt: row={row} key={key}"
                             );
@@ -5934,7 +5932,9 @@ fn batched_vl_last_position_ids(
         .map_err(anyhow::Error::from)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_save_batched_vl_prefix_row(
+    usage: &CachedPromptTokens,
     prefix_cache_config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     cache: &mut [LayerCache],
@@ -5952,6 +5952,7 @@ fn try_save_batched_vl_prefix_row(
         fingerprint,
     ) {
         Ok(Some(key)) => {
+            usage.record_save(prompt_ids.len());
             tracing::debug!(
                 "prefix cache batched VL boundary accepted ({label}): row={row} key={key}"
             );
@@ -5968,6 +5969,7 @@ fn try_save_batched_vl_prefix_row(
 /// [`forward_batched_text_cold_miss_with_paged_prefix`] for image prompts.
 #[allow(clippy::too_many_arguments)]
 fn forward_batched_vl_cold_miss_with_paged_prefix<M: Model + DenseVlMethods>(
+    cached_prompt_tokens: &[CachedPromptTokens],
     model: &M,
     cache: &mut [LayerCache],
     prompt_ids: &[Vec<i32>],
@@ -6054,6 +6056,7 @@ fn forward_batched_vl_cold_miss_with_paged_prefix<M: Model + DenseVlMethods>(
             continue;
         }
         try_save_batched_vl_prefix_row(
+            &cached_prompt_tokens[row],
             prefix_cache_config,
             prefix_lru_cache,
             cache,
@@ -6105,6 +6108,7 @@ fn forward_batched_vl_cold_miss_with_paged_prefix<M: Model + DenseVlMethods>(
             continue;
         }
         try_save_batched_vl_prefix_row(
+            &cached_prompt_tokens[row],
             prefix_cache_config,
             prefix_lru_cache,
             cache,
@@ -6321,6 +6325,7 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
         }
     } else if cold {
         match forward_batched_vl_cold_miss_with_paged_prefix(
+            cached_prompt_tokens,
             model,
             cache,
             prompt_ids,
@@ -6494,6 +6499,7 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
                     fingerprint,
                 ) {
                     Ok(Some(key)) => {
+                        cached_prompt_tokens[row].record_save(split_at[row]);
                         tracing::debug!(
                             "prefix cache batched VL prefix accepted: row={row} key={key}"
                         );
@@ -6517,6 +6523,7 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
                         fingerprint,
                     ) {
                         Ok(Some(key)) => {
+                            cached_prompt_tokens[row].record_save(ids_u32.len());
                             tracing::debug!(
                                 "paged SSD prefix cache saved batched VL prompt: row={row} key={key}"
                             );
@@ -14338,6 +14345,9 @@ impl<M: Model> Scheduler<M> {
                     checkpoint,
                 ) {
                     Ok(Some(key)) => {
+                        if let Some(state) = &self.slots[row_idx] {
+                            state.cached_prompt_tokens.record_save(new_pos as usize);
+                        }
                         tracing::debug!("paged SSD prefix cache MTP saved: key={key}");
                     }
                     Ok(None) => {}
@@ -14695,6 +14705,8 @@ impl<M: Model> Scheduler<M> {
             .as_ref()
             .ok_or_else(|| anyhow!("temp_mtp_scheduler_for_row: row slot absent"))?;
         let mut temp = self.temp_scheduler_with_parent_budget::<M>()?;
+        // Restores are accounted on the temporary row, which is dropped after prefill.
+        temp.share_runtime_usage(Arc::clone(&self.runtime_usage));
         if let Some(config) = self.paged_prefix_cache.as_ref() {
             temp.enable_paged_prefix_cache(config.clone())?;
         }
@@ -17824,11 +17836,12 @@ impl<M: Model> Scheduler<M> {
         // Single-row batches use the single-stream model API so text and VL
         // requests avoid right-pad masks that have no semantic work at B=1.
 
-        // A model that does not split off the last token (see
-        // `prefill_splits_at_split_point`) keeps the whole prompt's last
-        // logits with its entry, so the same text prompt sent again restores
-        // all of it and samples from them.
-        let keeps_whole_prompt_logits = model.prefers_unsplit_b1_prefill();
+        // A whole-turn template skips the redundant N-1 save. Keep the
+        // last logits with N so exact repeats can also reuse that entry.
+        let keeps_whole_prompt_logits = (model.prefers_unsplit_b1_prefill() && !any_vl)
+            || paged_prefix_cache_config
+                .as_ref()
+                .is_some_and(PagedPrefixCacheConfig::continues_whole_prompt);
         let mut restored_whole_prompt = false;
         let logits_result: anyhow::Result<Array> = (|| -> anyhow::Result<Array> {
             let prefill_cache = self
@@ -17896,16 +17909,24 @@ impl<M: Model> Scheduler<M> {
                     } else {
                         PrefixFingerprint::text()
                     };
-                    if let Some(start_pos) = try_restore_paged_prefix_for_prompt(
+                    if let Some(restored) = restore_paged_prefix_for_prompt_row(
                         paged_prefix_cache_config.as_ref(),
                         prefix_lru_cache.as_ref(),
                         prefill_cache,
+                        0,
                         &prompt_ids_u32,
                         &vl_prefix_fingerprint,
+                        0,
+                        keeps_whole_prompt_logits,
                     )? {
+                        let start_pos = restored.len;
                         self.runtime_usage
                             .record_prefix_cache_hit_tokens(start_pos as u64);
                         cached_prompt_tokens[0].record(start_pos as usize);
+                        if let Some(logits) = restored.whole_prompt_logits {
+                            restored_whole_prompt = true;
+                            return Ok(logits);
+                        }
                         let (vision_embeds_full, vision_rows_start) = match pv {
                             Some(pv) => vision_embeds_after_prefix(
                                 model,
@@ -17945,6 +17966,7 @@ impl<M: Model> Scheduler<M> {
                             &mut |cache| {
                                 if save_split {
                                     try_save_turn_boundary_prefix(
+                                        &cached_prompt_tokens[0],
                                         paged_prefix_cache_config.as_ref(),
                                         prefix_lru_cache.as_ref(),
                                         cache,
@@ -18061,6 +18083,7 @@ impl<M: Model> Scheduler<M> {
                         };
                         match saved {
                             Ok(Some(key)) => {
+                                cached_prompt_tokens[0].record_save(prefix_len as usize);
                                 tracing::debug!("prefix cache VL boundary accepted: key={key}");
                             }
                             Ok(None) => {}
@@ -18226,6 +18249,7 @@ impl<M: Model> Scheduler<M> {
                         &mut |cache| {
                             if save_split {
                                 try_save_turn_boundary_prefix(
+                                    &cached_prompt_tokens[0],
                                     paged_prefix_cache_config.as_ref(),
                                     prefix_lru_cache.as_ref(),
                                     cache,
@@ -18289,6 +18313,7 @@ impl<M: Model> Scheduler<M> {
                     };
                     match saved {
                         Ok(Some(key)) => {
+                            cached_prompt_tokens[0].record_save(prefix_len as usize);
                             tracing::debug!("prefix cache boundary accepted: key={key}");
                         }
                         Ok(None) => {}
@@ -18401,7 +18426,7 @@ impl<M: Model> Scheduler<M> {
                         &prompt_ids,
                     )
             }) {
-                let saved = if keeps_whole_prompt_logits && !prefix_fingerprint.is_vl() {
+                let saved = if keeps_whole_prompt_logits {
                     try_save_whole_prompt_with_logits(
                         paged_prefix_cache_config.as_ref(),
                         prefix_lru_cache.as_ref(),
@@ -18421,6 +18446,7 @@ impl<M: Model> Scheduler<M> {
                 };
                 match saved {
                     Ok(Some(key)) => {
+                        cached_prompt_tokens[0].record_save(prompt_ids.len());
                         tracing::debug!("prefix cache boundary accepted: key={key}");
                     }
                     Ok(None) => {}
@@ -19460,7 +19486,11 @@ impl<M: Model> Scheduler<M> {
         } else {
             self.make_model_cache_for_rows(model, &[row_idx], cap_for_temp, dtype, turboquant_bits)?
         };
-        let keeps_whole_prompt_logits = model.prefers_unsplit_b1_prefill() && !is_vl;
+        let keeps_whole_prompt_logits = (model.prefers_unsplit_b1_prefill() && !is_vl)
+            || self
+                .paged_prefix_cache
+                .as_ref()
+                .is_some_and(PagedPrefixCacheConfig::continues_whole_prompt);
         let mut whole_prompt_logits = None;
         let prefix_restored_start = if immutable_in_place {
             immutable_restored_start.unwrap_or(0)
@@ -19941,6 +19971,9 @@ impl<M: Model> Scheduler<M> {
             };
             match saved {
                 Ok(Some(key)) => {
+                    if let Some(state) = &self.slots[handle.row_idx] {
+                        state.cached_prompt_tokens.record_save(chunk_end as usize);
+                    }
                     tracing::debug!(
                         "prefix cache boundary accepted during mid-admit chunk: key={key}"
                     );
@@ -20042,6 +20075,9 @@ impl<M: Model> Scheduler<M> {
                 };
                 match saved {
                     Ok(Some(key)) => {
+                        if let Some(state) = &self.slots[row_idx] {
+                            state.cached_prompt_tokens.record_save(prompt_ids.len());
+                        }
                         tracing::debug!("paged SSD prefix cache saved during mid-admit: key={key}");
                     }
                     Ok(None) => {}
@@ -20591,6 +20627,9 @@ impl<M: Model> Scheduler<M> {
                 checkpoint,
             ) {
                 Ok(Some(key)) => {
+                    if let Some(state) = &self.slots[handle.row_idx] {
+                        state.cached_prompt_tokens.record_save(new_pos as usize);
+                    }
                     tracing::debug!("paged SSD prefix cache MTP mid-admit saved: key={key}");
                 }
                 Ok(None) => {}
@@ -21224,6 +21263,9 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             &handle.prefix_fingerprint,
         ) {
             Ok(Some(key)) => {
+                if let Some(state) = &self.slots[handle.row_idx] {
+                    state.cached_prompt_tokens.record_save(new_pos as usize);
+                }
                 tracing::debug!("paged SSD prefix cache Gemma4 drafter mid-admit saved: key={key}");
             }
             Ok(None) => {}
@@ -22231,6 +22273,9 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
                     &prefix_fingerprint,
                 ) {
                     Ok(Some(key)) => {
+                        if let Some(state) = &self.slots[row_idx] {
+                            state.cached_prompt_tokens.record_save(new_pos as usize);
+                        }
                         tracing::debug!("paged SSD prefix cache Gemma4 drafter saved: key={key}");
                     }
                     Ok(None) => {}
@@ -26971,6 +27016,14 @@ mod tests {
 
         assert_eq!((cached0.get(), cached1.get()), (3, 2));
         assert_eq!(
+            hit.runtime_usage
+                .snapshot(true)
+                .prefix_cache
+                .unwrap()
+                .hit_tokens,
+            5
+        );
+        assert_eq!(
             hit_events,
             vec![
                 StepEvent {
@@ -27205,6 +27258,14 @@ mod tests {
         let hit_events = hit
             .prefill_admitted_mtp_batch(&hit_model, &FakeMtpHead, hit_cfg)
             .expect("hit VL MTP batch prefill");
+        assert_eq!(
+            hit.runtime_usage
+                .snapshot(true)
+                .prefix_cache
+                .unwrap()
+                .hit_tokens,
+            prompts.iter().map(|p| p.len() as u64 - 1).sum::<u64>()
+        );
 
         assert_eq!(
             hit_events,
@@ -34329,7 +34390,8 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         let config = crate::core::cache::PagedPrefixCacheConfig::new(&root, "vl-test", 2, 32)
-            .expect("prefix config");
+            .expect("prefix config")
+            .with_continues_whole_prompt(true);
         let run = |request: GenerateRequest| {
             let mut scheduler = Scheduler::<StepDecodeMaskModel>::new(
                 1,
@@ -34349,6 +34411,10 @@ mod tests {
 
         // Turn 1: image A.
         run(vl_req(vec![1, pad, 2], &[0.0]));
+        let repeat = run(vl_req(vec![1, pad, 2], &[0.0]));
+        assert!(repeat.vision_grid_lens().is_empty());
+        assert!(repeat.forward_seq_lens().is_empty());
+        assert!(repeat.hidden_seq_lens().is_empty());
         // A later prompt extends it and appends image C: turn 1's whole
         // prompt (which covers A only) is restored, and only C is encoded.
         let appended = run(vl_req(vec![1, pad, 2, 3, pad, 4], &[0.0, 5.0]));

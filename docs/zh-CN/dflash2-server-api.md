@@ -223,8 +223,7 @@ Greedy 和非 Greedy 请求都使用 DFlash2 verify。GreedyVerify 保持与普�
 逐字节一致；SampledVerify 使用精确 speculative sampling，包括概率接受、拒绝后的
 残差采样、bonus token 采样和请求级可复现 PRNG。
 
-公开 sampling 字段仍遵循各协议契约：Chat Completions 与 Responses 接受
-`temperature`、`top_p`，Anthropic Messages 额外接受 `top_k`。请求未指定字段时，
+三组 API 均支持 `temperature`、`top_p`、`top_k`、`min_p`、`seed` 和三种惩罚参数，详见[文本与视觉 API](text-vision-api.md)。请求未指定字段时，
 使用 checkpoint 的 generation defaults；已验收 Qwen3.8 配置默认提供
 `top_k=20`。固定 seed 只承诺同一 IronMLX/MLX、checkpoint、配置和执行形态下的
 可复现性，不是跨版本随机序列兼容承诺。

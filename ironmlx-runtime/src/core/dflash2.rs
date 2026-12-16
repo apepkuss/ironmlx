@@ -825,11 +825,18 @@ impl DFlash2PrefixCache {
         save: DFlash2PrefixSave<'_>,
         shortfall: &dyn Fn(usize) -> usize,
     ) -> Result<Option<u64>> {
+        self.insert_with_usage(save, shortfall).map(|(id, _)| id)
+    }
+
+    fn insert_with_usage(
+        &mut self,
+        save: DFlash2PrefixSave<'_>,
+        shortfall: &dyn Fn(usize) -> usize,
+    ) -> Result<(Option<u64>, bool)> {
         let saved = self.insert_in_memory(save, shortfall)?;
-        if save.role == DFlash2PrefixRole::Boundary {
-            self.store_on_disk(&save, saved, shortfall);
-        }
-        Ok(saved)
+        let queued =
+            save.role == DFlash2PrefixRole::Boundary && self.store_on_disk(&save, saved, shortfall);
+        Ok((saved, queued))
     }
 
     /// Whether prefill positions can be stored.
@@ -844,21 +851,22 @@ impl DFlash2PrefixCache {
         save: &DFlash2PrefixSave<'_>,
         saved: Option<u64>,
         shortfall: &dyn Fn(usize) -> usize,
-    ) {
+    ) -> bool {
         let Some(disk) = &self.disk else {
-            return;
+            return false;
         };
         let tokens = save.token_ids.len();
         match self.disk_save(disk, save, saved, shortfall) {
             Ok(Some(disk_save)) => {
                 let bytes = disk_save.payload_bytes();
-                if !disk.submit(disk_save) {
-                    tracing::info!(
-                        tokens,
-                        bytes,
-                        "DFlash2 prefix artifact not written to disk: the write queue is full"
-                    );
+                if disk.submit(disk_save) {
+                    return true;
                 }
+                tracing::info!(
+                    tokens,
+                    bytes,
+                    "DFlash2 prefix artifact not written to disk: the write queue is full"
+                );
             }
             Ok(None) => {}
             Err(error) => {
@@ -870,6 +878,7 @@ impl DFlash2PrefixCache {
                 );
             }
         }
+        false
     }
 
     /// What the disk store lacks of `save`: the positions after the longest
@@ -1939,6 +1948,7 @@ where
     counters: DFlash2Counters,
     constraint: Option<ConstraintSession>,
     prefix_cache_hit_tokens: usize,
+    prefix_cache_saved_tokens: usize,
     target_cache_cap: i32,
     p2_options: DFlash2P2Options,
     /// MRoPE position delta of a VL prompt: the token at history index `i`
@@ -2789,6 +2799,7 @@ where
                 counters: DFlash2Counters::default(),
                 constraint,
                 prefix_cache_hit_tokens: 0,
+                prefix_cache_saved_tokens: 0,
                 target_cache_cap: cap,
                 p2_options: options,
                 rope_delta: 0,
@@ -2989,6 +3000,7 @@ where
 
         let mut inkling_first_logits = None;
         // The longest position of this prompt the prefix cache holds.
+        let mut prefix_cache_saved_tokens = 0;
         let mut cached_position = position;
         // The longest position of this prompt the disk store was given.
         let mut stored_position = position;
@@ -3184,8 +3196,9 @@ where
                 if role == DFlash2PrefixRole::Boundary {
                     stored_position = stop as i32;
                 }
-                match cache.insert(save, &prefix_save_shortfall) {
-                    Ok(Some(id)) => {
+                match cache.insert_with_usage(save, &prefix_save_shortfall) {
+                    Ok((Some(id), _)) => {
+                        prefix_cache_saved_tokens = stop;
                         prefix_lineage = Some(id);
                         cached_position = stop as i32;
                         tracing::debug!(
@@ -3193,7 +3206,8 @@ where
                             "DFlash2 cross-request prefix artifact saved"
                         );
                     }
-                    Ok(None) => {}
+                    Ok((None, true)) => prefix_cache_saved_tokens = stop,
+                    Ok((None, false)) => {}
                     Err(error) => tracing::warn!(
                         cached_len = stop,
                         error = %error,
@@ -3222,7 +3236,9 @@ where
                         last_hidden: chunk_last_hidden,
                         parent: prefix_lineage,
                     };
-                    cache.store_on_disk(&save, None, &prefix_save_shortfall);
+                    if cache.store_on_disk(&save, None, &prefix_save_shortfall) {
+                        prefix_cache_saved_tokens = stop;
+                    }
                     stored_position = stop as i32;
                     PrefillPhaseDiagnostic::mark(&mut phases, "store", stop as i32);
                 }
@@ -3354,10 +3370,17 @@ where
             counters: DFlash2Counters::default(),
             constraint,
             prefix_cache_hit_tokens,
+            prefix_cache_saved_tokens,
             target_cache_cap: cap,
             p2_options,
             rope_delta,
         })
+    }
+
+    pub(crate) fn prefix_usage(&self) -> super::generation_types::CachedPromptTokens {
+        let usage = super::generation_types::CachedPromptTokens::new(self.prefix_cache_hit_tokens);
+        usage.record_save(self.prefix_cache_saved_tokens);
+        usage
     }
 
     pub(crate) fn prefix_cache_hit_tokens(&self) -> usize {

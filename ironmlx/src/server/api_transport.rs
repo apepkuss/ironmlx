@@ -519,8 +519,8 @@ mod tests {
             ),
             (
                 "/messages",
-                serde_json::json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"secret":"DO_NOT_LOG_VALUE"}}]}]}),
-                "/messages/0/content/0/cache_control",
+                serde_json::json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi","client_hint":{"secret":"DO_NOT_LOG_VALUE"}}]}]}),
+                "/messages/0/content/0/client_hint",
             ),
         ];
         for level in [tracing::Level::INFO, tracing::Level::DEBUG] {

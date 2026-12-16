@@ -250,12 +250,116 @@ fn hides_reasoning(native: Option<NativeOutputDecoderConfig>) -> bool {
     })
 }
 
+/// Match only visible assistant text, retaining the longest possible marker
+/// prefix across token boundaries. Each pattern has a KMP failure table.
+struct StopPattern {
+    text: String,
+    failure: Vec<usize>,
+    matched: usize,
+}
+
+impl StopPattern {
+    fn new(text: String) -> Self {
+        let mut pattern = Self {
+            failure: vec![0; text.len()],
+            text,
+            matched: 0,
+        };
+        for i in 1..pattern.text.len() {
+            pattern.advance(pattern.text.as_bytes()[i]);
+            pattern.failure[i] = pattern.matched;
+        }
+        pattern.matched = 0;
+        pattern
+    }
+
+    fn advance(&mut self, byte: u8) {
+        let bytes = self.text.as_bytes();
+        while self.matched > 0 && bytes[self.matched] != byte {
+            self.matched = self.failure[self.matched - 1];
+        }
+        if bytes[self.matched] == byte {
+            self.matched += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct StopMatcher {
+    patterns: Vec<StopPattern>,
+    pending: String,
+    matched: Option<usize>,
+}
+
+impl StopMatcher {
+    fn filter(
+        &mut self,
+        events: Vec<GeneratedOutputEvent>,
+        eof: bool,
+    ) -> Vec<GeneratedOutputEvent> {
+        if self.patterns.is_empty() {
+            return events;
+        }
+        let mut output = Vec::new();
+        for event in events {
+            if self.matched.is_some() {
+                break;
+            }
+            let GeneratedOutputEvent::TextDelta(text) = event else {
+                self.flush(&mut output);
+                output.push(event);
+                continue;
+            };
+            let offset = self.pending.len();
+            self.pending.push_str(&text);
+            for (i, byte) in text.bytes().enumerate() {
+                let mut longest = 0;
+                for (index, pattern) in self.patterns.iter_mut().enumerate() {
+                    pattern.advance(byte);
+                    if pattern.matched == pattern.text.len() && pattern.matched > longest {
+                        self.matched = Some(index);
+                        longest = pattern.matched;
+                    }
+                }
+                if self.matched.is_some() {
+                    self.pending.truncate(offset + i + 1 - longest);
+                    self.flush(&mut output);
+                    return output;
+                }
+            }
+            let keep = self.patterns.iter().map(|p| p.matched).max().unwrap_or(0);
+            let end = self.pending.len() - keep;
+            if end > 0 {
+                output.push(GeneratedOutputEvent::TextDelta(
+                    self.pending.drain(..end).collect(),
+                ));
+            }
+        }
+        if eof {
+            self.flush(&mut output);
+        }
+        output
+    }
+
+    fn flush(&mut self, output: &mut Vec<GeneratedOutputEvent>) {
+        if !self.pending.is_empty() {
+            output.push(GeneratedOutputEvent::TextDelta(std::mem::take(
+                &mut self.pending,
+            )));
+        }
+        for pattern in &mut self.patterns {
+            pattern.matched = 0;
+        }
+    }
+}
+
 /// Converts committed token ids into protocol-neutral typed output events.
 ///
 /// The decoder owns request-local detokenization and optional native tool
 /// parsing. Future reasoning/refusal dialects plug in at this same boundary;
 /// low-level generation events do not change.
 pub struct GeneratedOutputDecoder<'a> {
+    stop: StopMatcher,
     detok: Option<DecodeStream<'a>>,
     native_parser: Option<NativeOutputParser>,
     tool_parser: Option<ToolCallParser>,
@@ -269,6 +373,25 @@ pub struct GeneratedOutputDecoder<'a> {
 }
 
 impl<'a> GeneratedOutputDecoder<'a> {
+    pub fn with_stop_sequences(mut self, sequences: Vec<String>) -> Self {
+        self.stop.patterns = sequences
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(StopPattern::new)
+            .collect();
+        self
+    }
+
+    pub fn matched_stop(&self) -> Option<&str> {
+        self.stop
+            .matched
+            .map(|i| self.stop.patterns[i].text.as_str())
+    }
+
+    pub fn finish_reason(&self, model: Option<&'static str>) -> Option<&'static str> {
+        self.matched_stop().map(|_| "stop").or(model)
+    }
+
     pub fn new(tokenizer: &'a Tokenizer, tool: Option<ToolOutputDecoderConfig>) -> Result<Self> {
         Self::new_with_native(tokenizer, tool, None)
     }
@@ -290,6 +413,7 @@ impl<'a> GeneratedOutputDecoder<'a> {
             detok: Some(tokenizer.decode_stream(skip_special)),
             native_parser: native.map(NativeOutputParser::new),
             tool_parser,
+            stop: StopMatcher::default(),
             hide_reasoning: hides_reasoning(native),
             saw_tool_call: false,
             last_token_was_reasoning: false,
@@ -313,6 +437,7 @@ impl<'a> GeneratedOutputDecoder<'a> {
             detok: None,
             native_parser: native.map(NativeOutputParser::new),
             tool_parser,
+            stop: StopMatcher::default(),
             hide_reasoning: hides_reasoning(native),
             saw_tool_call: false,
             last_token_was_reasoning: false,
@@ -379,6 +504,7 @@ impl<'a> GeneratedOutputDecoder<'a> {
             || events
                 .iter()
                 .any(|event| matches!(event, GeneratedOutputEvent::ReasoningDelta(_)));
+        let events = self.stop.filter(events, false);
         self.record_tool_calls(&events);
         Ok(events)
     }
@@ -390,6 +516,11 @@ impl<'a> GeneratedOutputDecoder<'a> {
             "generated output decoder is already finished"
         );
         self.finished = true;
+        if self.matched_stop().is_some() {
+            return Ok(vec![GeneratedOutputEvent::Finished(
+                GeneratedFinishReason::Stop,
+            )]);
+        }
         self.reasoning_incomplete = reason == "length"
             && self
                 .native_parser
@@ -424,9 +555,12 @@ impl<'a> GeneratedOutputDecoder<'a> {
             }
             None => Vec::new(),
         });
+        let mut events = self.stop.filter(events, true);
         self.record_tool_calls(&events);
         events.push(GeneratedOutputEvent::Finished(
-            if dropped_call || cut_message {
+            if self.matched_stop().is_some() {
+                GeneratedFinishReason::Stop
+            } else if dropped_call || cut_message {
                 GeneratedFinishReason::Length
             } else {
                 GeneratedFinishReason::from_generation(reason, self.saw_tool_call)?
@@ -527,6 +661,76 @@ mod tests {
             GeneratedFinishReason::Length
         );
         assert!(GeneratedFinishReason::from_generation("unknown", false).is_err());
+    }
+
+    #[test]
+    fn stops_across_chunks_without_leaking_prefixes_or_dropping_unmatched_text() {
+        let mut decoder = GeneratedOutputDecoder::from_decoded(None)
+            .unwrap()
+            .with_stop_sequences(vec!["哈哈哈完".into(), "哈完".into()]);
+        assert_eq!(
+            decoder.push_text_delta("好哈哈").unwrap(),
+            vec![GeneratedOutputEvent::TextDelta("好".into())]
+        );
+        assert_eq!(
+            decoder.push_text_delta("哈哈").unwrap(),
+            vec![GeneratedOutputEvent::TextDelta("哈".into())]
+        );
+        assert!(decoder.push_text_delta("完extra").unwrap().is_empty());
+        assert_eq!(decoder.matched_stop(), Some("哈哈哈完"));
+        assert_eq!(decoder.finish_reason(Some("length")), Some("stop"));
+        assert_eq!(
+            decoder.finish("stop").unwrap(),
+            vec![GeneratedOutputEvent::Finished(GeneratedFinishReason::Stop)]
+        );
+        let mut decoder = GeneratedOutputDecoder::from_decoded(None)
+            .unwrap()
+            .with_stop_sequences(vec!["END".into()]);
+        assert!(decoder.push_text_delta("EN").unwrap().is_empty());
+        assert_eq!(
+            decoder.finish("length").unwrap(),
+            vec![
+                GeneratedOutputEvent::TextDelta("EN".into()),
+                GeneratedOutputEvent::Finished(GeneratedFinishReason::Length)
+            ]
+        );
+    }
+
+    #[test]
+    fn qwen4_disabled_reasoning_never_reaches_visible_stops() {
+        let config = NativeOutputDecoderConfig {
+            dialect: crate::core::native_output::NativeOutputDialect::Qwen4,
+            reasoning_enabled: false,
+        };
+        for (source, expected) in [
+            ("思考过程：\nThe user asks STOP</think>答复STOP后文", "答复"),
+            ("<think>STOP</think>答复STOP", "答复"),
+            ("思考过程：\n中文STOP</think>答复STOP", "答复"),
+            ("思考过程：\n示例STOP", "思考过程：\n示例"),
+        ] {
+            let mut decoder = GeneratedOutputDecoder::from_decoded_with_native(None, Some(config))
+                .unwrap()
+                .with_stop_sequences(vec!["STOP".into()]);
+            let mut content = String::new();
+            for ch in source.chars() {
+                for event in decoder.push_text_delta(&ch.to_string()).unwrap() {
+                    let GeneratedOutputEvent::TextDelta(text) = event else {
+                        panic!("private channel escaped")
+                    };
+                    content.push_str(&text);
+                }
+                if decoder.matched_stop().is_some() {
+                    break;
+                }
+            }
+            for event in decoder.finish("stop").unwrap() {
+                if let GeneratedOutputEvent::TextDelta(text) = event {
+                    content.push_str(&text);
+                }
+            }
+            assert_eq!(content, expected);
+            assert_eq!(decoder.matched_stop(), Some("STOP"));
+        }
     }
 
     #[test]
