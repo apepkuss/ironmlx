@@ -1772,6 +1772,24 @@ fn sample_mtp_first_tokens(
     }
 }
 
+fn resolve_penalized_draft(
+    draft_tokens: &[u32],
+    verified_logits: &Array,
+    sampler: Sampler,
+    history: &[u32],
+) -> Result<SpeculativeResolution> {
+    // Position i sees the draft prefix up to i. Only rows through
+    // the first mismatch can be committed, so those prefixes are exact.
+    let mut tokens = history.to_vec();
+    tokens.extend_from_slice(draft_tokens);
+    let histories = (history.len()..=tokens.len())
+        .map(|end| &tokens[..end])
+        .collect::<Vec<_>>();
+    let rows = verified_logits.reshape([i32::try_from(histories.len())?, -1])?;
+    let verified = ironmlx_core::sampler::greedy_penalized_batch(&sampler, &rows, &histories)?;
+    resolve_speculative_tokens(draft_tokens, &verified)
+}
+
 fn resolve_mtp_target_logits(
     draft_tokens: &[u32],
     verified_logits: &Array,
@@ -1783,16 +1801,7 @@ fn resolve_mtp_target_logits(
         let verified = sample_logits_positions(verified_logits, sampler, history, prng_state)?;
         resolve_speculative_tokens(draft_tokens, &verified)
     } else if sampler.temperature <= 0.0 {
-        // Position i sees the draft prefix up to i. Only rows through
-        // the first mismatch can be committed, so those prefixes are exact.
-        let mut tokens = history.to_vec();
-        tokens.extend_from_slice(draft_tokens);
-        let histories = (history.len()..=tokens.len())
-            .map(|end| &tokens[..end])
-            .collect::<Vec<_>>();
-        let rows = verified_logits.reshape([i32::try_from(histories.len())?, -1])?;
-        let verified = ironmlx_core::sampler::greedy_penalized_batch(&sampler, &rows, &histories)?;
-        resolve_speculative_tokens(draft_tokens, &verified)
+        resolve_penalized_draft(draft_tokens, verified_logits, sampler, history)
     } else {
         resolve_exact_deterministic_target_logits(
             draft_tokens,
@@ -12049,6 +12058,15 @@ impl<M: Model> Scheduler<M> {
                             mlx::ops::reduction::argmax(&row_logits, -1, false)?.to_vec()?;
                         resolutions[ctx_idx] =
                             Some(resolve_speculative_tokens(&ctx.draft_tokens, &verified)?);
+                        continue;
+                    }
+                    if ctx.sampler.temperature <= 0.0 {
+                        resolutions[ctx_idx] = Some(resolve_penalized_draft(
+                            &ctx.draft_tokens,
+                            &row_logits,
+                            ctx.sampler,
+                            &ctx.history,
+                        )?);
                         continue;
                     }
                     let token_start = compact_samplers.len();
@@ -28416,6 +28434,36 @@ mod tests {
             .expect("linear cache"),
         )]);
         assert!(scheduler.prompt_lookup_can_start_rolling_mid_admit());
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn prompt_lookup_zero_temperature_penalties_reject_a_repeated_draft() -> anyhow::Result<()> {
+        let mut scheduler = Scheduler::<ScriptedMtpSchedulerModel>::new(
+            1,
+            128,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )?;
+        let mut prompt = vec![1; 48];
+        prompt.extend([1, 2, 3, 4, 1, 2, 3]);
+        let mut req = mtp_req(prompt, 6);
+        req.sampler = Sampler::greedy()
+            .with_frequency_penalty(2.0)
+            .with_presence_penalty(1.0);
+        let id = scheduler.admit(req)?;
+        let model = ScriptedMtpSchedulerModel::new(4, Vec::new(), vec![vec![1, 2, 3, 4, 5]]);
+        scheduler.prefill_admitted_prompt_lookup(&model, prompt_lookup_cfg())?;
+        let key = scheduler.prng_key_for_row(0)?;
+        scheduler.step_prompt_lookup(&model)?;
+        // Draft 1 has logit 100 and occurs 50 times. It loses to unseen
+        // tokens after penalties, with ties resolved as in ordinary decode.
+        assert_eq!(scheduler.get(id).unwrap().generated_tokens, [4, 31]);
+        assert_eq!(scheduler.prng_key_for_row(0)?, key);
+        let stats = scheduler.prompt_lookup_stats().unwrap();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.accepted_tokens, 0);
+        assert_eq!(stats.rollback_count, 1);
+        Ok(())
     }
 
     #[test]
