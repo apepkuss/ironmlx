@@ -31,6 +31,9 @@ public struct ModelParameters: Codable, Equatable, Sendable {
     /// `resident` or `stream`, for a model whose backend reports an n-gram
     /// table; nil follows the model's own default.
     public var ngramTable: String?
+    /// `bf16` or `int8`, for a model whose backend offers a K/V precision
+    /// choice; nil follows the model's own default.
+    public var kvPrecision: String?
 
     public init(
         modelID: String,
@@ -57,7 +60,8 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         dflash2TensorBatchMaxWidth: String? = nil,
         promptLookupEnabled: Bool? = nil,
         promptLookupCrossRequest: Bool? = nil,
-        ngramTable: String? = nil
+        ngramTable: String? = nil,
+        kvPrecision: String? = nil
     ) {
         self.modelID = modelID
         self.asr = asr
@@ -84,6 +88,7 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         self.promptLookupEnabled = promptLookupEnabled
         self.promptLookupCrossRequest = promptLookupCrossRequest
         self.ngramTable = ngramTable
+        self.kvPrecision = kvPrecision
     }
 
     // Dashboard and legacy configurations use blank strings for no selection.
@@ -158,6 +163,14 @@ public struct ModelParameters: Codable, Equatable, Sendable {
 
     static let ngramTableModes: Set<String> = ["resident", "stream"]
 
+    /// The K/V precision a load sends; nil keeps the model's default.
+    public var kvPrecisionValue: String? {
+        let value = kvPrecision?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.flatMap { Self.kvPrecisionModes.contains($0) ? $0 : nil }
+    }
+
+    static let kvPrecisionModes: Set<String> = ["bf16", "int8"]
+
     public var promptLookupConfig: BackendPromptLookupConfig? {
         guard promptLookupEnabled == true else {
             return nil
@@ -193,6 +206,7 @@ public struct ModelParameters: Codable, Equatable, Sendable {
         case promptLookupEnabled = "prompt_lookup_enabled"
         case promptLookupCrossRequest = "prompt_lookup_cross_request"
         case ngramTable = "ngram_table"
+        case kvPrecision = "kv_precision"
     }
 
     private func positiveInt(_ value: String?) -> Int? {
@@ -626,6 +640,10 @@ public final class ModelParameterStore: @unchecked Sendable {
            !ModelParameters.ngramTableModes.contains(value) {
             throw ConfigurationPersistenceError.invalidValue("ngram_table")
         }
+        if let value = nonEmpty(parameters.kvPrecision),
+           !ModelParameters.kvPrecisionModes.contains(value) {
+            throw ConfigurationPersistenceError.invalidValue("kv_precision")
+        }
         if parameters.dflash2Enabled == true,
            parameters.mtpEnabled == true || parameters.promptLookupEnabled == true {
             throw ConfigurationPersistenceError.invalidValue("dflash2_acceleration_conflict")
@@ -743,7 +761,7 @@ public final class ModelParameterStore: @unchecked Sendable {
         "top_p", "top_k", "repeat_penalty", "mtp_enabled", "mtp_model_id",
         "mtp_draft_tokens", "dflash2_enabled", "dflash2_model_id", "dflash2_block_size",
         "dflash2_draft_bits", "dflash2_tensor_batch_max_width", "prompt_lookup_enabled",
-        "prompt_lookup_cross_request", "ngram_table",
+        "prompt_lookup_cross_request", "ngram_table", "kv_precision",
     ]
 
     public static func defaultURL() -> URL {

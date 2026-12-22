@@ -1295,6 +1295,7 @@ async fn qwen3_timestamp_pool_evicts_between_workflow_steps() {
             mtp_draft_tokens: None,
             prompt_lookup: None,
             ngram_table: None,
+            kv_precision: None,
         };
         models.push(
             build_engine_model_config_for_pool(

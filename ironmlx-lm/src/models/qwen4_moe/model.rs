@@ -885,6 +885,12 @@ impl Qwen4TextModel {
                 pool.config.cache_bytes, pool.config.pack_bytes
             )
         });
+        // Prefixes of 8-bit keys and values hold other values than BF16 ones.
+        let active = if self.packs_kv() {
+            format!("{active};kv=int8")
+        } else {
+            active
+        };
         if self.dflash_instance.is_some() {
             return format!("qwen4-moe-mlx-lm-v1{active};quant={quant};m5={}{};experts_paged={};layer_verify={};native_batch={};artifact={}",
                 self.qwen4_m5.status().as_str(),if self.qwen4_m5.window(){"-window-v1"}else{""},self.expert_paging_enabled(),self.layer_major_verify,self.native_paged_batching_enabled(),self.artifact_identity);

@@ -41,7 +41,9 @@ pub(super) fn candidates(logits: &Array, k: i32, target: StreamOrDevice) -> Resu
 
 /// The `k` largest BF16 logits of each row by block maxima, in two small
 /// passes instead of sorting the vocabulary. Largest first; the lower index
-/// of equal logits first. `None` for layouts it does not take.
+/// of equal logits first. `None` for layouts it does not take. The kernels read
+/// the width at run time: a draft vocabulary grows with the request's tokens,
+/// and a variant per width would compile in the middle of its windows.
 pub(super) fn block_candidates(
     logits: &Array,
     k: i32,
@@ -64,10 +66,11 @@ pub(super) fn block_candidates(
             .outputs(&["maxima"])
             .source(
                 r#"
+                const uint N = x_shape[2], BLOCKS = (N + B - 1) / B;
                 const uint block = thread_position_in_grid.x / 32, row = thread_position_in_grid.y;
                 const uint lane = thread_index_in_simdgroup;
                 float best = -INFINITY;
-                for (uint i = block * B + lane; i < min(uint(N), (block + 1) * B); i += 32)
+                for (uint i = block * B + lane; i < min(N, (block + 1) * B); i += 32)
                   best = max(best, float(x[row * N + i]));
                 best = simd_max(best);
                 if (lane == 0)
@@ -92,9 +95,7 @@ pub(super) fn block_candidates(
         .inputs(&[logits])
         .output_shapes(&[Shape::from([rows, blocks])])
         .output_dtypes(&[Dtype::Bfloat16])
-        .template_int("N", width)
         .template_int("B", BLOCK)
-        .template_int("BLOCKS", blocks)
         .grid(32 * blocks, rows, 1)
         .threadgroup(128, 1, 1)
         .stream(target)
@@ -108,9 +109,7 @@ pub(super) fn block_candidates(
             .inputs(&[logits, &maxima])
             .output_shapes(&[Shape::from([batch, length, k])])
             .output_dtypes(&[Dtype::Uint32])
-            .template_int("N", width)
             .template_int("B", BLOCK)
-            .template_int("BLOCKS", blocks)
             .template_int("K", k)
             .grid(256 * rows, 1, 1)
             .threadgroup(256, 1, 1)

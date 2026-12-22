@@ -17,6 +17,8 @@ const GIB: u64 = 1 << 30;
 #[derive(Clone, Debug)]
 pub struct FlashLoadRequest {
     pub usable_bytes: u64,
+    /// The most weights the load may hold; `None` bounds them by memory alone.
+    pub weight_limit_bytes: Option<u64>,
     pub max_sequences: usize,
     pub max_cache_cap: usize,
     pub prefill_chunk_size: usize,
@@ -36,6 +38,7 @@ impl FlashLoadRequest {
     ) -> Self {
         Self {
             usable_bytes,
+            weight_limit_bytes: None,
             max_sequences,
             max_cache_cap,
             prefill_chunk_size,
@@ -265,6 +268,7 @@ impl FlashLoadPlan {
         let budget = ResidencyRequest {
             mode: request.expert_residency,
             usable_bytes: request.usable_bytes,
+            weight_limit_bytes: request.weight_limit_bytes,
             fixed_weight_bytes: fixed
                 .checked_add(vision)
                 .context("Flash fixed bytes overflow")?,
@@ -354,7 +358,7 @@ impl FlashLoadPlan {
             .and_then(|n| n.checked_add(self.qsa_scratch_bytes))
             .and_then(|n| n.checked_add((4 * GIB + 32 * MIB) as usize))
             .context("Flash runtime reservation overflow")?;
-        tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,usable_bytes=self.residency.usable_bytes,max_sequences=self.residency.sequences,"Flash memory plan admitted");
+        tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,weight_bytes=self.residency.weight_bytes,usable_bytes=self.residency.usable_bytes,max_sequences=self.residency.sequences,"Flash memory plan admitted");
         self.residency.warn_sequence_limit();
         Ok(model)
     }

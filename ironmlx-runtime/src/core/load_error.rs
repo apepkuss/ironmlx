@@ -9,6 +9,7 @@ use crate::core::model_validation::{
     MTP_INVALID_DRAFT_TOKENS_CODE, MTP_INVALID_MODEL_TYPE_CODE, MTP_MODEL_NOT_FOUND_CODE,
     MTP_UNSUPPORTED_ARCHITECTURE_CODE,
 };
+use crate::core::runtime_config::{MemoryLimitExceeded, MemoryLimitScope};
 
 pub const LOAD_IN_PROGRESS_CODE: &str = "load_in_progress";
 pub const LOAD_IN_PROGRESS_MESSAGE: &str =
@@ -152,6 +153,7 @@ pub fn is_load_memory_shortfall(error: &anyhow::Error) -> bool {
         return false;
     }
     if error.is::<ironmlx_lm::core::residency::InsufficientMemory>()
+        || error.is::<MemoryLimitExceeded>()
         || matches!(
             error.downcast_ref::<MemoryReservationError>(),
             Some(MemoryReservationError::InsufficientHeadroom { .. })
@@ -206,6 +208,13 @@ pub fn classify_load_error(error: &anyhow::Error) -> ClassifiedLoadError {
             code: Some(error.code),
             message: error.message.to_string(),
         };
+    }
+    if let Some(refused) = error.downcast_ref::<MemoryLimitExceeded>() {
+        let code = match refused.scope {
+            MemoryLimitScope::Model => MODEL_MEMORY_LIMIT_EXCEEDED_CODE,
+            MemoryLimitScope::Total => TOTAL_MEMORY_LIMIT_EXCEEDED_CODE,
+        };
+        return classified(code, refused.user_message());
     }
     let message = format!("{error:#}");
     if let Some(code) = MTP_CODES.into_iter().find(|code| message.contains(code)) {

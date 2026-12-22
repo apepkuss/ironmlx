@@ -563,8 +563,9 @@ public struct LocalMtpCandidate: Codable, Equatable, Sendable {
 
 public struct LocalModelDFlash2Info: Codable, Equatable, Sendable {
     public static let denseDraftBitsOptions = [4, 8, 0]
-    /// Qwen3.6 MoE targets are qualified with the BF16 draft quantized at
-    /// load to 4-bit (the default, listed first) and with BF16 itself.
+    /// Qwen3.6 MoE and Qwen4 MoE targets are qualified with the BF16 draft
+    /// quantized at load to 4-bit (the default, listed first, as the
+    /// backend's own default is) and with BF16 itself.
     public static let moeDraftBitsOptions = [4, 0]
 
     public var status: String
@@ -778,9 +779,9 @@ public struct LocalModelScanner: Sendable {
                         .sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
                     let family = targetSignature.targetFamily
                     let draftBitsOptions =
-                        family == "qwen38_flash_next" || family == "qwen4_affine4"
+                        family == "qwen38_flash_next"
                         ? [0]
-                        : family == "qwen36_moe"
+                        : family == "qwen36_moe" || family == "qwen4_affine4"
                             ? LocalModelDFlash2Info.moeDraftBitsOptions
                         : LocalModelDFlash2Info.denseDraftBitsOptions
                     if !compatible.isEmpty {

@@ -133,6 +133,10 @@ size_t array_ndim(const MlxArray& a) {
   return a.ndim();
 }
 
+size_t array_id(const MlxArray& a) {
+  return a.id();
+}
+
 size_t array_size(const MlxArray& a) {
   return a.size();
 }

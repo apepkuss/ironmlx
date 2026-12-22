@@ -179,6 +179,8 @@ pub struct EngineLoadedModelInfo {
     pub scheduler_profile: Option<crate::core::scheduler_resolution::SchedulerProfileKind>,
     /// How the loaded model holds its n-gram table, for a model that has one.
     pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    /// The K/V precision this load uses, for a model that offers a choice.
+    pub kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
     /// Set when the engine serves fewer concurrent sequences than configured
     /// so its experts stay in memory.
     pub sequence_limit: Option<ironmlx_lm::core::residency::SequenceLimitReport>,
@@ -257,8 +259,31 @@ struct EngineSlot {
     metrics_attached: AtomicBool,
     /// What the current load decided for the model's n-gram table.
     ngram_table: std::sync::Mutex<Option<ironmlx_lm::core::residency::NgramTableReport>>,
+    /// What the current load decided for the model's K/V precision.
+    kv_precision: std::sync::Mutex<Option<ironmlx_lm::core::residency::KvPrecisionReport>>,
     /// Set when the loaded engine serves fewer sequences than configured.
     sequence_limit: std::sync::Mutex<Option<ironmlx_lm::core::residency::SequenceLimitReport>>,
+    /// What the loaded engine was admitted with, when a Flash plan set it.
+    planned_memory: std::sync::Mutex<Option<PlannedMemory>>,
+}
+
+/// The memory a loaded Flash engine may grow to, as its plan was admitted.
+/// Later loads count it as that admission did, not by what it holds so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedMemory {
+    /// Weights with their caches: what the model limit counts.
+    weight_bytes: usize,
+    /// Weights, request state and temporary work: what the total limit counts.
+    peak_bytes: usize,
+}
+
+impl PlannedMemory {
+    fn of(plan: &super::flash_load::FlashPlan) -> Self {
+        Self {
+            weight_bytes: plan.weight_bytes() as usize,
+            peak_bytes: plan.peak_bytes() as usize,
+        }
+    }
 }
 
 /// How the caller of a load is identified in the load registry.
@@ -388,6 +413,20 @@ impl PendingSlotLoad {
 
 fn is_load_cancelled(error: &anyhow::Error) -> bool {
     error.downcast_ref::<LoadCancelled>().is_some()
+}
+
+/// Wait, half a second at most, for the footprint to follow what MLX has
+/// released. An unload or a load that ended early gives its buffers back at
+/// once, but the system takes another 100-200 ms to take the pages; a plan
+/// made in between counts them as occupied and settles for less.
+fn settle_released_memory() {
+    /// What the process holds outside MLX's buffers stays well below this.
+    const OUTSIDE_MLX: usize = 4 << 30;
+    global_process_memory_governor().refresh_after_release(&mut |snapshot| {
+        let mlx = mlx::memory::snapshot();
+        let held = mlx.active_bytes.saturating_add(mlx.cache_bytes);
+        snapshot.current_usage_bytes <= held.saturating_add(OUTSIDE_MLX)
+    });
 }
 
 /// Records the end of one slot load exactly once: the slot state, clearing
@@ -1425,9 +1464,9 @@ impl EnginePoolState {
             .config;
         let path = model.path.clone();
         let draft_bytes = flash_mtp_bytes(model)?;
-        let limit = self.inner.runtime.memory_limits.model_memory_limit_bytes;
+        let (limit, total_limit) = self.inner.flash_plan_limits(&model.id).await;
         let active = self.inner.runtime.active_kv_offload.clone();
-        let ngram_table = model.ngram_table;
+        let storage = model.storage();
         tokio::task::spawn_blocking(move || {
             super::flash_load::plan_with_active_occupied(
                 &path,
@@ -1436,9 +1475,10 @@ impl EnginePoolState {
                 cfg.prefill_chunk_size,
                 draft_bytes,
                 limit,
+                total_limit,
                 occupied,
                 &active,
-                ngram_table,
+                storage,
             )
             .map(Some)
         })
@@ -2012,6 +2052,10 @@ impl EnginePoolState {
                     .ngram_table
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
+                kv_precision: *slot
+                    .kv_precision
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                 sequence_limit: *slot
                     .sequence_limit
                     .lock()
@@ -2297,8 +2341,13 @@ impl EnginePoolInner {
         Option<super::flash_load::FlashPlan>,
     )> {
         let target_id = model.id.as_str();
+        run_load_section(settle_released_memory);
         let (pool_has_flash, planned_occupied) =
             self.planned_memory_envelope_excluding(target_id).await;
+        let (model_limit, total_limit) = self.flash_plan_limits(target_id).await;
+        // Why no plan was found under the launch's limits; the checks below
+        // then refuse by the limit that `flash_plan` exceeds.
+        let mut over_limits = None;
         let flash_plan = if super::flash_load::is_flash(&model.path).unwrap_or(false) {
             let cfg = model
                 .scheduler_runtime_profile
@@ -2311,10 +2360,11 @@ impl EnginePoolInner {
                 cap: cfg.max_cache_cap,
                 chunk: cfg.prefill_chunk_size,
                 draft_bytes: flash_mtp_bytes(model)?,
-                limit: self.runtime.memory_limits.model_memory_limit_bytes,
+                weight_limit: model_limit,
+                total_limit,
                 minimum_occupied: planned_occupied,
                 active: &self.runtime.active_kv_offload,
-                ngram_table: model.ngram_table,
+                storage: model.storage(),
             };
             // A synthetic load can exercise the real planner with a fixed budget
             // without reserving the plan's GiBs against the test host's Metal limit.
@@ -2328,43 +2378,105 @@ impl EnginePoolInner {
             let mut admission = request.admission();
             // The load shows as preparing memory while host memory recovers;
             // a cancel ends the wait.
-            Some(loop {
+            let planned = loop {
                 match admission.poll() {
-                    super::flash_load::AdmissionStep::Done(plan) => break (*plan)?,
+                    super::flash_load::AdmissionStep::Done(plan) => break *plan,
                     super::flash_load::AdmissionStep::Wait(delay) => {
                         tracker.checkpoint()?;
                         tokio::time::sleep(delay).await;
                     }
                 }
+            };
+            Some(match planned {
+                Ok(plan) => plan,
+                // No plan fits under the launch's limits, with request KV on
+                // the SSD or without: the load is refused below by the limit
+                // the plan it would otherwise take exceeds.
+                Err(error) if model_limit.is_some() || total_limit.is_some() => {
+                    match request.inspect_past_refusing_limit() {
+                        Ok(plan) => {
+                            over_limits = Some(error);
+                            plan
+                        }
+                        Err(_) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
             })
         } else {
             None
         };
-        let estimated_weight_bytes = if let Some(plan) = &flash_plan {
-            plan.peak_bytes() as usize
-        } else {
-            estimated_engine_weight_bytes(model)?
+        // The model limit counts weights, everything else the whole load. Only
+        // a Flash plan knows its request state ahead of time.
+        let (limited_weight_bytes, estimated_bytes) = match &flash_plan {
+            Some(plan) => {
+                let planned = PlannedMemory::of(plan);
+                (planned.weight_bytes, planned.peak_bytes)
+            }
+            None => {
+                let weights = estimated_engine_weight_bytes(model)?;
+                (weights, weights)
+            }
         };
-        if pool_has_flash && flash_plan.is_none() {
-            let available = super::flash_load::available_bytes(
-                planned_occupied,
-                self.runtime.memory_limits.total_memory_limit_bytes,
-            )?;
-            anyhow::ensure!(estimated_weight_bytes <= available,
-                "model load `{target_id}` exceeds capacity reserved for loaded Flash engines: needed={estimated_weight_bytes}, available={available}; unload an idle model or reduce its configured capacity");
-        }
+        let limits = &self.runtime.memory_limits;
+        let adaptive = flash_plan.is_some();
+        // What a refused Flash load is up against: it could run in less, so
+        // what the others hold is part of the reason.
+        let total_in_use = if planned_occupied > 0
+            && (over_limits.is_some() || (pool_has_flash && !adaptive))
+        {
+            let beside = super::flash_load::memory_beside(planned_occupied)?;
+            if !adaptive && estimated_bytes > beside.machine_room {
+                return Err(ironmlx_lm::core::residency::InsufficientMemory(format!(
+                    "model load `{target_id}` does not fit beside the loaded models: needed={estimated_bytes}, available={}, occupied={}",
+                    beside.machine_room, beside.occupied
+                ))
+                .into());
+            }
+            beside.occupied
+        } else {
+            0
+        };
+        let weights_in_use = if over_limits.is_some() {
+            self.loaded_model_weight_bytes_excluding(target_id).await
+        } else {
+            0
+        };
         // A target that cannot fit by itself must not evict existing models
         // while attempting to reclaim capacity for an impossible load.
-        self.runtime
-            .memory_limits
-            .check_model_memory_limit(target_id, estimated_weight_bytes)?;
-        self.runtime
-            .memory_limits
-            .check_total_memory_limit(target_id, estimated_weight_bytes)?;
+        limits.check_model_memory_limit(
+            target_id,
+            MemoryDemand {
+                needed_bytes: limited_weight_bytes,
+                in_use_bytes: weights_in_use,
+                adaptive,
+            },
+        )?;
+        limits.check_total_memory_limit(
+            target_id,
+            MemoryDemand {
+                needed_bytes: estimated_bytes,
+                in_use_bytes: total_in_use,
+                adaptive,
+            },
+        )?;
+        // Refused for the little that the process holds beside its models.
+        if let Some(error) = over_limits {
+            let occupied = super::flash_load::memory_beside(planned_occupied)?.occupied;
+            limits.check_total_memory_limit(
+                target_id,
+                MemoryDemand {
+                    needed_bytes: estimated_bytes,
+                    in_use_bytes: occupied,
+                    adaptive,
+                },
+            )?;
+            return Err(error);
+        }
         let governor = global_process_memory_governor();
         let first_snapshot = governor.sample_process();
         let first_reservation = if first_snapshot.pressure_level == PressureLevel::Normal {
-            governor.try_reserve_model_load(estimated_weight_bytes)
+            governor.try_reserve_model_load(estimated_bytes)
         } else {
             Err(
                 crate::core::process_memory::MemoryReservationError::Pressure {
@@ -2383,7 +2495,7 @@ impl EnginePoolInner {
                 mlx::transforms::clear_cache();
                 let needed_bytes = governor.reservation_shortfall(
                     &governor.refresh_process(),
-                    estimated_weight_bytes,
+                    estimated_bytes,
                     crate::core::process_memory::ReservationNeed::Admission,
                 );
                 let reclaimed =
@@ -2421,8 +2533,7 @@ impl EnginePoolInner {
                     )
                 });
                 loop {
-                    let retry_error = match governor.try_reserve_model_load(estimated_weight_bytes)
-                    {
+                    let retry_error = match governor.try_reserve_model_load(estimated_bytes) {
                         Ok(reservation) => break Some(reservation),
                         Err(error) => error,
                     };
@@ -2477,33 +2588,22 @@ impl EnginePoolInner {
         // Reject known oversize loads before constructing MLX arrays. The
         // post-load check remains necessary for transformations whose live
         // allocation differs from the on-disk weight estimate.
-        if self
-            .runtime
-            .memory_limits
-            .model_memory_limit_bytes
-            .is_some()
-        {
-            let estimated_loaded_model_bytes = self
-                .loaded_model_weight_bytes_excluding(target_id)
-                .await
-                .saturating_add(estimated_weight_bytes);
-            self.runtime
-                .memory_limits
-                .check_model_memory_limit(target_id, estimated_loaded_model_bytes)?;
-        }
-        if self
-            .runtime
-            .memory_limits
-            .total_memory_limit_bytes
-            .is_some()
-        {
-            let estimated_active_bytes = mlx::memory::snapshot()
-                .active_bytes
-                .saturating_add(estimated_weight_bytes);
-            self.runtime
-                .memory_limits
-                .check_total_memory_limit(target_id, estimated_active_bytes)?;
-        }
+        limits.check_model_memory_limit(
+            target_id,
+            MemoryDemand {
+                needed_bytes: limited_weight_bytes,
+                in_use_bytes: self.loaded_model_weight_bytes_excluding(target_id).await,
+                adaptive,
+            },
+        )?;
+        limits.check_total_memory_limit(
+            target_id,
+            MemoryDemand {
+                needed_bytes: estimated_bytes,
+                in_use_bytes: mlx::memory::snapshot().active_bytes,
+                adaptive,
+            },
+        )?;
         Ok((memory_reservation, flash_plan))
     }
 
@@ -2525,19 +2625,28 @@ impl EnginePoolInner {
         &self,
         target_id: &str,
         engine: &EngineVariant,
+        planned: Option<PlannedMemory>,
     ) -> Result<()> {
-        let loaded_model_bytes = self
-            .loaded_model_weight_bytes_excluding(target_id)
-            .await
-            .saturating_add(engine.model_weight_bytes());
-        self.runtime
-            .memory_limits
-            .check_model_memory_limit(target_id, loaded_model_bytes)?;
-
-        let mlx_active_bytes = mlx::memory::snapshot().active_bytes;
-        self.runtime
-            .memory_limits
-            .check_total_memory_limit(target_id, mlx_active_bytes)?;
+        let weight_bytes = planned.map_or(engine.model_weight_bytes(), |p| p.weight_bytes);
+        let adaptive = planned.is_some();
+        self.runtime.memory_limits.check_model_memory_limit(
+            target_id,
+            MemoryDemand {
+                needed_bytes: weight_bytes,
+                in_use_bytes: self.loaded_model_weight_bytes_excluding(target_id).await,
+                adaptive,
+            },
+        )?;
+        let active_bytes = mlx::memory::snapshot().active_bytes;
+        let needed_bytes = weight_bytes.min(active_bytes);
+        self.runtime.memory_limits.check_total_memory_limit(
+            target_id,
+            MemoryDemand {
+                needed_bytes,
+                in_use_bytes: active_bytes - needed_bytes,
+                adaptive,
+            },
+        )?;
         Ok(())
     }
 
@@ -2552,7 +2661,7 @@ impl EnginePoolInner {
             let state = slot.state.lock().await;
             match &*state {
                 EngineSlotState::Loaded { engine, .. } => {
-                    if let Some(peak) = engine.flash_peak_bytes() {
+                    if let Some(peak) = slot.flash_peak_bytes(engine) {
                         has_flash = true;
                         total = total.saturating_add(peak);
                     } else {
@@ -2571,6 +2680,20 @@ impl EnginePoolInner {
         (has_flash, total)
     }
 
+    /// The limits a Flash load plans under, as its admission checks them:
+    /// the model limit less the models already loaded, and the total limit,
+    /// which the planner measures against everything in memory.
+    async fn flash_plan_limits(&self, target_id: &str) -> (Option<usize>, Option<usize>) {
+        let limits = &self.runtime.memory_limits;
+        let model_limit = match limits.model_memory_limit_bytes {
+            Some(limit) => Some(
+                limit.saturating_sub(self.loaded_model_weight_bytes_excluding(target_id).await),
+            ),
+            None => None,
+        };
+        (model_limit, limits.total_memory_limit_bytes)
+    }
+
     async fn loaded_model_weight_bytes_excluding(&self, exclude_id: &str) -> usize {
         let slots_snapshot = self.slots.lock().await.clone();
         let mut total = 0usize;
@@ -2578,16 +2701,8 @@ impl EnginePoolInner {
             if id == exclude_id {
                 continue;
             }
-            let engine = {
-                let state = slot.state.lock().await;
-                match &*state {
-                    EngineSlotState::Loaded { engine, .. } => Some(engine.clone()),
-                    EngineSlotState::Draining { .. } => None,
-                    _ => None,
-                }
-            };
-            if let Some(engine) = engine {
-                total = total.saturating_add(engine.model_weight_bytes());
+            if let EngineSlotState::Loaded { engine, .. } = &*slot.state.lock().await {
+                total = total.saturating_add(slot.weight_bytes(engine));
             }
         }
         total
@@ -2664,6 +2779,26 @@ impl EnginePoolInner {
 }
 
 impl EngineSlot {
+    fn planned_memory(&self) -> Option<PlannedMemory> {
+        *self
+            .planned_memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The weights `engine`, loaded in this slot, counts for in the model limit.
+    fn weight_bytes(&self, engine: &EngineVariant) -> usize {
+        self.planned_memory()
+            .map_or_else(|| engine.model_weight_bytes(), |p| p.weight_bytes)
+    }
+
+    /// All the memory a Flash engine loaded in this slot may grow to.
+    fn flash_peak_bytes(&self, engine: &EngineVariant) -> Option<usize> {
+        self.planned_memory()
+            .map(|p| p.peak_bytes)
+            .or_else(|| engine.flash_peak_bytes())
+    }
+
     /// The replacement is registered and the old slot is detached. Move a
     /// Qwen4 engine across a sampling-only change. Otherwise release its
     /// weights before the planner takes a fresh process memory sample.
@@ -2712,6 +2847,13 @@ impl EngineSlot {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = *old
                 .ngram_table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *self
+                .kv_precision
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = *old
+                .kv_precision
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *self
@@ -2814,7 +2956,9 @@ impl EngineSlot {
             metrics,
             metrics_attached: AtomicBool::new(true),
             ngram_table: std::sync::Mutex::new(None),
+            kv_precision: std::sync::Mutex::new(None),
             sequence_limit: std::sync::Mutex::new(None),
+            planned_memory: std::sync::Mutex::new(None),
         }
     }
 
@@ -3230,7 +3374,15 @@ impl EngineSlot {
         // Keep one load ID, cancellation token, replacement rollback and gate.
         // Only the effective configuration of the retry loses its draft.
         let mut effective = std::borrow::Cow::Borrowed(&self.model);
-        let (engine, snapshot_use_lease, sequence_limit, ngram_table, load_attempts) = loop {
+        let (
+            engine,
+            snapshot_use_lease,
+            sequence_limit,
+            ngram_table,
+            kv_precision,
+            planned,
+            load_attempts,
+        ) = loop {
             tracker.enter_stage(LoadStage::PreparingMemory);
             let mut admitted = false;
             let attempt: Result<_> = async {
@@ -3258,9 +3410,13 @@ impl EngineSlot {
                 let sequence_limit = flash_plan
                     .as_ref()
                     .and_then(super::flash_load::FlashPlan::sequence_limit);
+                let planned = flash_plan.as_ref().map(PlannedMemory::of);
                 let ngram_table = flash_plan
                     .as_ref()
                     .and_then(super::flash_load::FlashPlan::ngram_table);
+                let kv_precision = flash_plan
+                    .as_ref()
+                    .and_then(super::flash_load::FlashPlan::kv_precision);
                 let snapshot_use_lease =
                     ModelSnapshotUseLease::acquire(&effective.path)?.map(Arc::new);
                 #[cfg(any(test, feature = "test-support"))]
@@ -3274,7 +3430,7 @@ impl EngineSlot {
                 let engine =
                     load_engine_variant(&effective, &self.runtime, tracker, flash_plan).await?;
                 before_engine_start(tracker)?;
-                pool.check_memory_limits_after_load(&effective.id, &engine)
+                pool.check_memory_limits_after_load(&effective.id, &engine, planned)
                     .await?;
                 #[cfg(any(test, feature = "test-support"))]
                 diagnostic_model_load_pressure_pulse();
@@ -3286,6 +3442,8 @@ impl EngineSlot {
                     snapshot_use_lease,
                     sequence_limit,
                     ngram_table,
+                    kv_precision,
+                    planned,
                     load_attempts,
                 ))
             }
@@ -3303,6 +3461,19 @@ impl EngineSlot {
                     }
                 }
                 Err(error) => {
+                    // The engine and its reservation are gone; what MLX keeps
+                    // of their buffers would only hold the memory back.
+                    if admitted {
+                        mlx::transforms::clear_cache();
+                    }
+                    // A load that stops after its cancellation was accepted
+                    // is a cancelled one, wherever it was stopped.
+                    let error = if tracker.is_cancelled() && !is_load_cancelled(&error) {
+                        tracing::debug!(%error, "cancelled load stopped with an error");
+                        LoadCancelled.into()
+                    } else {
+                        error
+                    };
                     let load_attempts = self.state.lock().await.load_attempts();
                     if is_load_cancelled(&error) {
                         settler.settle_cancelled().await;
@@ -3347,9 +3518,17 @@ impl EngineSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ngram_table;
         *self
+            .kv_precision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = kv_precision;
+        *self
             .sequence_limit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = sequence_limit;
+        *self
+            .planned_memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = planned;
         global_process_memory_governor().sample_process();
         let now = unix_time_ms();
         let engine = Arc::new(engine);
@@ -3465,7 +3644,7 @@ impl EngineSlot {
             } => {
                 if self.active_requests.load(Ordering::SeqCst) > 0 {
                     *state = EngineSlotState::Draining {
-                        flash_peak_bytes: engine.flash_peak_bytes().unwrap_or(0),
+                        flash_peak_bytes: self.flash_peak_bytes(engine).unwrap_or(0),
                         started_unix_ms: unix_time_ms(),
                         load_attempts,
                         request_count: *request_count,
@@ -4622,7 +4801,8 @@ async fn load_engine_variant(
             let Some(super::flash_load::FlashPlan::Qwen4(plan)) = flash_plan.as_ref() else {
                 bail!("Qwen4 MoE load plan missing");
             };
-            let model_impl = plan.build_model(&loader, runtime.resident_weights)?;
+            let model_impl =
+                run_load_section(|| plan.build_model(&loader, runtime.resident_weights))?;
             record_flash_residency(&model.id, runtime, model_impl.weight_residency_report());
             // The Qwen4 loader already materialized the retained weights;
             // only the deferred vision tower remains cold.
@@ -5507,7 +5687,7 @@ mod tests {
         // Qwen4 charges its own attention-history cost.
         assert_eq!(
             super::flash_reserved_peak(4usize << 30, 1, 32768, None, qwen4),
-            (4usize << 30) + 32768 * 42_328 + (2usize << 30)
+            (4usize << 30) + 32768 * qwen4(false).0 as usize + (2usize << 30)
         );
     }
 
@@ -5547,6 +5727,7 @@ mod tests {
             mtp_draft_tokens: None,
             prompt_lookup: None,
             ngram_table: None,
+            kv_precision: None,
         }
     }
 
@@ -5605,6 +5786,7 @@ mod tests {
             mtp: None,
             prompt_lookup: None,
             ngram_table: None,
+            kv_precision: None,
             sampling_defaults: SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities: EngineModelCapabilities::for_architecture(
@@ -6147,6 +6329,71 @@ mod tests {
         );
     }
 
+    fn demand(needed_bytes: usize, in_use_bytes: usize) -> super::MemoryDemand {
+        super::MemoryDemand {
+            needed_bytes,
+            in_use_bytes,
+            adaptive: false,
+        }
+    }
+
+    #[test]
+    fn a_refused_load_names_its_limit_the_amounts_and_what_helps() {
+        use crate::core::load_error::classify_load_error;
+        const G: usize = 1 << 30;
+        let limits = EnginePoolMemoryLimits {
+            total_memory_limit_bytes: Some(80 * G),
+            model_memory_limit_bytes: Some(60 * G),
+        };
+        let total = |demand| {
+            classify_load_error(&limits.check_total_memory_limit("m", demand).unwrap_err())
+        };
+        let model = |demand| {
+            classify_load_error(&limits.check_model_memory_limit("m", demand).unwrap_err())
+        };
+
+        let refused = total(demand(16 * G, 65 * G + 1));
+        assert_eq!(refused.code, Some("total_memory_limit_exceeded"));
+        assert_eq!(
+            refused.message,
+            "Total memory limit reached: this model needs 16.0 GB, loaded models and the runtime take 65.1 GB, and the limit is 80.0 GB. It counts weights, KV cache and runtime overhead. Unload a loaded model, or raise the \"Total memory limit\" setting (or set it to Auto), then try again."
+        );
+        let refused = model(demand(20 * G, 41 * G));
+        assert_eq!(refused.code, Some("model_memory_limit_exceeded"));
+        assert_eq!(
+            refused.message,
+            "Model memory limit reached: this model's weights need 20.0 GB, the weights of loaded models take 41.0 GB, and the limit is 60.0 GB. It counts model weights only, not KV cache or runtime overhead. Unload a loaded model, or raise the \"Model memory limit\" setting (or set it to Auto), then try again."
+        );
+        // A model `serve` starts with is told the launch options instead.
+        let error = limits
+            .check_total_memory_limit("m", demand(81 * G, 0))
+            .unwrap_err();
+        let refused = error.downcast_ref::<super::MemoryLimitExceeded>().unwrap();
+        assert_eq!(
+            refused.startup_message(),
+            "Total memory limit reached: this model needs 81.0 GB, and --memory-limit-total-gb allows 80.0 GB. It counts weights, KV cache and runtime overhead. Lower --max-cache-cap or --max-sequences, or raise --memory-limit-total-gb (or leave it out), then try again."
+        );
+        // A model over the limit by itself: nothing to unload, and no word on
+        // what the others hold, whether or not that was counted.
+        for in_use in [0, 5 * G] {
+            assert_eq!(
+                model(demand(61 * G, in_use)).message,
+                "Model memory limit reached: this model's weights need 61.0 GB, and the limit is 60.0 GB. It counts model weights only, not KV cache or runtime overhead. Raise the \"Model memory limit\" setting (or set it to Auto), then try again."
+            );
+        }
+        // A model that gives way says so, and what else makes it smaller.
+        let flash = |needed, used| super::MemoryDemand {
+            adaptive: true,
+            ..demand(needed, used)
+        };
+        let refused = total(flash(70 * G, 20 * G)).message;
+        assert!(refused.contains("needs up to 70.0 GB") && refused.contains("context"));
+        assert!(!model(flash(70 * G, 20 * G)).message.contains("context or"));
+        assert!(limits
+            .check_total_memory_limit("m", demand(15 * G, 65 * G))
+            .is_ok());
+    }
+
     #[test]
     fn engine_pool_model_memory_limit_rejects_weight_sum_above_limit() {
         let limits = super::EnginePoolMemoryLimits {
@@ -6155,7 +6402,7 @@ mod tests {
         };
 
         let error = limits
-            .check_model_memory_limit("alpha", 11)
+            .check_model_memory_limit("alpha", demand(6, 5))
             .expect_err("model bytes above limit must fail");
 
         assert!(format!("{error:#}").contains("engine pool model memory limit exceeded"));
@@ -6169,7 +6416,7 @@ mod tests {
         };
 
         let error = limits
-            .check_total_memory_limit("alpha", 11)
+            .check_total_memory_limit("alpha", demand(6, 5))
             .expect_err("active bytes above limit must fail");
 
         assert!(format!("{error:#}").contains("engine pool total memory limit exceeded"));
@@ -6631,7 +6878,9 @@ mod tests {
             metrics: pool.metrics_hub(),
             metrics_attached: std::sync::atomic::AtomicBool::new(true),
             ngram_table: std::sync::Mutex::new(None),
+            kv_precision: std::sync::Mutex::new(None),
             sequence_limit: std::sync::Mutex::new(None),
+            planned_memory: std::sync::Mutex::new(None),
         });
 
         let error = slot
@@ -6919,6 +7168,33 @@ mod tests {
             assert_eq!(
                 activity.config_fingerprint,
                 super::super::engine_model_config_fingerprint(&fixture.config)
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_loaded_flash_model_counts_as_its_plan_was_admitted() -> anyhow::Result<()> {
+            let fixture = qwen4_fixture(6).await?;
+            let inner = &fixture.pool.inner;
+            fixture.pool.load_model("alpha").await?;
+            let slot = inner.slots.lock().await.get("alpha").unwrap().clone();
+            let planned = slot.planned_memory().expect("a Flash plan was admitted");
+            // The model limit counts its weights; the total limit also the
+            // request state and temporary work beside them.
+            assert!(planned.weight_bytes > 0 && planned.weight_bytes < planned.peak_bytes);
+            assert_eq!(
+                inner.loaded_model_weight_bytes_excluding("beta").await,
+                planned.weight_bytes
+            );
+            assert_eq!(
+                inner.planned_memory_envelope_excluding("beta").await,
+                (true, planned.peak_bytes)
+            );
+            fixture.pool.unload_model("alpha").await?;
+            assert_eq!(inner.loaded_model_weight_bytes_excluding("beta").await, 0);
+            assert_eq!(
+                inner.planned_memory_envelope_excluding("beta").await,
+                (false, 0)
             );
             Ok(())
         }

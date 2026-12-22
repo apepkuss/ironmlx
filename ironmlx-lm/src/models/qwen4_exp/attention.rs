@@ -359,17 +359,19 @@ impl QsaAttention {
             // The decode score kernel rounds as MLX's FP32 matmul does.
             let fused = if prefill && tensor_index_prefill() {
                 index_scores::prefill_on(query, &pooled, target)?
+                    .map(|(scores, peaks)| (scores, Some(peaks)))
             } else if indexed {
                 let prefix = state
                     .block_keys
                     .as_ref()
                     .context("missing pooled QSA keys")?;
                 index_scores::compute(query, prefix, state.block_tail.as_ref(), target)?
+                    .map(|scores| (scores, None))
             } else {
                 None
             };
-            let scores = if let Some(scores) = fused {
-                scores
+            let (scores, peaks) = if let Some(scored) = fused {
+                scored
             } else {
                 let keys_t = transpose_axes_on(
                     &pooled.astype_on(Dtype::Float32, target)?,
@@ -386,19 +388,27 @@ impl QsaAttention {
                 } else {
                     None
                 };
-                if let Some(scores) = reduced {
+                let scores = if let Some(scores) = reduced {
                     scores
                 } else {
                     let zero = Array::try_from((&[0f32][..], ()))?;
                     let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
                     let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
                     divide_on(&scores, &scale, target)?
-                }
+                };
+                (scores, None)
             };
             if prefill || indexed {
                 let start = Array::try_from((&[offset][..], [1]))?;
                 return index_scores::select_blocks_on(
-                    &scores, offset, rows, ratio, picks, &start, target,
+                    &scores,
+                    peaks.as_ref(),
+                    offset,
+                    rows,
+                    ratio,
+                    picks,
+                    &start,
+                    target,
                 );
             }
             let mut valid = Vec::with_capacity((rows * blocks) as usize);

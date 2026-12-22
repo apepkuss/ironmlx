@@ -312,13 +312,17 @@ pub(crate) async fn build_dflash2_router<M>(
     static_memory_estimate: ironmlx_runtime::core::process_memory::StaticMemoryEstimate,
     vision_input: ironmlx_lm::core::vision_input::VisionInputConfig,
     metrics: std::sync::Arc<ironmlx_runtime::core::runtime_metrics::RuntimeMetricsHub>,
+    sampling_defaults: ironmlx_runtime::core::runtime_config::SamplingDefaults,
+    default_max_output_tokens: Option<usize>,
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
 ) -> Result<Router>
 where
     M: Model + DenseVlMethods + ironmlx_lm::models::dflash2::DFlash2Target + Send + 'static,
 {
     use ironmlx_runtime::core::runtime_metrics::{CausalMetricsSource, ModelMode};
 
-    let state = build_dflash2_engine_with_options(
+    let mut state = build_dflash2_engine_with_options(
         model,
         draft,
         tokenizer,
@@ -339,6 +343,8 @@ where
         vision_input,
     )
     .await?;
+    state.sampling_defaults = sampling_defaults;
+    state.default_max_output_tokens = default_max_output_tokens;
     metrics.set_loaded(
         &model_id,
         "causal",
@@ -349,7 +355,13 @@ where
         )),
         Some(state.model_weight_bytes as u64),
     );
-    Ok(dflash2_router(state, load_registry, metrics))
+    Ok(dflash2_router(
+        state,
+        load_registry,
+        metrics,
+        ngram_table,
+        kv_precision,
+    ))
 }
 
 /// Routes of the exclusive DFlash2 server.
@@ -357,6 +369,8 @@ pub(crate) fn dflash2_router<M>(
     state: AppState<M>,
     load_registry: std::sync::Arc<ironmlx_runtime::core::load_registry::LoadRegistry>,
     metrics: std::sync::Arc<ironmlx_runtime::core::runtime_metrics::RuntimeMetricsHub>,
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
 ) -> Router
 where
     M: Model + DenseVlMethods + Send + 'static,
@@ -364,7 +378,23 @@ where
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/healthz", get(healthz_handler))
-        .route("/v1/models", get(dflash2_models_handler::<M>))
+        .route(
+            "/v1/models",
+            get(move |State(state): State<AppState<M>>| async move {
+                Json(dflash2_model_list(
+                    &state.model_id,
+                    state.effective_cap_max,
+                    state.default_max_output_tokens,
+                    state.tokenizer.native_output_dialect(),
+                    ngram_table,
+                    kv_precision,
+                ))
+            }),
+        )
+        .route(
+            "/admin/api/models/options",
+            post(model_manager::model_options_handler),
+        )
         .route(
             "/admin/api/models/loads",
             get(startup_status::registry_loads_handler).with_state(load_registry),
@@ -400,12 +430,22 @@ struct DFlash2ModelInfo {
     /// which the exclusive DFlash2 server does not serve.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<model_manager::ReasoningCapabilityInfo>,
+    /// How this launch holds the model's n-gram table, as in
+    /// `/admin/api/models/loaded`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    /// The K/V precision of this launch, as in `/admin/api/models/loaded`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
 }
 
 fn dflash2_model_list(
     model_id: &str,
     effective_cap_max: usize,
+    default_max_output_tokens: Option<usize>,
     native_output_dialect: Option<ironmlx_lm::core::native_output::NativeOutputDialect>,
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
 ) -> DFlash2ModelList {
     let capacity = (effective_cap_max > 0).then_some(effective_cap_max);
     DFlash2ModelList {
@@ -414,25 +454,17 @@ fn dflash2_model_list(
             id: model_id.to_owned(),
             context_window: capacity,
             max_output_tokens: ironmlx_runtime::core::model_capacity::advertised_max_output_tokens(
-                capacity, None,
+                capacity,
+                default_max_output_tokens,
             ),
             object: "model",
             created: 0,
             owned_by: "ironmlx",
             reasoning: model_manager::ReasoningCapabilityInfo::from_dialect(native_output_dialect),
+            ngram_table,
+            kv_precision,
         }],
     }
-}
-
-async fn dflash2_models_handler<M>(State(state): State<AppState<M>>) -> Json<DFlash2ModelList>
-where
-    M: Model + DenseVlMethods + Send + 'static,
-{
-    Json(dflash2_model_list(
-        &state.model_id,
-        state.effective_cap_max,
-        state.tokenizer.native_output_dialect(),
-    ))
 }
 
 pub(crate) async fn serve_inner<M>(
@@ -551,7 +583,8 @@ mod tests {
     fn dflash2_model_list_reports_reasoning_capability() {
         use ironmlx_lm::core::native_output::NativeOutputDialect;
         let json = |dialect| {
-            serde_json::to_value(dflash2_model_list("m", 65536, dialect)).expect("serialize")
+            serde_json::to_value(dflash2_model_list("m", 65536, None, dialect, None, None))
+                .expect("serialize")
         };
         assert_eq!(
             json(Some(NativeOutputDialect::Qwen36))["data"][0]["reasoning"]["native_efforts"],
@@ -566,7 +599,14 @@ mod tests {
 
     #[test]
     fn dflash2_model_list_exposes_only_the_public_target_identifier() {
-        let list = dflash2_model_list("mlx-community/Qwen3.8-27B-4bit", 65536, None);
+        let list = dflash2_model_list(
+            "mlx-community/Qwen3.8-27B-4bit",
+            65536,
+            None,
+            None,
+            None,
+            None,
+        );
         let json = serde_json::to_value(list).expect("serialize model list");
 
         assert_eq!(json["object"], "list");
@@ -576,7 +616,33 @@ mod tests {
         assert_eq!(json["data"][0]["owned_by"], "ironmlx");
         assert_eq!(json["data"][0]["context_window"], 65536);
         assert_eq!(json["data"][0]["max_output_tokens"], 16384);
-        let unknown = serde_json::to_value(dflash2_model_list("unknown", 0, None)).unwrap();
+        assert!(json["data"][0].get("ngram_table").is_none());
+        assert!(json["data"][0].get("kv_precision").is_none());
+        let set = dflash2_model_list(
+            "m",
+            262_144,
+            Some(777),
+            None,
+            Some(ironmlx_lm::core::residency::NgramTableReport {
+                requested: ironmlx_lm::core::residency::NgramTableMode::Stream,
+                mode: ironmlx_lm::core::residency::NgramTableMode::Stream,
+                table_bytes: 11,
+                available_bytes: None,
+            }),
+            Some(ironmlx_lm::core::residency::KvPrecisionReport {
+                requested: ironmlx_lm::core::residency::KvPrecision::Int8,
+                mode: ironmlx_lm::core::residency::KvPrecision::Bf16,
+            }),
+        );
+        let json = serde_json::to_value(set).unwrap();
+        assert_eq!(json["data"][0]["max_output_tokens"], 777);
+        assert_eq!(json["data"][0]["ngram_table"]["mode"], "stream");
+        assert_eq!(
+            json["data"][0]["kv_precision"],
+            serde_json::json!({"requested": "int8", "mode": "bf16"})
+        );
+        let unknown =
+            serde_json::to_value(dflash2_model_list("unknown", 0, None, None, None, None)).unwrap();
         assert!(unknown["data"][0].get("context_window").is_none());
         assert!(unknown["data"][0].get("max_output_tokens").is_none());
     }

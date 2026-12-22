@@ -5,6 +5,7 @@ use super::{
     math::{grouped_residual_rms_on, GroupedRms},
     ple_rows::PleRows,
 };
+use crate::core::load_observer::CancelFlag;
 pub use crate::models::flash_core::layer_state::PleState;
 use crate::{
     core::weights::WeightSource,
@@ -155,11 +156,11 @@ impl PleLayer {
         Ok(Some((out.take_at(0)?, out.take_at(0)?)))
     }
 
-    pub(super) fn load_resident(&self, lease: bool) -> Result<()> {
+    pub(super) fn load_resident(&self, lease: bool, cancelled: &CancelFlag) -> Result<()> {
         self.rows
             .lock()
             .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?
-            .load_resident(lease)
+            .load_resident(lease, cancelled)
     }
     pub(super) fn release_resident(&self) -> Result<bool> {
         Ok(self

@@ -165,6 +165,13 @@ fn ensure_mtp_generation_supported(
     _has_images: bool,
     args: &GenerateArgs,
 ) -> Result<()> {
+    if args.kv_quant.packed_int8()
+        && architecture != ironmlx_lm::models::ModelArchitecture::Qwen4Moe
+    {
+        return Err(anyhow!(
+            "--kv-quant int8 stores Qwen4 MoE's attention keys and values; this model does not take it"
+        ));
+    }
     if args.mtp_model_dir.is_none() {
         return Ok(());
     }
@@ -595,6 +602,9 @@ fn parse_m5_profile_mode(value: &str) -> Result<ironmlx_core::m5_profile::M5Prof
 }
 
 pub fn run(mut args: GenerateArgs) -> Result<()> {
+    if let Some(kv) = args.kv_quant.kv_precision() {
+        ironmlx_lm::models::qwen4_moe::set_default_kv_precision(kv);
+    }
     let model_dir = PathBuf::from(&args.model);
     ironmlx_core::ane::set_fixed_model(
         ironmlx_runtime::core::runtime_health::ane_model_from_snapshot(&model_dir),
@@ -669,7 +679,7 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
             cap.max(1),
             args.prefill_chunk_size.unwrap_or(2048),
             if args.dflash2_model_dir.is_some() {
-                1536 << 20
+                ironmlx_runtime::core::flash_load::DFLASH2_DRAFT_RESERVE_BYTES
             } else if tokenizer.uses_qwen4_chat() && args.mtp_model_dir.is_some() {
                 ironmlx_lm::models::qwen4_moe::mtp::embedded_weight_bytes(&model_dir)?
             } else {

@@ -79,15 +79,20 @@ pub struct ServeArgs {
     pub model_ttl_minutes: Option<u64>,
 
     /// Total MLX active memory guardrail in GiB for App / EnginePool mode.
-    /// If omitted, no explicit total memory limit is applied.
+    /// A Flash-graph model plans its load under it, alone (with or without
+    /// DFlash2) or beside the models already loaded. If omitted, no explicit
+    /// total memory limit is applied.
     #[arg(
         long = "memory-limit-total-gb",
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     pub memory_limit_total_gb: Option<usize>,
 
-    /// Loaded model weight guardrail in GiB for App / EnginePool mode.
-    /// If omitted, no explicit model-only memory limit is applied.
+    /// Loaded model weight guardrail in GiB for App / EnginePool mode: the
+    /// weights of all loaded models together, without KV cache or runtime
+    /// overhead, which --memory-limit-total-gb includes. A Flash-graph model
+    /// plans its weights under it as well. If omitted, no explicit model-only
+    /// memory limit is applied.
     #[arg(
         long = "memory-limit-model-gb",
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
@@ -381,6 +386,67 @@ pub struct ServeArgs {
     /// of the model is streamed for that load, with a warning.
     #[arg(long = "ngram-table")]
     pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
+
+    #[command(flatten)]
+    pub request_defaults: RequestDefaultArgs,
+}
+
+/// What a request to the `--model` server gets for the fields it leaves out.
+#[derive(Debug, Clone, Default, PartialEq, clap::Args)]
+pub struct RequestDefaultArgs {
+    /// Temperature of requests that set none; 0 is greedy. Qwen4 otherwise
+    /// takes the sampling defaults of its generation_config.json.
+    #[arg(long = "default-temperature")]
+    pub temperature: Option<f32>,
+    /// Top-p of requests that set none.
+    #[arg(long = "default-top-p")]
+    pub top_p: Option<f32>,
+    /// Top-k of requests that set none.
+    #[arg(long = "default-top-k")]
+    pub top_k: Option<i32>,
+    /// Repetition penalty of requests that set none.
+    #[arg(long = "default-repetition-penalty")]
+    pub repetition_penalty: Option<f32>,
+    /// Output tokens of requests that set no limit.
+    #[arg(long = "default-max-output-tokens")]
+    pub max_output_tokens: Option<usize>,
+}
+
+impl RequestDefaultArgs {
+    fn sampling(&self) -> ironmlx_runtime::core::runtime_config::SamplingDefaults {
+        ironmlx_runtime::core::runtime_config::SamplingDefaults {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            repetition_penalty: self.repetition_penalty,
+        }
+    }
+
+    /// The ranges the App saves these in.
+    fn validate(&self) -> Result<()> {
+        let ok = |value: Option<f32>, valid: fn(f32) -> bool| value.is_none_or(valid);
+        anyhow::ensure!(
+            ok(self.temperature, |t| t.is_finite() && t >= 0.0),
+            "--default-temperature must be finite and at least 0"
+        );
+        anyhow::ensure!(
+            ok(self.top_p, |p| p > 0.0 && p <= 1.0),
+            "--default-top-p must be in (0, 1]"
+        );
+        anyhow::ensure!(
+            self.top_k.is_none_or(|k| k > 0),
+            "--default-top-k must be greater than zero"
+        );
+        anyhow::ensure!(
+            ok(self.repetition_penalty, |p| p.is_finite() && p > 0.0),
+            "--default-repetition-penalty must be finite and greater than zero"
+        );
+        anyhow::ensure!(
+            self.max_output_tokens.is_none_or(|tokens| tokens > 0),
+            "--default-max-output-tokens must be greater than zero"
+        );
+        Ok(())
+    }
 }
 
 impl ServeArgs {
@@ -955,6 +1021,14 @@ pub(crate) fn resolve_scheduler_for_model(
     )
 }
 
+/// The storage choices of a start that serves one model.
+fn storage_choices(args: &ServeArgs) -> ironmlx_runtime::core::flash_load::StorageChoices {
+    ironmlx_runtime::core::flash_load::StorageChoices {
+        ngram_table: args.ngram_table,
+        kv_precision: args.kv_quant.kv_precision(),
+    }
+}
+
 pub(crate) fn resolve_scheduler_for_model_with_speculative(
     args: &ServeArgs,
     model_dir: &Path,
@@ -969,7 +1043,7 @@ pub(crate) fn resolve_scheduler_for_model_with_speculative(
         mtp_model_dir,
         mtp_draft_tokens,
         prompt_lookup,
-        args.ngram_table,
+        storage_choices(args),
         max_cache_cap_override,
     )
 }
@@ -1037,20 +1111,22 @@ fn single_model_id(args: &ServeArgs) -> Result<String> {
 }
 
 // Direct `serve --model` bypasses the engine pool. Use the same Qwen4
-// generation defaults here, independently of whether the draft is loaded.
+// generation defaults here, independently of whether the draft is loaded;
+// the `--default-*` options go before them.
 fn single_model_sampling_defaults(
     args: &ServeArgs,
     tokenizer: &Tokenizer,
 ) -> Result<ironmlx_runtime::core::runtime_config::SamplingDefaults> {
-    if tokenizer.uses_qwen4_chat() {
+    let defaults = if tokenizer.uses_qwen4_chat() {
         let dir = args
             .model
             .as_deref()
             .context("missing Qwen4 model directory")?;
-        ironmlx_runtime::core::model_management::read_generation_sampling_defaults(Path::new(dir))
+        ironmlx_runtime::core::model_management::read_generation_sampling_defaults(Path::new(dir))?
     } else {
-        Ok(Default::default())
-    }
+        Default::default()
+    };
+    Ok(defaults.merge_with_override(args.request_defaults.sampling()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1151,6 +1227,7 @@ where
         ))
     }?;
     state.sampling_defaults = defaults;
+    state.default_max_output_tokens = args.request_defaults.max_output_tokens;
     runtime.block_on(server::serve_inner(state, network))
 }
 
@@ -1229,6 +1306,7 @@ where
         active_kv_offload,
     ))?;
     state.sampling_defaults = defaults;
+    state.default_max_output_tokens = args.request_defaults.max_output_tokens;
     runtime.block_on(server::serve_inner(state, network))
 }
 
@@ -1365,6 +1443,15 @@ fn flash_load_plan(
     scheduler_config: SchedulerServeConfig,
     extra_bytes: u64,
 ) -> Result<Option<ironmlx_runtime::core::flash_load::FlashPlan>> {
+    anyhow::ensure!(
+        !args.kv_quant.packed_int8()
+            || architecture == ironmlx_lm::models::ModelArchitecture::Qwen4Moe,
+        "--kv-quant int8 stores Qwen4 MoE's attention keys and values; this model does not take it"
+    );
+    anyhow::ensure!(
+        !(args.kv_quant.packed_int8() && args.active_kv_offload),
+        "--kv-quant int8 does not page keys and values to the SSD yet; drop --active-kv-offload"
+    );
     if !architecture.uses_flash_graph() {
         return Ok(None);
     }
@@ -1380,8 +1467,10 @@ fn flash_load_plan(
             scheduler_config.max_cache_cap,
             scheduler_config.prefill_chunk_size,
             extra_bytes,
+            resolve_memory_limit_bytes(args.memory_limit_model_gb, "--memory-limit-model-gb")?,
+            resolve_memory_limit_bytes(args.memory_limit_total_gb, "--memory-limit-total-gb")?,
             &resolve_active_kv_offload_config(args)?,
-            args.ngram_table,
+            storage_choices(args),
         )?,
     ))
 }
@@ -1408,8 +1497,29 @@ fn run_dflash2(
         Err(error) => {
             startup.fail(&error);
             load.finish_failed(&error);
+            report_startup_load_failure(&error);
             Err(error)
         }
+    }
+}
+
+/// Tag of the stderr line naming why the startup load failed, when the reason
+/// has a code. The process ends right after, so an App polling
+/// `/admin/api/models/loads` rarely sees the failed load; it reads this line.
+const STARTUP_LOAD_FAILED_TAG: &str = "ironmlx_startup_load_failed";
+
+fn startup_load_failure_line(error: &anyhow::Error) -> Option<String> {
+    let failure = ironmlx_runtime::core::load_error::classify_load_error(error);
+    let code = failure.code?;
+    Some(format!(
+        "{STARTUP_LOAD_FAILED_TAG} {}",
+        serde_json::json!({ "code": code, "message": failure.message })
+    ))
+}
+
+fn report_startup_load_failure(error: &anyhow::Error) {
+    if let Some(line) = startup_load_failure_line(error) {
+        eprintln!("{line}");
     }
 }
 
@@ -1436,7 +1546,7 @@ fn load_dflash2_router(
         model_dir,
         architecture,
         resolved_scheduler.scheduler_config,
-        1536 << 20,
+        ironmlx_runtime::core::flash_load::DFLASH2_DRAFT_RESERVE_BYTES,
     )?;
     if let Some(plan) = &flash_plan {
         ironmlx_runtime::core::scheduler_resolution::limit_scheduler_b_max(
@@ -1444,6 +1554,12 @@ fn load_dflash2_router(
             plan.max_sequences(),
         );
     }
+    let ngram_table = flash_plan
+        .as_ref()
+        .and_then(ironmlx_runtime::core::flash_load::FlashPlan::ngram_table);
+    let kv_precision = flash_plan
+        .as_ref()
+        .and_then(ironmlx_runtime::core::flash_load::FlashPlan::kv_precision);
     let ResolvedSchedulerRuntime {
         scheduler_runtime_profile,
         scheduler_config,
@@ -1487,6 +1603,8 @@ fn load_dflash2_router(
                 vision_input,
                 load_timer,
                 startup,
+                ngram_table,
+                kv_precision,
             )
         }
         ironmlx_lm::models::ModelArchitecture::Qwen35Moe => {
@@ -1507,6 +1625,8 @@ fn load_dflash2_router(
                 vision_input,
                 load_timer,
                 startup,
+                ngram_table,
+                kv_precision,
             )
         }
         ironmlx_lm::models::ModelArchitecture::Qwen38FlashNext => {
@@ -1536,6 +1656,8 @@ fn load_dflash2_router(
                 vision_input,
                 load_timer,
                 startup,
+                ngram_table,
+                kv_precision,
             )
         }
         ironmlx_lm::models::ModelArchitecture::Qwen4Moe => {
@@ -1565,6 +1687,8 @@ fn load_dflash2_router(
                 vision_input,
                 load_timer,
                 startup,
+                ngram_table,
+                kv_precision,
             )
         }
         other => bail!("DFlash2 does not support the {other:?} target architecture"),
@@ -1583,6 +1707,8 @@ fn load_dflash2_model_router<M>(
     vision_input: ironmlx_lm::core::vision_input::VisionInputConfig,
     mut load_timer: LoadStageTimer,
     startup: &mut DFlash2Startup,
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
 ) -> Result<axum::Router>
 where
     M: ironmlx_lm::core::model::Model
@@ -1657,6 +1783,7 @@ where
     }
 
     let model_id = single_model_id(args)?;
+    let sampling_defaults = single_model_sampling_defaults(args, &tokenizer)?;
     let prefix_cache = resolve_dflash2_prefix_lru_cache_config(args)?;
     let prefix_cache_disk = resolve_dflash2_prefix_disk_config(args)?;
     let (tensor_batch_requested_max_width, tensor_batch_max_width) =
@@ -1715,6 +1842,10 @@ where
         static_memory_estimate,
         vision_input,
         Arc::clone(&startup.metrics),
+        sampling_defaults,
+        args.request_defaults.max_output_tokens,
+        ngram_table,
+        kv_precision,
     ))
 }
 
@@ -1984,6 +2115,7 @@ fn run_audio_server(args: ServeArgs, model_dir: PathBuf, indextts: bool) -> Resu
         mtp_draft_tokens: None,
         prompt_lookup: None,
         ngram_table: None,
+        kv_precision: None,
     };
     let model = build_engine_model_config_for_pool(&args, manifest, None, "")?;
     let config = EnginePoolConfig {
@@ -1995,7 +2127,35 @@ fn run_audio_server(args: ServeArgs, model_dir: PathBuf, indextts: bool) -> Resu
     serve_runtime()?.block_on(server::engine::serve_engine_pool(config, runtime_config))
 }
 
+/// The context a DFlash2 launch serves when `--max-cache-cap` is not given:
+/// the model's own choice for this machine, as in the engine pool.
+fn dflash2_default_max_cache_cap(
+    args: &ServeArgs,
+    model_dir: &Path,
+    family: Option<DFlash2TargetFamily>,
+) -> usize {
+    let mut options = SchedulerResolutionOptions::from(args);
+    if family == Some(DFlash2TargetFamily::Qwen4Affine4) {
+        // The load serves one request at a time, see `load_dflash2_router`.
+        options.b_max = Some(1);
+    }
+    let cap = ironmlx_runtime::core::scheduler_resolution::model_default_max_cache_cap(
+        &options,
+        model_dir,
+        ironmlx_runtime::core::flash_load::DraftWeights::DFlash2,
+        storage_choices(args),
+    );
+    tracing::info!(
+        max_cache_cap = cap,
+        "DFlash2 default context for this machine"
+    );
+    cap
+}
+
 pub fn run(mut args: ServeArgs) -> Result<()> {
+    if let Some(kv) = args.kv_quant.kv_precision() {
+        ironmlx_lm::models::qwen4_moe::set_default_kv_precision(kv);
+    }
     args.network_config = Some(server::security::ServerNetworkConfig::resolve(
         args.network_mode,
         &args.host,
@@ -2013,6 +2173,10 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
         })
         .flatten();
     install_m5_profile(&mut args, dflash2, dflash2_family);
+    args.request_defaults.validate()?;
+    if args.model.is_none() && args.request_defaults != RequestDefaultArgs::default() {
+        bail!("the --default-* request options require --model");
+    }
     if let Some(manifest_path) = args.model_manifest.clone() {
         return run_engine_pool(args, &manifest_path);
     }
@@ -2041,8 +2205,12 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
 
     let mut resolved_scheduler = if args.dflash2_model_dir.is_some() {
         let runtime_context = SchedulerAutotuneRuntimeContext::local_default(DEFAULT_MAX_CACHE_CAP);
-        let scheduler_runtime_profile =
+        let mut scheduler_runtime_profile =
             resolve_scheduler_runtime_profile(&args, None, &runtime_context)?;
+        if args.max_cache_cap.is_none() {
+            scheduler_runtime_profile.config.max_cache_cap =
+                dflash2_default_max_cache_cap(&args, &model_dir, dflash2_family);
+        }
         ResolvedSchedulerRuntime {
             scheduler_config: SchedulerServeConfig {
                 prefill_chunk_size: scheduler_runtime_profile.config.prefill_chunk_size,
@@ -2436,6 +2604,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                         .saturating_add(std::fs::metadata(path)?.len() as usize),
                     component_bytes.vision,
                 );
+                let sampling_defaults = single_model_sampling_defaults(&args, &tokenizer)?;
                 let (startup, load) = DFlash2Startup::start(&args, &model_dir)?;
                 let router = startup.runtime.block_on(server::build_dflash2_router(
                     Arc::clone(&startup.registry),
@@ -2458,6 +2627,10 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                     estimate,
                     vision_input.context("missing Inkling vision input")?,
                     Arc::clone(&startup.metrics),
+                    sampling_defaults,
+                    args.request_defaults.max_output_tokens,
+                    None,
+                    None,
                 ))?;
                 return startup.serve(load, router);
             }
@@ -2658,6 +2831,7 @@ mod scheduler_profile_tests {
             active_kv_offload_dir: None,
             resident_weights: Default::default(),
             ngram_table: None,
+            request_defaults: Default::default(),
         }
     }
 
@@ -2682,6 +2856,63 @@ mod scheduler_profile_tests {
             resolve_memory_limit_bytes(None, "--memory-limit-total-gb").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn request_default_options_are_held_to_their_ranges() {
+        use super::RequestDefaultArgs;
+        let good = RequestDefaultArgs {
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            top_k: Some(20),
+            repetition_penalty: Some(1.1),
+            max_output_tokens: Some(512),
+        };
+        good.validate().unwrap();
+        assert_eq!(good.sampling().temperature, Some(0.0));
+        assert_eq!(good.sampling().top_k, Some(20));
+        RequestDefaultArgs::default().validate().unwrap();
+        type Break = fn(&mut RequestDefaultArgs);
+        let breaks: [Break; 6] = [
+            |d| d.temperature = Some(f32::NAN),
+            |d| d.temperature = Some(-0.5),
+            |d| d.top_p = Some(0.0),
+            |d| d.top_k = Some(0),
+            |d| d.repetition_penalty = Some(-1.0),
+            |d| d.max_output_tokens = Some(0),
+        ];
+        for change in breaks {
+            let mut bad = good.clone();
+            change(&mut bad);
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_startup_load_names_its_code_for_the_app() {
+        use ironmlx_runtime::core::runtime_config::{EnginePoolMemoryLimits, MemoryDemand};
+        let error = EnginePoolMemoryLimits {
+            total_memory_limit_bytes: Some(5 << 30),
+            model_memory_limit_bytes: None,
+        }
+        .check_total_memory_limit(
+            "m",
+            MemoryDemand {
+                needed_bytes: 38 << 30,
+                in_use_bytes: 0,
+                adaptive: true,
+            },
+        )
+        .unwrap_err()
+        .context("launch wording");
+        let line = super::startup_load_failure_line(&error).unwrap();
+        let json = line.strip_prefix("ironmlx_startup_load_failed ").unwrap();
+        let failure: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(failure["code"], "total_memory_limit_exceeded");
+        let message = failure["message"].as_str().unwrap();
+        assert!(message.contains("needs up to 38.0 GB, and the limit is 5.0 GB"));
+        assert!(!line.contains('\n'));
+        assert!(super::startup_load_failure_line(&anyhow::anyhow!("disk on fire")).is_none());
     }
 
     #[test]
@@ -3012,6 +3243,7 @@ mod scheduler_profile_tests {
             mtp_draft_tokens: None,
             prompt_lookup: None,
             ngram_table: None,
+            kv_precision: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")
@@ -3056,6 +3288,7 @@ mod scheduler_profile_tests {
             mtp_draft_tokens: Some(2),
             prompt_lookup: None,
             ngram_table: None,
+            kv_precision: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")
@@ -3103,6 +3336,7 @@ mod scheduler_profile_tests {
             mtp_draft_tokens: None,
             prompt_lookup: Some(prompt_lookup),
             ngram_table: None,
+            kv_precision: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")
@@ -3150,6 +3384,7 @@ mod scheduler_profile_tests {
             mtp_draft_tokens: Some(2),
             prompt_lookup: Some(prompt_lookup),
             ngram_table: None,
+            kv_precision: None,
         };
 
         let config = build_engine_model_config_for_pool(&args, manifest_model, None, "test-host")

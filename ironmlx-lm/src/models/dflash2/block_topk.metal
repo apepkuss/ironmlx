@@ -1,6 +1,7 @@
 // The K largest BF16 values of each row, largest first, the lower index of
 // equal values first. A value among them lies in one of the K blocks with the
 // largest maxima, so only those blocks are read again.
+const uint N = x_shape[2], BLOCKS = (N + B - 1) / B;
 const uint tid = thread_index_in_threadgroup, threads = threads_per_threadgroup.x;
 const uint row = threadgroup_position_in_grid.x;
 const device bfloat *values = x + row * N;

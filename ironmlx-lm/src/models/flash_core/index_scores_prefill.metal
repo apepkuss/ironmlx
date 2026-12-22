@@ -47,10 +47,23 @@ for (int t = 0; t < TILES; t++) {
     }
   }
   // Element i is row fm + 8 * ((i >> 2) & 1), key (i >> 3) * 16 + fn + (i & 3).
+  uint best[2] = {0u, 0u};
   for (int i = 0; i < 16; i++) {
     const int q = q0 + fm + 8 * ((i >> 2) & 1);
     const int k = k0 + (i >> 3) * 16 + fn + (i & 3);
+    const float v = acc[i] / divisor;
     if (q < seq && k < blocks)
-      scores[size_t(q) * blocks + k] = acc[i] / divisor;
+      scores[size_t(q) * blocks + k] = v;
+    // As the page selection orders scores.
+    best[(i >> 2) & 1] = max(best[(i >> 2) & 1], isnan(v) ? 0xffffffffu : as_type<uint>(max(0.f, v)));
+  }
+  // A row's 32 keys of the tile sit on the four lanes that differ in bits 0
+  // and 3: its peak lets the selection skip the tile.
+  for (int side = 0; side < 2; side++) {
+    uint peak = max(best[side], simd_shuffle_xor(best[side], ushort(1)));
+    peak = max(peak, simd_shuffle_xor(peak, ushort(8)));
+    const int q = q0 + fm + 8 * side;
+    if ((lane & 9) == 0 && q < seq)
+      peaks[size_t(q) * dims[3] + k0 / TK] = peak;
   }
 }

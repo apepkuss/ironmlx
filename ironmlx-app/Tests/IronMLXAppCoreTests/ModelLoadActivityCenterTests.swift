@@ -796,7 +796,7 @@ private actor SlowModelRegistrar: BackendModelLoading {
         pinned: Bool?,
         mtpModelDir: String?,
         mtpDraftTokens: Int?,
-        promptLookup: BackendPromptLookupConfig?, ngramTable: String?,
+        promptLookup: BackendPromptLookupConfig?, ngramTable: String?, kvPrecision: String?,
         samplingDefaults: BackendSamplingDefaults,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
@@ -818,7 +818,7 @@ private actor SlowModelRegistrar: BackendModelLoading {
         pinned: Bool,
         mtpModelDir: String?,
         mtpDraftTokens: Int?,
-        promptLookup: BackendPromptLookupConfig?, ngramTable: String?,
+        promptLookup: BackendPromptLookupConfig?, ngramTable: String?, kvPrecision: String?,
         reloadWhenIdle: Bool,
         samplingDefaults: BackendSamplingDefaults,
         audio: BackendAudioResources?,
@@ -906,9 +906,12 @@ private final class StartupBlockingBackend: BackendRuntimeManaging {
     private(set) var calls: [String] = []
     private(set) var configsAtRestart: [AppConfig] = []
     private let configStore: AppConfigStore
+    /// What the DFlash2 launch ends with instead of loading until cancelled.
+    private let refusal: BackendRestartResult?
 
-    init(configStore: AppConfigStore) {
+    init(configStore: AppConfigStore, refusal: BackendRestartResult? = nil) {
         self.configStore = configStore
+        self.refusal = refusal
     }
 
     func ensureRunning() async throws {}
@@ -917,6 +920,7 @@ private final class StartupBlockingBackend: BackendRuntimeManaging {
         calls.append("restart:\(intent.rawValue)")
         configsAtRestart.append(configStore.load())
         if calls.filter({ $0.hasPrefix("restart:") }).count == 1 {
+            if let refusal { return refusal }
             // A DFlash2 launch loading its weights until it is cancelled.
             try? await Task.sleep(for: .seconds(60))
             return BackendRestartResult(success: false, status: "restart_failed", port: 1, error: "cancelled")
@@ -1015,6 +1019,37 @@ func dflash2_cancel_from_dashboard_restores_previous_config() async throws {
     let activity = try #require(center.activities.first)
     #expect(activity.state == .cancelled)
     #expect(activity.code == ModelLoadCancelledError.dflash2RestoredCode)
+}
+
+@Test @MainActor
+func dflash2SwitchShowsWhyTheLaunchCouldNotLoadTheModel() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let configStore = AppConfigStore(url: root.appendingPathComponent("app_config.json"))
+    let backend = StartupBlockingBackend(configStore: configStore, refusal: BackendRestartResult(
+        success: false,
+        status: "restart_failed",
+        port: 1,
+        errorCode: "total_memory_limit_exceeded",
+        error: "needs up to 38.6 GB, and the limit is 5.0 GB"
+    ))
+    let center = makeCenter(FakeModelLoadClient(loads: []))
+    let flow = DFlash2ActivationFlow(
+        backend: backend,
+        configStore: configStore,
+        parameterStore: ModelParameterStore(url: root.appendingPathComponent("model_params.json")),
+        loadActivity: center,
+        verify: {}
+    )
+    await #expect(throws: DFlash2AppActivationError.self) {
+        _ = try await flow.run(
+            model: dflash2TargetID, kind: .load, previousConfig: AppConfig(port: 1), previousParameters: nil)
+    }
+    let activity = try #require(center.activities.first)
+    #expect(activity.state == .failed)
+    #expect(activity.code == "total_memory_limit_exceeded")
+    #expect(activity.message == "needs up to 38.6 GB, and the limit is 5.0 GB")
 }
 
 private actor RecordingRestorer: BackendModelRestoring {

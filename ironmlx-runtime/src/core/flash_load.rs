@@ -1,8 +1,11 @@
 //! Flash load admission shared by the native App engine and CLI entrypoints.
+use super::runtime_config::{EnginePoolMemoryLimits, MemoryDemand, MemoryLimitExceeded};
 use anyhow::Result;
 use ironmlx_lm::core::active_pages::ActivePagesConfig;
 use ironmlx_lm::core::loader::Loader;
-use ironmlx_lm::core::residency::NgramTableMode;
+use ironmlx_lm::core::residency::{
+    KvPrecision, KvPrecisionOption, KvPrecisionReport, NgramTableMode,
+};
 use ironmlx_lm::models::{qwen4_exp, qwen4_moe};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -35,6 +38,26 @@ pub fn resident_component_options(
     })
 }
 
+/// The K/V precisions the model at `path` offers its user, if it has more
+/// than one, from its config only.
+pub fn kv_precision_option(path: &Path) -> Result<Option<KvPrecisionOption>> {
+    if !path.join("config.json").is_file() {
+        return Ok(None);
+    }
+    Ok(match read_model_type(path)?.as_str() {
+        "qwen4_moe" => Some(qwen4_moe::load_plan::kv_precision_option()),
+        _ => None,
+    })
+}
+
+/// What the user chose for one load's storage; a field left `None` takes the
+/// model's own default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageChoices {
+    pub ngram_table: Option<NgramTableMode>,
+    pub kv_precision: Option<KvPrecision>,
+}
+
 /// The admitted load plan of a model built on the shared Flash graph
 /// components. Each model keeps its own planner; the runtime only needs the
 /// weight-loading and admission figures they have in common.
@@ -55,9 +78,11 @@ impl FlashPlan {
         chunk: usize,
         draft_bytes: u64,
         active_pages: Option<ActivePagesConfig>,
-        ngram_table: Option<NgramTableMode>,
+        storage: StorageChoices,
+        weight_limit: Option<usize>,
     ) -> Result<Self> {
         let available = available as u64;
+        let weight_limit = weight_limit.map(|bytes| bytes as u64);
         Ok(match read_model_type(path)?.as_str() {
             "qwen4_moe" => {
                 let mut request = qwen4_moe::load_plan::Qwen4LoadRequest::new(
@@ -68,7 +93,9 @@ impl FlashPlan {
                     draft_bytes,
                 );
                 request.active_pages = active_pages;
-                request.ngram_table = ngram_table;
+                request.weight_limit_bytes = weight_limit;
+                request.ngram_table = storage.ngram_table;
+                request.kv_precision = storage.kv_precision;
                 request.physical_ram_bytes = super::memory_budget::system_total_ram_bytes() as u64;
                 Self::Qwen4(qwen4_moe::load_plan::Qwen4LoadPlan::inspect(
                     path,
@@ -84,6 +111,7 @@ impl FlashPlan {
                     draft_bytes,
                 );
                 request.active_pages = active_pages;
+                request.weight_limit_bytes = weight_limit;
                 Self::FlashNext(qwen4_exp::load_plan::FlashLoadPlan::inspect(
                     path,
                     &request.with_environment()?,
@@ -112,6 +140,11 @@ impl FlashPlan {
 
     pub fn peak_bytes(&self) -> u64 {
         self.residency().peak_bytes
+    }
+
+    /// The weights of [`Self::peak_bytes`]: what the model limit counts.
+    pub fn weight_bytes(&self) -> u64 {
+        self.residency().weight_bytes
     }
 
     fn residency(&self) -> &ironmlx_lm::core::residency::ResidencyPlan {
@@ -144,6 +177,14 @@ impl FlashPlan {
         match self {
             Self::FlashNext(_) => None,
             Self::Qwen4(plan) => plan.ngram_table,
+        }
+    }
+
+    /// What this plan decided for the K/V precision, if the model offers one.
+    pub fn kv_precision(&self) -> Option<KvPrecisionReport> {
+        match self {
+            Self::FlashNext(_) => None,
+            Self::Qwen4(plan) => Some(plan.kv_precision),
         }
     }
 
@@ -195,15 +236,35 @@ pub fn plan(
     cap: usize,
     chunk: usize,
     draft_bytes: u64,
-    limit: Option<usize>,
+    weight_limit: Option<usize>,
 ) -> Result<FlashPlan> {
-    plan_with_occupied(path, batch, cap, chunk, draft_bytes, limit, 0)
+    plan_with_occupied(path, batch, cap, chunk, draft_bytes, weight_limit, 0)
 }
 
-/// EnginePool's planned resident ceilings include bounded expert/PLE caches
-/// which may not have materialized yet. The process sample remains a floor.
-pub(crate) fn available_bytes(minimum_occupied: usize, limit: Option<usize>) -> Result<usize> {
-    Ok(admission_budgets(minimum_occupied, limit, BudgetCeiling::HardWatermark)?.now)
+/// Memory next to loaded Flash engines, whose plans may not have
+/// materialized yet: they count in full.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MemoryBeside {
+    pub occupied: usize,
+    /// What the machine still admits, whatever limits the launch set.
+    pub machine_room: usize,
+}
+
+pub(crate) fn memory_beside(planned_occupied: usize) -> Result<MemoryBeside> {
+    let budgets = admission_budgets(planned_occupied, None, BudgetCeiling::HardWatermark)?;
+    Ok(MemoryBeside {
+        occupied: budgets.occupied,
+        machine_room: budgets.now,
+    })
+}
+
+/// What a load may plan for: `ceiling` and the launch's `total_limit` bound
+/// everything in memory together, so what is already `occupied` comes off
+/// them. The model limit bounds weights alone and goes to the planner.
+fn budget_under(ceiling: usize, total_limit: Option<usize>, occupied: usize) -> usize {
+    ceiling
+        .min(total_limit.unwrap_or(usize::MAX))
+        .saturating_sub(occupied)
 }
 
 /// What a Flash load plan's budget is measured up to.
@@ -220,6 +281,7 @@ enum BudgetCeiling {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AdmissionBudgets {
+    occupied: usize,
     now: usize,
     /// The same budget once the host limit no longer binds. Never admitted
     /// directly; it only separates "not yet" from "never" on this machine.
@@ -240,42 +302,59 @@ fn device_ceiling(physical: usize, memory: &mlx::memory::MemorySnapshot) -> usiz
 /// What this machine admits to a Flash load whatever else runs now: the
 /// reservation target without the host's share and with nothing occupied.
 /// A choice made against it is the same on every load.
-fn machine_budget(limit: Option<usize>) -> usize {
+fn machine_budget(total_limit: Option<usize>) -> usize {
     let physical = super::memory_budget::system_total_ram_bytes();
     let governor = super::process_memory::global_process_memory_governor();
     let telemetry = governor.refresh_process();
     device_ceiling(physical, &mlx::memory::snapshot())
         .min(governor.reservation_target_without_host_limit(&telemetry))
-        .min(limit.unwrap_or(usize::MAX))
+        .min(total_limit.unwrap_or(usize::MAX))
+}
+
+/// Bytes a load keeps free for a DFlash2 drafter beside a Flash target.
+pub const DFLASH2_DRAFT_RESERVE_BYTES: u64 = 1536 << 20;
+
+/// The draft weights a load holds beside its model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftWeights {
+    None,
+    /// The MTP head in the model's own checkpoint.
+    EmbeddedMtp,
+    /// A DFlash2 drafter, within [`DFLASH2_DRAFT_RESERVE_BYTES`].
+    DFlash2,
 }
 
 /// The context a load of the model at `path` serves when neither the load
 /// nor the launch sets one, chosen by the model's own planner for this
 /// machine from the load's scheduler default `cap`; `None` keeps `cap`.
+#[allow(clippy::too_many_arguments)]
 pub fn default_context_cap(
     path: &Path,
     batch: usize,
     cap: usize,
     chunk: usize,
-    mtp: bool,
-    limit: Option<usize>,
-    ngram_table: Option<NgramTableMode>,
+    draft: DraftWeights,
+    weight_limit: Option<usize>,
+    total_limit: Option<usize>,
+    storage: StorageChoices,
 ) -> Result<Option<usize>> {
     Ok(match read_model_type(path)?.as_str() {
         "qwen4_moe" => {
-            let draft_bytes = if mtp {
-                qwen4_moe::mtp::embedded_weight_bytes(path)?
-            } else {
-                0
+            let draft_bytes = match draft {
+                DraftWeights::None => 0,
+                DraftWeights::EmbeddedMtp => qwen4_moe::mtp::embedded_weight_bytes(path)?,
+                DraftWeights::DFlash2 => DFLASH2_DRAFT_RESERVE_BYTES,
             };
             let mut request = qwen4_moe::load_plan::Qwen4LoadRequest::new(
-                machine_budget(limit) as u64,
+                machine_budget(total_limit) as u64,
                 batch,
                 cap,
                 chunk,
                 draft_bytes,
             );
-            request.ngram_table = ngram_table;
+            request.ngram_table = storage.ngram_table;
+            request.kv_precision = storage.kv_precision;
+            request.weight_limit_bytes = weight_limit.map(|bytes| bytes as u64);
             request.physical_ram_bytes = super::memory_budget::system_total_ram_bytes() as u64;
             Some(qwen4_moe::load_plan::default_context_cap(
                 path,
@@ -288,7 +367,7 @@ pub fn default_context_cap(
 
 fn admission_budgets(
     minimum_occupied: usize,
-    limit: Option<usize>,
+    total_limit: Option<usize>,
     ceiling: BudgetCeiling,
 ) -> Result<AdmissionBudgets> {
     let physical = super::memory_budget::system_total_ram_bytes();
@@ -316,21 +395,38 @@ fn admission_budgets(
         .saturating_add(telemetry.reserved_bytes);
     let device_ceiling = device_ceiling(physical, &memory);
     let budget = |watermark: usize| {
-        device_ceiling
-            .min(if watermark > 0 { watermark } else { physical })
-            .saturating_sub(occupied)
-            .min(limit.unwrap_or(usize::MAX))
+        budget_under(
+            device_ceiling.min(if watermark > 0 { watermark } else { physical }),
+            total_limit,
+            occupied,
+        )
     };
     Ok(match ceiling {
         BudgetCeiling::HardWatermark => AdmissionBudgets {
+            occupied,
             now: budget(telemetry.hard_watermark_bytes),
             host_recovered: budget(governor.hard_watermark_without_host_limit(&telemetry)),
         },
         BudgetCeiling::ReservationTarget => AdmissionBudgets {
+            occupied,
             now: budget(governor.reservation_target_for(&telemetry)),
             host_recovered: budget(governor.reservation_target_without_host_limit(&telemetry)),
         },
     })
+}
+
+/// `plan(total limit, weight limit)` with the refusing limit lifted.
+fn past_refusing_limit<T>(
+    total: Option<usize>,
+    weights: Option<usize>,
+    plan: impl Fn(Option<usize>, Option<usize>) -> Result<T>,
+) -> Result<T> {
+    if total.is_some() && weights.is_some() {
+        if let Ok(found) = plan(None, weights).or_else(|_| plan(total, None)) {
+            return Ok(found);
+        }
+    }
+    plan(None, None)
 }
 
 /// One Flash load's admission inputs, re-planned against fresh telemetry.
@@ -340,14 +436,21 @@ pub(crate) struct FlashPlanRequest<'a> {
     pub cap: usize,
     pub chunk: usize,
     pub draft_bytes: u64,
-    pub limit: Option<usize>,
+    /// The most weights this load may hold.
+    pub weight_limit: Option<usize>,
+    /// The most everything in memory may take together with this load.
+    pub total_limit: Option<usize>,
     pub minimum_occupied: usize,
     pub active: &'a super::cache::ActiveKvOffloadConfig,
-    pub ngram_table: Option<NgramTableMode>,
+    pub storage: StorageChoices,
 }
 
 impl FlashPlanRequest<'_> {
     pub(super) fn inspect(&self, available: usize) -> Result<FlashPlan> {
+        self.inspect_under(available, self.weight_limit)
+    }
+
+    fn inspect_under(&self, available: usize, weight_limit: Option<usize>) -> Result<FlashPlan> {
         inspect_offload_on_demand(
             self.active.enabled,
             || ActivePagesConfig::for_memory(self.active.root.join("flash"), available as u64),
@@ -360,11 +463,57 @@ impl FlashPlanRequest<'_> {
                     self.chunk,
                     self.draft_bytes,
                     active_pages,
-                    self.ngram_table,
+                    self.storage,
+                    weight_limit,
                 )
             },
             FlashPlan::strength,
         )
+    }
+
+    /// The plan a load that its launch's limits refuse would take without the
+    /// limit that refuses it: one that exceeds that limit and keeps to the
+    /// other, or, when both refuse it, one that keeps to neither.
+    pub(crate) fn inspect_past_refusing_limit(&self) -> Result<FlashPlan> {
+        past_refusing_limit(self.total_limit, self.weight_limit, |total, weights| {
+            let budget = admission_budgets(
+                self.minimum_occupied,
+                total,
+                BudgetCeiling::ReservationTarget,
+            )?;
+            self.inspect_under(budget.now, weights)
+        })
+    }
+
+    /// Why a launch found no plan: the limit that refuses it, or `error` when
+    /// the limits are not the reason.
+    fn refusing_limit(&self, error: anyhow::Error) -> anyhow::Error {
+        let limits = EnginePoolMemoryLimits {
+            total_memory_limit_bytes: self.total_limit,
+            model_memory_limit_bytes: self.weight_limit,
+        };
+        if limits == EnginePoolMemoryLimits::default() {
+            return error;
+        }
+        let Ok(plan) = self.inspect_past_refusing_limit() else {
+            return error;
+        };
+        let model_id = self.path.display().to_string();
+        let demand = |bytes: u64| MemoryDemand {
+            needed_bytes: bytes as usize,
+            in_use_bytes: 0,
+            adaptive: true,
+        };
+        let refused = limits
+            .check_model_memory_limit(&model_id, demand(plan.weight_bytes()))
+            .and_then(|()| limits.check_total_memory_limit(&model_id, demand(plan.peak_bytes())));
+        match refused.map_err(anyhow::Error::downcast::<MemoryLimitExceeded>) {
+            Err(Ok(refused)) => {
+                let message = refused.startup_message();
+                anyhow::Error::new(refused).context(message)
+            }
+            _ => error,
+        }
     }
 
     pub(crate) fn admission(&self) -> FlashAdmission<'_> {
@@ -505,7 +654,7 @@ impl FlashAdmission<'_> {
     fn poll_plan(&mut self) -> AdmissionStep {
         let budgets = match admission_budgets(
             self.request.minimum_occupied,
-            self.request.limit,
+            self.request.total_limit,
             BudgetCeiling::ReservationTarget,
         ) {
             Ok(budgets) => budgets,
@@ -572,14 +721,19 @@ impl FlashAdmission<'_> {
 }
 
 /// Blocking admission for process startup, where SIGTERM is the cancellation.
+/// The plan stays under the launch's limits: `weight_limit` for the model's
+/// weights, and `total_limit` for everything in memory.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_waiting_for_host_recovery(
     path: &Path,
     batch: usize,
     cap: usize,
     chunk: usize,
     draft_bytes: u64,
+    weight_limit: Option<usize>,
+    total_limit: Option<usize>,
     active: &super::cache::ActiveKvOffloadConfig,
-    ngram_table: Option<NgramTableMode>,
+    storage: StorageChoices,
 ) -> Result<FlashPlan> {
     let request = FlashPlanRequest {
         path,
@@ -587,15 +741,18 @@ pub fn plan_waiting_for_host_recovery(
         cap,
         chunk,
         draft_bytes,
-        limit: None,
+        weight_limit,
+        total_limit,
         minimum_occupied: 0,
         active,
-        ngram_table,
+        storage,
     };
     let mut admission = request.admission();
     loop {
         match admission.poll() {
-            AdmissionStep::Done(result) => return *result,
+            AdmissionStep::Done(result) => {
+                return result.map_err(|error| request.refusing_limit(error))
+            }
             AdmissionStep::Wait(delay) => std::thread::sleep(delay),
         }
     }
@@ -608,7 +765,7 @@ pub(crate) fn plan_with_occupied(
     cap: usize,
     chunk: usize,
     draft_bytes: u64,
-    limit: Option<usize>,
+    weight_limit: Option<usize>,
     minimum_occupied: usize,
 ) -> Result<FlashPlan> {
     plan_with_active_occupied(
@@ -617,10 +774,11 @@ pub(crate) fn plan_with_occupied(
         cap,
         chunk,
         draft_bytes,
-        limit,
+        weight_limit,
+        None,
         minimum_occupied,
         &super::cache::ActiveKvOffloadConfig::disabled(),
-        None,
+        StorageChoices::default(),
     )
 }
 
@@ -631,13 +789,18 @@ pub fn plan_with_active_occupied(
     cap: usize,
     chunk: usize,
     draft_bytes: u64,
-    limit: Option<usize>,
+    weight_limit: Option<usize>,
+    total_limit: Option<usize>,
     minimum_occupied: usize,
     active: &super::cache::ActiveKvOffloadConfig,
-    ngram_table: Option<NgramTableMode>,
+    storage: StorageChoices,
 ) -> Result<FlashPlan> {
-    let available =
-        admission_budgets(minimum_occupied, limit, BudgetCeiling::ReservationTarget)?.now;
+    let available = admission_budgets(
+        minimum_occupied,
+        total_limit,
+        BudgetCeiling::ReservationTarget,
+    )?
+    .now;
     inspect_offload_on_demand(
         active.enabled,
         || ActivePagesConfig::for_memory(active.root.join("flash"), available as u64),
@@ -650,7 +813,8 @@ pub fn plan_with_active_occupied(
                 chunk,
                 draft_bytes,
                 active_pages,
-                ngram_table,
+                storage,
+                weight_limit,
             )
         },
         FlashPlan::strength,
@@ -660,6 +824,36 @@ pub fn plan_with_active_occupied(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kv_precision_choice_follows_the_architecture() {
+        let root = std::env::temp_dir().join(format!("ironmlx-kv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let mut option = |model_type: &str| {
+            let config = serde_json::json!({ "model_type": model_type });
+            std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+            kv_precision_option(&root).unwrap()
+        };
+        let qwen4 = option("qwen4_moe").unwrap();
+        assert_eq!(
+            serde_json::to_value(qwen4).unwrap(),
+            serde_json::json!({"options": ["bf16", "int8"], "default": "bf16"})
+        );
+        assert!(option("qwen3_5").is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_total_limit_counts_what_is_occupied() {
+        const G: usize = 1 << 30;
+        // Nothing set: the machine less what is occupied.
+        assert_eq!(budget_under(100 * G, None, 30 * G), 70 * G);
+        // The total limit replaces the machine's ceiling where it is lower.
+        assert_eq!(budget_under(100 * G, Some(60 * G), 30 * G), 30 * G);
+        assert_eq!(budget_under(100 * G, Some(120 * G), 30 * G), 70 * G);
+        // A limit already used up leaves nothing, not a wrapped budget.
+        assert_eq!(budget_under(100 * G, Some(20 * G), 30 * G), 0);
+    }
 
     /// A plan stands in as (paged, capability, sequences); it fits when its
     /// budget covers it.
@@ -710,9 +904,33 @@ mod tests {
 
     fn budgets(now: usize, host_recovered: usize) -> AdmissionBudgets {
         AdmissionBudgets {
+            occupied: 0,
             now,
             host_recovered,
         }
+    }
+
+    #[test]
+    fn a_refused_load_is_measured_past_the_limit_that_refuses_it() {
+        // Needs 50 in all, of which 10 are weights, and takes 90 and 40 if it may.
+        let plan = |total: Option<usize>, weights: Option<usize>| {
+            anyhow::ensure!(total.unwrap_or(100) >= 50 && weights.unwrap_or(100) >= 10);
+            Ok((total.unwrap_or(100).min(90), weights.unwrap_or(100).min(40)))
+        };
+        // The total limit refuses it; the model limit, which also binds, does not.
+        assert_eq!(
+            past_refusing_limit(Some(45), Some(20), plan).unwrap(),
+            (90, 20)
+        );
+        assert_eq!(
+            past_refusing_limit(Some(60), Some(5), plan).unwrap(),
+            (60, 40)
+        );
+        assert_eq!(
+            past_refusing_limit(Some(45), Some(5), plan).unwrap(),
+            (90, 40)
+        );
+        assert_eq!(past_refusing_limit(Some(45), None, plan).unwrap(), (90, 40));
     }
 
     // Plans are their residency rank: full needs 100 bytes, Auto falls back to SSD.

@@ -11,12 +11,14 @@ use super::{
     qwen4_m5::Qwen4M5Profile,
     window_tree,
 };
+use crate::core::load_observer::CancelFlag;
 pub use crate::models::flash_core::layer_state::{FlashCache, FlashCacheSnapshot};
 pub(crate) use crate::models::flash_core::layer_state::{LayerSnapshot, LayerState};
 use crate::{
     core::{
         cache::GatedDeltaCache,
         paged_experts::{ExpertCacheStats, ExpertTableSpec, PagedExperts},
+        residency::KvPrecision,
         tensor_file::ModelTensorFiles,
         Loader,
     },
@@ -181,10 +183,43 @@ pub struct Qwen4TextModel {
     /// Per-token and per-sequence request reservation of an untiered load,
     /// as its plan made it.
     pub(super) request_cache_cost: (usize, usize),
+    /// The precision its load decided for attention keys and values.
+    pub(super) kv_precision: KvPrecision,
+}
+
+static DEFAULT_PACKED_KV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The K/V precision of loads that do not choose one (`--kv-quant int8`).
+/// Set it before planning a load: a model keeps the precision of its plan.
+pub fn set_default_kv_precision(kv: KvPrecision) {
+    DEFAULT_PACKED_KV.store(
+        kv == KvPrecision::Int8,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// See [`set_default_kv_precision`]; `IRONMLX_QWEN4_KV_INT8=1` turns 8-bit
+/// rows on for tests.
+pub fn default_kv_precision() -> KvPrecision {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if DEFAULT_PACKED_KV.load(std::sync::atomic::Ordering::Relaxed)
+        || *ENV.get_or_init(|| std::env::var("IRONMLX_QWEN4_KV_INT8").is_ok_and(|v| v == "1"))
+    {
+        KvPrecision::Int8
+    } else {
+        KvPrecision::Bf16
+    }
 }
 
 impl Qwen4TextModel {
-    pub(super) fn load_resident_ple(&mut self, bytes: u64) -> Result<()> {
+    /// Whether this model's caches keep their keys and values as packed
+    /// 8-bit rows: where its load asked for them and the history stays in
+    /// memory. A history paged to the SSD keeps BF16 pages.
+    pub(crate) fn packs_kv(&self) -> bool {
+        self.kv_precision == KvPrecision::Int8 && self.active_pages.is_none()
+    }
+
+    pub(super) fn load_resident_ple(&mut self, bytes: u64, cancelled: &CancelFlag) -> Result<()> {
         // The table joins the text weights' residency decision: leased when
         // they are and both fit the device's recommended working set.
         let lease = self._weight_residency.as_ref().is_some_and(|text| {
@@ -193,7 +228,7 @@ impl Qwen4TextModel {
         });
         for layer in &self.layers {
             if let Some(ple) = &layer.ple {
-                ple.load_resident(lease)?;
+                ple.load_resident(lease, cancelled)?;
             }
         }
         self.resident_ple_bytes
@@ -610,6 +645,8 @@ impl Qwen4TextModel {
                 fused.arrays.extend(joined.into_iter().flatten());
             }
         }
+        // Wiring the weights takes most of a second and cannot be stopped.
+        loader.cancelled().check()?;
         let (weight_residency, weight_residency_report) =
             super::weight_residency::prepare(loader, &fused, paging.is_none(), resident_weights)?;
         drop(fused);
@@ -628,6 +665,7 @@ impl Qwen4TextModel {
                 Ok(())
             };
             for layer in &layers {
+                loader.cancelled().check()?;
                 add(match &layer.attention {
                     Attention::Linear(gdn) => gdn.prepare_window_tiles()?,
                     Attention::Sparse(attention) => attention.prepare_window_tiles()?,
@@ -702,9 +740,11 @@ impl Qwen4TextModel {
             prefill_peak: None,
             prefill_room_bytes: 0,
             request_cache_cost: {
-                let (token, fixed) = super::load_plan::model_cache_cost(false);
+                let (token, fixed) =
+                    super::load_plan::request_cache_cost(false, true, default_kv_precision());
                 (token as usize, fixed as usize)
             },
+            kv_precision: default_kv_precision(),
         })
     }
 
@@ -784,6 +824,17 @@ impl Qwen4TextModel {
 
     pub fn new_cache(&self, cap: i32) -> Result<FlashCache> {
         let cfg = &self.config;
+        // Say once a process which format each kind of cache holds.
+        static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let (packed, paged) = (self.packs_kv(), self.active_pages.is_some());
+        let kind = 1 << (u8::from(packed) | u8::from(paged) << 1);
+        if SAID.fetch_or(kind, std::sync::atomic::Ordering::Relaxed) & kind == 0 {
+            tracing::info!(
+                kv_rows = if packed { "int8" } else { "bf16" },
+                ssd_paged = paged,
+                "Qwen4 request caches keep their attention keys and values in this format"
+            );
+        }
         ensure!(
             cap > 0 && cap as u32 <= cfg.max_position_embeddings,
             "invalid Flash context capacity"
@@ -808,7 +859,7 @@ impl Qwen4TextModel {
                     }
                 }
                 Attention::Sparse(_) => {
-                    let state = QsaState::new(cap)?;
+                    let state = QsaState::new(cap)?.with_packed_kv(self.packs_kv());
                     LayerState::Sparse(if let Some(pool) = &self.active_pages {
                         state.with_active_pages(Arc::clone(pool))
                     } else {
@@ -1080,6 +1131,12 @@ impl Qwen4TextModel {
                                     Some(&mut states),
                                     target,
                                 )?;
+                                // The device has one layer queued when the host
+                                // learns a window's width: hand it this much of
+                                // the next before building the rest.
+                                if index <= 1 && lookup.is_some() && self.qwen4_m5.is_enabled() {
+                                    mlx::transforms::async_eval(&[&x])?;
+                                }
                                 let tree = window_tree::current((end - start) as usize)?;
                                 block.forward(&x, gdn, &tree, Some(&mut prefixes[index]))
                             })?;

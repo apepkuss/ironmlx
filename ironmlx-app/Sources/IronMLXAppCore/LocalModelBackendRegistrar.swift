@@ -487,6 +487,7 @@ public enum LocalModelBackendRegistrar {
                 ? parameters?.promptLookupConfig
                 : nil,
             ngramTable: parameters?.ngramTableValue,
+            kvPrecision: parameters?.kvPrecisionValue,
             samplingDefaults: (parameters?.samplingDefaults ?? .empty)
                 .filtered(for: capabilities),
             // `audioResources` is nil for every type but TTS; the caller's
@@ -516,6 +517,7 @@ public enum LocalModelBackendRegistrar {
             mtpDraftTokens: registration.mtpDraftTokens,
             promptLookup: registration.promptLookup,
             ngramTable: registration.ngramTable,
+            kvPrecision: registration.kvPrecision,
             samplingDefaults: registration.samplingDefaults,
             audio: registration.audio,
             decision: registration.decision

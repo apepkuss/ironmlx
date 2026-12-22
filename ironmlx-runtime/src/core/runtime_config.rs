@@ -68,6 +68,8 @@ pub struct EngineModelManifest {
     pub prompt_lookup: Option<PromptLookupConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_precision: Option<ironmlx_lm::core::residency::KvPrecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,6 +423,9 @@ pub struct EngineModelConfig {
     /// How to hold the model's n-gram embedding table, for a model that has
     /// one; None uses the model's own default.
     pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
+    /// The precision of its keys and values, for a model that offers a
+    /// choice; None uses the start's default.
+    pub kv_precision: Option<ironmlx_lm::core::residency::KvPrecision>,
     pub sampling_defaults: SamplingDefaults,
     /// Used by Chat Completions and Responses requests that omit their output budget.
     pub default_max_output_tokens: Option<usize>,
@@ -569,6 +574,14 @@ impl EngineModelConfig {
             mtp_draft_tokens: self.mtp.as_ref().and_then(|mtp| mtp.draft_tokens),
             prompt_lookup: self.prompt_lookup,
             ngram_table: self.ngram_table,
+            kv_precision: self.kv_precision,
+        }
+    }
+
+    pub(crate) fn storage(&self) -> crate::core::flash_load::StorageChoices {
+        crate::core::flash_load::StorageChoices {
+            ngram_table: self.ngram_table,
+            kv_precision: self.kv_precision,
         }
     }
 }
@@ -787,31 +800,167 @@ pub struct EnginePoolMemoryLimits {
     pub model_memory_limit_bytes: Option<usize>,
 }
 
-impl EnginePoolMemoryLimits {
-    pub fn check_model_memory_limit(
-        &self,
-        model_id: &str,
-        loaded_model_bytes: usize,
-    ) -> Result<()> {
-        if let Some(limit) = self.model_memory_limit_bytes {
-            if loaded_model_bytes > limit {
-                return Err(ironmlx_lm::core::residency::InsufficientMemory(format!(
-                    "engine pool model memory limit exceeded: model={model_id} loaded_model_bytes={loaded_model_bytes} > limit={limit}"
-                )).into());
-            }
+/// The launch's limit a load would pass, and what it was measured by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryLimitScope {
+    /// `--memory-limit-model-gb`: the weights of all loaded models.
+    Model,
+    /// `--memory-limit-total-gb`: weights, KV cache and runtime overhead.
+    Total,
+}
+
+/// What a load would add to a limit, next to what others already hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryDemand {
+    pub needed_bytes: usize,
+    pub in_use_bytes: usize,
+    /// The model also runs in less, and not even that fits: `needed_bytes`
+    /// is what it takes with nothing given up.
+    pub adaptive: bool,
+}
+
+/// A load refused by one of the launch's memory limits.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "engine pool {} memory limit exceeded: model={model_id} needed={} in_use={} > limit={limit_bytes}",
+    if *scope == MemoryLimitScope::Model { "model" } else { "total" },
+    demand.needed_bytes,
+    demand.in_use_bytes
+)]
+pub struct MemoryLimitExceeded {
+    pub scope: MemoryLimitScope,
+    pub model_id: String,
+    pub demand: MemoryDemand,
+    pub limit_bytes: usize,
+}
+
+impl MemoryLimitExceeded {
+    /// Which limit refused the load, by how much, and what helps. The
+    /// Dashboard reads the amounts back to say it in its language.
+    pub fn user_message(&self) -> String {
+        // What others hold is no part of the reason when the model is over
+        // the limit by itself; it may then not even have been counted.
+        let alone = self.demand.in_use_bytes == 0
+            || (!self.demand.adaptive && self.demand.needed_bytes > self.limit_bytes);
+        // Limits are set in GiB, which the settings call GB. Amounts round
+        // up, so that they never read as fitting.
+        let gb = |bytes: usize| (bytes as f64 / (1u64 << 30) as f64 * 10.0).ceil() / 10.0;
+        let (name, needs, others, covers) = match self.scope {
+            MemoryLimitScope::Model => (
+                "Model memory limit",
+                "this model's weights need",
+                "the weights of loaded models take",
+                "It counts model weights only, not KV cache or runtime overhead.",
+            ),
+            MemoryLimitScope::Total => (
+                "Total memory limit",
+                "this model needs",
+                "loaded models and the runtime take",
+                "It counts weights, KV cache and runtime overhead.",
+            ),
+        };
+        let mut help = Vec::new();
+        if !alone {
+            help.push("unload a loaded model".to_owned());
         }
-        Ok(())
+        if self.demand.adaptive && self.scope == MemoryLimitScope::Total {
+            help.push("lower this model's context or concurrent requests".to_owned());
+        }
+        help.push(format!("raise the \"{name}\" setting (or set it to Auto)"));
+        let last = help.pop().expect("one way out at least");
+        let help = if help.is_empty() {
+            last
+        } else {
+            format!("{}, or {last}", help.join(", "))
+        };
+        let mut chars = help.chars();
+        let help: String = chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect())
+            .unwrap_or_default();
+        let beside = if alone {
+            String::new()
+        } else {
+            format!(" {others} {:.1} GB,", gb(self.demand.in_use_bytes))
+        };
+        format!(
+            "{name} reached: {needs} {}{:.1} GB,{beside} and the limit is {:.1} GB. {covers} {help}, then try again.",
+            if self.demand.adaptive { "up to " } else { "" },
+            gb(self.demand.needed_bytes),
+            self.limit_bytes as f64 / (1u64 << 30) as f64,
+        )
     }
 
-    pub fn check_total_memory_limit(&self, model_id: &str, mlx_active_bytes: usize) -> Result<()> {
-        if let Some(limit) = self.total_memory_limit_bytes {
-            if mlx_active_bytes > limit {
-                return Err(ironmlx_lm::core::residency::InsufficientMemory(format!(
-                    "engine pool total memory limit exceeded: model={model_id} mlx_active_bytes={mlx_active_bytes} > limit={limit}"
-                )).into());
+    /// The same for a model that `serve` starts with: nothing else is loaded,
+    /// and the ways out are launch options.
+    pub fn startup_message(&self) -> String {
+        let gb = |bytes: usize| (bytes as f64 / (1u64 << 30) as f64 * 10.0).ceil() / 10.0;
+        let (name, flag, needs, covers, less) = match self.scope {
+            MemoryLimitScope::Model => (
+                "Model memory limit",
+                "--memory-limit-model-gb",
+                "this model's weights need",
+                "It counts model weights only, not KV cache or runtime overhead.",
+                "Raise",
+            ),
+            MemoryLimitScope::Total => (
+                "Total memory limit",
+                "--memory-limit-total-gb",
+                "this model needs",
+                "It counts weights, KV cache and runtime overhead.",
+                "Lower --max-cache-cap or --max-sequences, or raise",
+            ),
+        };
+        format!(
+            "{name} reached: {needs} {}{:.1} GB, and {flag} allows {:.1} GB. {covers} {less} {flag} (or leave it out), then try again.",
+            if self.demand.adaptive { "up to " } else { "" },
+            gb(self.demand.needed_bytes),
+            self.limit_bytes as f64 / (1u64 << 30) as f64,
+        )
+    }
+}
+
+impl EnginePoolMemoryLimits {
+    /// Refuse a load whose weights, beside those loaded, pass the model limit.
+    pub fn check_model_memory_limit(&self, model_id: &str, demand: MemoryDemand) -> Result<()> {
+        Self::check(
+            MemoryLimitScope::Model,
+            self.model_memory_limit_bytes,
+            model_id,
+            demand,
+        )
+    }
+
+    /// Refuse a load that, beside all that is in memory, passes the total limit.
+    pub fn check_total_memory_limit(&self, model_id: &str, demand: MemoryDemand) -> Result<()> {
+        Self::check(
+            MemoryLimitScope::Total,
+            self.total_memory_limit_bytes,
+            model_id,
+            demand,
+        )
+    }
+
+    fn check(
+        scope: MemoryLimitScope,
+        limit: Option<usize>,
+        model_id: &str,
+        demand: MemoryDemand,
+    ) -> Result<()> {
+        match limit {
+            Some(limit_bytes)
+                if demand.needed_bytes.saturating_add(demand.in_use_bytes) > limit_bytes =>
+            {
+                Err(MemoryLimitExceeded {
+                    scope,
+                    model_id: model_id.to_owned(),
+                    demand,
+                    limit_bytes,
+                }
+                .into())
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 

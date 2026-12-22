@@ -2671,11 +2671,12 @@ where
 
 pub(crate) async fn responses<M>(
     State(state): State<AppState<M>>,
-    ApiJson(request): ApiJson<ResponsesRequest>,
+    ApiJson(mut request): ApiJson<ResponsesRequest>,
 ) -> Response
 where
     M: Model + DenseVlMethods + Send + 'static,
 {
+    super::engine::apply_default_output_budget(&mut request, state.default_max_output_tokens);
     responses_with_state(state, request).await
 }
 

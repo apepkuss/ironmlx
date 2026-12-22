@@ -1239,6 +1239,7 @@ struct LoadTrackingModelManager: BackendModelManaging {
         pinned: Bool,
         promptLookup: BackendPromptLookupConfig?,
         ngramTable: String?,
+        kvPrecision: String?,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse {
@@ -1251,6 +1252,7 @@ struct LoadTrackingModelManager: BackendModelManaging {
                 pinned: pinned,
                 promptLookup: promptLookup,
                 ngramTable: ngramTable,
+                kvPrecision: kvPrecision,
                 reloadWhenIdle: false,
                 audio: audio,
                 decision: decision

@@ -371,17 +371,19 @@ impl DFlash2DraftModel {
         anchor: &Array,
         [proposals, nodes]: [usize; 2],
         common: bool,
+        draw: Option<super::chain::Draw>,
         hidden: &Array,
         kept: Option<&Array>,
         cache: &mut DFlash2DraftCache,
         t: StreamOrDevice,
-    ) -> Result<Option<[Array; 3]>> {
+    ) -> Result<Option<[Array; 4]>> {
         match &self.0 {
             DraftKind::Native(d) => d.propose_rows_on(
                 model,
                 anchor,
                 [proposals, nodes],
                 common,
+                draw,
                 hidden,
                 kept,
                 cache,
@@ -636,7 +638,7 @@ impl NativeDraft {
             mlx::transforms::eval(&[&tokens])?;
         }
         // Drafts chained behind a verify take every verified row as context.
-        for rows in 2..=self.config.dflash_config.block_size {
+        for rows in 1..=self.config.dflash_config.block_size {
             let mut cache = self.make_cache(0)?;
             let anchor = Array::try_from((&[1000_u32][..], [1, 1]))?;
             let dtype = target_model.dflash2_embed_on(&anchor, target)?.dtype();
@@ -654,13 +656,20 @@ impl NativeDraft {
             )? {
                 mlx::transforms::eval(&[&tokens, &path])?;
             }
-            for common in [false, true] {
+            let drawn = target_model
+                .dflash2_rejection_sampling()
+                .then_some(super::chain::Draw {
+                    seed: 0,
+                    temperature: 1.0,
+                });
+            for (common, draw) in [(false, None), (true, None), (false, drawn), (true, drawn)] {
                 let mut cache = self.make_cache(0)?;
                 if let Some(rows) = self.propose_rows_on(
                     target_model,
                     &anchor,
                     [proposals, proposals],
                     common,
+                    draw,
                     &context,
                     Some(&kept),
                     &mut cache,
@@ -848,7 +857,9 @@ impl NativeDraft {
     /// its log-probability (see [`selector::DFlash2CandidateSelector::select_rows_on`]).
     /// `target_hidden` is the context to take in; with `kept` (`[1]`) only
     /// its first rows stay, as in [`Self::propose_chained_on`]. `common`
-    /// proposes from [`DFlash2Target::dflash2_common_vocab`] alone.
+    /// proposes from [`DFlash2Target::dflash2_common_vocab`] alone. With
+    /// `draw` a row's children are draws from its candidates, and the fourth
+    /// array is what [`super::chain::reject_window_on`] reads.
     #[allow(clippy::too_many_arguments)]
     fn propose_rows_on<T: DFlash2Target>(
         &self,
@@ -856,11 +867,12 @@ impl NativeDraft {
         anchor: &Array,
         [proposals, nodes]: [usize; 2],
         common: bool,
+        draw: Option<super::chain::Draw>,
         target_hidden: &Array,
         kept: Option<&Array>,
         cache: &mut DFlash2DraftCache,
         target: StreamOrDevice,
-    ) -> Result<Option<[Array; 3]>> {
+    ) -> Result<Option<[Array; 4]>> {
         if !target_model.dflash2_draft_window_kernels() {
             return Ok(None);
         }
@@ -879,8 +891,16 @@ impl NativeDraft {
             kept,
             common,
         )?;
-        self.selector
-            .select_rows_on(&hidden, &logits, &anchor, nodes, mask, target)
+        self.selector.select_rows_on(
+            &hidden,
+            &logits,
+            &anchor,
+            nodes,
+            mask,
+            target_model.dflash2_tree_chances(),
+            draw,
+            target,
+        )
     }
 
     /// Greedy proposals for rows at different draft-cache positions (each

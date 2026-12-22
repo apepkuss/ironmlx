@@ -262,6 +262,8 @@ mod tests {
             state,
             Arc::clone(&registry),
             RuntimeMetricsHub::new(MemorySampling::Cached),
+            None,
+            None,
         );
 
         let (status, body) = get_json(&router, "/admin/api/models/loads").await;
@@ -276,6 +278,17 @@ mod tests {
         );
         let (status, _) = get_json(&router, "/healthz").await;
         assert_eq!(status, StatusCode::OK);
+        // The parameter dialog asks for the model's load options.
+        let request = Request::builder()
+            .method("POST")
+            .uri("/admin/api/models/options")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"model_dir":"/no/such/model"}"#))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "model_directory_not_found");
     }
 
     #[tokio::test]
@@ -338,6 +351,8 @@ mod tests {
             state,
             registry,
             Arc::clone(&metrics),
+            None,
+            None,
         ));
 
         let (status, body) = get_json(&router, "/admin/api/metrics").await;

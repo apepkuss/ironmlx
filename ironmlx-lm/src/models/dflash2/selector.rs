@@ -228,6 +228,10 @@ impl DFlash2CandidateSelector {
     /// their tokens (`[1, nodes]`), the row each follows (`[nodes]`, 0 the
     /// anchor and `i + 1` node `i`) and their log-probability after it. Any
     /// leading part of it is a tree of its own. `reserved` is never proposed.
+    /// `chances` are the target's `dflash2_tree_chances`. With `draw` a
+    /// row's children are draws from its candidates, and the fourth array
+    /// (`[nodes, 48]`) holds what [`super::chain::reject_window_on`] reads.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn select_rows_on(
         &self,
         hidden: &Array,
@@ -235,8 +239,10 @@ impl DFlash2CandidateSelector {
         anchor_ids: &Array,
         nodes: usize,
         reserved: u32,
+        chances: Option<[i32; 4]>,
+        draw: Option<super::chain::Draw>,
         target: StreamOrDevice,
-    ) -> Result<Option<[Array; 3]>> {
+    ) -> Result<Option<[Array; 4]>> {
         use mlx::{Dtype, MetalKernel, Shape};
         static KERNEL: std::sync::OnceLock<MetalKernel> = std::sync::OnceLock::new();
         let [1, length, width] = *logits.shape().as_slice() else {
@@ -258,14 +264,23 @@ impl DFlash2CandidateSelector {
                     "pred",
                     "succ",
                     "reserved",
+                    "draw",
                 ])
-                .outputs(&["tokens", "parents", "confidence"])
+                .outputs(&["tokens", "parents", "confidence", "draws"])
                 .source(include_str!("tree_walk.metal"))
                 .build()?;
             let _ = KERNEL.set(built);
         }
         let reserved = Array::try_from((&[reserved][..], [1]))?;
         let nodes = i32::try_from(nodes)?;
+        let seed = draw.map_or([0; 3], |d| {
+            [
+                d.seed as u32,
+                (d.seed >> 32) as u32,
+                d.temperature.to_bits(),
+            ]
+        });
+        let seed = Array::try_from((&seed[..], [3]))?;
         let mut out = KERNEL
             .get()
             .unwrap()
@@ -278,21 +293,34 @@ impl DFlash2CandidateSelector {
                 &self.predecessor_codebook,
                 &self.successor_codebook,
                 &reserved,
+                &seed,
             ])
             .output_shapes(&[
                 Shape::from([1, nodes]),
                 Shape::from([nodes]),
                 Shape::from([nodes]),
+                Shape::from([nodes, 48]),
             ])
-            .output_dtypes(&[Dtype::Uint32, Dtype::Int32, Dtype::Float32])
+            .output_dtypes(&[Dtype::Uint32, Dtype::Int32, Dtype::Float32, Dtype::Uint32])
+            .template_int("DRAW", i32::from(draw.is_some()))
             .template_int("L", length)
             .template_int("N", nodes)
             .template_int("V", width)
+            .template_int("CHANCE", i32::from(chances.is_some()))
+            .template_int("A1", chances.map_or(0, |c| c[0]))
+            .template_int("B1", chances.map_or(0, |c| c[1]))
+            .template_int("A2", chances.map_or(0, |c| c[2]))
+            .template_int("B2", chances.map_or(0, |c| c[3]))
             .grid(512, 1, 1)
             .threadgroup(512, 1, 1)
             .stream(target)
             .dispatch()?;
-        Ok(Some([out.take_at(0)?, out.take_at(0)?, out.take_at(0)?]))
+        Ok(Some([
+            out.take_at(0)?,
+            out.take_at(0)?,
+            out.take_at(0)?,
+            out.take_at(0)?,
+        ]))
     }
 
     /// [`Self::select_greedy_on`] in two small dispatches over the full
@@ -659,8 +687,8 @@ mod tests {
                 16,
                 t,
             )?;
-            let [tokens, parents, confidence] = selector
-                .select_rows_on(&hidden, &logits, &anchor, 7, V as u32, t)?
+            let [tokens, parents, confidence, _] = selector
+                .select_rows_on(&hidden, &logits, &anchor, 7, V as u32, None, None, t)?
                 .expect("walk kernels");
             // The device rounds scores to BF16, so near-equal nodes may swap.
             let paths = |tokens: &[u32], rows: &[i32]| {
@@ -688,9 +716,86 @@ mod tests {
             // A reserved token is never proposed, the others move up.
             let reserved = host.tokens[0];
             let [tokens, ..] = selector
-                .select_rows_on(&hidden, &logits, &anchor, 7, reserved, t)?
+                .select_rows_on(&hidden, &logits, &anchor, 7, reserved, None, None, t)?
                 .expect("walk kernels");
             assert!(!tokens.to_vec::<u32>()?.contains(&reserved));
+        }
+        Ok(())
+    }
+
+    /// A drawn tree's children are their rows' draws in the order drawn, the
+    /// first of them following the candidates' probabilities.
+    #[test]
+    #[serial(mlx_metal)]
+    fn drawn_tree_takes_each_row_draws_in_order() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        const V: i32 = 4096;
+        const TRIALS: u64 = 3000;
+        let noise = |shape: &[i32], seed: u64, scale: f32| -> Result<Array> {
+            let x = mlx::random::normal()
+                .shape(shape)
+                .key(&mlx::random::key(seed)?)
+                .sample()?;
+            let scale = Array::try_from((&[scale][..], ()))?;
+            Ok((&x * &scale).astype(mlx::Dtype::Bfloat16)?)
+        };
+        let t = StreamOrDevice::default();
+        let selector = DFlash2CandidateSelector::from_components(
+            noise(&[V, 256], 1, 0.4)?,
+            noise(&[V, 256], 2, 0.4)?,
+            Linear::new_fp(noise(&[256, 64], 3, 0.1)?, None),
+            16,
+            V,
+        );
+        let hidden = noise(&[1, 7, 64], 4, 1.0)?;
+        let logits = noise(&[1, 7, V], 5, 1.0)?;
+        let anchor = Array::try_from((&[17_u32][..], [1, 1]))?;
+        let mut firsts = std::collections::HashMap::<u32, u64>::new();
+        let mut odds = Vec::new();
+        for seed in 0..TRIALS {
+            let draw = super::super::chain::Draw {
+                seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                temperature: 1.0,
+            };
+            let [tokens, parents, _, draws] = selector
+                .select_rows_on(&hidden, &logits, &anchor, 7, V as u32, None, Some(draw), t)?
+                .expect("walk kernels");
+            let (tokens, parents) = (tokens.to_vec::<u32>()?, parents.to_vec::<i32>()?);
+            let draws = draws.to_vec::<u32>()?;
+            for row in 0..7 {
+                let mine = &draws[row * 48..row * 48 + 48];
+                // The row's children, in node order, are its draws 0, 1, ..
+                let children: Vec<u32> = (0..7)
+                    .filter(|&node| parents[node] == row as i32)
+                    .map(|node| tokens[node])
+                    .collect();
+                for (turn, child) in children.iter().enumerate() {
+                    let at = (0..16).find(|&i| mine[32 + i] == turn as u32);
+                    assert_eq!(at.map(|i| mine[i]), Some(*child), "seed {seed} row {row}");
+                }
+                // One more draw was looked at, and no others.
+                let shown = (0..16).filter(|&i| mine[32 + i] != 255).count();
+                assert_eq!(shown, children.len() + 1, "seed {seed} row {row}");
+                let total: f32 = (0..16).map(|i| f32::from_bits(mine[16 + i])).sum();
+                assert!((total - 1.0).abs() < 1e-3, "seed {seed} row {row}: {total}");
+            }
+            let first = (0..16).find(|&i| draws[32 + i] == 0).expect("a first draw");
+            *firsts.entry(draws[first]).or_default() += 1;
+            if seed == 0 {
+                odds = (0..16)
+                    .map(|i| (draws[i], f64::from(f32::from_bits(draws[16 + i]))))
+                    .collect();
+            }
+        }
+        for (token, chance) in odds {
+            let seen = firsts.get(&token).copied().unwrap_or(0) as f64 / TRIALS as f64;
+            let slack = 5.0 * (chance * (1.0 - chance) / TRIALS as f64).sqrt() + 2e-3;
+            assert!(
+                (seen - chance).abs() < slack,
+                "token {token} drawn first {seen:.4}, wants {chance:.4}"
+            );
         }
         Ok(())
     }

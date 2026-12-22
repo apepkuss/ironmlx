@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context};
 use mlx::{Array, Dtype};
 use serde::{Deserialize, Serialize};
 
-use super::load_observer::{LoadObserver, WeightComponent};
+use super::load_observer::{CancelFlag, LoadObserver, WeightComponent};
 use crate::Result;
 
 /// Default number of weight bytes per evaluation chunk while a loader
@@ -348,6 +348,7 @@ pub struct Loader {
     tokenizer_config: TokenizerConfig,
     config_raw: serde_json::Value,
     model_dir: std::path::PathBuf,
+    cancelled: CancelFlag,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -781,11 +782,19 @@ impl Loader {
             tokenizer_config,
             config_raw,
             model_dir: model_dir.to_path_buf(),
+            cancelled: observer.cancel_flag(),
         })
     }
 
-    /// Returns tensor by full key, or error if absent.
+    /// Whether the load these weights were read for has been cancelled since.
+    pub(crate) fn cancelled(&self) -> &CancelFlag {
+        &self.cancelled
+    }
+
+    /// Returns tensor by full key, or error if absent. A model being built
+    /// asks for every weight it keeps, so a cancelled load stops here.
     pub fn tensor(&self, key: &str) -> Result<&Array> {
+        self.cancelled.check()?;
         self.weights
             .tensor_opt(key)
             .ok_or_else(|| anyhow!("Loader: missing tensor key `{key}`"))
@@ -1140,8 +1149,27 @@ fn eval_weights_in_chunks(
             // The returned error stays the cancellation or original failure.
             let _ = mlx::transforms::eval(&queued.tensors);
         }
+        settle_failed_reads();
     }
     result
+}
+
+/// Wait for what a failed load still has queued and drop its errors. MLX
+/// keeps a failed read's error on this thread's CPU stream, and on its GPU
+/// stream where a sanitize step waited for the read, until something on the
+/// stream throws it. Loading threads are reused: left there, the error fails
+/// a later request of another model that happens to run on this one.
+fn settle_failed_reads() {
+    let streams = [mlx::Device::cpu(), mlx::Device::gpu(0)].map(mlx::default_stream);
+    // Waiting on a stream throws and drops its error. The GPU can hand one
+    // on, so stop once both are clean in the same pass.
+    for _ in 0..64 {
+        let clean = streams.map(|stream| mlx::transforms::synchronize_stream(stream).is_ok());
+        if clean == [true, true] {
+            return;
+        }
+    }
+    tracing::warn!("reads of a failed load did not settle");
 }
 
 fn submit_weight_chunks<'a>(
@@ -2554,6 +2582,7 @@ mod tests {
             tokenizer_config: TokenizerConfig::default(),
             config_raw: json!({}),
             model_dir: std::path::PathBuf::new(),
+            cancelled: CancelFlag::default(),
         };
 
         assert_eq!(
@@ -3306,6 +3335,71 @@ mod tests {
             // Chunk 2 was already queued when chunk 1 finished; draining it on
             // cancellation must not report it as progress.
             assert_eq!(observer.progress_log(), vec![TENSOR_BYTES]);
+        }
+
+        #[test]
+        #[serial(mlx_metal)]
+        fn a_failed_read_does_not_reach_later_work_on_the_thread() {
+            // The file shrinks between opening it and reading its tensors, so
+            // several queued reads fail and not only the one reported.
+            const TENSORS: usize = 96;
+            const BYTES: usize = 1 << 18;
+            let fixture = fixture();
+            let path = fixture.0.join("model.safetensors");
+            let tensors = (0..TENSORS)
+                .map(|i| {
+                    let zeros = Array::zeros([BYTES as i32], mlx::Dtype::Uint8).unwrap();
+                    (format!("t{i:03}"), zeros)
+                })
+                .collect::<HashMap<_, _>>();
+            mlx::io::save_safetensors(path.to_str().unwrap(), &tensors, &HashMap::new()).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let chunk = 8 * BYTES as u64;
+            let mut leaked = Vec::new();
+            for round in 0..50 {
+                // Some tensors as they are in the file, and some behind a
+                // sanitize step, which has the GPU wait for the reads: the
+                // failure then sits on both of this thread's streams.
+                let mut tensors = load_safetensors(&fixture.0).unwrap();
+                for (key, tensor) in &mut tensors {
+                    if key.ends_with(['1', '3', '5', '7', '9']) {
+                        *tensor = mlx::ops::cast::astype(tensor, mlx::Dtype::Uint32).unwrap();
+                    }
+                }
+                std::fs::write(&path, &bytes[..bytes.len() / 3]).unwrap();
+                eval_weights_in_chunks(&tensors, &LoadObserver::new(), chunk)
+                    .expect_err("two thirds of the file are gone");
+                std::fs::write(&path, &bytes).unwrap();
+
+                // What another model's request on this thread would run.
+                for _ in 0..3 {
+                    let zeros = Array::zeros([4], mlx::Dtype::Float32).unwrap();
+                    if mlx::transforms::eval(&[&(&zeros + &zeros)]).is_err() {
+                        leaked.push(round);
+                    }
+                }
+                let tensors = load_safetensors(&fixture.0).unwrap();
+                if eval_weights_in_chunks(&tensors, &LoadObserver::new(), chunk).is_err() {
+                    leaked.push(round);
+                }
+            }
+            assert!(leaked.is_empty(), "failed rounds {leaked:?}");
+        }
+
+        #[test]
+        #[serial(mlx_metal)]
+        fn cancel_after_the_reads_stops_model_construction() {
+            let fixture = fixture();
+            let observer = LoadObserver::new();
+            let loader =
+                Loader::open_impl_with_chunk(&fixture.0, text_mode(), &observer, TENSOR_BYTES)
+                    .unwrap();
+            let key = "model.layers.0.mlp.weight";
+            loader.tensor(key).unwrap();
+            observer.cancel();
+            let error = loader.tensor(key).expect_err("the load was cancelled");
+            assert!(is_load_cancelled(&error), "{error:#}");
+            assert!(loader.cancelled().check().is_err());
         }
 
         #[test]

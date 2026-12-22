@@ -1,6 +1,6 @@
 import Foundation
 
-enum DFlash2AppActivationError: LocalizedError {
+enum DFlash2AppActivationError: LocalizedError, DashboardErrorCodeProviding {
     case restartFailed(message: String, code: String?)
 
     var errorDescription: String? {
@@ -15,6 +15,10 @@ enum DFlash2AppActivationError: LocalizedError {
         case .restartFailed(_, let code):
             return code
         }
+    }
+
+    var dashboardErrorCode: String {
+        failureCode ?? "operation_failed"
     }
 }
 

@@ -67,6 +67,8 @@ pub struct QsaState {
     pub(crate) position_prefix: Option<Array>,
     pub positions: Option<Array>,
     pub(crate) window: Option<WindowRows>,
+    /// Keys and values are packed 8-bit rows ([`super::kv_pack`]).
+    pub(crate) packed: bool,
     pub offset: i32,
     #[cfg(unix)]
     pub(crate) active: Option<std::sync::Arc<crate::core::active_pages::ActivePagesPool>>,
@@ -181,7 +183,7 @@ impl QsaState {
         )?);
         let length = |a: Option<&Array>, axis: usize| a.map_or(0, |a| a.shape().as_slice()[axis]);
         let limit = self.cap - length(self.raw_prefix.as_ref(), 1);
-        super::history::append_on(
+        super::history::append_reserving_on(
             &mut self.raw_index_keys,
             &keep(&window.raw, 1)?,
             1,
@@ -193,7 +195,7 @@ impl QsaState {
             (&mut self.keys, &window.keys),
             (&mut self.values, &window.values),
         ] {
-            super::history::append_on(history, &keep(rows, 2)?, 2, limit, target)?;
+            super::history::append_reserving_on(history, &keep(rows, 2)?, 2, limit, target)?;
         }
         if let Some(blocks) = &window.blocks {
             let width = blocks.shape().as_slice()[3];
@@ -268,6 +270,19 @@ impl QsaState {
         self.cap = cap;
         Ok(())
     }
+    /// Keep this state's keys and values as packed 8-bit rows. Set before
+    /// anything is stored.
+    pub fn with_packed_kv(mut self, packed: bool) -> Self {
+        debug_assert!(self.keys.is_none() && self.resident_prefix.is_none());
+        self.packed = packed;
+        self
+    }
+
+    /// Whether keys and values are packed 8-bit rows.
+    pub fn packed_kv(&self) -> bool {
+        self.packed
+    }
+
     pub fn new(cap: i32) -> Result<Self> {
         ensure!(cap > 0, "QSA cache capacity must be positive");
         Ok(Self {
@@ -283,6 +298,7 @@ impl QsaState {
             position_prefix: None,
             positions: None,
             window: None,
+            packed: false,
             offset: 0,
             #[cfg(unix)]
             active: None,
@@ -463,6 +479,44 @@ impl QsaState {
         let tail = raw.slice_on([0, frozen, 0], [1, self.offset, dim], target)?;
         self.raw_index_keys = Some(History::exact(tail, 1)?);
         self.raw_prefix = Some(prefix);
+        Ok(())
+    }
+
+    /// Moves a long pooled tail behind the frozen blocks, with its raw rows.
+    /// A window scores the frozen blocks in tiles and the tail one by one,
+    /// and a layer frozen early in a prompt would keep the rest in the tail.
+    pub(crate) fn extend_frozen_raw_on(
+        &mut self,
+        ratio: i32,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        let (Some(prefix), Some(keys), Some(tail)) =
+            (&self.raw_prefix, &self.block_keys, &self.block_tail)
+        else {
+            return Ok(());
+        };
+        let (held, more) = (keys.shape().as_slice()[2], tail.shape().as_slice()[2]);
+        let frozen = prefix.shape().as_slice()[1];
+        let grown = (held + more) * ratio;
+        if more < (held / 8).max(4096) || frozen != held * ratio || grown > self.offset {
+            return Ok(());
+        }
+        let raw = self
+            .raw_index_keys
+            .as_ref()
+            .context("missing QSA index for pooled blocks")?
+            .view_on(target)?;
+        let dim = raw.shape().as_slice()[2];
+        let head = raw.slice_on([0, 0, 0], [1, grown - frozen, dim], target)?;
+        let rest = raw.slice_on(
+            [0, grown - frozen, 0],
+            [1, self.offset - frozen, dim],
+            target,
+        )?;
+        self.raw_prefix = Some(concatenate_on(&[prefix, &head], 1, target)?);
+        self.raw_index_keys = Some(History::exact(rest, 1)?);
+        self.block_keys = Some(concatenate_on(&[keys, tail], 2, target)?);
+        self.block_tail = None;
         Ok(())
     }
 

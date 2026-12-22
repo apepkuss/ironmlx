@@ -60,10 +60,28 @@ for (int word = 0; word < words; ++word) {
     const size_t key_offset = (first_head / GQA) * ks[1] + index * ks[2] + lane * elements * ks[3];
     const size_t value_offset =
         (first_head / GQA) * vs[1] + index * vs[2] + lane * elements * vs[3];
-    const device T *kp = (in_prefix ? prefix_k : keys) + key_offset;
-    const device T *vp = (in_prefix ? prefix_v : values) + value_offset;
     float key[elements], value[elements];
-    if (ks[3] == 1 && vs[3] == 1) {
+    const device T *kp =
+        reinterpret_cast<const device T *>(in_prefix ? prefix_k : keys) + key_offset;
+    const device T *vp =
+        reinterpret_cast<const device T *>(in_prefix ? prefix_v : values) + value_offset;
+    if (PACKED) {
+      // Packed 8-bit rows: strides count bytes, and a row carries its scale.
+      const device uchar *kr = reinterpret_cast<const device uchar *>(in_prefix ? prefix_k : keys) +
+                               (first_head / GQA) * ks[1] + index * ks[2];
+      const device uchar *vr =
+          reinterpret_cast<const device uchar *>(in_prefix ? prefix_v : values) +
+          (first_head / GQA) * vs[1] + index * vs[2];
+      const float key_scale = iron_kv_scale(kr), value_scale = iron_kv_scale(vr);
+      for (int j = 0; j < elements; j += 4) {
+        const float4 a = iron_kv_values(kr, lane * elements + j, key_scale);
+        const float4 b = iron_kv_values(vr, lane * elements + j, value_scale);
+        for (int i = 0; i < 4; ++i) {
+          key[j + i] = a[i];
+          value[j + i] = b[i];
+        }
+      }
+    } else if (ks[3] == 1 && vs[3] == 1) {
       auto packed_key = *reinterpret_cast<const device vec<T, elements> *>(kp);
       auto packed_value = *reinterpret_cast<const device vec<T, elements> *>(vp);
       for (int j = 0; j < elements; ++j) {

@@ -7,8 +7,8 @@ use super::{
 };
 use crate::core::{
     residency::{
-        ExpertResidency, NgramTableMode, NgramTableReport, ResidencyPlan, ResidencyRequest,
-        ResidentComponentOption,
+        ExpertResidency, KvPrecision, KvPrecisionOption, KvPrecisionReport, NgramTableMode,
+        NgramTableReport, ResidencyPlan, ResidencyRequest, ResidentComponentOption,
     },
     tensor_file::ModelTensorFiles,
     Loader,
@@ -21,6 +21,8 @@ const GIB: u64 = 1 << 30;
 #[derive(Clone, Debug)]
 pub struct Qwen4LoadRequest {
     pub usable_bytes: u64,
+    /// The most weights the load may hold; `None` bounds them by memory alone.
+    pub weight_limit_bytes: Option<u64>,
     pub max_sequences: usize,
     pub max_cache_cap: usize,
     pub prefill_chunk_size: usize,
@@ -28,6 +30,8 @@ pub struct Qwen4LoadRequest {
     pub active_pages: Option<crate::core::active_pages::ActivePagesConfig>,
     /// The user's n-gram table choice; `None` takes [`NgramTableMode::default_for`].
     pub ngram_table: Option<NgramTableMode>,
+    /// The user's K/V precision; `None` takes [`super::default_kv_precision`].
+    pub kv_precision: Option<KvPrecision>,
     /// Installed memory, for the default n-gram table choice; 0 if unknown.
     pub physical_ram_bytes: u64,
     pub expert_residency: ExpertResidency,
@@ -44,12 +48,14 @@ impl Qwen4LoadRequest {
     ) -> Self {
         Self {
             usable_bytes,
+            weight_limit_bytes: None,
             max_sequences,
             max_cache_cap,
             prefill_chunk_size,
             draft_bytes,
             active_pages: None,
             ngram_table: None,
+            kv_precision: None,
             physical_ram_bytes: 0,
             expert_residency: ExpertResidency::Auto,
             // SSD-paged experts take whatever the plan leaves: the hit rate
@@ -116,6 +122,7 @@ pub struct Qwen4LoadPlan {
     pub resident_ple_bytes: u64,
     /// `None` when the checkpoint's n-gram table cannot be held resident.
     pub ngram_table: Option<NgramTableReport>,
+    pub kv_precision: KvPrecisionReport,
     m5_projection_bytes: u64,
     #[serde(skip)]
     m5: super::qwen4_m5::Qwen4M5Profile,
@@ -341,13 +348,23 @@ impl Qwen4LoadPlan {
         // Only the optional M5 projection tables depend on the GPU profile.
         let draft_bytes = request.draft_bytes;
         let tiered = request.active_pages.is_some();
-        let (per_token, fixed_per_sequence) = request_cache_cost(tiered, draft_bytes != 0);
+        let requested = request
+            .kv_precision
+            .unwrap_or_else(super::text_model::default_kv_precision);
+        // Pages on the SSD hold BF16 rows.
+        let kv_precision = KvPrecisionReport {
+            requested,
+            mode: if tiered { KvPrecision::Bf16 } else { requested },
+        };
+        let (per_token, fixed_per_sequence) =
+            request_cache_cost(tiered, draft_bytes != 0, kv_precision.mode);
         let sequence_bytes = (request.max_cache_cap as u64)
             .checked_mul(per_token)
             .and_then(|n| n.checked_add(fixed_per_sequence))
             .context("Flash cache envelope overflow")?;
         // The K/V a chunk appends, as the governor counts it.
-        let kv_per_token = qwen4_persistent_bytes_per_token(&cfg);
+        let kv_per_token =
+            qwen4_persistent_bytes_per_token(&cfg) - packed_saving(kv_precision.mode);
         // One chunk (or layer-major window) as the governor plans it at the
         // largest context: the QSA scores over the whole context in
         // `scratch`; the rest of the context's share is in `sequence_bytes`.
@@ -363,6 +380,7 @@ impl Qwen4LoadPlan {
         let mut budget = ResidencyRequest {
             mode: request.expert_residency,
             usable_bytes: request.usable_bytes,
+            weight_limit_bytes: request.weight_limit_bytes,
             fixed_weight_bytes: fixed
                 .checked_add(vision)
                 .context("Flash fixed bytes overflow")?,
@@ -460,7 +478,7 @@ impl Qwen4LoadPlan {
             } else {
                 0
             };
-            let headroom = residency.usable_bytes.saturating_sub(residency.peak_bytes);
+            let headroom = residency.weight_headroom_bytes();
             // Keep the M5 projections ahead of the MTP tables: without the
             // tables MTP drafts through the ordinary projection, while
             // without the projections the whole model leaves the M5 path.
@@ -512,7 +530,7 @@ impl Qwen4LoadPlan {
                 }
             }
             let window = crate::nn::m5_window::WindowTiles::bytes_for(dense);
-            if residency.usable_bytes.saturating_sub(residency.peak_bytes) >= window {
+            if residency.weight_headroom_bytes() >= window {
                 budget.fixed_weight_bytes = budget
                     .fixed_weight_bytes
                     .checked_add(window)
@@ -528,7 +546,7 @@ impl Qwen4LoadPlan {
             let requested = request.ngram_table.unwrap_or_else(|| {
                 NgramTableMode::default_for(ple_tables, request.physical_ram_bytes)
             });
-            let available = residency.usable_bytes.saturating_sub(residency.peak_bytes);
+            let available = residency.weight_headroom_bytes();
             let fits = requested == NgramTableMode::Resident && ple_tables <= available && {
                 let mut with_table = budget.clone();
                 with_table.ple_cache_bytes = with_table
@@ -581,6 +599,7 @@ impl Qwen4LoadPlan {
             fixed_weight_bytes: fixed,
             resident_ple_bytes,
             ngram_table,
+            kv_precision,
             m5_projection_bytes,
             m5,
             m5_headroom_bytes,
@@ -701,7 +720,7 @@ impl Qwen4LoadPlan {
             resident_weights,
         )?;
         if self.resident_ple_bytes > 0 {
-            model.load_resident_ple(self.resident_ple_bytes)?;
+            model.load_resident_ple(self.resident_ple_bytes, loader.cancelled())?;
         }
         if let Some(config) = &self.active_pages {
             model = model.with_active_state(config.clone())?;
@@ -712,6 +731,7 @@ impl Qwen4LoadPlan {
             .and_then(|n| n.checked_add(usize::try_from(self.m5_projection_bytes).ok()?))
             .and_then(|n| n.checked_add(usize::try_from(self.prefill_temporary_bytes).ok()?))
             .context("Flash runtime reservation overflow")?;
+        model.kv_precision = self.kv_precision.mode;
         model.prefill_peak = Some(self.prefill_peak);
         model.prefill_room_bytes = usize::try_from(
             self.prefill_temporary_bytes.saturating_add(
@@ -724,7 +744,7 @@ impl Qwen4LoadPlan {
             usize::try_from(self.request_cache_cost.0)?,
             usize::try_from(self.request_cache_cost.1)?,
         );
-        tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,usable_bytes=self.residency.usable_bytes,max_sequences=self.residency.sequences,"Flash memory plan admitted");
+        tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,weight_bytes=self.residency.weight_bytes,usable_bytes=self.residency.usable_bytes,max_sequences=self.residency.sequences,"Flash memory plan admitted");
         self.residency.warn_sequence_limit();
         self.report_execution_profile();
         Ok(model)
@@ -779,6 +799,18 @@ pub const QWEN4_CACHE_BYTES_PER_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN * 
 /// (40.5 KB per context token above, 8 KB of it the scratch's indexer
 /// scores) is ten eighths; the eighth over it is margin.
 pub const QWEN4_UNDRAFTED_CACHE_BYTES_PER_TOKEN: u64 = QWEN4_PERSISTENT_BYTES_PER_TOKEN * 11 / 8;
+/// What packed 8-bit keys and values ([`KvPrecision::Int8`]) take off a token's
+/// history: each of the 11 layers keeps four rows of 256 values, 264 bytes a
+/// row instead of 512. Only the stored rows shrink; what a prefill holds
+/// beside them does not, so a reservation drops by this much and keeps its
+/// margin. Measured on M5 Max 128 GiB with a DFlash2 draft, one request in a
+/// fresh process, peak footprint over the idle one at 128K, 256K and 1M
+/// tokens: 6.2, 9.1 and 28.1 GiB with BF16 rows, 4.8, 7.1 and 18.5 GiB
+/// packed, that is 25.6 against 16.0 KB per token from 128K to 1M.
+pub const QWEN4_PACKED_KV_SAVED_BYTES_PER_TOKEN: u64 = 11
+    * 4
+    * (2 * crate::models::flash_core::kv_pack::ROW as u64
+        - crate::models::flash_core::kv_pack::PACKED_ROW as u64);
 /// Per-sequence reservation without the MTP draft. The recurrent state of
 /// the 30 linear-attention layers is about 62 MiB; this leaves room for its
 /// copies. The 2 GiB with MTP also covers up to eight verification
@@ -851,24 +883,42 @@ pub(crate) fn qwen4_persistent_bytes_per_token(cfg: &FlashTextConfig) -> u64 {
 }
 
 /// Request-state reservation: Qwen4's own attention history, or the tiered
-/// active-state contract when request KV is paged.
+/// active-state contract when request KV is paged. A plan charges less for
+/// [`KvPrecision::Int8`] and gives the model its own figure.
 pub fn model_cache_cost(tiered: bool) -> (u64, u64) {
-    if !tiered {
-        (QWEN4_CACHE_BYTES_PER_TOKEN, FLASH_FIXED_BYTES_PER_SEQUENCE)
-    } else {
-        flash_cache_cost(tiered)
+    request_cache_cost(tiered, true, KvPrecision::Bf16)
+}
+
+fn packed_saving(kv: KvPrecision) -> u64 {
+    match kv {
+        KvPrecision::Bf16 => 0,
+        KvPrecision::Int8 => QWEN4_PACKED_KV_SAVED_BYTES_PER_TOKEN,
     }
 }
 
-/// Request-state reservation for a load with or without the MTP draft.
-pub fn request_cache_cost(tiered: bool, draft: bool) -> (u64, u64) {
-    if tiered || draft {
-        model_cache_cost(tiered)
+/// Request-state reservation for a load with or without the MTP draft, whose
+/// histories hold `kv` rows. Histories paged to the SSD hold BF16 ones.
+pub fn request_cache_cost(tiered: bool, draft: bool, kv: KvPrecision) -> (u64, u64) {
+    if tiered {
+        flash_cache_cost(tiered)
+    } else if draft {
+        (
+            QWEN4_CACHE_BYTES_PER_TOKEN - packed_saving(kv),
+            FLASH_FIXED_BYTES_PER_SEQUENCE,
+        )
     } else {
         (
-            QWEN4_UNDRAFTED_CACHE_BYTES_PER_TOKEN,
+            QWEN4_UNDRAFTED_CACHE_BYTES_PER_TOKEN - packed_saving(kv),
             QWEN4_UNDRAFTED_FIXED_BYTES_PER_SEQUENCE,
         )
+    }
+}
+
+/// The K/V precisions the family offers, and this start's default.
+pub fn kv_precision_option() -> KvPrecisionOption {
+    KvPrecisionOption {
+        options: &[KvPrecision::Bf16, KvPrecision::Int8],
+        default: super::text_model::default_kv_precision(),
     }
 }
 
@@ -1079,6 +1129,16 @@ mod tests {
         let mut request = Qwen4LoadRequest::new(32 * GIB, 2, 4096, 512, 0);
         request.expert_residency = ExpertResidency::Ssd;
         let plain = Qwen4LoadPlan::inspect(&root, &request)?;
+        // Each load carries its own K/V precision.
+        request.kv_precision = Some(KvPrecision::Int8);
+        let packed = Qwen4LoadPlan::inspect(&root, &request)?;
+        request.active_pages = Some(crate::core::active_pages::ActivePagesConfig::for_memory(
+            root.join("pages"),
+            128 * GIB,
+        ));
+        let paged = Qwen4LoadPlan::inspect(&root, &request)?;
+        request.active_pages = None;
+        request.kv_precision = None;
         request.draft_bytes = 256 * MIB;
         let drafted = Qwen4LoadPlan::inspect(&root, &request)?;
         request.execution.verify_order = FlashVerifyOrder::Token;
@@ -1089,8 +1149,35 @@ mod tests {
         let over_budget = Qwen4LoadPlan::inspect(&root, &request);
         fs::remove_dir_all(root)?;
 
-        assert_eq!(plain.request_cache_cost, request_cache_cost(false, false));
-        let (per_token, fixed) = request_cache_cost(false, true);
+        assert_eq!(
+            plain.request_cache_cost,
+            request_cache_cost(false, false, KvPrecision::Bf16)
+        );
+        let report = |requested, mode| KvPrecisionReport { requested, mode };
+        assert_eq!(
+            plain.kv_precision,
+            report(KvPrecision::Bf16, KvPrecision::Bf16)
+        );
+        assert_eq!(
+            packed.kv_precision,
+            report(KvPrecision::Int8, KvPrecision::Int8)
+        );
+        // Both sequences' reservations shrink, and so does the transient.
+        assert_eq!(
+            packed.request_cache_cost,
+            request_cache_cost(false, false, KvPrecision::Int8)
+        );
+        assert!(
+            plain.residency.peak_bytes - packed.residency.peak_bytes
+                >= 2 * 4096 * QWEN4_PACKED_KV_SAVED_BYTES_PER_TOKEN
+        );
+        // A history on the SSD keeps BF16 rows and says so.
+        assert_eq!(
+            paged.kv_precision,
+            report(KvPrecision::Int8, KvPrecision::Bf16)
+        );
+        assert_eq!(paged.request_cache_cost, flash_cache_cost(true));
+        let (per_token, fixed) = request_cache_cost(false, true, KvPrecision::Bf16);
         let extra = 256 * MIB
             + 2 * ((per_token - plain.request_cache_cost.0) * 4096 + fixed
                 - plain.request_cache_cost.1);
@@ -1125,12 +1212,32 @@ mod tests {
         assert!(draft.bytes_per_token > plain.bytes_per_token);
         assert!(draft.fixed_bytes_per_sequence > 0);
         // A stored sequence excludes the in-flight verifier copies.
-        assert!(draft.bytes_per_token < model_cache_cost(false).0 as usize);
+        assert!(
+            draft.bytes_per_token < request_cache_cost(false, true, KvPrecision::Bf16).0 as usize
+        );
         assert_eq!(
-            model_cache_cost(false),
+            request_cache_cost(false, true, KvPrecision::Bf16),
             (42_328, FLASH_FIXED_BYTES_PER_SEQUENCE)
         );
         assert_eq!(model_cache_cost(true).0, 16_384);
+        // Packed 8-bit rows take 248 bytes off each of a token's 44 rows,
+        // with or without the draft; histories on the SSD stay as they are.
+        assert_eq!(
+            request_cache_cost(false, true, KvPrecision::Int8).0,
+            42_328 - 10_912
+        );
+        assert_eq!(
+            request_cache_cost(false, false, KvPrecision::Int8).0,
+            35_816 - 10_912
+        );
+        assert_eq!(
+            request_cache_cost(false, true, KvPrecision::Int8).1,
+            request_cache_cost(false, true, KvPrecision::Bf16).1
+        );
+        assert_eq!(
+            request_cache_cost(true, true, KvPrecision::Int8),
+            request_cache_cost(true, true, KvPrecision::Bf16)
+        );
 
         // SSD KV paging accepts Qwen4's 16 query heads, not arbitrary ones.
         let active = crate::core::active_pages::ActivePagesConfig::for_memory(

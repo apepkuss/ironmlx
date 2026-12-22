@@ -11,6 +11,7 @@ use super::{
     history::{self, History},
     math::{grouped_residual_rms_on, GroupedRms},
 };
+use crate::models::flash_core::kv_pack;
 use crate::models::flash_core::qsa_state::append;
 pub use crate::models::flash_core::qsa_state::{QsaRollback, QsaState};
 use crate::{
@@ -489,11 +490,12 @@ impl QsaAttention {
                         .pooled_keys_on(target)?
                         .context("missing pooled QSA keys")?;
                     super::index_scores::prefill_on(query, &pooled, target)?
+                        .map(|(scores, peaks)| (scores, Some(peaks)))
                 }
-                accelerated => accelerated,
+                accelerated => accelerated.map(|scores| (scores, None)),
             };
-            let scores = if let Some(scores) = accelerated {
-                scores
+            let (scores, peaks) = if let Some(scored) = accelerated {
+                scored
             } else {
                 let pooled = state
                     .pooled_keys_on(target)?
@@ -508,18 +510,28 @@ impl QsaAttention {
                     &keys_t,
                     target,
                 )?;
-                if let Some(scores) = super::index_scores::reduce_heads(&scores, hd, target)? {
+                let scores = if let Some(scores) =
+                    super::index_scores::reduce_heads(&scores, hd, target)?
+                {
                     scores
                 } else {
                     let zero = Array::try_from((&[0f32][..], ()))?;
                     let scores = maximum_on(&scores, &zero, target)?.sum_on(1, false, target)?;
                     let scale = Array::try_from((&[(hd as f32).sqrt()][..], ()))?;
                     divide_on(&scores, &scale, target)?
-                }
+                };
+                (scores, None)
             };
             let start = Array::try_from((&[offset][..], [1]))?;
             super::index_scores::select_blocks_on(
-                &scores, offset, rows, ratio, picks, &start, target,
+                &scores,
+                peaks.as_ref(),
+                offset,
+                rows,
+                ratio,
+                picks,
+                &start,
+                target,
             )
         };
         let (selected, flags) = if tile_rows >= seq {
@@ -781,6 +793,13 @@ impl QsaAttention {
         };
         let v = value.reshape_on([1, seq, kv, hd], target)?;
         let v = transpose_axes_on(&v, [0, 2, 1, 3], target)?;
+        let (k, v) = if state.packed_kv() {
+            (kv_pack::pack_on(&k, target)?, kv_pack::pack_on(&v, target)?)
+        } else {
+            (k, v)
+        };
+        // Readers without a kernel for packed rows take them unpacked.
+        let read = |a: &Array| kv_pack::values_on(a, target);
         let ordinary_indexed =
             selected.is_some() && self.ordinary_sparse_decode(&state, seq, q.dtype());
         let segmented = ordinary_indexed
@@ -811,6 +830,10 @@ impl QsaAttention {
             state.resident_prefix = None;
         }
         let attended = if state.uses_paged_at(state.offset + seq, kv, hd) {
+            ensure!(
+                !state.packed_kv(),
+                "8-bit QSA keys and values do not page to the SSD yet"
+            );
             #[cfg(unix)]
             {
                 let mut history = if let Some(history) = state.paged.take() {
@@ -908,22 +931,27 @@ impl QsaAttention {
                 *cache = state;
                 return Ok(gated);
             }
+            // The remaining readers take packed rows unpacked.
             let (k, v) = if state.resident_prefix.is_some() && !ordinary_indexed {
-                state.resident_kv_on(target)?
+                let (k, v) = state.resident_kv_on(target)?;
+                (read(&k)?, read(&v)?)
             } else {
-                (k, v)
+                (read(&k)?, read(&v)?)
             };
             let attended = if ordinary_indexed {
                 super::ordinary_sdpa::decode(
                     &q,
                     &gate,
-                    state
-                        .resident_prefix
-                        .as_ref()
-                        .context("missing resident QSA prefix")?,
+                    &{
+                        let prefix = state
+                            .resident_prefix
+                            .as_ref()
+                            .context("missing resident QSA prefix")?;
+                        (read(&prefix.0)?, read(&prefix.1)?)
+                    },
                     (
-                        state.keys.as_ref().unwrap().buffer(),
-                        state.values.as_ref().unwrap().buffer(),
+                        &read(state.keys.as_ref().unwrap().buffer())?,
+                        &read(state.values.as_ref().unwrap().buffer())?,
                     ),
                     selected.as_ref().unwrap(),
                     flags.as_ref(),

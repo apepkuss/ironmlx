@@ -796,7 +796,15 @@ import Testing
     let root = try temporaryDirectory()
     let targetID = "mlx-community/Qwen3.6-35B-A3B-6bit"
     let draftID = "incoai/Qwen3.6-35B-A3B-DFlash2"
-    _ = try writeSnapshot(root: root, repoID: targetID, configJSON: qwen36MoeDFlash2TargetConfig(bits: 6))
+    _ = try writeVerifiedTestSnapshot(
+        root: root,
+        repoID: targetID,
+        files: [
+            "config.json": Data(qwen36MoeDFlash2TargetConfig(bits: 6).utf8),
+            "generation_config.json": Data(#"{"temperature": 1.0, "top_p": 0.95, "top_k": 20}"#.utf8),
+            "model.safetensors": Data("weights".utf8),
+        ]
+    )
     _ = try writeSnapshot(root: root, repoID: draftID, configJSON: qwen36MoeDFlash2DraftConfig())
     let scanner = LocalModelScanner(rootURL: root)
     let parameterStore = ModelParameterStore(url: root.appendingPathComponent("model_params.json"))
@@ -821,6 +829,21 @@ import Testing
     #expect(automatic.draftBits == 4)
     #expect(automatic.blockSize == 8)
     #expect(launchedDraftBits(automatic) == "4")
+
+    #expect(automatic.ngramTable == nil)
+    #expect(automatic.kvPrecision == nil)
+    #expect(automatic.samplingDefaults == BackendSamplingDefaults(temperature: 1, topP: 0.95, topK: 20))
+
+    // Saved parameters go before the model's generation config.
+    var chosen = ModelParameters(modelID: targetID, dflash2Enabled: true, dflash2ModelID: draftID)
+    chosen.temperature = "0.6"
+    chosen.ngramTable = "stream"
+    chosen.kvPrecision = "int8"
+    try parameterStore.save(chosen)
+    let configured = try #require(try resolve())
+    #expect(configured.ngramTable == "stream")
+    #expect(configured.kvPrecision == "int8")
+    #expect(configured.samplingDefaults == BackendSamplingDefaults(temperature: 0.6, topP: 0.95, topK: 20))
 
     // An explicit BF16 choice is kept as BF16.
     try parameterStore.save(ModelParameters(
@@ -1389,7 +1412,7 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     #expect(model.readiness?.isLoadable == true)
     #expect(model.capabilities?.supportsMtp == false)
     #expect(model.dflash2?.candidates.map(\.id) == [draftID])
-    #expect(model.dflash2?.draftBitsOptions == [0])
+    #expect(model.dflash2?.draftBitsOptions == [4, 0])
     let existing = try #require(models.first { $0.id == mixedID })
     #expect(existing.dflash2 == nil)
 }

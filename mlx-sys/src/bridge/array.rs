@@ -28,6 +28,7 @@ pub mod ffi {
         ) -> Result<UniquePtr<MlxArray>>;
         fn array_shape(a: &MlxArray) -> Vec<i32>;
         fn array_ndim(a: &MlxArray) -> usize;
+        fn array_id(a: &MlxArray) -> usize;
         fn array_size(a: &MlxArray) -> usize;
         fn array_dtype(a: &MlxArray) -> u8;
         fn array_clone(a: &MlxArray) -> UniquePtr<MlxArray>;

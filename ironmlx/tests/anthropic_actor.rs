@@ -373,6 +373,7 @@ async fn anthropic_actor_scheduler_path_emits_6_event_sequence() {
                 ),
         }),
         sampling_defaults: ironmlx_runtime::core::runtime_config::SamplingDefaults::default(),
+        default_max_output_tokens: None,
         model_weight_bytes: meta.weight_bytes,
         static_memory_estimate: Default::default(),
         cold_materialization_tracker:

@@ -1844,7 +1844,7 @@ mod tests {
         let governor = global_process_memory_governor();
         // Simulate a pre-unload footprint still within the sampling interval.
         let before = governor.update(telemetry(gib(1))).sample_sequence;
-        let _ = crate::core::flash_load::available_bytes(0, None);
+        let _ = crate::core::flash_load::memory_beside(0);
         assert!(
             governor.snapshot().sample_sequence > before,
             "Flash admission reused the previous lifecycle's cached sample"

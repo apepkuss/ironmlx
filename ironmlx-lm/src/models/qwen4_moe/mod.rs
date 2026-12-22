@@ -36,6 +36,7 @@ mod qwen4_m5_ple;
 mod qwen4_m5_sdpa;
 #[cfg(unix)]
 pub mod text_model;
+pub use text_model::{default_kv_precision, set_default_kv_precision};
 #[cfg(unix)]
 mod vision;
 #[cfg(unix)]

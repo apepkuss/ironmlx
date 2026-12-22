@@ -4,6 +4,7 @@
 use crate::core::adaptive_admission::{
     GEMMA4_DRAFTER_ADAPTIVE_PHYSICAL_B_MAX, QWEN_MTP_ADAPTIVE_PHYSICAL_B_MAX,
 };
+use crate::core::flash_load::{DraftWeights, StorageChoices};
 use crate::core::scheduler_autotune::{
     evaluate_scheduler_autotune_profile_health, SchedulerAutotuneProfileConfig,
     SchedulerAutotuneProfileHealthInput, SchedulerAutotuneProfileHealthReport,
@@ -390,7 +391,7 @@ pub fn scheduler_runtime_context_for_model(
     mtp_model_dir: Option<&Path>,
     mtp_draft_tokens: Option<usize>,
     prompt_lookup: Option<crate::core::prompt_lookup::PromptLookupConfig>,
-    ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
+    storage: StorageChoices,
     logical_kv_cap_tokens: Option<usize>,
 ) -> Result<SchedulerAutotuneRuntimeContext> {
     let logical_kv_cap_tokens = logical_kv_cap_tokens
@@ -420,7 +421,7 @@ pub fn scheduler_runtime_context_for_model(
                 args.memory_limit_model_gb,
                 "--memory-limit-model-gb",
             )?,
-            ngram_table,
+            ngram_table: storage.ngram_table,
         },
     )
 }
@@ -510,7 +511,7 @@ pub fn resolve_scheduler_for_model_with_speculative(
     mtp_model_dir: Option<&Path>,
     mtp_draft_tokens: Option<usize>,
     prompt_lookup: Option<crate::core::prompt_lookup::PromptLookupConfig>,
-    ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
+    storage: StorageChoices,
     max_cache_cap_override: Option<usize>,
 ) -> Result<ResolvedSchedulerRuntime> {
     let scheduler_profile_store = if args.scheduler_profile.is_some() {
@@ -540,7 +541,7 @@ pub fn resolve_scheduler_for_model_with_speculative(
             mtp_model_dir,
             mtp_draft_tokens,
             prompt_lookup,
-            ngram_table,
+            storage,
             max_cache_cap_override,
         },
     )
@@ -695,9 +696,10 @@ pub(crate) fn read_model_type_if_present(model_dir: &Path) -> Result<Option<Stri
 pub fn model_default_max_cache_cap(
     args: &SchedulerResolutionOptions,
     model_dir: &Path,
-    mtp_enabled: bool,
-    ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
+    draft: DraftWeights,
+    storage: StorageChoices,
 ) -> usize {
+    let mtp_enabled = draft == DraftWeights::EmbeddedMtp;
     let choose = || -> Result<Option<usize>> {
         if !model_dir.join("config.json").is_file() {
             return Ok(None);
@@ -713,9 +715,10 @@ pub fn model_default_max_cache_cap(
             adaptive.map_or(config.b_max, |target| config.b_max.max(target)),
             config.max_cache_cap,
             config.prefill_chunk_size,
-            mtp_enabled,
+            draft,
             resolve_memory_limit_bytes(args.memory_limit_model_gb, "--memory-limit-model-gb")?,
-            ngram_table,
+            resolve_memory_limit_bytes(args.memory_limit_total_gb, "--memory-limit-total-gb")?,
+            storage,
         )
     };
     match choose() {
@@ -738,7 +741,7 @@ pub struct SchedulerProfileRequest<'a> {
     pub mtp_model_dir: Option<&'a Path>,
     pub mtp_draft_tokens: Option<usize>,
     pub prompt_lookup: Option<crate::core::prompt_lookup::PromptLookupConfig>,
-    pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
+    pub storage: StorageChoices,
     pub max_cache_cap_override: Option<usize>,
 }
 
@@ -754,7 +757,7 @@ pub fn resolve_scheduler_for_model_with_store(
         mtp_model_dir,
         mtp_draft_tokens,
         prompt_lookup,
-        ngram_table,
+        storage,
         max_cache_cap_override,
     } = request;
     let explicit_profile = manifest_profile.or(args.scheduler_profile.as_deref());
@@ -763,7 +766,14 @@ pub fn resolve_scheduler_for_model_with_store(
     let model_default_cap = (max_cache_cap_override.is_none()
         && args.max_cache_cap.is_none()
         && explicit_profile.is_none())
-    .then(|| model_default_max_cache_cap(args, model_dir, mtp_model_dir.is_some(), ngram_table))
+    .then(|| {
+        let draft = if mtp_model_dir.is_some() {
+            DraftWeights::EmbeddedMtp
+        } else {
+            DraftWeights::None
+        };
+        model_default_max_cache_cap(args, model_dir, draft, storage)
+    })
     .filter(|&cap| cap != DEFAULT_MAX_CACHE_CAP);
     let max_cache_cap_override = max_cache_cap_override.or(model_default_cap);
     let runtime_context = scheduler_runtime_context_for_model(
@@ -772,7 +782,7 @@ pub fn resolve_scheduler_for_model_with_store(
         mtp_model_dir,
         mtp_draft_tokens,
         prompt_lookup,
-        ngram_table,
+        storage,
         max_cache_cap_override,
     )?;
     let (scheduler_profile_load, profile_outcome) = select_scheduler_profile(
@@ -909,7 +919,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
+                StorageChoices::default(),
                 None,
             )
             .expect("runtime context");
@@ -944,7 +954,7 @@ mod tests {
                     mtp_model_dir: None,
                     mtp_draft_tokens: None,
                     prompt_lookup: None,
-                    ngram_table: None,
+                    storage: StorageChoices::default(),
                     max_cache_cap_override: None,
                 },
             )
@@ -1122,7 +1132,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            StorageChoices::default(),
             None,
         )
         .expect("resolve scheduler");

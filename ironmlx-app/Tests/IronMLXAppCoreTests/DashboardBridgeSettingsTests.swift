@@ -397,6 +397,49 @@ import WebKit
 }
 
 @MainActor
+@Test func theFirstParameterSaveReachesAModelTheOrdinaryDaemonLoaded() async throws {
+    let targetID = "mlx-community/Qwen3.8-27B-4bit"
+    let root = try dashboardDFlash2ModelRoot(targetID: targetID, draftID: "z-lab/Qwen3.8-27B-DFlash2")
+    let configStore = AppConfigStore(url: root.appendingPathComponent("app_config.json"))
+    // Nothing listens on this port, so the reload answers with an error.
+    configStore.save(AppConfig(host: "127.0.0.1", port: 1, defaultModel: targetID, loadedModels: [targetID]))
+    let web = WKWebView()
+    let backend = TestRuntimeBackend(state: .running, isRunning: true)
+    let bridge = DashboardBridge(
+        webView: web,
+        configStore: configStore,
+        backend: backend,
+        scanner: LocalModelScanner(rootURL: root),
+        parameterStore: ModelParameterStore(url: root.appendingPathComponent("model_params.json"))
+    )
+    web.configuration.userContentController.add(bridge, name: "saveModelParams")
+    defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "saveModelParams") }
+    web.loadHTMLString(
+        "<script>window.reloads = 0; function onModelParamsReloaded() { window.reloads += 1; }</script>",
+        baseURL: nil
+    )
+    for _ in 0..<100 {
+        if (try? await web.evaluateJavaScript("window.reloads")) as? Int == 0 { break }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+
+    // The page sends the switched-off draft along with every edit.
+    _ = try await web.evaluateJavaScript("""
+        window.webkit.messageHandlers.saveModelParams.postMessage(JSON.stringify({
+            model_id: '\(targetID)', kv_precision: 'int8', dflash2_enabled: false, dflash2_draft_bits: '4'
+        })); 0
+        """)
+    var reloads = 0
+    for _ in 0..<100 where reloads == 0 {
+        reloads = try await web.evaluateJavaScript("window.reloads") as? Int ?? 0
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(reloads == 1)
+    #expect(!backend.calls.contains("restart"))
+    withExtendedLifetime(bridge) {}
+}
+
+@MainActor
 @Test func dashboardClearsTheDFlash2SettingOfAModelTheOrdinaryDaemonLoaded() async throws {
     let targetID = "mlx-community/Qwen3.8-27B-4bit"
     let draftID = "z-lab/Qwen3.8-27B-DFlash2"

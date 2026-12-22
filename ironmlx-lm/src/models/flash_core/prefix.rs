@@ -57,10 +57,12 @@ pub(crate) fn qsa_durable_tensors(
     let (keys, values) = if let Some(history) = &qsa.paged {
         history.materialize(().into())?
     } else {
+        // Packed 8-bit rows are saved as the BF16 values they read back
+        // as, which pack again into the same rows.
         let (keys, values) = qsa.resident_kv_on(().into())?;
         (
-            keys.contiguous_on(false, ())?,
-            values.contiguous_on(false, ())?,
+            super::kv_pack::values_on(&keys, ().into())?.contiguous_on(false, ())?,
+            super::kv_pack::values_on(&values, ().into())?.contiguous_on(false, ())?,
         )
     };
     let mut arrays = vec![
@@ -141,8 +143,16 @@ pub(crate) fn qsa_from_durable(
     // Import a bounded durable prefix into a fresh logical history;
     // the next append may convert it to SSD under this model's policy.
     qsa.reset();
-    qsa.keys = Some(History::exact(tensors[0].clone(), 2)?);
-    qsa.values = Some(History::exact(tensors[1].clone(), 2)?);
+    let stored = |tensor: &Array| {
+        if qsa.packed_kv() {
+            super::kv_pack::pack_on(tensor, ().into())
+        } else {
+            Ok(tensor.clone())
+        }
+    };
+    let (keys, values) = (stored(&tensors[0])?, stored(&tensors[1])?);
+    qsa.keys = Some(History::exact(keys, 2)?);
+    qsa.values = Some(History::exact(values, 2)?);
     qsa.raw_index_keys = Some(History::exact(tensors[2].clone(), 1)?);
     qsa.positions = Some(tensors[3].clone());
     qsa.block_keys = if blocks > 0 {

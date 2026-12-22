@@ -606,6 +606,36 @@ test('classified_async_failures_show_localized_guidance', () => {
   }
 });
 
+test('memory_limit_refusals_name_the_limit_the_amounts_and_what_helps', () => {
+  // As `MemoryLimitExceeded::user_message` words them (runtime_config.rs).
+  const total = 'Total memory limit reached: this model needs 15.7 GB, loaded models and the runtime take 65.4 GB, and the limit is 80.0 GB. It counts weights, KV cache and runtime overhead. Unload a loaded model, or raise the "Total memory limit" setting (or set it to Auto), then try again.';
+  const model = 'Model memory limit reached: this model\'s weights need 19.1 GB, the weights of loaded models take 45.8 GB, and the limit is 60.0 GB. It counts model weights only, not KV cache or runtime overhead.';
+  for (const lang of ['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko']) {
+    const p = page(lang);
+    const dict = vm.runInContext('I18N', p.context)[lang];
+    const text = (code, message) => p.context.modelLoadFailureText(activity({ state: 'failed', stage: 'preparing_memory',
+      cancellable: false, code, message }));
+    const totalText = text('total_memory_limit_exceeded', total);
+    for (const part of ['15.7 GB', '65.4 GB', '80.0 GB', dict.mem_limit_total]) assert.ok(totalText.includes(part), `${lang}: ${totalText}`);
+    assert.ok(totalText.startsWith(dict.err_total_memory_limit_exceeded));
+    assert.ok(!totalText.includes(dict.memory_limit_context));
+    const modelText = text('model_memory_limit_exceeded', model);
+    for (const part of ['19.1 GB', '45.8 GB', '60.0 GB', dict.mem_limit_model]) assert.ok(modelText.includes(part), `${lang}: ${modelText}`);
+    assert.ok(!modelText.includes(dict.mem_limit_total));
+    // Nothing is loaded: unloading is no way out.
+    const alone = text('total_memory_limit_exceeded', total.replace(' loaded models and the runtime take 65.4 GB,', ''));
+    for (const part of ['15.7 GB', '80.0 GB']) assert.ok(alone.includes(part), `${lang}: ${alone}`);
+    const modelAlone = text('model_memory_limit_exceeded', model.replace(' the weights of loaded models take 45.8 GB,', ''));
+    for (const part of ['19.1 GB', '60.0 GB', dict.mem_limit_model]) assert.ok(modelAlone.includes(part), `${lang}: ${modelAlone}`);
+    assert.ok(!modelAlone.includes(dict.err_model_memory_limit_exceeded));
+    assert.ok(!alone.includes(dict.err_total_memory_limit_exceeded) && alone.includes(dict.mem_limit_total), `${lang}: ${alone}`);
+    // A model that could run in less is told what makes it smaller.
+    const adaptive = text('total_memory_limit_exceeded', total.replace('needs ', 'needs up to '));
+    assert.ok(adaptive.includes('≤ 15.7 GB') && adaptive.endsWith(dict.memory_limit_context), `${lang}: ${adaptive}`);
+    for (const shown of [totalText, modelText, alone, modelAlone, adaptive]) assert.doesNotMatch(shown, /[{}]/);
+  }
+});
+
 test('row_progress_shrinks_inside_a_narrow_row', () => {
   const rule = selector => {
     const match = html.match(new RegExp(`\\n\\s*${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\{([^}]*)\\}`));

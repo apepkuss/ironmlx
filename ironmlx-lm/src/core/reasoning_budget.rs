@@ -220,6 +220,27 @@ impl ReasoningBudgetSession {
         Ok(mask)
     }
 
+    /// Whether [`Self::compute_mask`] allows `token`, which is no end token,
+    /// without building the mask.
+    pub(crate) fn allows(&mut self, token: u32) -> Result<bool> {
+        self.force_if_needed()?;
+        if self
+            .forced_tokens
+            .as_ref()
+            .and_then(|tokens| tokens.front())
+            .is_some_and(|&next| next != token)
+        {
+            return Ok(false);
+        }
+        if self.finishing_utf8() {
+            let env = self.matcher.tok_env()?;
+            if !self.permits_utf8_completion(env.tok_trie().token(token)) {
+                return Ok(false);
+            }
+        }
+        Ok(self.matcher.validate_tokens(&[token])? == 1)
+    }
+
     pub(crate) fn commit_token(&mut self, token: u32) -> Result<()> {
         self.force_if_needed()?;
         if self.finishing_utf8() {

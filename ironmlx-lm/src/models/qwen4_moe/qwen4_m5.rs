@@ -2264,6 +2264,7 @@ mod tests {
             let scores = Array::try_from((vals.as_slice(), [1, seq, blocks]))?;
             let selected = select_blocks_on(
                 &scores,
+                None,
                 offset,
                 seq,
                 4,
@@ -2304,6 +2305,7 @@ mod tests {
             .reshape([1, 1, blocks])?;
         let (pages, bitmap) = select_blocks_on(
             &scores,
+            None,
             65_535,
             1,
             4,

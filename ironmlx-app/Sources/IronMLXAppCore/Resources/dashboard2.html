@@ -6064,7 +6064,7 @@
         <div class="settings-row-right"><select id="cfg-prefix-save-mode" style="min-width:160px;"><option value="auto" data-i18n="prefix_save_auto">Adaptive</option><option value="sync" data-i18n="prefix_save_sync">Sync (fallback)</option></select></div>
       </div>
       <div class="settings-row">
-        <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="kv_quant">KV cache compression</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="kv_quant_desc">Use TurboQuant to reduce runtime KV Cache memory usage for long contexts. K3V3 saves more memory, K4V4 is more conservative, and K3V4 is the recommended balanced option. Compression is lossy, so output for the same prompt can differ from running without it. DFlash2 mode does not use this compression.</div></div>
+        <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="kv_quant">KV cache compression</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="kv_quant_desc">Use TurboQuant to reduce runtime KV Cache memory usage for long contexts. K3V3 saves more memory, K4V4 is more conservative, and K3V4 is the recommended balanced option. Compression is lossy, so output for the same prompt can differ from running without it. DFlash2 mode does not use TurboQuant.</div></div>
         <div class="settings-row-right"><select id="cfg-kv-quant" style="min-width:160px;"><option value="none" data-i18n="kv_quant_off">Off</option><option value="turbo3">TurboQuant K3V3</option><option value="turbo4">TurboQuant K4V4</option><option value="k3v4">TurboQuant K3V4</option></select></div>
       </div>
       <div class="settings-row">
@@ -6645,6 +6645,15 @@
             </span>
           </div>
           <button class="btn-cancel prompt-lookup-clear" type="button" onclick="clearSharedPromptLookup()" data-i18n="prompt_lookup_clear">Clear Reuse History</button>
+        </div>
+      </div>
+      <div id="modal-kv-precision-section" style="display:none;margin-top:14px;border-top:0.5px solid var(--border);padding-top:14px;">
+        <div class="modal-row">
+          <div class="modal-field">
+            <div class="field-label-with-help"><label for="modal-kv-precision" data-i18n="kv_precision_mode">KV CACHE PRECISION</label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About KV cache precision" data-i18n-aria-label="kv_precision_help_label" aria-describedby="kv-precision-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="kv-precision-help" role="tooltip" data-i18n="kv_precision_help">How precisely this model keeps the attention cache of a conversation. 8-bit takes about half the memory of 16-bit, so longer contexts fit. The same prompt can get a different reply than with 16-bit. If “Active KV cache offload” has to move the cache to the SSD, that load uses 16-bit.</span></span></div>
+            <select id="modal-kv-precision"></select>
+            <div class="model-params-scheduler-profile" id="modal-kv-precision-status" hidden></div>
+          </div>
         </div>
       </div>
       <div id="modal-ngram-table-section" style="display:none;margin-top:14px;border-top:0.5px solid var(--border);padding-top:14px;">
@@ -7297,6 +7306,12 @@
       err_model_reload_busy: "The model is processing requests. Wait for it to become idle before switching versions.",
       err_model_memory_limit_exceeded: "Model memory limit reached. Unload one or more loaded models, raise the “Model memory limit”, or set it to Auto, then try again.",
       err_total_memory_limit_exceeded: "Total memory limit reached. Unload one or more loaded models, raise the “Total memory limit”, or set it to Auto, then try again.",
+      memory_limit_total_usage: "The total limit counts weights, KV cache and runtime overhead: this model needs {needed} GB, loaded models and the runtime take {used} GB, and the limit is {limit} GB.",
+      memory_limit_model_usage: "The model limit counts model weights only: this model’s weights need {needed} GB, the weights of loaded models take {used} GB, and the limit is {limit} GB.",
+      memory_limit_total_need: "The total limit counts weights, KV cache and runtime overhead: this model needs {needed} GB, and the limit is {limit} GB.",
+      memory_limit_model_need: "The model limit counts model weights only: this model’s weights need {needed} GB, and the limit is {limit} GB.",
+      memory_limit_alone: "Cannot load this model: it is over the “{setting}” by itself. Raise that limit, or set it to Auto, then try again.",
+      memory_limit_context: "You can also lower this model’s MAX CONTEXT TOKENS or CONCURRENT REQUESTS.",
       err_kv_memory_budget_exceeded: "KV cache memory budget is insufficient. For long-context models, enable “Active KV cache offload” with “Prefix cache” turned on, or lower concurrent requests / MAX CONTEXT TOKENS and retry.",
       err_mtp_model_dir_required: "Select local MTP weights before enabling MTP acceleration.",
       err_mtp_base_model_not_found: "The base model directory does not exist. Re-download the model and try again.",
@@ -7333,6 +7348,14 @@
       warn_scheduler_profile_hardware_mismatch: "This model's scheduler profile was generated on different hardware, so the default scheduler configuration is used this time. Tune it again on this Mac to get scheduling suited to this machine.",
       warn_scheduler_profile_unusable: "This model's scheduler profile can't be used (the file is damaged or no longer valid), so the default scheduler configuration is used this time. Tune it again in Models → Tuning.",
       warn_model_reload_deferred: "The model is processing requests. New parameters will be applied automatically after the model becomes idle.",
+      kv_precision_mode: "KV CACHE PRECISION",
+      kv_precision_help_label: "About KV cache precision",
+      kv_precision_help: "How precisely this model keeps the attention cache of a conversation. 8-bit takes about half the memory of 16-bit, so longer contexts fit. The same prompt can get a different reply than with 16-bit. If “Active KV cache offload” has to move the cache to the SSD, that load uses 16-bit.",
+      kv_precision_bf16: "16-bit",
+      kv_precision_int8: "8-bit",
+      kv_precision_now_bf16: "Loaded now: 16-bit",
+      kv_precision_now_int8: "Loaded now: 8-bit",
+      kv_precision_now_fallback: "Loaded now: 16-bit, because the KV cache is moved to the SSD",
       ngram_table_mode: "N-GRAM TABLE",
       ngram_table_help_label: "About the n-gram table",
       ngram_table_help: "This model looks up an n-gram table for every token. Keeping it in memory processes prompts faster; reading it from disk saves that memory. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.",
@@ -7466,7 +7489,7 @@
       m5_dflash2_profile: "M5 DFlash2 optimization", m5_dflash2_profile_desc: "Automatically optimizes DFlash2 inference on supported devices.", m5_dflash2_profile_help_title: "About the M5 DFlash2 optimization", m5_dflash2_profile_help_body: "On Apple M5 (GPU family 17) and newer, DFlash2 serving uses the tuned M5 kernels, tree drafting and batching under load. Each feature falls back automatically when it does not apply. Turn off to use the generic settings. Qwen 3.6 35B A3B uses its own tuned settings.", m5_dflash2_profile_help_label: "M5 DFlash2 optimization help",
       ane_acceleration: "Neural Engine (ANE) acceleration", ane_acceleration_desc: "Offloads part of long-prompt prefill for dense models to the Neural Engine.", ane_help_title: "About Neural Engine Acceleration", ane_help_body: "When the M5 DFlash2 optimization is active, dense models such as Qwen 3.8 27B hand part of each MLP to the Neural Engine while prefilling prompts of 2,048 tokens or more, shortening the time to first token on long prompts. Short prompts, decoding and MoE models such as Qwen 3.6 35B A3B do not use it. Turn off to keep all computation on the GPU.", ane_help_label: "Neural Engine Acceleration help", ane_requires_m5_profile: "Turn on M5 DFlash2 optimization first.", m5_unsupported_chip: "Not supported on this Mac's chip. Requires M5 or newer.",
       ane_runtime_failed: "ANE execution failed; this model now uses GPU.", ane_machine_unqualified: "ANE acceleration is not yet qualified for this machine. Using GPU.", ane_hardware_unknown: "ANE availability has not been confirmed. Using GPU.", ane_runtime_unavailable: "The ANE backend is unavailable. Using GPU.", ane_model_not_adapted: "This model is not adapted for ANE. Using GPU.", ane_eligible: "Eligible; ANE runs on applicable prefill chunks.", ane_activity: "Completed ANE jobs for this model family in this process: {count}", ane_disabled: "ANE is off. Using GPU.",
-      kv_quant: "KV cache compression", kv_quant_desc: "Use TurboQuant to reduce runtime KV Cache memory usage for long contexts. K3V3 saves more memory, K4V4 is more conservative, and K3V4 is the recommended balanced option. Compression is lossy, so output for the same prompt can differ from running without it. DFlash2 mode does not use this compression.", kv_quant_off: "Off", model_ttl: "Unload when idle", model_ttl_desc: "Automatically unload loaded models after they stay idle for this many minutes. 0 = disabled. The default model preference is preserved.", minutes: "minutes",
+      kv_quant: "KV cache compression", kv_quant_desc: "Use TurboQuant to reduce runtime KV Cache memory usage for long contexts. K3V3 saves more memory, K4V4 is more conservative, and K3V4 is the recommended balanced option. Compression is lossy, so output for the same prompt can differ from running without it. DFlash2 mode does not use TurboQuant.", kv_quant_off: "Off", model_ttl: "Unload when idle", model_ttl_desc: "Automatically unload loaded models after they stay idle for this many minutes. 0 = disabled. The default model preference is preserved.", minutes: "minutes",
       advanced: "Advanced", batch_processing: "Batch Processing",
       max_sequences: "Concurrent requests", max_sequences_desc: "Maximum number of concurrent parallel requests.",
       max_models: "Models loaded at once", max_models_desc: "Maximum number of models the App keeps loaded at the same time. When the limit is reached, new model loads are rejected; existing loaded models are not automatically replaced. Unload an unused model manually before loading another.",
@@ -8204,6 +8227,12 @@
       err_model_reload_busy: "模型正在处理请求，请等待模型空闲后再切换版本。",
       err_model_memory_limit_exceeded: "已达到模型内存限制，无法加载新模型。请先卸载暂不使用的已加载模型，或在【设置】中调高「模型内存上限」/切换为自动后重试。",
       err_total_memory_limit_exceeded: "已达到总内存限制，无法加载新模型。请先卸载暂不使用的已加载模型，或在【设置】中调高「总内存上限」/切换为自动后重试。",
+      memory_limit_total_usage: "总内存上限包括权重、KV Cache 和运行时开销：该模型需要 {needed} GB，已加载模型与运行时占用 {used} GB，上限为 {limit} GB。",
+      memory_limit_model_usage: "模型内存上限只计算模型权重：该模型的权重需要 {needed} GB，已加载模型的权重占用 {used} GB，上限为 {limit} GB。",
+      memory_limit_total_need: "总内存上限包括权重、KV Cache 和运行时开销：该模型需要 {needed} GB，上限为 {limit} GB。",
+      memory_limit_model_need: "模型内存上限只计算模型权重：该模型的权重需要 {needed} GB，上限为 {limit} GB。",
+      memory_limit_alone: "无法加载该模型：仅它自己就超过了「{setting}」。请在【设置】中调高该上限或切换为自动后重试。",
+      memory_limit_context: "也可以调低该模型的「最大上下文 Token 数」或「并发请求数」。",
       err_kv_memory_budget_exceeded: "KV cache 内存预算不足。长上下文模型请在开启【前缀缓存】的同时开启【活跃 KV Cache 分层卸载】，或调低「并发请求数」/「最大上下文 Token 数」后重试。",
       err_mtp_model_dir_required: "请先选择本地 MTP 权重，再启用 MTP 加速。",
       err_mtp_base_model_not_found: "基础模型目录不存在。请重新下载模型后再试。",
@@ -8240,6 +8269,14 @@
       warn_scheduler_profile_hardware_mismatch: "该模型的 scheduler profile 是在其他硬件上生成的，本次使用默认调度配置。在本机重新调优即可获得适合本机的调度。",
       warn_scheduler_profile_unusable: "该模型的 scheduler profile 无法使用（文件损坏或已失效），本次使用默认调度配置。请在「模型 → 性能调优」中重新调优。",
       warn_model_reload_deferred: "模型正在处理请求，新参数将在该模型空闲后自动重新加载。",
+      kv_precision_mode: "KV 缓存精度",
+      kv_precision_help_label: "关于 KV 缓存精度",
+      kv_precision_help: "此模型保存对话注意力缓存所用的精度。8 位占用的内存约为 16 位的一半，可容纳更长的上下文。同一提示词的回复可能与 16 位不同。如果“活跃 KV Cache 分层卸载”需要把缓存转存到 SSD，则该次加载使用 16 位。",
+      kv_precision_bf16: "16 位",
+      kv_precision_int8: "8 位",
+      kv_precision_now_bf16: "当前加载：16 位",
+      kv_precision_now_int8: "当前加载：8 位",
+      kv_precision_now_fallback: "当前加载：16 位，因为 KV 缓存转存到 SSD",
       ngram_table_mode: "N-GRAM 表",
       ngram_table_help_label: "了解 n-gram 表",
       ngram_table_help: "该模型每个 token 都要查 n-gram 表。常驻内存时提示词处理更快；从磁盘读取可省下这部分内存。若加载时内存放不下，本次加载会改为从磁盘读取并提示你。",
@@ -8373,7 +8410,7 @@
       m5_dflash2_profile: "M5 DFlash2 优化", m5_dflash2_profile_desc: "在支持的设备上自动优化 DFlash2 推理。", m5_dflash2_profile_help_title: "关于 M5 DFlash2 优化", m5_dflash2_profile_help_body: "在 Apple M5（GPU 第 17 代）及更新机型上，DFlash2 服务启用针对 M5 调优的内核、树式草稿和负载下的合批；各项不适用时自动回退。关闭后使用通用设置。Qwen 3.6 35B A3B 使用其专属的调优设置。", m5_dflash2_profile_help_label: "M5 DFlash2 优化说明",
       ane_acceleration: "神经引擎（ANE）加速", ane_acceleration_desc: "由神经引擎分担 Dense 模型的长提示预填充。", ane_help_title: "关于神经引擎加速", ane_help_body: "M5 DFlash2 优化生效时，Qwen 3.8 27B 等 Dense 模型在预填充 2048 词元以上的提示时，把每层 MLP 的一部分交给神经引擎计算，缩短长提示的首词元时间。短提示、解码阶段以及 Qwen 3.6 35B A3B 等 MoE 模型不使用神经引擎。关闭后全部计算留在 GPU 上。", ane_help_label: "神经引擎加速说明", ane_requires_m5_profile: "需先开启 M5 DFlash2 优化。", m5_unsupported_chip: "本机芯片不支持，需要 M5 或更新的芯片。",
       ane_runtime_failed: "ANE 执行失败，此模型已回退到 GPU。", ane_machine_unqualified: "此机型的 ANE 加速尚未适配，当前使用 GPU。", ane_hardware_unknown: "暂时无法确认 ANE 可用性，当前使用 GPU。", ane_runtime_unavailable: "ANE 后端不可用，当前使用 GPU。", ane_model_not_adapted: "此模型尚未适配 ANE，当前使用 GPU。", ane_eligible: "已具备使用条件，适用的预填充分块会使用 ANE。", ane_activity: "当前进程此模型系列已完成 ANE 作业：{count}", ane_disabled: "ANE 已关闭，当前使用 GPU。",
-      kv_quant: "KV 缓存压缩", kv_quant_desc: "使用 TurboQuant 降低长上下文运行时 KV Cache 的内存占用。K3V3 更省内存，K4V4 更保守，K3V4 为推荐均衡选项。压缩有损，开启后同一提示词的输出可能与无压缩时不同。DFlash2 模式不使用此压缩。", kv_quant_off: "无压缩", model_ttl: "空闲自动卸载", model_ttl_desc: "已加载模型闲置超过指定分钟数后自动卸载。0 = 不启用；默认模型偏好会保留。", minutes: "分钟",
+      kv_quant: "KV 缓存压缩", kv_quant_desc: "使用 TurboQuant 降低长上下文运行时 KV Cache 的内存占用。K3V3 更省内存，K4V4 更保守，K3V4 为推荐均衡选项。压缩有损，开启后同一提示词的输出可能与无压缩时不同。DFlash2 模式不使用 TurboQuant。", kv_quant_off: "无压缩", model_ttl: "空闲自动卸载", model_ttl_desc: "已加载模型闲置超过指定分钟数后自动卸载。0 = 不启用；默认模型偏好会保留。", minutes: "分钟",
       advanced: "高级", batch_processing: "批处理",
       max_sequences: "并发请求数", max_sequences_desc: "并行处理的最大并发请求数。",
       max_models: "同时加载的模型数", max_models_desc: "App 同时保持加载状态的模型数量上限。达到上限后，新模型不会自动替换旧模型；请先手动卸载暂不使用的模型，再加载新模型。",
@@ -9077,7 +9114,7 @@
       err_benchmark_model_unavailable: "本機沒有可用的基準測試模型。",
       err_benchmark_exclusive_failed: "無法準備獨佔基準測試工作階段：{error}",
       kv_quant: "KV 快取壓縮",
-      kv_quant_desc: "使用 TurboQuant 降低長上下文執行時 KV Cache 的記憶體占用。K3V3 更節省記憶體，K4V4 較保守，K3V4 是建議的平衡選項。壓縮有損，開啟後相同提示詞的輸出可能與不壓縮時不同。DFlash2 模式不使用此壓縮。",
+      kv_quant_desc: "使用 TurboQuant 降低長上下文執行時 KV Cache 的記憶體占用。K3V3 更節省記憶體，K4V4 較保守，K3V4 是建議的平衡選項。壓縮有損，開啟後相同提示詞的輸出可能與不壓縮時不同。DFlash2 模式不使用 TurboQuant。",
       kv_quant_off: "不壓縮",
       bench_start: "開始",
       bench_loading_model: "正在載入模型：{name}…",
@@ -9119,6 +9156,12 @@
       err_model_reload_busy: "模型正在處理請求，請等待模型閒置後再切換版本。",
       err_model_memory_limit_exceeded: "已達到模型記憶體限制，無法載入新模型。請先卸載暫不使用的已載入模型，或在【設定】中調高「模型記憶體上限」/切換為自動後重試。",
       err_total_memory_limit_exceeded: "已達到總記憶體限制，無法載入新模型。請先卸載暫不使用的已載入模型，或在【設定】中調高「總記憶體上限」/切換為自動後重試。",
+      memory_limit_total_usage: "總記憶體上限包含權重、KV Cache 和執行階段開銷：此模型需要 {needed} GB，已載入模型與執行階段占用 {used} GB，上限為 {limit} GB。",
+      memory_limit_model_usage: "模型記憶體上限只計算模型權重：此模型的權重需要 {needed} GB，已載入模型的權重占用 {used} GB，上限為 {limit} GB。",
+      memory_limit_total_need: "總記憶體上限包含權重、KV Cache 和執行階段開銷：此模型需要 {needed} GB，上限為 {limit} GB。",
+      memory_limit_model_need: "模型記憶體上限只計算模型權重：此模型的權重需要 {needed} GB，上限為 {limit} GB。",
+      memory_limit_alone: "無法載入此模型：僅它本身就超過了「{setting}」。請在【設定】中調高該上限或切換為自動後重試。",
+      memory_limit_context: "也可以調低此模型的「最大上下文 Token 數」或「並行請求數」。",
       err_kv_memory_budget_exceeded: "KV cache 記憶體預算不足。長上下文模型請在開啟【前綴快取】的同時開啟【活躍 KV Cache 分層卸載】，或調低「並行請求數」/「最大上下文 Token 數」後重試。",
       err_mtp_model_dir_required: "請先選擇本機 MTP 權重，再啟用 MTP 加速。",
       err_mtp_base_model_not_found: "基礎模型目錄不存在。請重新下載模型後再試。",
@@ -9155,6 +9198,14 @@
       warn_scheduler_profile_hardware_mismatch: "此模型的 scheduler profile 是在其他硬體上產生的，本次使用預設調度設定。在本機重新調校即可取得適合本機的調度。",
       warn_scheduler_profile_unusable: "此模型的 scheduler profile 無法使用（檔案損壞或已失效），本次使用預設調度設定。請在「模型 → 效能調校」中重新調校。",
       warn_model_reload_deferred: "模型正在處理請求，新參數將在該模型閒置後自動重新載入。",
+      kv_precision_mode: "KV 快取精度",
+      kv_precision_help_label: "關於 KV 快取精度",
+      kv_precision_help: "此模型儲存對話注意力快取所用的精度。8 位元占用的記憶體約為 16 位元的一半，可容納更長的上下文。相同提示詞的回覆可能與 16 位元不同。如果「活躍 KV Cache 分層卸載」需要把快取轉存到 SSD，則該次載入使用 16 位元。",
+      kv_precision_bf16: "16 位元",
+      kv_precision_int8: "8 位元",
+      kv_precision_now_bf16: "目前載入：16 位元",
+      kv_precision_now_int8: "目前載入：8 位元",
+      kv_precision_now_fallback: "目前載入：16 位元，因為 KV 快取轉存到 SSD",
       ngram_table_mode: "N-GRAM 表",
       ngram_table_help_label: "瞭解 n-gram 表",
       ngram_table_help: "此模型每個 token 都要查 n-gram 表。常駐記憶體時提示詞處理更快；從磁碟讀取可省下這部分記憶體。若載入時記憶體放不下，本次載入會改為從磁碟讀取並提示你。",
@@ -9987,7 +10038,7 @@
       err_benchmark_model_unavailable: "ベンチマークモデルをローカルで利用できません。",
       err_benchmark_exclusive_failed: "排他ベンチマークセッションを準備できませんでした：{error}",
       kv_quant: "KV キャッシュ圧縮",
-      kv_quant_desc: "TurboQuant を使用して、長いコンテキストの実行時 KV Cache メモリ使用量を削減します。K3V3 はより省メモリ、K4V4 はより保守的で、K3V4 が推奨されるバランス設定です。圧縮は非可逆のため、有効にすると同じプロンプトでも圧縮なしの場合と出力が異なることがあります。DFlash2 モードではこの圧縮を使用しません。",
+      kv_quant_desc: "TurboQuant を使用して、長いコンテキストの実行時 KV Cache メモリ使用量を削減します。K3V3 はより省メモリ、K4V4 はより保守的で、K3V4 が推奨されるバランス設定です。圧縮は非可逆のため、有効にすると同じプロンプトでも圧縮なしの場合と出力が異なることがあります。DFlash2 モードでは TurboQuant を使用しません。",
       kv_quant_off: "圧縮なし",
       bench_start: "開始",
       bench_loading_model: "モデル {name} を読み込み中…",
@@ -10029,6 +10080,12 @@
       err_model_reload_busy: "モデルはリクエストを処理中です。アイドル状態になってからバージョンを切り替えてください。",
       err_model_memory_limit_exceeded: "モデルメモリ制限に達しました。新しいモデルは読み込めません。使用していない読み込み済みモデルをアンロードするか、設定で「モデルメモリ上限」を上げる/Auto にしてから再試行してください。",
       err_total_memory_limit_exceeded: "総メモリ制限に達しました。新しいモデルは読み込めません。使用していない読み込み済みモデルをアンロードするか、設定で「合計メモリ上限」を上げる/Auto にしてから再試行してください。",
+      memory_limit_total_usage: "合計メモリ上限には重み、KV Cache、ランタイムのオーバーヘッドが含まれます。このモデルに必要な容量は {needed} GB、読み込み済みモデルとランタイムの使用量は {used} GB、上限は {limit} GB です。",
+      memory_limit_model_usage: "モデルメモリ上限の対象はモデルの重みだけです。このモデルの重みに必要な容量は {needed} GB、読み込み済みモデルの重みの使用量は {used} GB、上限は {limit} GB です。",
+      memory_limit_total_need: "合計メモリ上限には重み、KV Cache、ランタイムのオーバーヘッドが含まれます。このモデルに必要な容量は {needed} GB、上限は {limit} GB です。",
+      memory_limit_model_need: "モデルメモリ上限の対象はモデルの重みだけです。このモデルの重みに必要な容量は {needed} GB、上限は {limit} GB です。",
+      memory_limit_alone: "このモデルは単独で「{setting}」を超えるため、読み込めません。設定でこの上限を上げるか Auto にしてから再試行してください。",
+      memory_limit_context: "このモデルの「最大コンテキストトークン数」または「同時リクエスト数」を下げることもできます。",
       err_kv_memory_budget_exceeded: "KV cache のメモリ予算が不足しています。長いコンテキストのモデルでは、「プレフィックスキャッシュ」を有効にしたうえで 「アクティブ KV キャッシュのオフロード」を有効にするか、「同時リクエスト数」/「最大コンテキストトークン数」を下げて再試行してください。",
       err_mtp_model_dir_required: "MTP アクセラレーションを有効にする前に、ローカル MTP ウェイトを選択してください。",
       err_mtp_base_model_not_found: "ベースモデルのディレクトリが存在しません。モデルを再ダウンロードしてから再試行してください。",
@@ -10065,6 +10122,14 @@
       warn_scheduler_profile_hardware_mismatch: "このモデルの scheduler profile は別のハードウェアで生成されたため、今回はデフォルトのスケジューラ設定を使用します。この Mac で再度チューニングすると、このマシンに合ったスケジューリングになります。",
       warn_scheduler_profile_unusable: "このモデルの scheduler profile は使用できません（ファイルが破損しているか、無効になっています）。今回はデフォルトのスケジューラ設定を使用します。「モデル → 性能チューニング」で再度チューニングしてください。",
       warn_model_reload_deferred: "モデルはリクエストを処理中です。新しいパラメータはモデルがアイドル状態になった後に自動で適用されます。",
+      kv_precision_mode: "KV キャッシュ精度",
+      kv_precision_help_label: "KV キャッシュ精度について",
+      kv_precision_help: "このモデルが会話のアテンションキャッシュを保持する精度です。8 ビットのメモリ使用量は 16 ビットの約半分で、より長いコンテキストが収まります。同じプロンプトでも 16 ビットとは返答が異なることがあります。「アクティブ KV キャッシュのオフロード」がキャッシュを SSD に退避する場合、その読み込みでは 16 ビットを使用します。",
+      kv_precision_bf16: "16 ビット",
+      kv_precision_int8: "8 ビット",
+      kv_precision_now_bf16: "現在の読み込み：16 ビット",
+      kv_precision_now_int8: "現在の読み込み：8 ビット",
+      kv_precision_now_fallback: "現在の読み込み：16 ビット（KV キャッシュを SSD に退避するため）",
       ngram_table_mode: "N-GRAM テーブル",
       ngram_table_help_label: "n-gram テーブルについて",
       ngram_table_help: "このモデルはトークンごとに n-gram テーブルを参照します。メモリに常駐させるとプロンプト処理が速くなり、ディスクから読み込むとその分のメモリを節約できます。読み込み時にメモリに収まらない場合は、その読み込みではディスクから読み込み、お知らせします。",
@@ -10897,7 +10962,7 @@
       err_benchmark_model_unavailable: "벤치마크 모델을 로컬에서 사용할 수 없습니다.",
       err_benchmark_exclusive_failed: "독점 벤치마크 세션 준비에 실패했습니다: {error}",
       kv_quant: "KV 캐시 압축",
-      kv_quant_desc: "TurboQuant를 사용하여 긴 컨텍스트 실행 시 KV Cache 메모리 사용량을 줄입니다. K3V3는 메모리를 더 절약하고 K4V4는 더 보수적이며 K3V4가 권장 균형 옵션입니다. 압축은 손실 방식이므로 켜면 같은 프롬프트라도 압축 없음일 때와 출력이 달라질 수 있습니다. DFlash2 모드에서는 이 압축을 사용하지 않습니다.",
+      kv_quant_desc: "TurboQuant를 사용하여 긴 컨텍스트 실행 시 KV Cache 메모리 사용량을 줄입니다. K3V3는 메모리를 더 절약하고 K4V4는 더 보수적이며 K3V4가 권장 균형 옵션입니다. 압축은 손실 방식이므로 켜면 같은 프롬프트라도 압축 없음일 때와 출력이 달라질 수 있습니다. DFlash2 모드에서는 TurboQuant를 사용하지 않습니다.",
       kv_quant_off: "압축 없음",
       bench_start: "시작",
       bench_loading_model: "모델 {name} 로드 중…",
@@ -10939,6 +11004,12 @@
       err_model_reload_busy: "모델이 요청을 처리 중입니다. 유휴 상태가 된 후 버전을 전환하세요.",
       err_model_memory_limit_exceeded: "모델 메모리 제한에 도달했습니다. 새 모델을 로드할 수 없습니다. 사용하지 않는 로드된 모델을 언로드하거나 설정에서 '모델 메모리 상한'을 높이거나 Auto로 전환한 뒤 다시 시도하세요.",
       err_total_memory_limit_exceeded: "총 메모리 제한에 도달했습니다. 새 모델을 로드할 수 없습니다. 사용하지 않는 로드된 모델을 언로드하거나 설정에서 '전체 메모리 상한'을 높이거나 Auto로 전환한 뒤 다시 시도하세요.",
+      memory_limit_total_usage: "전체 메모리 상한에는 가중치, KV Cache, 런타임 오버헤드가 포함됩니다. 이 모델에 {needed} GB가 필요하고, 로드된 모델과 런타임이 {used} GB를 사용 중이며, 상한은 {limit} GB입니다.",
+      memory_limit_model_usage: "모델 메모리 상한은 모델 가중치만 계산합니다. 이 모델의 가중치에 {needed} GB가 필요하고, 로드된 모델의 가중치가 {used} GB를 사용 중이며, 상한은 {limit} GB입니다.",
+      memory_limit_total_need: "전체 메모리 상한에는 가중치, KV Cache, 런타임 오버헤드가 포함됩니다. 이 모델에 {needed} GB가 필요하고, 상한은 {limit} GB입니다.",
+      memory_limit_model_need: "모델 메모리 상한은 모델 가중치만 계산합니다. 이 모델의 가중치에 {needed} GB가 필요하고, 상한은 {limit} GB입니다.",
+      memory_limit_alone: "이 모델은 단독으로 '{setting}'을 초과하여 로드할 수 없습니다. 설정에서 해당 상한을 높이거나 Auto로 전환한 뒤 다시 시도하세요.",
+      memory_limit_context: "이 모델의 '최대 컨텍스트 토큰 수' 또는 '동시 요청 수'를 낮출 수도 있습니다.",
       err_kv_memory_budget_exceeded: "KV cache 메모리 예산이 부족합니다. 긴 컨텍스트 모델은 '프리픽스 캐시'를 켠 상태에서 '활성 KV 캐시 오프로드'를 활성화하거나 '동시 요청 수' / '최대 컨텍스트 토큰 수'를 낮춘 뒤 다시 시도하세요.",
       err_mtp_model_dir_required: "MTP 가속을 켜기 전에 로컬 MTP 가중치를 선택하세요.",
       err_mtp_base_model_not_found: "기본 모델 디렉터리가 존재하지 않습니다. 모델을 다시 다운로드한 뒤 시도하세요.",
@@ -10975,6 +11046,14 @@
       warn_scheduler_profile_hardware_mismatch: "이 모델의 scheduler profile은 다른 하드웨어에서 생성되어 이번에는 기본 스케줄러 설정을 사용합니다. 이 Mac에서 다시 튜닝하면 이 기기에 맞는 스케줄링을 사용할 수 있습니다.",
       warn_scheduler_profile_unusable: "이 모델의 scheduler profile을 사용할 수 없어(파일 손상 또는 만료) 이번에는 기본 스케줄러 설정을 사용합니다. '모델 → 성능 튜닝'에서 다시 튜닝하세요.",
       warn_model_reload_deferred: "모델이 요청을 처리 중입니다. 새 파라미터는 모델이 유휴 상태가 된 뒤 자동으로 적용됩니다.",
+      kv_precision_mode: "KV 캐시 정밀도",
+      kv_precision_help_label: "KV 캐시 정밀도 정보",
+      kv_precision_help: "이 모델이 대화의 어텐션 캐시를 저장하는 정밀도입니다. 8비트는 16비트의 약 절반만 메모리를 사용하므로 더 긴 컨텍스트를 담을 수 있습니다. 같은 프롬프트라도 16비트와 답변이 다를 수 있습니다. ‘활성 KV 캐시 오프로드’가 캐시를 SSD로 옮겨야 하면 해당 로드는 16비트를 사용합니다.",
+      kv_precision_bf16: "16비트",
+      kv_precision_int8: "8비트",
+      kv_precision_now_bf16: "현재 로드: 16비트",
+      kv_precision_now_int8: "현재 로드: 8비트",
+      kv_precision_now_fallback: "현재 로드: 16비트(KV 캐시를 SSD로 옮기기 때문)",
       ngram_table_mode: "N-GRAM 테이블",
       ngram_table_help_label: "n-gram 테이블 정보",
       ngram_table_help: "이 모델은 토큰마다 n-gram 테이블을 조회합니다. 메모리에 상주시키면 프롬프트 처리가 빨라지고, 디스크에서 읽으면 그만큼 메모리를 절약합니다. 로드할 때 메모리에 들어가지 않으면 그 로드에서는 디스크에서 읽고 알려 드립니다.",
@@ -12349,6 +12428,10 @@
         || 'With MTP on, this model processes at most {limit} requests together. Set its CONCURRENT REQUESTS to {limit} or fewer, or turn off MTP.')
         .replace(/\{limit\}/g, limit);
     }
+    if (result.code === 'total_memory_limit_exceeded' || result.code === 'model_memory_limit_exceeded') {
+      const explained = memoryLimitRefusal(result.code, rawError, dict);
+      if (explained) return explained;
+    }
     if (result.code) {
       const key = 'err_' + result.code;
       if (dict[key]) {
@@ -12373,6 +12456,23 @@
       }
     }
     return localizeBackendErrorMessage(result.error, fallbackKey);
+  }
+
+  // Which memory limit refused a load, with the amounts the backend names in
+  // its message; '' when it names none, for the general message.
+  function memoryLimitRefusal(code, message, dict) {
+    const amounts = message.match(/ needs? (up to )?([\d.]+) GB,(?: .* take ([\d.]+) GB,)? and the limit is ([\d.]+) GB/);
+    if (!amounts) return '';
+    const total = code === 'total_memory_limit_exceeded';
+    const [, adaptive, needed, used, limit] = amounts;
+    const parts = [
+      used ? dict['err_' + code]
+        : dict.memory_limit_alone.replace('{setting}', total ? dict.mem_limit_total : dict.mem_limit_model),
+      dict['memory_limit_' + (total ? 'total' : 'model') + (used ? '_usage' : '_need')]
+        .replace('{needed}', (adaptive ? '≤ ' : '') + needed).replace('{used}', used).replace('{limit}', limit),
+    ];
+    if (total && adaptive) parts.push(dict.memory_limit_context);
+    return parts.join(' ');
   }
 
   function localizeWarningResult(result) {
@@ -13493,7 +13593,7 @@
     renderDFlash2Params(local, saved);
     renderPromptLookupParams(saved);
     renderParamsSchedulerProfile(name);
-    resetNgramTableParams(name);
+    resetModelStorageParams(name);
     document.getElementById('modal-params-unsaved-hint').hidden = true;
     document.getElementById('model-params-modal').classList.add('open');
     document.querySelector('#model-params-modal .model-params-modal').scrollTop = 0;
@@ -13528,14 +13628,17 @@
     if (modal && modal.classList.contains('open')) {
       renderParamsSchedulerProfile(window.__CURRENT_PARAM_MODEL__);
       renderNgramTableStatus(window.__CURRENT_PARAM_MODEL__);
+      renderKvPrecision(window.__CURRENT_PARAM_MODEL__);
     }
   }
 
-  // The n-gram table option appears only when the backend reports the model
-  // has a table it can hold in memory or read from disk.
-  function resetNgramTableParams(modelId) {
+  // The n-gram table and K/V precision options appear only when the backend
+  // reports that the model has them.
+  function resetModelStorageParams(modelId) {
     document.getElementById('modal-ngram-table-section').style.display = 'none';
+    document.getElementById('modal-kv-precision-section').style.display = 'none';
     window.__NGRAM_TABLE_OPTION__ = null;
+    window.__KV_PRECISION_OPTION__ = null;
     apiPost('/admin/api/models/options', { model: modelId });
   }
 
@@ -13550,12 +13653,21 @@
         || !modal.classList.contains('open')) return;
     const components = Array.isArray(result.options?.resident_components)
       ? result.options.resident_components : [];
-    const option = components.find(item => item && item.id === 'ngram_table');
-    if (!option) return;
-    // Filling the field is not an edit: keep the dialog unchanged when it was.
+    const table = components.find(item => item && item.id === 'ngram_table');
+    const kv = result.options?.kv_precision;
+    const kvChoice = Array.isArray(kv?.options) && kv.options.length > 1;
+    if (!table && !kvChoice) return;
+    // Filling the fields is not an edit: keep the dialog unchanged when it was.
     const untouched = paramsModalFormState() === window.__PARAMS_MODAL_OPENED_STATE__;
-    window.__NGRAM_TABLE_OPTION__ = option;
     const saved = (window.__MODEL_PARAMS__ || {})[modelId] || {};
+    if (table) showNgramTableOption(modelId, table, saved);
+    if (kvChoice) showKvPrecisionOption(modelId, kv, saved);
+    apiFetch('/v1/models');
+    if (untouched) window.__PARAMS_MODAL_OPENED_STATE__ = paramsModalFormState();
+  }
+
+  function showNgramTableOption(modelId, option, saved) {
+    window.__NGRAM_TABLE_OPTION__ = option;
     const select = document.getElementById('modal-ngram-table');
     select.value = ['resident', 'stream'].includes(saved.ngram_table)
       ? saved.ngram_table : option.default;
@@ -13563,7 +13675,36 @@
       '(' + formatNgramTableGB(option.bytes) + ' GB)';
     document.getElementById('modal-ngram-table-section').style.display = '';
     renderNgramTableStatus(modelId);
-    if (untouched) window.__PARAMS_MODAL_OPENED_STATE__ = paramsModalFormState();
+  }
+
+  function showKvPrecisionOption(modelId, option, saved) {
+    window.__KV_PRECISION_OPTION__ = option;
+    const select = document.getElementById('modal-kv-precision');
+    select.innerHTML = option.options.map(value =>
+      '<option value="' + escapeAttr(value) + '">' + escapeAttr(value) + '</option>').join('');
+    select.value = option.options.includes(saved.kv_precision) ? saved.kv_precision : option.default;
+    document.getElementById('modal-kv-precision-section').style.display = '';
+    renderKvPrecision(modelId);
+  }
+
+  // The option names, and the precision of the loaded model: a K/V cache
+  // paged to the SSD is 16-bit whatever was chosen.
+  function renderKvPrecision(modelId) {
+    const line = document.getElementById('modal-kv-precision-status');
+    if (!line) return;
+    const dict = I18N[currentLang] || I18N.en;
+    Array.from(document.getElementById('modal-kv-precision').options).forEach(item => {
+      item.textContent = dict['kv_precision_' + item.value] || item.value;
+    });
+    const runtime = (window.__RUNTIME_MODELS__ || [])
+      .find(item => item && (item.id || item.model) === modelId);
+    // The DFlash2 server reports it in /v1/models.
+    const report = runtime?.kv_precision || dshModelCapacities.get(modelId)?.kvPrecision;
+    const shown = !!(window.__KV_PRECISION_OPTION__ && report);
+    line.hidden = !shown;
+    line.textContent = !shown ? ''
+      : report.requested === 'int8' && report.mode === 'bf16' ? dict.kv_precision_now_fallback
+        : dict['kv_precision_now_' + report.mode] || report.mode;
   }
 
   // How the loaded model holds its table now, including a resident request
@@ -13574,7 +13715,8 @@
     const dict = I18N[currentLang] || I18N.en;
     const runtime = (window.__RUNTIME_MODELS__ || [])
       .find(item => item && (item.id || item.model) === modelId);
-    const report = runtime?.ngram_table;
+    // The DFlash2 server reports it in /v1/models.
+    const report = runtime?.ngram_table || dshModelCapacities.get(modelId)?.ngramTable;
     if (!window.__NGRAM_TABLE_OPTION__ || !report) {
       line.hidden = true;
       line.textContent = '';
@@ -13878,7 +14020,8 @@
         && document.getElementById('modal-prompt-lookup-enabled').checked,
       prompt_lookup_cross_request: capabilities.supports_prompt_lookup !== false
         && document.getElementById('modal-prompt-lookup-cross-request').checked,
-      ngram_table: ngramTableParam(modelId)
+      ngram_table: ngramTableParam(modelId),
+      kv_precision: kvPrecisionParam(modelId)
     };
     // Persist first. Swift sends the authoritative model parameter map back only
     // after the versioned configuration transaction commits successfully.
@@ -13895,6 +14038,15 @@
     const saved = ((window.__MODEL_PARAMS__ || {})[modelId] || {}).ngram_table || '';
     if (!option) return saved;
     const value = document.getElementById('modal-ngram-table').value;
+    return value === option.default ? '' : value;
+  }
+
+  // As ngramTableParam.
+  function kvPrecisionParam(modelId) {
+    const option = window.__KV_PRECISION_OPTION__;
+    const saved = ((window.__MODEL_PARAMS__ || {})[modelId] || {}).kv_precision || '';
+    if (!option) return saved;
+    const value = document.getElementById('modal-kv-precision').value;
     return value === option.default ? '' : value;
   }
 
@@ -21732,12 +21884,16 @@
             if (!entry || typeof entry.id !== 'string') return;
             dshModelCapacities.set(entry.id, {
               contextWindow: agentPositiveInteger(entry.context_window),
-              maxOutputTokens: agentPositiveInteger(entry.max_output_tokens)
+              maxOutputTokens: agentPositiveInteger(entry.max_output_tokens),
+              ngramTable: entry.ngram_table,
+              kvPrecision: entry.kv_precision
             });
           });
         }
         renderAgentGuideConfiguration();
         renderAutoContextPlaceholder();
+        renderNgramTableStatus(window.__CURRENT_PARAM_MODEL__);
+        renderKvPrecision(window.__CURRENT_PARAM_MODEL__);
       } else if (path === '/admin/api/audio/voices') {
         const result = JSON.parse(jsonStr || '{}');
         if (result && result.success === false) showToast(localizeErrorResult(result), 'warn');

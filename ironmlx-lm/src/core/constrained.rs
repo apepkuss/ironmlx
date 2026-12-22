@@ -834,6 +834,47 @@ impl ConstraintSession {
         Ok(mask)
     }
 
+    /// Whether [`Self::compute_mask`] allows `token`, without building the
+    /// mask where the grammar can answer for one token: a window checks the
+    /// few tokens its rows may take and builds a mask only for a row one of
+    /// them is refused at. An end token the output may stop at takes the mask.
+    pub fn allows(&mut self, token: u32) -> Result<bool> {
+        if (token as usize) >= self.vocab_size {
+            return Ok(false);
+        }
+        if self.eos_token_ids.contains(&token) {
+            // A stopped grammar answers end tokens by its mask alone.
+            let open = self.matcher.is_stopped() || self.validates(token)?;
+            return Ok(open && self.compute_mask()?.is_allowed(token));
+        }
+        if let Some(semantic) = &self.semantic {
+            let env = self.matcher.tok_env()?;
+            let bytes = env.tok_trie().token(token);
+            let bytes = bytes.strip_prefix(&[0xFF]).unwrap_or(bytes);
+            if semantic.rejects(bytes, false) {
+                return Ok(false);
+            }
+        }
+        if let Some(budget) = &mut self.budget_matcher {
+            if !budget
+                .allows(token)
+                .context("check one token against the reasoning budget")?
+            {
+                return Ok(false);
+            }
+        }
+        self.validates(token)
+    }
+
+    /// Whether the output grammar itself can take `token` next.
+    fn validates(&mut self, token: u32) -> Result<bool> {
+        Ok(self
+            .matcher
+            .validate_tokens(&[token])
+            .context("validate one constrained token")?
+            == 1)
+    }
+
     /// Compute target masks for positions conditioned on a speculative draft
     /// prefix. An invalid draft token is never advanced; later masks remain at
     /// the mismatch state because those target positions cannot be committed.
@@ -5386,6 +5427,129 @@ mod tests {
             .unwrap();
         assert!(plan.grammar_source().contains("params_0::set_bit(0)"));
         assert!(plan.grammar_source().contains("%if bit_clear(1)"));
+    }
+
+    #[test]
+    fn one_token_checks_agree_with_the_mask_in_every_state() {
+        let tokenizer = ConstraintTokenizer::byte_level().unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "year": {"type": "integer"},
+                "kind": {"type": "string", "enum": ["a", "bc"]},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["name", "year", "kind", "tags"],
+            "additionalProperties": false
+        });
+        let outputs: [&[u8]; 2] = [
+            br#"{"name":"C","year":1972,"kind":"bc","tags":["x","yz"]}"#,
+            b"<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+        ];
+        let plans = [
+            tokenizer.compile_json_output(&schema).unwrap(),
+            tokenizer
+                .compile_qwen_tools(&[weather_tool()], &ToolConstraintOptions::default())
+                .unwrap(),
+        ];
+        let mut states = 0;
+        for (plan, output) in plans.iter().zip(outputs) {
+            let mut session = plan.start_session().unwrap();
+            for step in 0..=output.len() {
+                let mask = session.fork().compute_mask().unwrap();
+                for token in 0..session.vocab_size() as u32 {
+                    assert_eq!(
+                        session.allows(token).unwrap(),
+                        mask.is_allowed(token),
+                        "token {token} after {step} bytes"
+                    );
+                }
+                // A check leaves the state where it was.
+                assert_eq!(session.fork().compute_mask().unwrap(), mask);
+                states += 1;
+                let Some(&byte) = output.get(step) else { break };
+                if !mask.is_allowed(u32::from(byte)) {
+                    break;
+                }
+                session.commit_token(u32::from(byte)).unwrap();
+            }
+        }
+        assert!(states > 60, "walked {states} states");
+    }
+
+    /// The same with a reasoning budget: while the model thinks, where the
+    /// budget runs out in the middle of a character and forces the close,
+    /// where the model closes by itself, and through the answer to its end.
+    #[test]
+    fn one_token_checks_agree_with_the_mask_under_a_reasoning_budget() {
+        let tokenizer = ConstraintTokenizer::byte_level().unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string", "enum": ["done", "no"]}},
+            "required": ["answer"],
+            "additionalProperties": false
+        });
+        let answer: &[u8] = br#"{"answer":"done"}"#;
+        for dialect in [NativeOutputDialect::Qwen4, NativeOutputDialect::Qwen35] {
+            // The third byte of the last character is past the budget.
+            for thought in ["abcdef\u{6c49}", "abc</think>", "ab</thin"] {
+                let answered = tokenizer
+                    .compile_json_output_with_reasoning(&schema, dialect)
+                    .unwrap();
+                let plan = tokenizer
+                    .with_reasoning_budget(
+                        Some(answered),
+                        dialect,
+                        ReasoningBudget {
+                            reasoning_tokens: 8,
+                            answer_reserve: 32,
+                            framing_reserve: 14,
+                        },
+                    )
+                    .unwrap();
+                let mut session = plan.start_session().unwrap();
+                let (mut written, mut forced, mut ended) = (Vec::new(), 0, false);
+                for step in 0..64 {
+                    let mask = session.fork().compute_mask().unwrap();
+                    for token in 0..session.vocab_size() as u32 {
+                        assert_eq!(
+                            session.allows(token).unwrap(),
+                            mask.is_allowed(token),
+                            "{dialect:?} {thought:?}: token {token} at step {step}"
+                        );
+                    }
+                    // A check leaves the state where it was.
+                    assert_eq!(session.fork().compute_mask().unwrap(), mask);
+                    forced += usize::from(mask.num_set() == 1);
+                    // The thought as given, then the close (forced or already
+                    // there), its line breaks and the answer.
+                    let text = String::from_utf8_lossy(&written).into_owned();
+                    let wanted = match text.split_once("</think>") {
+                        Some((_, rest)) => {
+                            let rest = rest.trim_start_matches('\n').as_bytes().to_vec();
+                            answer.get(rest.len()).copied()
+                        }
+                        None => thought.as_bytes().get(step).copied(),
+                    };
+                    let token = match wanted {
+                        Some(byte) if mask.is_allowed(u32::from(byte)) => u32::from(byte),
+                        Some(_) | None => {
+                            let Some(token) = (0..256_u32).find(|&token| mask.is_allowed(token))
+                            else {
+                                ended = true;
+                                break;
+                            };
+                            token
+                        }
+                    };
+                    written.push(token as u8);
+                    session.commit_token(token).unwrap();
+                }
+                assert!(ended && forced > 0, "{dialect:?} {thought:?}: {written:?}");
+                assert!(written.ends_with(answer), "{dialect:?}: {written:?}");
+            }
+        }
     }
 
     #[test]

@@ -39,6 +39,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
         targetModel: String,
         targetModelPath: String,
         targetNgramTable: String? = nil,
+        targetKvPrecision: String? = nil,
         validateModelPath: BenchmarkModelPathValidator? = nil,
         audioResources: (@Sendable (String) throws -> BackendAudioResources?)? = nil,
         loadActivity: ModelLoadActivityCenter? = nil
@@ -95,6 +96,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
                 pinned: targetWasPinned,
                 promptLookup: targetPromptLookup,
                 ngramTable: targetNgramTable,
+                kvPrecision: targetKvPrecision,
                 audio: try audioResources?(targetModel),
                 decision: nil
             )
@@ -128,6 +130,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
         pinned: Bool,
         promptLookup: BackendPromptLookupConfig?,
         ngramTable: String?,
+        kvPrecision: String?,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse {
@@ -140,6 +143,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
                 pinned: pinned,
                 promptLookup: promptLookup,
                 ngramTable: ngramTable,
+                kvPrecision: kvPrecision,
                 audio: audio,
                 decision: decision
             )
@@ -153,6 +157,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
                 pinned: pinned,
                 promptLookup: promptLookup,
                 ngramTable: ngramTable,
+                kvPrecision: kvPrecision,
                 audio: audio,
                 decision: decision
             )
@@ -223,6 +228,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
                     pinned: model.pinned,
                     promptLookup: model.promptLookup,
                     ngramTable: model.ngramTable,
+                    kvPrecision: model.kvPrecision,
                     audio: model.audio,
                     decision: model.decision
                 )
@@ -369,6 +375,7 @@ private struct BenchmarkLoadedModelSnapshot: Equatable, Sendable {
     /// The n-gram table mode the model was loaded with, so a restore asks
     /// for the same mode instead of the default.
     var ngramTable: String?
+    var kvPrecision: String?
 
     var decision: BackendDecisionSettings?
     var audio: BackendAudioResources?
@@ -385,6 +392,7 @@ private struct BenchmarkLoadedModelSnapshot: Equatable, Sendable {
         self.maxPositionEmbeddings = model.maxPositionEmbeddings
         self.promptLookup = model.promptLookup
         self.ngramTable = model.ngramTable?.requested
+        self.kvPrecision = model.kvPrecision?.requested
     }
 
     func backendInfo(isDefault: Bool) -> BackendLoadedModelInfo {

@@ -1,6 +1,7 @@
 //! Immutable affine-4 PLE embeddings for an admitted Qwen4 M5 model.
 //! Each slab holds adjacent checkpoint rows, including their original scales
 //! and biases. A lookup reads one packed row per n-gram head.
+use crate::core::load_observer::CancelFlag;
 use crate::core::tensor_file::ModelTensorFiles;
 use anyhow::{ensure, Context, Result};
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
@@ -21,6 +22,7 @@ pub(super) struct ResidentPle {
     lease: Option<mlx::memory::WeightResidency>,
 }
 impl ResidentPle {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn load(
         files: &ModelTensorFiles,
         shards: &[String],
@@ -29,6 +31,7 @@ impl ResidentPle {
         width: usize,
         hash: Array,
         lease: bool,
+        cancelled: &CancelFlag,
     ) -> Result<Self> {
         if let Some(sizes) = head_sizes {
             ensure!(
@@ -40,6 +43,7 @@ impl ResidentPle {
                 let count = usize::try_from(count)?;
                 let mut data = vec![0u8; count * 72];
                 for start in (0..count).step_by(32768) {
+                    cancelled.check()?;
                     let n = (count - start).min(32768);
                     for (part, offset, stride) in
                         [("weight", 0, 64), ("scales", 64, 4), ("biases", 68, 4)]
@@ -92,6 +96,7 @@ impl ResidentPle {
             {
                 let mut start = 0;
                 while start < shard_rows {
+                    cancelled.check()?;
                     let n = (shard_rows - start).min(32768);
                     let read = |suffix: &str, stride: usize| {
                         files.read_rows(

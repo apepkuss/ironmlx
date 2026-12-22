@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use ironmlx_runtime::core::scheduler_resolution::SchedulerResolutionOptions;
 
 use crate::Result;
-use ironmlx_lm::core::residency::NgramTableMode;
+use ironmlx_lm::core::residency::{KvPrecision, NgramTableMode};
 use ironmlx_runtime::core::prompt_lookup::PromptLookupConfig;
 
 use {
@@ -509,6 +509,7 @@ fn parse_load_model_request(
         mtp,
         prompt_lookup,
         ngram_table: request.ngram_table,
+        kv_precision: request.kv_precision,
         pinned: request.pinned.unwrap_or(false),
         set_default: request.set_default.unwrap_or(false),
         reload_when_idle: request.reload_when_idle.unwrap_or(false),
@@ -918,24 +919,33 @@ async fn register_model_handler(
 }
 
 #[derive(Debug, Deserialize)]
-struct ModelOptionsRequest {
+pub(crate) struct ModelOptionsRequest {
     model_dir: String,
 }
 
 /// Load options a model offers before it is loaded: the weights its user
-/// may hold resident or stream (`resident_components`).
-async fn model_options_handler(Json(request): Json<ModelOptionsRequest>) -> Response {
+/// may hold resident or stream (`resident_components`), and its K/V
+/// precisions when there is a choice (`kv_precision`).
+pub(crate) async fn model_options_handler(Json(request): Json<ModelOptionsRequest>) -> Response {
     let model_dir = PathBuf::from(request.model_dir.trim());
     if !model_dir.is_dir() {
         return AdminError::model_directory_not_found(&model_dir).into_response();
     }
     match tokio::task::spawn_blocking(move || {
-        ironmlx_runtime::core::flash_load::resident_component_options(&model_dir)
+        use ironmlx_runtime::core::flash_load::{kv_precision_option, resident_component_options};
+        anyhow::Ok((
+            resident_component_options(&model_dir)?,
+            kv_precision_option(&model_dir)?,
+        ))
     })
     .await
     {
-        Ok(Ok(components)) => {
-            Json(serde_json::json!({ "resident_components": components })).into_response()
+        Ok(Ok((components, kv_precision))) => {
+            let mut options = serde_json::json!({ "resident_components": components });
+            if let Some(option) = kv_precision {
+                options["kv_precision"] = serde_json::json!(option);
+            }
+            Json(options).into_response()
         }
         Ok(Err(error)) => AdminError::from_load_error(error).into_response(),
         Err(error) => AdminError::from_load_error(anyhow::anyhow!(error)).into_response(),
@@ -1031,6 +1041,8 @@ struct LoadModelRequest {
     prompt_lookup: Option<PromptLookupConfig>,
     /// `resident` or `stream`, for a model that reports an n-gram table.
     ngram_table: Option<NgramTableMode>,
+    /// `bf16` or `int8`, for a model that offers a K/V precision choice.
+    kv_precision: Option<KvPrecision>,
     reload_when_idle: Option<bool>,
     defer_when_busy: Option<bool>,
     /// Registry id for this load, so the client can watch or cancel it.
@@ -1232,6 +1244,9 @@ struct LoadedModelInfo {
     /// does, and the memory it lacked when a resident table did not fit.
     #[serde(skip_serializing_if = "Option::is_none")]
     ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    /// The K/V precision in use, for a model that offers a choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
     /// Concurrent requests set and served, when the load serves fewer so
     /// its experts stay in memory.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1286,6 +1301,7 @@ impl From<EngineLoadedModelInfo> for LoadedModelInfo {
             reasoning: ReasoningCapabilityInfo::from_dialect(info.native_output_dialect),
             scheduler_profile: info.scheduler_profile,
             ngram_table: info.ngram_table,
+            kv_precision: info.kv_precision,
             sequence_limit: info.sequence_limit,
         }
     }
@@ -1780,6 +1796,7 @@ mod tests {
             mtp: None,
             prompt_lookup: None,
             ngram_table: None,
+            kv_precision: None,
             pinned: false,
         }
     }
@@ -1972,6 +1989,7 @@ mod tests {
                     mtp: None,
                     prompt_lookup: None,
                     ngram_table: None,
+                    kv_precision: None,
                     sampling_defaults: SamplingDefaults::default(),
                     default_max_output_tokens: None,
                     capabilities: EngineModelCapabilities::for_architecture(
@@ -2114,6 +2132,7 @@ mod tests {
                     mtp: None,
                     prompt_lookup: None,
                     ngram_table: None,
+                    kv_precision: None,
                     pinned: false,
                 },
             )
@@ -2226,6 +2245,7 @@ mod tests {
             native_output_dialect: None,
             scheduler_profile,
             ngram_table: None,
+            kv_precision: None,
             sequence_limit: None,
         };
         let json = |kind| serde_json::to_value(LoadedModelInfo::from(info(kind))).unwrap();
@@ -2279,6 +2299,7 @@ mod tests {
             native_output_dialect: dialect,
             scheduler_profile: None,
             ngram_table: None,
+            kv_precision: None,
             sequence_limit: None,
         };
         let json = |dialect| {
@@ -2337,6 +2358,7 @@ mod tests {
             native_output_dialect: None,
             scheduler_profile: None,
             ngram_table: None,
+            kv_precision: None,
             sequence_limit: None,
         };
 
@@ -2583,6 +2605,7 @@ mod tests {
                 }),
                 prompt_lookup: None,
                 ngram_table: None,
+                kv_precision: None,
                 pinned: false,
             },
         )
@@ -2631,6 +2654,7 @@ mod tests {
                 mtp: None,
                 prompt_lookup: None,
                 ngram_table: None,
+                kv_precision: None,
                 pinned: true,
             },
         )
@@ -2688,6 +2712,7 @@ mod tests {
                 mtp: None,
                 prompt_lookup: None,
                 ngram_table: None,
+                kv_precision: None,
                 pinned: false,
             },
         ) {
@@ -2729,6 +2754,7 @@ mod tests {
                     mtp: None,
                     prompt_lookup: None,
                     ngram_table: None,
+                    kv_precision: None,
                     pinned: false,
                 },
             )
@@ -3241,6 +3267,7 @@ mod tests {
     pub(super) fn serve_args() -> ServeArgs {
         ServeArgs {
             resident_weights: Default::default(),
+            request_defaults: Default::default(),
             ngram_table: None,
             model: None,
             model_id: None,

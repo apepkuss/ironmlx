@@ -1241,6 +1241,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                     targetModel: target.model,
                     targetModelPath: target.path,
                     targetNgramTable: self.parameterStore.parameters(for: target.model)?.ngramTableValue,
+                    targetKvPrecision: self.parameterStore.parameters(for: target.model)?.kvPrecisionValue,
                     validateModelPath: self.benchmarkModelPathValidator(config: config),
                     audioResources: { [scanner = self.scanner, parameterStore = self.parameterStore] model in
                         try scanner.audioResources(
@@ -1681,6 +1682,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                                 mtpDraftTokens: loaded.mtpDraftTokens,
                                 promptLookup: loaded.promptLookup,
                                 ngramTable: parameters?.ngramTableValue,
+                                kvPrecision: parameters?.kvPrecisionValue,
                                 reloadWhenIdle: true,
                                 deferWhenBusy: false,
                                 samplingDefaults: (parameters?.samplingDefaults ?? .empty).filtered(for: scanner.model(for: repoID)?.capabilities),
@@ -1965,6 +1967,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         mtpDraftTokens: loadMtpRuntime?.draftTokens,
                         promptLookup: promptLookup,
                         ngramTable: self.parameterStore.parameters(for: model)?.ngramTableValue,
+                        kvPrecision: self.parameterStore.parameters(for: model)?.kvPrecisionValue,
                         reloadWhenIdle: false,
                         samplingDefaults: (
                             self.parameterStore.parameters(for: model)?.samplingDefaults ?? .empty
@@ -2878,6 +2881,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         mtpDraftTokens: mtpRuntime?.draftTokens,
                         promptLookup: self.parameterStore.parameters(for: model)?.promptLookupConfig,
                         ngramTable: self.parameterStore.parameters(for: model)?.ngramTableValue,
+                        kvPrecision: self.parameterStore.parameters(for: model)?.kvPrecisionValue,
                         samplingDefaults: (self.parameterStore.parameters(for: model)?.samplingDefaults ?? .empty).filtered(for: self.scanner.model(for: model)?.capabilities),
                         audio: try self.scanner.audioResources(
                             for: model,
@@ -2965,6 +2969,13 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             || parameters.dflash2DraftBitsValue != previousParameters?.dflash2DraftBitsValue
             || parameters.dflash2TensorBatchMaxWidthValue
                 != previousParameters?.dflash2TensorBatchMaxWidthValue
+            // A DFlash2 launch takes these as options, so they need a restart.
+            || (parameters.dflash2Enabled == true
+                && (parameters.maxCacheCap != previousParameters?.maxCacheCap
+                    || parameters.ngramTableValue != previousParameters?.ngramTableValue
+                    || parameters.kvPrecisionValue != previousParameters?.kvPrecisionValue
+                    || parameters.samplingDefaults
+                        != (previousParameters?.samplingDefaults ?? .empty)))
         guard changed else {
             return false
         }
@@ -2997,7 +3008,9 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         }
         guard previousTarget == model else {
             sendScannedModels()
-            return true
+            // No DFlash2 launch is running, so the draft fields do not matter
+            // to the loaded model, but the other edits must still reach it.
+            return previousTarget != nil
         }
         backend.refreshConfirmedSnapshot()
         Task {
@@ -3106,6 +3119,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         mtpDraftTokens: mtpRuntime?.draftTokens,
                         promptLookup: parameters.promptLookupConfig,
                         ngramTable: parameters.ngramTableValue,
+                        kvPrecision: parameters.kvPrecisionValue,
                         reloadWhenIdle: true,
                         samplingDefaults: parameters.samplingDefaults.filtered(for: scanner.model(for: model)?.capabilities),
                         audio: try scanner.audioResources(
@@ -3879,7 +3893,10 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             calibrationLevel: payload.calibrationLevel ?? "standard",
             mtpModelDir: mtpRuntime?.modelDir,
             mtpDraftTokens: mtpRuntime?.draftTokens,
-            kvQuant: launchOptions.kvQuant ?? "none",
+            // Tuned as the model is served; paged keys and values stay 16-bit.
+            kvQuant: !launchOptions.activeKvOffload
+                && parameterStore.parameters(for: model)?.kvPrecisionValue == "int8"
+                ? "int8" : launchOptions.kvQuant ?? "none",
             pagedPrefixCacheDir: launchOptions.pagedPrefixCacheDir,
             prefixLruCacheMaxBytes: launchOptions.prefixLruCacheMaxBytes,
             ssdPrefixCacheMaxGB: launchOptions.ssdPrefixCacheMaxGB,

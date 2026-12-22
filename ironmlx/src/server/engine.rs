@@ -129,7 +129,10 @@ fn hold_while_streaming<G: Send + 'static>(guard: G, response: Response) -> Resp
     Response::from_parts(parts, Body::from_stream(chunks))
 }
 
-fn apply_default_output_budget(request: &mut responses::ResponsesRequest, default: Option<usize>) {
+pub(crate) fn apply_default_output_budget(
+    request: &mut responses::ResponsesRequest,
+    default: Option<usize>,
+) {
     if request.max_output_tokens.is_none() {
         request.max_output_tokens = default;
     }

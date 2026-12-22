@@ -10,6 +10,7 @@ pub mod history;
 pub(crate) mod index_scores;
 #[cfg(unix)]
 pub(crate) mod indexed_sdpa;
+pub mod kv_pack;
 #[cfg(unix)]
 pub mod layer_state;
 pub mod math;

@@ -145,6 +145,12 @@ impl Array {
         mlx_sys::array::ffi::array_ndim(&self.0)
     }
 
+    /// The identity of the array this handle refers to: clones share it, and
+    /// it is only unique among arrays that are alive.
+    pub fn id(&self) -> usize {
+        mlx_sys::array::ffi::array_id(&self.0)
+    }
+
     pub fn size(&self) -> usize {
         mlx_sys::array::ffi::array_size(&self.0)
     }

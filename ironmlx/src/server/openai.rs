@@ -1117,11 +1117,12 @@ pub(crate) fn stop_token_ids_for_request(eos_token_ids: &[u32], ignore_eos: bool
 
 pub(crate) async fn chat_completions<M>(
     State(state): State<AppState<M>>,
-    ApiJson(req): ApiJson<ChatRequest>,
+    ApiJson(mut req): ApiJson<ChatRequest>,
 ) -> Response
 where
     M: Model + DenseVlMethods + Send + 'static,
 {
+    req.apply_default_output_budget(state.default_max_output_tokens);
     chat_completions_with_state(state, req).await
 }
 

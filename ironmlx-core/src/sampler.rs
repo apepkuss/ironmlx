@@ -51,6 +51,10 @@ pub struct Sampler {
     pub presence_penalty: Option<f32>,
     /// PRNG seed (retained for external key initialisation in 3e.2 Scheduler).
     pub seed: u64,
+    /// Whether the request named its seed, so its text must be the same on
+    /// every run. One that did not may sample in ways that follow how the
+    /// run went, as long as every token is a draw from the same distribution.
+    pub seed_given: bool,
     /// Sampling state contract. Stateful exact sampling is the stable default;
     /// position-keyed sampling is an explicit opt-in for serial/drafted byte
     /// identity at the same absolute token position.
@@ -184,6 +188,7 @@ impl Sampler {
             frequency_penalty: None,
             presence_penalty: None,
             seed: 0,
+            seed_given: true,
             strategy: SamplingStrategy::StatefulExact,
         }
     }
@@ -231,6 +236,13 @@ impl Sampler {
     /// Set PRNG seed.
     pub fn with_seed(mut self, s: u64) -> Self {
         self.seed = s;
+        self.seed_given = true;
+        self
+    }
+    /// The seed of a request that named none.
+    pub fn with_fresh_seed(mut self, s: u64) -> Self {
+        self.seed = s;
+        self.seed_given = false;
         self
     }
 

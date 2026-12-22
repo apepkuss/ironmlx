@@ -4,6 +4,7 @@
 //! reads exactly its own path.
 use super::super::window_tree;
 use super::*;
+use crate::models::flash_core::kv_pack;
 use crate::models::flash_core::qsa_state::WindowRows;
 
 const RATIO: i32 = 4;
@@ -31,6 +32,10 @@ impl QsaAttention {
                     .is_some_and(|end| end <= cache.cap),
             "invalid QSA history append"
         );
+        // The prefill moves a frozen prefix back into its history.
+        if cache.packed_kv() {
+            super::super::qwen4_m5_sdpa::drop_unpacked_prefixes();
+        }
         let k = self
             .k
             .forward_on(input, target)?
@@ -42,6 +47,11 @@ impl QsaAttention {
             .forward_on(input, target)?
             .reshape_on([1, seq, kv, hd], target)?;
         let v = transpose_axes_on(&v, [0, 2, 1, 3], target)?;
+        let (k, v) = if cache.packed_kv() {
+            (kv_pack::pack_on(&k, target)?, kv_pack::pack_on(&v, target)?)
+        } else {
+            (k, v)
+        };
         let raw = self
             .index
             .forward_on(input, target)?
@@ -55,6 +65,10 @@ impl QsaAttention {
             state.keys = Some(History::exact(keys, 2)?);
             state.values = Some(History::exact(values, 2)?);
             state.resident_prefix = None;
+        }
+        // The chunk's last row froze this layer's index at the first chunk.
+        if state.allows_resident_prefix() {
+            state.extend_frozen_raw_on(RATIO, target)?;
         }
         state.append_positions_on(positions, false, RATIO, target)?;
         let frozen = state
@@ -124,6 +138,20 @@ impl QsaAttention {
             [0, 2, 1, 3],
             target,
         )?;
+        let (k, v, read) = if cache.packed_kv() {
+            // The history this window reads from: frozen rows, or all there
+            // is. Only the route that reads values unpacked needs the
+            // window's own read back.
+            let history = cache
+                .resident_prefix
+                .as_ref()
+                .map_or(cache.offset, |(keys, _)| keys.shape_at(2));
+            let unpacks = !super::super::qwen4_m5_sdpa::reads_packed_in_place(history);
+            let pair = kv_pack::pack_pair_on(&k, &v, unpacks, target)?;
+            (pair.packed.0, pair.packed.1, pair.read)
+        } else {
+            (k, v, None)
+        };
         let raw = index
             .reshape_on([1, seq, cfg.indexer_n_heads + 1, 128], target)?
             .slice(
@@ -198,6 +226,7 @@ impl QsaAttention {
             &prefix,
             tail.as_ref(),
             (&rows.keys, &rows.values),
+            read.as_ref().map(|(k, v)| (k, v)),
             &flags,
             &tree,
             base,
@@ -315,11 +344,14 @@ impl QsaAttention {
             .context("missing pooled QSA keys")?;
         // The two round differently. The frozen blocks, whose number stays
         // while a request decodes, pick one for all of its windows.
-        let scores = if keys.shape_at(2) > 4096 {
-            super::super::index_scores::window_scores_on(query, keys, tail.as_ref(), target)?
+        let (scores, peaks) = if keys.shape_at(2) > 4096 {
+            let (scores, peaks) =
+                super::super::index_scores::window_scores_on(query, keys, tail.as_ref(), target)?;
+            (scores, Some(peaks))
         } else {
-            super::super::index_scores::compute(query, keys, tail.as_ref(), target)?
-                .context("Qwen4 window block scores")?
+            let scores = super::super::index_scores::compute(query, keys, tail.as_ref(), target)?
+                .context("Qwen4 window block scores")?;
+            (scores, None)
         };
         // Which pooled block each row reads for every block past the
         // committed ones.
@@ -348,8 +380,9 @@ impl QsaAttention {
                 map.resize(tree.rows(), 0);
             }
             let map = Array::try_from((map.as_slice(), [seq, extra.max(1)]))?;
+            let peaks = peaks.as_ref().map(|peaks| (peaks, keys.shape_at(2)));
             return super::super::index_scores::window_pages_on(
-                &scores, ends, &map, blocks, target,
+                &scores, peaks, ends, &map, blocks, target,
             );
         }
         let scores = if direct {
@@ -360,6 +393,7 @@ impl QsaAttention {
         };
         let (selected, flags) = super::super::index_scores::select_blocks_on(
             &scores,
+            None,
             base,
             seq,
             RATIO,

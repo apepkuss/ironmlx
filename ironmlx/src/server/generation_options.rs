@@ -145,7 +145,10 @@ impl Sampling {
         if let Some(p) = self.min_p.filter(|p| *p > 0.0) {
             s = s.with_min_p(p);
         }
-        s = s.with_seed(self.seed.unwrap_or_else(super::openai::fresh_request_seed));
+        s = match self.seed {
+            Some(seed) => s.with_seed(seed),
+            None => s.with_fresh_seed(super::openai::fresh_request_seed()),
+        };
         // Keep explicit zero equivalent to omission, including fast-path eligibility.
         if let Some(penalty) = self.frequency_penalty.filter(|value| *value != 0.0) {
             s = s.with_frequency_penalty(penalty);

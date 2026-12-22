@@ -20,6 +20,7 @@ std::unique_ptr<MlxArray> array_zeros_on(
     bool has_target, bool is_device_only, uint8_t device_type, int32_t stream_index);
 rust::Vec<int32_t> array_shape(const MlxArray& a);
 size_t array_ndim(const MlxArray& a);
+size_t array_id(const MlxArray& a);
 size_t array_size(const MlxArray& a);
 uint8_t array_dtype(const MlxArray& a);
 std::unique_ptr<MlxArray> array_clone(const MlxArray& a);

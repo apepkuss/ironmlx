@@ -68,6 +68,9 @@ pub struct CausalEngine<M: Model + DenseVlMethods + Send + 'static> {
     /// Model-level default sampling configuration. Request-level sampling
     /// fields still take precedence.
     pub sampling_defaults: SamplingDefaults,
+    /// Output budget of a request that sets none, for the single-model
+    /// servers; the engine pool applies its own per model.
+    pub default_max_output_tokens: Option<usize>,
     /// Loaded model weight bytes captured once at load time so EnginePool
     /// guardrails do not need to lock the model later.
     pub model_weight_bytes: usize,
@@ -105,6 +108,7 @@ impl<M: Model + DenseVlMethods + Send + 'static> Clone for CausalEngine<M> {
             effective_cap_max: self.effective_cap_max,
             scheduler_runtime_profile: self.scheduler_runtime_profile.clone(),
             sampling_defaults: self.sampling_defaults,
+            default_max_output_tokens: self.default_max_output_tokens,
             model_weight_bytes: self.model_weight_bytes,
             static_memory_estimate: self.static_memory_estimate,
             cold_materialization_tracker: self.cold_materialization_tracker.clone(),
@@ -1112,6 +1116,7 @@ where
         effective_cap_max, // 3f
         scheduler_runtime_profile: Arc::new(scheduler_runtime_profile),
         sampling_defaults: SamplingDefaults::default(),
+        default_max_output_tokens: None,
         model_weight_bytes: meta.weight_bytes,
         static_memory_estimate,
         cold_materialization_tracker,
@@ -1324,7 +1329,7 @@ where
         dflash2_cache_cost.fixed_bytes_per_sequence,
     )?;
     let tokenizer = Arc::new(tokenizer);
-    let draft = if crate::core::dflash2::startup_warmup_requested() {
+    let draft = {
         let model = Arc::clone(&model);
         let tokenizer = Arc::clone(&tokenizer);
         let pin_model_id = model_id.clone();
@@ -1334,24 +1339,39 @@ where
         };
         tokio::task::spawn_blocking(move || -> Result<_> {
             let guard = model.blocking_lock();
-            crate::core::dflash2::run_dflash2_startup_warmup(
-                &*guard,
-                &draft,
-                &tokenizer,
-                execution,
-                prefill_chunk_size,
-            )?;
-            // The warmup's first forwards may have replaced weights with the
-            // layouts the target builds lazily; keep those resident too, once
-            // the warmup's own buffers are released.
-            mlx::transforms::synchronize()?;
-            crate::core::resident_weights::repin_all_allocated(&pin_model_id);
+            let prompts = crate::core::dflash2::startup_warmup_requested();
+            // A target that verifies draft trees samples its windows on the
+            // GPU, with kernels of its own for each kind of sampler.
+            let samplers = guard.dflash2_window_tree_rows() > 0;
+            if prompts {
+                crate::core::dflash2::run_dflash2_startup_warmup(
+                    &*guard,
+                    &draft,
+                    &tokenizer,
+                    execution,
+                    prefill_chunk_size,
+                )?;
+            }
+            if samplers {
+                crate::core::dflash2::run_dflash2_sampler_warmup(
+                    &*guard,
+                    &draft,
+                    &tokenizer,
+                    execution,
+                    prefill_chunk_size,
+                )?;
+            }
+            if prompts || samplers {
+                // The warmup's first forwards may have replaced weights with
+                // the layouts the target builds lazily; keep those resident
+                // too, once the warmup's own buffers are released.
+                mlx::transforms::synchronize()?;
+                crate::core::resident_weights::repin_all_allocated(&pin_model_id);
+            }
             Ok(draft)
         })
         .await
         .context("DFlash2 startup warmup task")??
-    } else {
-        draft
     };
     let cold_materialization_tracker =
         crate::core::process_memory::ColdMaterializationTracker::new(static_memory_estimate);
@@ -1488,6 +1508,7 @@ where
         effective_cap_max,
         scheduler_runtime_profile: Arc::new(scheduler_runtime_profile),
         sampling_defaults: SamplingDefaults::default(),
+        default_max_output_tokens: None,
         model_weight_bytes: meta.weight_bytes,
         static_memory_estimate,
         cold_materialization_tracker,

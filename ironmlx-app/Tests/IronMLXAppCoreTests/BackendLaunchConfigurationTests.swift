@@ -105,6 +105,67 @@ private var defaultDataPathArguments: [String] {
     #expect(!config.arguments.contains("--max-loaded-models"))
 }
 
+@Test func dflash2LaunchCarriesTheModelsSavedLoadAndRequestDefaults() {
+    func arguments(ngramTable: String?, defaults: BackendSamplingDefaults) -> [String] {
+        BackendLaunchConfiguration(
+            executableURL: URL(fileURLWithPath: "/tmp/ironmlx"),
+            host: "127.0.0.1",
+            port: 9068,
+            options: BackendLaunchOptions(),
+            dflash2Runtime: ModelDFlash2Runtime(
+                targetModelID: "target",
+                targetModelDir: "/models/target",
+                draftModelID: "draft",
+                draftModelDir: "/models/draft",
+                checkpointBlockSize: 8,
+                blockSize: 8,
+                draftBits: 4,
+                ngramTable: ngramTable,
+                samplingDefaults: defaults
+            )
+        ).arguments
+    }
+    let set = arguments(ngramTable: "stream", defaults: BackendSamplingDefaults(
+        defaultMaxOutputTokens: 512, temperature: 0, topP: 0.95, topK: 20, repetitionPenalty: 1.1))
+    #expect(argumentValue("--ngram-table", in: set) == "stream")
+    #expect(argumentValue("--default-temperature", in: set) == "0.0")
+    #expect(argumentValue("--default-top-p", in: set) == "0.95")
+    #expect(argumentValue("--default-top-k", in: set) == "20")
+    #expect(argumentValue("--default-repetition-penalty", in: set) == "1.1")
+    #expect(argumentValue("--default-max-output-tokens", in: set) == "512")
+    let unset = arguments(ngramTable: nil, defaults: .empty)
+    #expect(!unset.contains("--ngram-table"))
+    #expect(!unset.contains { $0.hasPrefix("--default-") })
+}
+
+@Test func eightBitAttentionCacheIsTheModelsOwnChoice() {
+    func arguments(kvQuant: String?, kvPrecision: String?) -> [String] {
+        BackendLaunchConfiguration(
+            executableURL: URL(fileURLWithPath: "/tmp/ironmlx"),
+            host: "127.0.0.1",
+            port: 9068,
+            options: BackendLaunchOptions(kvQuant: kvQuant),
+            dflash2Runtime: ModelDFlash2Runtime(
+                targetModelID: "target",
+                targetModelDir: "/models/target",
+                draftModelID: "draft",
+                draftModelDir: "/models/draft",
+                checkpointBlockSize: 8,
+                blockSize: 8,
+                draftBits: 4,
+                kvPrecision: kvPrecision
+            )
+        ).arguments
+    }
+
+    #expect(argumentValue("--kv-quant", in: arguments(kvQuant: "k3v4", kvPrecision: "int8")) == "int8")
+    #expect(!arguments(kvQuant: "k3v4", kvPrecision: "bf16").contains("--kv-quant"))
+    #expect(!arguments(kvQuant: "k3v4", kvPrecision: nil).contains("--kv-quant"))
+    // The global compression setting no longer offers it.
+    #expect(BackendLaunchOptions.normalizedKVQuant("int8") == nil)
+    #expect(BackendLaunchOptions.normalizedKVQuant("k3v4") == "k3v4")
+}
+
 private func dflash2CacheLaunchArguments(config: AppConfig) -> [String] {
     BackendLaunchConfiguration(
         executableURL: URL(fileURLWithPath: "/tmp/ironmlx"),

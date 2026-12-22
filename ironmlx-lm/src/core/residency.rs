@@ -33,6 +33,10 @@ pub struct InsufficientMemory(pub String);
 pub struct ResidencyRequest {
     pub mode: ExpertResidency,
     pub usable_bytes: u64,
+    /// The most weights the plan may hold: fixed and expert weights, their
+    /// caches and the draft. Request state and temporary work are bounded by
+    /// `usable_bytes` alone.
+    pub weight_limit_bytes: Option<u64>,
     /// Non-expert resident weights, excluding optional unloaded vision weights.
     pub fixed_weight_bytes: u64,
     pub expert_weight_bytes: u64,
@@ -58,6 +62,10 @@ pub struct ResidencyPlan {
     pub resident_expert_bytes: u64,
     pub peak_bytes: u64,
     pub usable_bytes: u64,
+    /// The part of `peak_bytes` that is weights, and what the plan was
+    /// allowed of it.
+    pub weight_bytes: u64,
+    pub weight_limit_bytes: Option<u64>,
     /// Concurrent sequences the plan reserves for: the requested count, or
     /// fewer when that is what keeps the experts resident.
     pub sequences: usize,
@@ -73,6 +81,17 @@ pub struct SequenceLimitReport {
 }
 
 impl ResidencyPlan {
+    /// Room the plan leaves for more weights.
+    pub fn weight_headroom_bytes(&self) -> u64 {
+        let weights = self
+            .weight_limit_bytes
+            .unwrap_or(u64::MAX)
+            .saturating_sub(self.weight_bytes);
+        self.usable_bytes
+            .saturating_sub(self.peak_bytes)
+            .min(weights)
+    }
+
     /// Logs a lowered concurrency once, when the model is built from this plan.
     pub fn warn_sequence_limit(&self) {
         if let Some(limit) = self.sequence_limit() {
@@ -104,15 +123,25 @@ impl ResidencyRequest {
             self.sequences > 0,
             "residency plan needs at least one sequence"
         );
-        let shared = [
+        let non_expert_weights = [
             self.fixed_weight_bytes,
             self.ple_cache_bytes,
             self.draft_bytes,
-            self.temporary_bytes,
         ]
         .into_iter()
         .try_fold(0u64, |n, bytes| n.checked_add(bytes))
         .ok_or_else(|| anyhow!("non-expert memory budget overflow"))?;
+        let shared = non_expert_weights
+            .checked_add(self.temporary_bytes)
+            .ok_or_else(|| anyhow!("non-expert memory budget overflow"))?;
+        let weight_limit = self.weight_limit_bytes.unwrap_or(u64::MAX);
+        ensure!(
+            non_expert_weights <= weight_limit,
+            InsufficientMemory(format!(
+                "non-expert weights require {non_expert_weights} bytes, the weight limit leaves {weight_limit}"
+            ))
+        );
+        let expert_weight_room = weight_limit - non_expert_weights;
         let non_expert_for = |sequences: usize| {
             (sequences as u64)
                 .checked_mul(self.sequence_bytes)
@@ -122,7 +151,8 @@ impl ResidencyRequest {
         let non_expert = non_expert_for(self.sequences)?;
         let room = self
             .usable_bytes
-            .checked_sub(shared.saturating_add(self.expert_weight_bytes));
+            .checked_sub(shared.saturating_add(self.expert_weight_bytes))
+            .filter(|_| self.expert_weight_bytes <= expert_weight_room);
         let full_sequences = match (self.mode, room) {
             (ExpertResidency::Ssd, _) | (_, None) => 0,
             (_, Some(_)) if self.sequence_bytes == 0 => self.sequences,
@@ -138,12 +168,17 @@ impl ResidencyRequest {
                 resident_expert_bytes: self.expert_weight_bytes,
                 peak_bytes: non_expert + self.expert_weight_bytes,
                 usable_bytes: self.usable_bytes,
+                weight_bytes: non_expert_weights + self.expert_weight_bytes,
+                weight_limit_bytes: self.weight_limit_bytes,
                 sequences: full_sequences,
                 requested_sequences: self.sequences,
             });
         }
         if self.mode == ExpertResidency::Full {
-            let available = self.usable_bytes.saturating_sub(non_expert_for(1)?);
+            let available = self
+                .usable_bytes
+                .saturating_sub(non_expert_for(1)?)
+                .min(expert_weight_room);
             return Err(InsufficientMemory(format!(
                 "full expert residency requires {} bytes, remaining budget with one sequence is {available}",
                 self.expert_weight_bytes
@@ -156,7 +191,7 @@ impl ResidencyRequest {
                 self.usable_bytes
             ))
         );
-        let available = self.usable_bytes - non_expert;
+        let available = (self.usable_bytes - non_expert).min(expert_weight_room);
         ensure!(
             self.expert_weight_bytes > 0 && self.minimum_expert_bytes > 0,
             "SSD expert residency requires an adapted MoE model and a known minimum working set"
@@ -188,6 +223,8 @@ impl ResidencyRequest {
             resident_expert_bytes: cache,
             peak_bytes: non_expert + cache,
             usable_bytes: self.usable_bytes,
+            weight_bytes: non_expert_weights + cache,
+            weight_limit_bytes: self.weight_limit_bytes,
             sequences: self.sequences,
             requested_sequences: self.sequences,
         })
@@ -296,6 +333,53 @@ impl NgramTableReport {
     }
 }
 
+/// How a model stores its attention keys and values while serving. The user
+/// chooses for a model that offers more than BF16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvPrecision {
+    Bf16,
+    /// Packed 8-bit rows, about half the memory.
+    Int8,
+}
+
+impl KvPrecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Int8 => "int8",
+        }
+    }
+}
+
+impl std::str::FromStr for KvPrecision {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "bf16" => Ok(Self::Bf16),
+            "int8" => Ok(Self::Int8),
+            other => Err(format!("invalid value {other:?}: expected bf16 or int8")),
+        }
+    }
+}
+
+/// The K/V precisions a model offers before a load, and the one a load uses
+/// when the user has not chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct KvPrecisionOption {
+    pub options: &'static [KvPrecision],
+    pub default: KvPrecision,
+}
+
+/// What one load decided for the K/V precision: histories paged to the SSD
+/// keep BF16 whatever was requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct KvPrecisionReport {
+    pub requested: KvPrecision,
+    pub mode: KvPrecision,
+}
+
 /// What was decided for one model's weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -358,6 +442,7 @@ mod tests {
         ResidencyRequest {
             mode: ExpertResidency::Auto,
             usable_bytes: 56 * GIB,
+            weight_limit_bytes: None,
             fixed_weight_bytes: 4 * GIB,
             expert_weight_bytes: 70 * GIB,
             minimum_expert_bytes: 2 * GIB,
@@ -368,6 +453,26 @@ mod tests {
             sequence_bytes: 2 * GIB,
             temporary_bytes: 3 * GIB,
         }
+    }
+    #[test]
+    fn a_weight_limit_bounds_weights_and_not_request_state() {
+        // 7 GiB of other weights, 70 of experts, 3 temporary, 4 x 2 of state.
+        let mut r = request();
+        r.usable_bytes = 100 * GIB;
+        r.weight_limit_bytes = Some(77 * GIB);
+        let p = r.plan().unwrap();
+        assert_eq!(p.mode, ExpertResidency::Full);
+        assert_eq!((p.weight_bytes, p.peak_bytes), (77 * GIB, 88 * GIB));
+        // Room in memory, none for weights.
+        assert_eq!(p.weight_headroom_bytes(), 0);
+        // One GiB less pages the experts, within the limit.
+        r.weight_limit_bytes = Some(76 * GIB);
+        r.expert_cache_limit_bytes = None;
+        let p = r.plan().unwrap();
+        assert_eq!(p.mode, ExpertResidency::Ssd);
+        assert_eq!(p.weight_bytes, 76 * GIB);
+        r.weight_limit_bytes = Some(6 * GIB);
+        assert!(r.plan().unwrap_err().is::<InsufficientMemory>());
     }
     #[test]
     fn full_residency_lowers_concurrency_before_auto_moves_experts_to_ssd() {

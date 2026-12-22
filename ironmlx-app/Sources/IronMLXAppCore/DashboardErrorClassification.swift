@@ -41,6 +41,8 @@ extension BackendRuntimeSupervisorError: DashboardErrorCodeProviding {
             BackendRuntimeFailureCode.instanceAlreadyRunning.rawValue
         case .readinessFailed:
             BackendRuntimeFailureCode.backendReadinessFailed.rawValue
+        case .modelLoadFailed(let failure):
+            failure.code
         case .launchFailed:
             "operation_failed"
         }

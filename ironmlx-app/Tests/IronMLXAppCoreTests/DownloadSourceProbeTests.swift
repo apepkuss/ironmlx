@@ -5,11 +5,50 @@ import Testing
 
 private struct FakeSourceProbe: ModelSourceProbing {
     var reachable: Set<DownloadSource>
-    var delay: Duration = .zero
 
     func isReachable(_ source: DownloadSource, repoID _: String, revision _: String) async -> Bool {
-        if delay > .zero { try? await Task.sleep(for: delay) }
-        return reachable.contains(source)
+        reachable.contains(source)
+    }
+}
+
+/// Counts the probes in flight. A probe stays in until `count` of them are,
+/// so probes run one after the other never meet and each gives up.
+private actor ProbeOverlap {
+    private var inFlight = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var met = false
+
+    func enter(until count: Int) async {
+        inFlight += 1
+        if inFlight >= count {
+            met = true
+            release()
+        } else {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        inFlight -= 1
+    }
+
+    func release() {
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+}
+
+/// A probe that answers once both sources' probes are in flight, or after
+/// `patience` when the other never starts beside it.
+private struct OverlappingSourceProbe: ModelSourceProbing {
+    let overlap: ProbeOverlap
+    var patience: Duration = .seconds(10)
+
+    func isReachable(_: DownloadSource, repoID _: String, revision _: String) async -> Bool {
+        let giveUp = Task {
+            try await Task.sleep(for: patience)
+            await overlap.release()
+        }
+        await overlap.enter(until: 2)
+        giveUp.cancel()
+        return false
     }
 }
 
@@ -70,13 +109,23 @@ struct DownloadSourceProbeTests {
     }
 
     @Test func probesRunConcurrently() async {
-        let timeout = Duration.milliseconds(400)
-        let clock = ContinuousClock()
-        let start = clock.now
-        _ = await chooseDownloadSource(
-            probe: FakeSourceProbe(reachable: [], delay: timeout), repoID: repo, revision: revision
+        // Both probes have to be in flight at once, however late the
+        // scheduler runs them: no wall-clock bound to miss under load.
+        let overlap = ProbeOverlap()
+        let sources = await chooseDownloadSource(
+            probe: OverlappingSourceProbe(overlap: overlap), repoID: repo, revision: revision
         )
-        #expect(clock.now - start < timeout * 1.5)
+        #expect(await overlap.met)
+        #expect(sources.isEmpty)
+    }
+
+    @Test func probesRunOneAfterTheOtherDoNotCountAsConcurrent() async {
+        // The check above can fail: two probes in sequence never meet.
+        let overlap = ProbeOverlap()
+        let probe = OverlappingSourceProbe(overlap: overlap, patience: .milliseconds(50))
+        _ = await probe.isReachable(.huggingFace, repoID: repo, revision: revision)
+        _ = await probe.isReachable(.hfMirror, repoID: repo, revision: revision)
+        #expect(await overlap.met == false)
     }
 
     @Test func probeRequestsPinnedRevisionMetadataOnEachHost() async {

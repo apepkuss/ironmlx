@@ -311,6 +311,26 @@ public struct BackendLaunchConfiguration: Equatable {
             )
             appendIntegerFlag("--memory-limit-total-gb", options.memoryLimitTotalGB, to: &arguments)
             appendIntegerFlag("--memory-limit-model-gb", options.memoryLimitModelGB, to: &arguments)
+            if let ngramTable = dflash2Runtime.ngramTable {
+                arguments += ["--ngram-table", ngramTable]
+            }
+            let defaults = dflash2Runtime.samplingDefaults
+            if let temperature = defaults.temperature {
+                arguments += ["--default-temperature", String(temperature)]
+            }
+            if let topP = defaults.topP {
+                arguments += ["--default-top-p", String(topP)]
+            }
+            appendIntegerFlag("--default-top-k", defaults.topK, to: &arguments)
+            if let penalty = defaults.repetitionPenalty {
+                arguments += ["--default-repetition-penalty", String(penalty)]
+            }
+            appendIntegerFlag("--default-max-output-tokens", defaults.defaultMaxOutputTokens, to: &arguments)
+            // DFlash2 takes no TurboQuant; 8-bit keys and values are the
+            // target's own parameter.
+            if dflash2Runtime.kvPrecision == "int8" {
+                arguments += ["--kv-quant", "int8"]
+            }
             appendIntegerFlag("--prefix-lru-cache-max-bytes", options.prefixLruCacheMaxBytes, to: &arguments)
             // With DFlash2 the directory only adds a disk store behind the
             // in-memory prefix cache, which it therefore requires.

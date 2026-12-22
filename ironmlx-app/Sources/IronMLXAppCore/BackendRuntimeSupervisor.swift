@@ -388,6 +388,9 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
             if let requested = model.ngramTable?.requested {
                 confirmed?.ngramTable = requested
             }
+            if let requested = model.kvPrecision?.requested {
+                confirmed?.kvPrecision = requested
+            }
             return confirmed!
         }
         confirmedSnapshot = BackendRecoverySnapshot(config: config, models: confirmedModels)
@@ -426,6 +429,10 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
                         : .startupFailureCleanup
                 )
             }
+            let startupExit = error as? BackendStartupExitError
+            let loadFailure = startupExit.flatMap {
+                BackendStartupLoadFailure.detect(in: $0.termination.logTail)
+            }
             if let dflash2Ticket, cancelledDFlash2LaunchID == launchID {
                 cancelledDFlash2LaunchID = nil
                 return try await restartWithoutModels(
@@ -442,8 +449,9 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
                     error is CancellationError || Task.isCancelled
                         ? .dismissed
                         : .failed(
-                            message: error.localizedDescription,
-                            code: BackendRuntimeFailureCode.backendReadinessFailed.rawValue
+                            message: loadFailure?.message ?? error.localizedDescription,
+                            code: loadFailure?.code
+                                ?? BackendRuntimeFailureCode.backendReadinessFailed.rawValue
                         )
                 )
             }
@@ -454,7 +462,6 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
             guard !Task.isCancelled, !(error is CancellationError) else {
                 throw CancellationError()
             }
-            let startupExit = error as? BackendStartupExitError
             let detail = "Backend health check failed: \(error.localizedDescription)"
             let incident = recordReadinessFailure(
                 detail: detail,
@@ -481,6 +488,9 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
                     processHealthy: false
                 )
             )
+            if let loadFailure {
+                throw BackendRuntimeSupervisorError.modelLoadFailed(loadFailure)
+            }
             throw BackendRuntimeSupervisorError.readinessFailed(error.localizedDescription)
         }
 
@@ -1025,13 +1035,15 @@ private struct ActiveBackendIncident {
 public enum BackendRuntimeSupervisorError: LocalizedError, Equatable {
     case instanceAlreadyRunning
     case readinessFailed(String)
+    /// The launch ended because the model it starts with could not load.
+    case modelLoadFailed(BackendStartupLoadFailure)
     case launchFailed(String)
 
     public var failureCode: BackendRuntimeFailureCode? {
         switch self {
         case .instanceAlreadyRunning:
             .instanceAlreadyRunning
-        case .readinessFailed:
+        case .readinessFailed, .modelLoadFailed:
             .backendReadinessFailed
         case .launchFailed:
             nil
@@ -1044,6 +1056,8 @@ public enum BackendRuntimeSupervisorError: LocalizedError, Equatable {
             return "Another IronMLX backend is already running for this macOS user."
         case .readinessFailed(let detail):
             return "Backend did not become healthy: \(detail)"
+        case .modelLoadFailed(let failure):
+            return failure.message
         case .launchFailed(let detail):
             return "Backend launch failed: \(detail)"
         }

@@ -1914,15 +1914,27 @@ struct ChainedDraft {
     parents: Option<Array>,
     /// Each proposal's log-probability after the one it follows.
     confidence: Array,
+    /// A tree's rows' draws, where its children were drawn.
+    draws: Option<Array>,
 }
 
 impl ChainedDraft {
-    fn from_rows([tokens, parents, confidence]: [Array; 3]) -> Self {
+    fn from_rows([tokens, parents, confidence, draws]: [Array; 4], drawn: bool) -> Self {
         Self {
             tokens,
             parents: Some(parents),
             confidence,
+            draws: drawn.then_some(draws),
         }
+    }
+}
+
+impl<M> Drop for DFlash2TextGenerationStream<'_, M>
+where
+    M: DFlash2Target,
+{
+    fn drop(&mut self) {
+        self.model.dflash2_request_ended();
     }
 }
 
@@ -2203,6 +2215,90 @@ const STARTUP_WARMUP_RAGGED_WIDTHS: [usize; 3] = [4, 3, 2];
 const STARTUP_WARMUP_RAGGED_LENGTHS: [usize; 4] = [40, 72, 100, 136];
 const STARTUP_WARMUP_RAGGED_WINDOWS: usize = 2;
 const STARTUP_WARMUP_RAGGED_NEW_TOKENS: usize = 48;
+
+/// Prompt length and generated tokens of each sampler warmup request: a
+/// first pick and a few verification windows.
+const SAMPLER_WARMUP_PROMPT_LENGTH: u32 = 24;
+const SAMPLER_WARMUP_NEW_TOKENS: usize = 12;
+
+/// Runs one short synthetic request per kind of sampler through the B1
+/// request pipeline before serving starts: the first pick and the window
+/// acceptance build different kernels for a greedy request, for each
+/// combination of filters and for penalties, and otherwise compile them
+/// inside the first request that asks for one. Token ids are fixed and no
+/// prefix cache is involved, so serving state is unchanged.
+pub(crate) fn run_dflash2_sampler_warmup<M>(
+    model: &M,
+    draft: &DFlash2DraftModel,
+    tokenizer: &Tokenizer,
+    execution: DFlash2ExecutionOptions,
+    prefill_chunk_size: usize,
+) -> Result<()>
+where
+    M: DFlash2Target,
+{
+    use ironmlx_core::sampler::Sampler;
+    let started = Instant::now();
+    let samplers = [
+        Sampler::greedy(),
+        Sampler::greedy().with_repetition_penalty(1.1),
+        Sampler::greedy().with_temperature(0.8),
+        Sampler::greedy().with_temperature(0.8).with_top_p(0.9),
+        Sampler::greedy().with_temperature(0.8).with_top_k(20),
+        Sampler::greedy()
+            .with_temperature(0.8)
+            .with_top_k(20)
+            .with_top_p(0.9),
+        Sampler::greedy().with_temperature(0.8).with_min_p(0.05),
+        Sampler::greedy()
+            .with_temperature(0.8)
+            .with_top_p(0.9)
+            .with_repetition_penalty(1.1)
+            .with_frequency_penalty(0.2)
+            .with_presence_penalty(0.5),
+    ];
+    for (index, sampler) in samplers.iter().enumerate() {
+        let request = GenerateRequest {
+            priority: Default::default(),
+            prompt_ids: (0..SAMPLER_WARMUP_PROMPT_LENGTH)
+                .map(|i| 1000 + (i * 7919) % 50_000)
+                .collect(),
+            max_new_tokens: SAMPLER_WARMUP_NEW_TOKENS,
+            sampler: *sampler,
+            stop_token_ids: Vec::new(),
+            prefill_chunk_size,
+            decode_cadence_mid_chunk_cap: 1,
+            kv_cache_turboquant_bits: None,
+            pixel_values: None,
+            image_grid_thw: None,
+            image_spatial_merge_size: 2,
+            image_token_id: ironmlx_lm::core::model_input::IMAGE_TOKEN_ID,
+            constraint: None,
+        };
+        let mut stream = DFlash2TextGenerationStream::new_scheduler_b1_text_only_with_cancellation(
+            model,
+            draft,
+            tokenizer,
+            request,
+            execution,
+            None,
+            &|| false,
+        )
+        .with_context(|| format!("DFlash2 sampler warmup (sampler {index})"))?;
+        while let Some(event) = stream.next_token()? {
+            if event.finish_reason.is_some() {
+                break;
+            }
+        }
+    }
+    mlx::clear_cache();
+    tracing::info!(
+        requests = samplers.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "DFlash2 sampler warmup finished"
+    );
+    Ok(())
+}
 
 /// M5 profile setting `DFLASH2_STARTUP_WARMUP`.
 pub(crate) fn startup_warmup_requested() -> bool {
@@ -2568,6 +2664,8 @@ where
             ironmlx_core::m5_profile::settings::DFLASH2_SINGLE_PREFILL,
         ) && (fingerprint.contains("experimental-m5-affine4")
             || fingerprint.contains("projections=m5-affine4"));
+        // A target may ask for the same of every prompt nothing is restored for.
+        let single_prefill = single_prefill || model.dflash2_unsplit_cold_prefill();
         let cold_single_prefill = single_prefill && prefix_cache.is_some();
         // Use the same chunks as Inkling's ordinary target prefill, which
         // projects the first token from the last row of the final chunk.
@@ -5881,9 +5979,9 @@ where
     }
 
     /// Most proposals of one window tree this request verifies; 0 when it
-    /// runs chains. Constrained requests mask the target's logits along one
-    /// chain, and every row's token has to be picked on the device for the
-    /// next draft to follow it there.
+    /// runs chains. Every row's token has to be picked on the device for the
+    /// next draft to follow it there; a constrained request checks the picks
+    /// on its path against the grammar afterwards.
     fn row_tree_nodes(&self) -> usize {
         let sampler = self.request.sampler;
         let picked_on_device = sampler.is_greedy()
@@ -5891,7 +5989,7 @@ where
                 && chain::takes_top_k(sampler.top_k.unwrap_or(0))
                 && !sampler.uses_position_keyed_v1()
                 && !sampler.requires_sampling_history();
-        if self.path_width_policy().is_none() || self.constraint.is_some() || !picked_on_device {
+        if self.path_width_policy().is_none() || !picked_on_device {
             return 0;
         }
         self.model
@@ -5932,23 +6030,55 @@ where
             });
         let draft_started = Instant::now();
         let current: Array = (&[current_token][..], &[1_i32, 1][..]).try_into()?;
+        // A sampled request that named no seed draws its trees and verifies
+        // them by rejection sampling; its windows' noise follows the key.
+        let sampler = self.request.sampler;
+        let rejecting = !sampler.is_greedy()
+            && !sampler.seed_given
+            && self.model.dflash2_rejection_sampling()
+            && chain::takes_top_k(sampler.top_k.unwrap_or(0));
+        let window_key = |stream: &mut Self, salt: u64| -> Result<u64> {
+            let key = match stream.sample_key {
+                Some(key) => key,
+                None => {
+                    let state = stream.prng_state.to_vec::<u32>()?;
+                    let key = state
+                        .iter()
+                        .fold(0, |key, &word| (key << 32) | u64::from(word));
+                    *stream.sample_key.insert(key)
+                }
+            };
+            Ok(position_bits(key ^ salt, stream.counters.windows as u64))
+        };
+        let draw_of = |seed: u64| chain::Draw {
+            seed,
+            temperature: sampler.temperature,
+        };
         let draft = match self.chained.take() {
             Some(draft) => draft,
-            None => self
-                .draft
-                .propose_rows_on(
-                    self.model,
-                    &current,
-                    [positions, nodes],
-                    common,
-                    &self.pending_context_hidden,
-                    None,
-                    &mut self.draft_cache,
-                    t,
-                )?
-                .map(ChainedDraft::from_rows)
-                .ok_or_else(|| anyhow!("DFlash2 proposal tree kernels unavailable"))?,
+            None => {
+                let draw = if rejecting {
+                    Some(draw_of(window_key(self, DRAW_SALT)?))
+                } else {
+                    None
+                };
+                self.draft
+                    .propose_rows_on(
+                        self.model,
+                        &current,
+                        [positions, nodes],
+                        common,
+                        draw,
+                        &self.pending_context_hidden,
+                        None,
+                        &mut self.draft_cache,
+                        t,
+                    )?
+                    .map(|rows| ChainedDraft::from_rows(rows, draw.is_some()))
+                    .ok_or_else(|| anyhow!("DFlash2 proposal tree kernels unavailable"))?
+            }
         };
+        let rejecting = rejecting && draft.draws.is_some();
         let tree_parents = draft
             .parents
             .ok_or_else(|| anyhow!("DFlash2 chained draft is not a tree"))?;
@@ -5991,6 +6121,7 @@ where
         // gives the same text however the widths fall. Rows at the same depth
         // are alternatives for one position.
         let sampling_started = Instant::now();
+        let mut row_uniforms: Vec<f32> = Vec::new();
         let uniforms = if self.request.sampler.is_greedy() {
             None
         } else {
@@ -6004,11 +6135,11 @@ where
                     *self.sample_key.insert(key)
                 }
             };
-            let drawn: Vec<f32> = depths
+            row_uniforms = depths
                 .iter()
                 .map(|&depth| position_uniform(key, history_before as u64 + depth as u64))
                 .collect();
-            Some((drawn.as_slice(), &[rows_i32][..]).try_into()?)
+            Some((row_uniforms.as_slice(), &[rows_i32][..]).try_into()?)
         };
         self.counters.sampling_us = self
             .counters
@@ -6055,24 +6186,53 @@ where
         let (picked, certain) = match &uniforms {
             None => (argmax_last(&logits)?, None),
             Some(uniforms) => {
-                let sampler = self.request.sampler;
                 let width = logits.shape_at(2);
-                let (tokens, certain) = chain::sample_window_on(
-                    &logits.reshape(&[rows_i32, width][..])?,
-                    uniforms,
-                    chain::WindowSampling {
-                        temperature: sampler.temperature,
-                        top_k: sampler.top_k.unwrap_or(0),
-                        top_p: sampler.top_p.unwrap_or(1.0),
-                        min_p: sampler.min_p.unwrap_or(0.0),
-                    },
-                    t,
-                )?
-                .ok_or_else(|| anyhow!("DFlash2 window sampling layout"))?;
+                let filters = chain::WindowSampling {
+                    temperature: sampler.temperature,
+                    top_k: sampler.top_k.unwrap_or(0),
+                    top_p: sampler.top_p.unwrap_or(1.0),
+                    min_p: sampler.min_p.unwrap_or(0.0),
+                };
+                let logits = logits.reshape(&[rows_i32, width][..])?;
+                let sampled = match &draft.draws {
+                    Some(draws) if rejecting => {
+                        let key = window_key(self, TEST_SALT)?;
+                        let seeds: Vec<u32> = (0..rows as u64)
+                            .flat_map(|row| {
+                                let seed = position_bits(key, row);
+                                [seed as u32, (seed >> 32) as u32]
+                            })
+                            .collect();
+                        let seeds = Array::try_from((seeds.as_slice(), [rows_i32, 2]))?;
+                        chain::reject_window_on(&logits, &seeds, filters, draws, t)?
+                    }
+                    _ => chain::sample_window_on(&logits, uniforms, filters, t)?,
+                };
+                let (tokens, certain) =
+                    sampled.ok_or_else(|| anyhow!("DFlash2 window sampling layout"))?;
                 (tokens, Some(certain))
             }
         };
         let picked = picked.reshape(&[1, rows_i32][..])?;
+        // A constrained request checks what each row's filters can keep
+        // against its grammar: the candidates the device read for the rows.
+        let candidates = match (&self.constraint, &uniforms) {
+            (Some(_), Some(_)) => {
+                let width = logits.shape_at(2);
+                Some(
+                    chain::window_candidates_on(&logits.reshape(&[rows_i32, width][..])?, t)?
+                        .ok_or_else(|| anyhow!("DFlash2 window candidates layout"))?,
+                )
+            }
+            _ => None,
+        };
+        // A row a draw of whose own a constrained, unseeded request has to
+        // take again draws it apart from the window's.
+        let repick_key = if rejecting && self.constraint.is_some() {
+            Some(window_key(self, REPICK_SALT)?)
+        } else {
+            None
+        };
         self.counters.sampling_us = self
             .counters
             .sampling_us
@@ -6080,6 +6240,9 @@ where
         let schedule_started = Instant::now();
         let mut outputs = vec![&picked, &verified.context_hidden];
         outputs.extend(certain.as_ref());
+        if let Some((ids, values)) = &candidates {
+            outputs.extend([ids, values]);
+        }
         mlx::transforms::async_eval(&outputs)?;
         let proposals = mlx::ops::indexing::slice_on(&ids, [0, 1], [1, rows_i32], t)?;
         // The path's context rows in order, filled up behind it.
@@ -6088,11 +6251,17 @@ where
             let parents: Array = (parents.as_slice(), &[rows_i32][..]).try_into()?;
             let (kept, anchor, path) = chain::resolve_tree_on(&proposals, &parents, &picked, t)?;
             let context = mlx::ops::indexing::take_on(&verified.context_hidden, &path, 1, t)?;
+            let draw = if rejecting {
+                Some(draw_of(window_key(self, DRAW_SALT ^ NEXT_SALT)?))
+            } else {
+                None
+            };
             let draft = self.draft.propose_rows_on(
                 self.model,
                 &anchor,
                 [positions, nodes],
                 common,
+                draw,
                 &context,
                 Some(&kept),
                 &mut self.draft_cache,
@@ -6100,7 +6269,7 @@ where
             )?;
             if let Some(draft) = draft {
                 mlx::transforms::async_eval(&draft.each_ref())?;
-                next = Some(ChainedDraft::from_rows(draft));
+                next = Some(ChainedDraft::from_rows(draft, draw.is_some()));
             }
         }
         self.counters.verify_schedule_us = self
@@ -6110,16 +6279,21 @@ where
         let host_sync_started = Instant::now();
         let proposals = proposals.to_vec::<u32>()?;
         let mut picked = picked.to_vec::<u32>()?;
-        let certain = certain
-            .map(|rows| rows.to_vec::<u32>())
-            .transpose()?
+        let row_certain = certain.map(|rows| rows.to_vec::<u32>()).transpose()?;
+        let mut certain = row_certain
+            .as_ref()
             .is_none_or(|rows| rows.iter().all(|&row| row == 1));
+        let candidates = candidates
+            .map(|(ids, values)| {
+                Ok::<_, anyhow::Error>((ids.to_vec::<u32>()?, values.to_vec::<f32>()?))
+            })
+            .transpose()?;
         self.counters.host_sync_us = self
             .counters
             .host_sync_us
             .saturating_add(elapsed_us(host_sync_started));
         StageClock::mark(&mut stage_clock, "head", &[])?;
-        if let (false, Some(uniforms)) = (certain, &uniforms) {
+        if let (false, Some(uniforms), None) = (certain, &uniforms, &self.constraint) {
             // Ties at the top-k cutoff reach past the candidates read: sample
             // the window in full and drop the chained draft.
             let sampling_started = Instant::now();
@@ -6132,10 +6306,110 @@ where
                 .saturating_add(elapsed_us(sampling_started));
         }
         let mut path = vec![0_i32];
-        for row in 1..rows {
-            let last = path[path.len() - 1];
-            if parents[row] == last && proposals[row - 1] == picked[last as usize] {
+        if let Some(constraint) = self.constraint.as_ref() {
+            // The device picked every row's token from the unmasked logits.
+            // Along the path, a pick stands where every token the row's
+            // filters can keep is one the grammar allows, as the masked
+            // logits then give the same token; a row that fails is picked
+            // again from its masked logits, and the chained draft dropped if
+            // that changes its token.
+            let sampling_started = Instant::now();
+            let sampler = self.request.sampler;
+            let filters = chain::WindowSampling {
+                temperature: sampler.temperature,
+                top_k: sampler.top_k.unwrap_or(0),
+                top_p: sampler.top_p.unwrap_or(1.0),
+                min_p: sampler.min_p.unwrap_or(0.0),
+            };
+            let mut scratch = constraint.fork();
+            let mut last = 0_usize;
+            let mut changed = false;
+            let mut masks = 0_usize;
+            loop {
+                // What the grammar allows of the row's candidates.
+                let allowed = match &candidates {
+                    Some((ids, values)) => {
+                        let each = ids.len() / rows;
+                        let (ids, values) = (
+                            &ids[last * each..(last + 1) * each],
+                            &values[last * each..(last + 1) * each],
+                        );
+                        let mut allowed = Vec::with_capacity(each);
+                        for &token in ids {
+                            allowed.push(scratch.allows(token)?);
+                        }
+                        Some((ids, values, allowed))
+                    }
+                    None => None,
+                };
+                let stands = match &allowed {
+                    None => scratch.allows(picked[last])?,
+                    Some((_, values, allowed)) => row_certain
+                        .as_ref()
+                        .is_some_and(|rows| rows[last] == 1)
+                        .then(|| chain::kept_candidates(values, filters.top_k))
+                        .flatten()
+                        .is_some_and(|kept| allowed[..kept].iter().all(|&allowed| allowed)),
+                };
+                if !stands {
+                    let uniform = match repick_key {
+                        Some(key) => position_uniform(key, last as u64),
+                        None => row_uniforms.get(last).copied().unwrap_or(0.0),
+                    };
+                    // The masked row's pick from the candidates that stay,
+                    // or from the whole row where they do not settle it.
+                    let token = allowed.and_then(|(ids, values, allowed)| {
+                        let (ids, values): (Vec<u32>, Vec<f32>) = ids
+                            .iter()
+                            .zip(values)
+                            .zip(&allowed)
+                            .filter(|(_, &allowed)| allowed)
+                            .map(|((&id, &value), _)| (id, value))
+                            .unzip();
+                        chain::sample_candidates(&ids, &values, filters, uniform)
+                    });
+                    let token = match token {
+                        Some(token) => token,
+                        None => {
+                            masks += 1;
+                            constrained_row_token(
+                                &logits,
+                                last,
+                                &scratch.compute_mask()?,
+                                sampler,
+                                uniform,
+                            )?
+                        }
+                    };
+                    changed |= token != picked[last];
+                    picked[last] = token;
+                }
+                let Some(row) = (last + 1..rows).find(|&row| {
+                    parents[row] as usize == last && proposals[row - 1] == picked[last]
+                }) else {
+                    break;
+                };
+                scratch.commit_token(proposals[row - 1])?;
                 path.push(i32::try_from(row)?);
+                last = row;
+                if self.request.stop_token_ids.contains(&proposals[row - 1]) {
+                    break;
+                }
+            }
+            certain = !changed;
+            window_trace(
+                || serde_json::json!({"kind": "constraint", "rows": path.len(), "masks": masks}),
+            );
+            self.counters.sampling_us = self
+                .counters
+                .sampling_us
+                .saturating_add(elapsed_us(sampling_started));
+        } else {
+            for row in 1..rows {
+                let last = path[path.len() - 1];
+                if parents[row] == last && proposals[row - 1] == picked[last as usize] {
+                    path.push(i32::try_from(row)?);
+                }
             }
         }
         let accepted = path.len() - 1;
@@ -6217,6 +6491,7 @@ where
         }
         let committed = append.len();
         for token in append {
+            commit_constraint_token(&mut self.constraint, token)?;
             self.history.push(token);
             self.pending_tokens.push_back(token);
         }
@@ -6735,6 +7010,7 @@ where
                     tokens,
                     parents: None,
                     confidence,
+                    draws: None,
                 })
             }
             _ => None,
@@ -7406,14 +7682,26 @@ fn materialize_dflash2_target_cache_prefix(
 /// The uniform in `[0, 1)` a request with `key` samples `position` with
 /// (SplitMix64 of the two).
 fn position_uniform(key: u64, position: u64) -> f32 {
+    (position_bits(key, position) >> 40) as f32 / (1_u32 << 24) as f32
+}
+
+/// The 64 bits [`position_uniform`] takes its uniform from.
+fn position_bits(key: u64, position: u64) -> u64 {
     let mix = |x: u64| {
         let x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         x ^ (x >> 31)
     };
-    (mix(mix(key) ^ position) >> 40) as f32 / (1_u32 << 24) as f32
+    mix(mix(key) ^ position)
 }
+
+/// Streams of a request's key: the noise a window's draft draws its tree
+/// with, the one drafted behind a verify, and its rows' rejection tests.
+const DRAW_SALT: u64 = 0x6472_6177_5f74_7265;
+const NEXT_SALT: u64 = 0x6e65_7874_5f77_696e;
+const TEST_SALT: u64 = 0x7465_7374_5f72_6f77;
+const REPICK_SALT: u64 = 0x7265_7069_636b_5f72;
 
 /// Run a response's first pick once, sampled, so its kernels exist before
 /// the first request.
@@ -7425,6 +7713,14 @@ pub fn prewarm_first_sample(vocab: i32) -> Result<()> {
         .with_top_p(0.95);
     let mut state = mlx::random::key(0)?;
     sample_initial_token(&logits, sampler, &[0], &mut state, &mut None)?;
+    // A constrained request writes its masks into the logits.
+    let masked = mlx::ops::indexing::put_along_axis(
+        &logits.reshape(&[-1][..])?,
+        &Array::zeros([16], mlx::Dtype::Uint32)?,
+        &Array::zeros([16], mlx::Dtype::Bfloat16)?,
+        0,
+    )?;
+    mlx::transforms::eval(&[&masked])?;
     Ok(())
 }
 
@@ -7461,6 +7757,32 @@ fn sample_initial_token(
         return token.item::<u32>().map_err(Into::into);
     }
     sampler.sample(&row, history, prng_state)
+}
+
+/// The token a constrained window row takes from its masked logits: `row`
+/// of `logits` (`[1, rows, vocab]`), by the request's sampler and `uniform`.
+fn constrained_row_token(
+    logits: &Array,
+    row: usize,
+    mask: &ironmlx_lm::core::constrained::SimpleVob,
+    sampler: ironmlx_core::sampler::Sampler,
+    uniform: f32,
+) -> Result<u32> {
+    let (row, width) = (i32::try_from(row)?, logits.shape_at(2));
+    let logits = mlx::ops::indexing::slice(logits, [0, row, 0], [1, row + 1, width])?;
+    let masked =
+        apply_token_mask(&logits.reshape(&[width][..])?, mask)?.reshape(&[1_i32, 1, width][..])?;
+    let tokens = if sampler.is_greedy() {
+        argmax_last(&masked)?.to_vec::<u32>()?
+    } else {
+        prepare_dflash2_exact_sampling(&masked, sampler, 0, true)?
+            .expect("exact sampling requested")
+            .sample(&[uniform])?
+    };
+    tokens
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow!("DFlash2 constrained row produced no token"))
 }
 
 fn constrain_dflash2_verified_logits(

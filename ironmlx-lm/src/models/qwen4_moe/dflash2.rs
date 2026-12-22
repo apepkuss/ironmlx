@@ -50,7 +50,9 @@ impl DFlash2Target for Qwen4TextModel {
                 [1, n],
             ))?)
         };
-        for (context, width) in [16, 2064]
+        // 63 puts every window of two rows or more across a run of 64
+        // positions, which the short-history kernels specialize on.
+        for (context, width) in [16, 63, 2064]
             .into_iter()
             .flat_map(|context| (1..=8).map(move |width| (context, width)))
         {
@@ -109,11 +111,59 @@ impl DFlash2Target for Qwen4TextModel {
             )?
             .context("Qwen4 window sampling layout")?;
             mlx::transforms::eval(&[&logits, &out.context_hidden, &sampled.0])?;
+            // The same rows by rejection sampling, as a request with no seed
+            // takes them.
+            let nodes = self.dflash2_window_tree_rows().saturating_sub(1).max(1) as i32;
+            let draws = Array::zeros([nodes, 48], mlx::Dtype::Uint32)?;
+            let seeds = Array::zeros([width, 2], mlx::Dtype::Uint32)?;
+            let rejected = chain::reject_window_on(
+                &logits.reshape([width, self.config.vocab_size as i32])?,
+                &seeds,
+                chain::WindowSampling {
+                    temperature: 1.0,
+                    top_k: 20,
+                    top_p: 0.95,
+                    min_p: 0.0,
+                },
+                &draws,
+                t,
+            )?
+            .context("Qwen4 window rejection sampling layout")?;
+            mlx::transforms::eval(&[&rejected.0])?;
+            // The candidates a constrained request checks against its grammar.
+            let candidates = chain::window_candidates_on(
+                &logits.reshape([width, self.config.vocab_size as i32])?,
+                t,
+            )?
+            .context("Qwen4 window candidates layout")?;
+            mlx::transforms::eval(&[&candidates.0, &candidates.1])?;
+            if let Some(greedy) = crate::nn::fast_argmax::argmax_last_on(&logits, t)? {
+                mlx::transforms::eval(&[&greedy])?;
+            }
             if self.dflash2_window_tree_rows() > 0 {
                 // Keep the second branch, then go back.
                 let path = [0, 2, 4, 6];
                 let path = &path[..(width as usize).div_ceil(2)];
                 self.dflash2_commit_tree_on(&mut cache, &base, path, t)?;
+                // The window after a kept path replays its recurrent rows.
+                let after = cache
+                    .iter()
+                    .map(LayerCache::dflash2_transaction_snapshot)
+                    .collect::<Result<Vec<_>>>()?;
+                for layer in &mut cache {
+                    layer.begin_speculative_prefix_capture()?;
+                }
+                let next = self.dflash2_forward_window_on(
+                    None,
+                    &tokens(width)?,
+                    parents,
+                    context + path.len() as i32,
+                    &mut cache,
+                    &captures,
+                    t,
+                )?;
+                mlx::transforms::eval(&[&next.hidden, &next.context_hidden])?;
+                self.dflash2_commit_tree_on(&mut cache, &after, path, t)?;
                 let kept: Vec<&Array> = cache
                     .iter()
                     .flat_map(LayerCache::diagnostic_buffers)
@@ -126,8 +176,11 @@ impl DFlash2Target for Qwen4TextModel {
                 self.dflash2_restore_target_prefix_on(&mut cache, &base, 0, t)?;
             }
         }
-        // A short prompt's length picks among MLX's product and sort kernels.
-        for length in [12, 84, 200, 700] {
+        // A prompt's length picks among MLX's product and sort kernels: one
+        // per row count up to eight, as a turn after a cached prefix has, and
+        // each built once more for a row count that divides its blocks, as a
+        // long prompt's whole chunks do.
+        for length in [2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 64, 84, 200, 700, 704, 1024] {
             let mut cache = self.make_cache(1, 4096, mlx::Dtype::Bfloat16)?;
             let out = self.dflash2_forward_target_on(
                 &tokens(length)?,
@@ -143,20 +196,47 @@ impl DFlash2Target for Qwen4TextModel {
         // acceptance on the window: build the rest here, not in a request.
         let mut rest = Vec::new();
         for blocks in [1024, 2048, 4096, 8192, 8200] {
-            for rows in [2, 16] {
+            // MLX builds a kernel once more for an input of eight elements
+            // or more, as an eight-row window's starts are.
+            for rows in [2, 8, 16] {
                 let scores = Array::zeros([1, rows, blocks], mlx::Dtype::Float32)?;
-                let _window = (rows == 2).then(|| self.qwen4_m5.window_scope());
+                let _window = (rows <= 8).then(|| self.qwen4_m5.window_scope());
+                let starts = if rows == 8 { rows } else { 1 };
                 let (pages, flags) = crate::models::flash_core::index_scores::select_blocks_on(
                     &scores,
+                    None,
                     blocks * 4 - rows,
                     rows,
                     4,
                     512,
-                    &Array::try_from((&[blocks * 4 - rows][..], [1]))?,
+                    &Array::try_from((
+                        vec![blocks * 4 - rows; starts as usize].as_slice(),
+                        [starts],
+                    ))?,
                     t,
                 )?;
                 rest.push(pages);
                 rest.extend(flags);
+                // Past the radix selection a prompt chunk passes the peaks of
+                // its scores.
+                if blocks > 8192 {
+                    let peaks = Array::zeros([rows, (blocks + 31) / 32], mlx::Dtype::Uint32)?;
+                    let (pages, flags) = crate::models::flash_core::index_scores::select_blocks_on(
+                        &scores,
+                        Some(&peaks),
+                        blocks * 4 - rows,
+                        rows,
+                        4,
+                        512,
+                        &Array::try_from((
+                            vec![blocks * 4 - rows; starts as usize].as_slice(),
+                            [starts],
+                        ))?,
+                        t,
+                    )?;
+                    rest.push(pages);
+                    rest.extend(flags);
+                }
             }
         }
         let first = Array::try_from((&[4096i32][..], [1]))?;
@@ -167,38 +247,111 @@ impl DFlash2Target for Qwen4TextModel {
         // The windows above attend a short history; a long one has its own
         // kernels.
         let zeros = |shape: &[i32]| Array::zeros(shape, mlx::Dtype::Bfloat16);
-        let long = (zeros(&[1, 2, 8200, 256])?, zeros(&[1, 2, 8200, 256])?);
-        let own = zeros(&[1, 2, 2, 256])?;
+        // Keys and values as the caches of this process hold them.
+        let rows = |count: i32| {
+            if self.packs_kv() {
+                let width = crate::models::flash_core::kv_pack::PACKED_ROW;
+                Array::zeros([1, 2, count, width], mlx::Dtype::Uint8)
+            } else {
+                zeros(&[1, 2, count, 256])
+            }
+        };
+        let long = (rows(8200)?, rows(8200)?);
+        let own = rows(2)?;
         rest.push(super::qwen4_m5_sdpa::window_on(
             &zeros(&[1, 16, 2, 256])?,
             &zeros(&[1, 2, 16, 256])?,
             &long,
             None,
             (&own, &own),
+            None,
             &Array::zeros([2, 3, 32], mlx::Dtype::Uint32)?,
             &window_tree::WindowTree::new(&[-1, 0])?,
             8200,
             t,
         )?);
-        let far = Array::zeros([1, 2, 8200], mlx::Dtype::Float32)?;
-        let same = Array::zeros([2, 1], mlx::Dtype::Int32)?;
-        rest.push(crate::models::flash_core::index_scores::window_pages_on(
-            &far,
-            &[32_799, 32_800],
-            &same,
-            8200,
+        // A prompt chunk over a history past the radix selection sorts its
+        // pages, and past the packed copy reads packed rows in place.
+        let chunk = Array::zeros([1, 16, 512], mlx::Dtype::Uint32)?;
+        rest.push(mlx::ops::sort::sort_on(
+            &chunk.astype_on(mlx::Dtype::Int32, t)?,
+            -1,
             t,
         )?);
-        rest.push(crate::models::flash_core::index_scores::window_scores_on(
+        if self.packs_kv() {
+            let history = super::qwen4_m5_sdpa::PACKED_COPY + 4;
+            let (k, v) = (rows(history)?, rows(history)?);
+            rest.extend(super::qwen4_m5_sdpa::prefill_on(
+                &zeros(&[1, 16, 16, 256])?,
+                &k,
+                &v,
+                history,
+                &chunk,
+                &Array::zeros([1, 16], mlx::Dtype::Int32)?,
+                4,
+                true,
+                t,
+            )?);
+        }
+        // Part of a packed history copied out of its reserve.
+        if self.packs_kv() {
+            // A window over a long history packs its rows without reading
+            // them back.
+            let fresh = zeros(&[1, 2, 2, 256])?;
+            let pair = crate::models::flash_core::kv_pack::pack_pair_on(&fresh, &fresh, false, t)?;
+            rest.extend([pair.packed.0, pair.packed.1]);
+            let reserve = rows(4)?;
+            let width = crate::models::flash_core::kv_pack::PACKED_ROW;
+            rest.push(mlx::ops::shape::contiguous_on(
+                &reserve.slice(&[0, 0, 0, 0][..], &[1, 2, 2, width][..])?,
+                false,
+                t,
+            )?);
+        }
+        // A write into a buffer something else still holds copies it whole.
+        let held = zeros(&[8])?;
+        rest.push(mlx::ops::indexing::slice_update_on(
+            &held,
+            &zeros(&[1])?,
+            &[0][..],
+            &[1][..],
+            &[1][..],
+            t,
+        )?);
+        // Each with the peaks of its scores and, for a layer whose frozen
+        // blocks are few, without: two, four and eight rows differ in which
+        // inputs have eight elements or more.
+        let peaks = Array::zeros([8, 258], mlx::Dtype::Uint32)?;
+        for with in [true, false] {
+            for (rows, extra) in [(2, 1), (4, 2), (8, 1)] {
+                let ends: Vec<i32> = (0..rows).map(|row| 32_801 - rows + row).collect();
+                rest.push(crate::models::flash_core::index_scores::window_pages_on(
+                    &Array::zeros([1, rows, 8200], mlx::Dtype::Float32)?,
+                    with.then_some((&peaks, 8200)),
+                    &ends,
+                    &Array::zeros([rows, extra], mlx::Dtype::Int32)?,
+                    8200,
+                    t,
+                )?);
+            }
+        }
+        let (scores, peaks) = crate::models::flash_core::index_scores::window_scores_on(
             &Array::zeros([1, 4, 2, 128], mlx::Dtype::Bfloat16)?,
             &Array::zeros([1, 1, 64, 128], mlx::Dtype::Bfloat16)?,
             None,
             t,
-        )?);
+        )?;
+        rest.extend([scores, peaks]);
         let scores = Array::zeros([1, 2, 8], mlx::Dtype::Float32)?;
         let map = Array::try_from((&[0, 1][..], [2, 1]))?;
         rest.push(crate::models::flash_core::index_scores::remap_on(
             &scores, &map, 6, t,
+        )?);
+        rest.push(crate::models::flash_core::index_scores::remap_on(
+            &Array::zeros([1, 8, 8], mlx::Dtype::Float32)?,
+            &Array::zeros([8, 1], mlx::Dtype::Int32)?,
+            6,
+            t,
         )?);
         for width in 1..=7 {
             let (kept, anchor) = chain::resolve_on(&tokens(width)?, &tokens(width + 1)?, t)?;
@@ -291,6 +444,25 @@ impl DFlash2Target for Qwen4TextModel {
     ) -> Result<DFlash2TargetOutput> {
         let _start = super::text_model::WindowStart::arm(start.0);
         self.dflash2_forward_target_on(ids, positions, cache, captures, mode, target)
+    }
+
+    fn dflash2_rejection_sampling(&self) -> bool {
+        true
+    }
+    fn dflash2_unsplit_cold_prefill(&self) -> bool {
+        // The window profile's chunks and steps already differ in their
+        // kernels, and a step for the last token alone costs a whole pass.
+        self.qwen4_m5.window()
+    }
+    fn dflash2_tree_chances(&self) -> Option<[i32; 4]> {
+        // Fitted on windows of every proposal verified (12 prompts of 4K
+        // tokens, greedy and sampled): a proposal the draft gives 0.95 is
+        // taken 0.83 of the time after the anchor and 0.68 deeper.
+        Some([-680, 770, -1150, 650])
+    }
+
+    fn dflash2_request_ended(&self) {
+        super::qwen4_m5_sdpa::drop_unpacked_prefixes();
     }
 
     fn dflash2_window_tree_rows(&self) -> usize {

@@ -21110,6 +21110,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             prefix_cache.try_restore(model, &mut temp_cache, &prompt_ids, &prefix_fingerprint)?
         {
             chunk_start = restored.cached_len;
+            self.record_restored_prefix(row_idx, chunk_start as usize);
             image_pad_consumed =
                 count_image_pad(&prompt_ids[..chunk_start as usize], image_token_id);
             last_prompt_hidden = Some(restored.last_hidden);
@@ -22228,6 +22229,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             )?
         } {
             pos = restored.cached_len;
+            self.record_restored_prefix(row_idx, pos as usize);
             image_pad_consumed = count_image_pad(&prompt_ids[..pos as usize], image_token_id);
             last_prompt_hidden = Some(restored.last_hidden);
             last_shared_kv = Some(restored.shared_kv);
@@ -23714,6 +23716,16 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
         )
     }
 
+    /// Account a prefix restored for the row: in the process's totals and in
+    /// the count its response reports.
+    fn record_restored_prefix(&self, row_idx: usize, tokens: usize) {
+        self.runtime_usage
+            .record_prefix_cache_hit_tokens(tokens as u64);
+        if let Some(state) = self.slots[row_idx].as_ref() {
+            state.cached_prompt_tokens.record(tokens);
+        }
+    }
+
     fn temp_gemma4_drafter_scheduler_for_row(
         &self,
         row_idx: usize,
@@ -23723,6 +23735,8 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             .ok_or_else(|| anyhow!("temp_gemma4_drafter_scheduler_for_row: row slot absent"))?;
         let mut temp =
             self.temp_scheduler_with_parent_budget::<ironmlx_lm::models::Gemma4Model>()?;
+        // Restores are accounted on the temporary row, which is dropped after prefill.
+        temp.share_runtime_usage(Arc::clone(&self.runtime_usage));
         if let Some(config) = self.paged_prefix_cache.as_ref() {
             temp.enable_paged_prefix_cache(config.clone())?;
         }
@@ -23738,6 +23752,8 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
                 anyhow!("temp_gemma4_drafter_scheduler_for_row: temp slot absent")
             })?;
             temp_state.id = state.id;
+            // The admission reply already holds this request's cache counter.
+            temp_state.cached_prompt_tokens = state.cached_prompt_tokens.clone();
             temp_state.generated_tokens = state.generated_tokens.clone();
             temp_state.real_len = state.real_len;
             temp_state.finished = state.finished;
@@ -24526,6 +24542,33 @@ mod tests {
         assert_eq!(temp.budget_state.resident_cap(), resident_cap);
         assert_eq!(temp.budget_state.soft_limit(), parent_soft_limit);
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn gemma4_drafter_temp_scheduler_accounts_restores_to_the_request() {
+        let meta = crate::core::memory_budget::test_meta_gemma4_12b();
+        let mut scheduler = Scheduler::<ironmlx_lm::models::Gemma4Model>::new(2, 4_096, meta)
+            .expect("scheduler startup");
+        let ids = [0, 1].map(|_| {
+            scheduler
+                .admit(mk_req(vec![1, 2, 3, 4]))
+                .expect("admit request")
+        });
+        let counts = ids.map(|id| scheduler.cached_prompt_tokens(id).unwrap());
+
+        // Rows prefilled in isolation restore their prefix on a temporary
+        // scheduler's only row, which is dropped once it is adopted.
+        for (row, tokens) in [(0, 3), (1, 2)] {
+            scheduler
+                .temp_gemma4_drafter_scheduler_for_row(row)
+                .expect("temp scheduler")
+                .record_restored_prefix(0, tokens);
+        }
+
+        assert_eq!(counts.each_ref().map(|count| count.get()), [3, 2]);
+        let usage = scheduler.runtime_usage.snapshot(true);
+        assert_eq!(usage.prefix_cache.map(|cache| cache.hit_tokens), Some(5));
     }
 
     /// Helper: build a minimal `GenerateRequest` for tests. Uses

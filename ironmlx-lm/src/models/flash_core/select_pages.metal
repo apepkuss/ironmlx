@@ -12,8 +12,8 @@ if constexpr (CLASSES == 0) {
     flags[row] = 0;
 }
 if (valid == 0) {
-  selected[row * 512 + lane] = -1;
-  selected[row * 512 + lane + 256] = -1;
+  if (lane < 512)
+    selected[row * 512 + lane] = -1;
   return;
 }
 const uint first = lane * ITEMS;
@@ -25,7 +25,7 @@ for (uint i = 0; i < ITEMS; ++i) {
   keys[i] = isnan(v) ? 0xffffffffu : as_type<uint>(max(0.f, v));
 }
 threadgroup atomic_uint histogram[256];
-threadgroup uint digits[8], prefix, remaining, offsets[8], equal_skip, done;
+threadgroup uint digits[32], prefix, remaining, offsets[32], equal_skip, done;
 if (lane == 0) {
   prefix = 0;
   remaining = keep;
@@ -34,7 +34,8 @@ if (lane == 0) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 uint mask = 0;
 for (int shift = 24; shift >= 0; shift -= 8) {
-  atomic_store_explicit(&histogram[lane], 0u, memory_order_relaxed);
+  if (lane < 256)
+    atomic_store_explicit(&histogram[lane], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = 0; i < ITEMS; ++i) {
     if (first + i < valid && (keys[i] & mask) == prefix)
@@ -42,17 +43,18 @@ for (int shift = 24; shift >= 0; shift -= 8) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Scan bins from highest score down.
-  const uint count = atomic_load_explicit(&histogram[255 - lane], memory_order_relaxed);
+  const uint count =
+      lane < 256 ? atomic_load_explicit(&histogram[255 - lane], memory_order_relaxed) : 0u;
   const uint cumulative = simd_prefix_exclusive_sum(count);
-  if ((lane & 31u) == 31)
+  if ((lane & 31u) == 31 && lane < 256)
     digits[sg] = cumulative + count;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint prior = cumulative;
-  for (uint g = 0; g < sg; ++g)
+  for (uint g = 0; g < sg && g < 8; ++g)
     prior += digits[g];
   const uint rank = remaining;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (prior < rank && prior + count >= rank) {
+  if (lane < 256 && prior < rank && prior + count >= rank) {
     prefix |= (255 - lane) << shift;
     remaining = rank - prior;
     if (shift == 0 || remaining == count) {
@@ -83,15 +85,15 @@ for (uint g = 0; g < sg; ++g) {
   winners += offsets[g];
 }
 uint dest = 512u - keep + winners + (ties > equal_skip ? ties - equal_skip : 0u);
-for (uint i = lane; i < 512u - keep; i += 256)
-  selected[row * 512 + i] = -1;
-constexpr uint CAPACITY = CLASSES ? ((256 * ITEMS + 31) / 32 + CLASSES) : 1;
+if (lane < 512u - keep)
+  selected[row * 512 + lane] = -1;
+constexpr uint CAPACITY = CLASSES ? ((1024 * ITEMS + 31) / 32 + CLASSES) : 1;
 threadgroup atomic_uint bits[CAPACITY];
 uint span = 0;
 if constexpr (CLASSES > 0) {
   span = (uint(start[0]) + scores_shape[1] + RATIO * CLASSES * 32 - 1) / (RATIO * CLASSES * 32) *
          CLASSES;
-  for (uint i = lane; i < span; i += 256)
+  for (uint i = lane; i < span; i += 1024)
     atomic_store_explicit(&bits[i], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -115,6 +117,6 @@ if constexpr (CLASSES > 0) {
                              1u << ((p / CLASSES) % 32), memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint i = lane; i < span; i += 256)
+  for (uint i = lane; i < span; i += 1024)
     flags[row * span + i] = atomic_load_explicit(&bits[i], memory_order_relaxed);
 }

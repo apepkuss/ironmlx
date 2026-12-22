@@ -17,6 +17,7 @@ public struct BackendRecoveryModel: Codable, Equatable, Sendable {
     public var dflash2TensorBatchMaxWidth: Int?
     public var promptLookup: BackendPromptLookupConfig?
     public var ngramTable: String?
+    public var kvPrecision: String?
     public var samplingDefaults: BackendSamplingDefaults
     public var capabilities: BackendModelCapabilities?
 
@@ -35,6 +36,7 @@ public struct BackendRecoveryModel: Codable, Equatable, Sendable {
         dflash2TensorBatchMaxWidth: Int? = nil,
         promptLookup: BackendPromptLookupConfig?,
         ngramTable: String? = nil,
+        kvPrecision: String? = nil,
         samplingDefaults: BackendSamplingDefaults,
         capabilities: BackendModelCapabilities? = nil,
         audio: BackendAudioResources? = nil,
@@ -54,6 +56,7 @@ public struct BackendRecoveryModel: Codable, Equatable, Sendable {
         self.dflash2TensorBatchMaxWidth = dflash2TensorBatchMaxWidth
         self.promptLookup = promptLookup
         self.ngramTable = ngramTable
+        self.kvPrecision = kvPrecision
         self.samplingDefaults = samplingDefaults
         self.capabilities = capabilities
         self.audio = audio
@@ -141,6 +144,7 @@ extension BackendRecoveryModel {
             dflash2TensorBatchMaxWidth: dflash2Runtime?.tensorBatchMaxWidth,
             promptLookup: supportsPromptLookup ? parameters?.promptLookupConfig : nil,
             ngramTable: parameters?.ngramTableValue,
+            kvPrecision: parameters?.kvPrecisionValue,
             samplingDefaults: (parameters?.samplingDefaults ?? .empty)
                 .filtered(for: capabilities),
             capabilities: capabilities,
@@ -170,6 +174,7 @@ extension BackendRecoveryModel {
             mtpDraftTokens: loaded.mtpDraftTokens,
             promptLookup: loaded.promptLookup,
             ngramTable: configured?.ngramTable ?? loaded.ngramTable?.requested,
+            kvPrecision: configured?.kvPrecision ?? loaded.kvPrecision?.requested,
             samplingDefaults: configured?.samplingDefaults ?? .empty,
             capabilities: loaded.capabilities,
             audio: configured?.audio,
@@ -207,6 +212,7 @@ extension BackendRecoveryModel {
                 mtpDraftTokens: mtpDraftTokens,
                 promptLookup: promptLookup,
                 ngramTable: ngramTable,
+                kvPrecision: kvPrecision,
                 reloadWhenIdle: false,
                 samplingDefaults: samplingDefaults,
                 audio: try scanner.audioResources(
@@ -238,6 +244,7 @@ extension BackendRecoveryModel {
                 mtpDraftTokens: model.mtpDraftTokens,
                 promptLookup: model.promptLookup,
                 ngramTable: model.ngramTable,
+                kvPrecision: model.kvPrecision,
                 reloadWhenIdle: false,
                 samplingDefaults: model.samplingDefaults,
                 audio: try scanner.audioResources(

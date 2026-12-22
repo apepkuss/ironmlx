@@ -188,6 +188,160 @@ pub fn sample_window_on(
     Ok(Some((out.take_at(0)?, out.take_at(0)?)))
 }
 
+/// The candidates [`sample_window_on`] and [`reject_window_on`] read for each
+/// row of `logits` (`[rows, vocab]`), largest first, and their logits as
+/// fp32: a caller that has to know which tokens a row's filters can keep
+/// checks the leading `top_k` and the ones tied with the last of them.
+pub fn window_candidates_on(logits: &Array, t: StreamOrDevice) -> Result<Option<(Array, Array)>> {
+    let &[rows, vocab] = logits.shape().as_slice() else {
+        return Ok(None);
+    };
+    let Some(ids) =
+        super::topk::block_candidates(&logits.reshape_on([1, rows, vocab], t)?, CANDIDATES, t)?
+    else {
+        return Ok(None);
+    };
+    let ids = ids.reshape_on([rows, CANDIDATES], t)?;
+    let values = mlx::ops::indexing::take_along_axis_on(logits, &ids, 1, t)?;
+    let values = mlx::ops::cast::astype_on(&values, Dtype::Float32, t)?;
+    Ok(Some((ids, values)))
+}
+
+/// How many of a row's candidates (logits largest first) its top-k keeps:
+/// `top_k` and those tied with the last of them. `None` when the ties may
+/// reach past the candidates read, or a logit is not finite.
+pub fn kept_candidates(values: &[f32], top_k: i32) -> Option<usize> {
+    let k = usize::try_from(top_k)
+        .ok()
+        .filter(|&k| k >= 1 && k < values.len())?;
+    let cutoff = values[k - 1];
+    if !values[0].is_finite() || !cutoff.is_finite() || values[values.len() - 1] >= cutoff {
+        return None;
+    }
+    Some(
+        k + values[k..]
+            .iter()
+            .take_while(|&&value| value >= cutoff)
+            .count(),
+    )
+}
+
+/// [`sample_window_on`]'s pick for one row whose logits are masked, from
+/// the candidates that stay: `ids` and `values` are the row's candidates the
+/// mask allows, largest logit first (lower id first among equals). `None`
+/// when the top-k and its ties may reach past them, and the caller then
+/// samples the masked row in full.
+pub fn sample_candidates(
+    ids: &[u32],
+    values: &[f32],
+    filters: WindowSampling,
+    uniform: f32,
+) -> Option<u32> {
+    let count = kept_candidates(values, filters.top_k)?;
+    let top = values[0];
+    let mut p: Vec<f32> = values[..count]
+        .iter()
+        .map(|&value| ((value - top) / filters.temperature).exp())
+        .collect();
+    let total: f32 = p.iter().sum();
+    let (mut kept, mut mass) = (0, 0.0_f32);
+    while kept < count && (filters.top_p >= 1.0 || mass < filters.top_p) {
+        p[kept] /= total;
+        mass += p[kept];
+        kept += 1;
+    }
+    let least = filters.min_p * p[0];
+    let mut order: Vec<usize> = (0..kept).filter(|&i| p[i] > 0.0 && p[i] >= least).collect();
+    order.sort_by_key(|&i| ids[i]);
+    let sum: f32 = order.iter().map(|&i| p[i]).sum();
+    let threshold = uniform * sum;
+    let mut cumulative = 0.0_f32;
+    for &i in &order {
+        cumulative += p[i];
+        if cumulative > threshold {
+            return Some(ids[i]);
+        }
+    }
+    order.last().map(|&i| ids[i])
+}
+
+/// How a sampled draft draws a row's children: the seed of its noise and
+/// the temperature of the distribution it draws from.
+#[derive(Debug, Clone, Copy)]
+pub struct Draw {
+    pub seed: u64,
+    pub temperature: f32,
+}
+
+/// [`sample_window_on`] where a draft drew its rows' children (`draws`, the
+/// fourth array of the proposal tree, of `nodes` rows): each row tests the
+/// draws of its own in the order drawn, by recursive rejection sampling, so
+/// its token is a draw from the same filtered distribution and more often one
+/// the draft proposed. Rows from `nodes` on have no draws. `seeds` is
+/// `[rows, 2]`.
+pub fn reject_window_on(
+    logits: &Array,
+    seeds: &Array,
+    filters: WindowSampling,
+    draws: &Array,
+    t: StreamOrDevice,
+) -> Result<Option<(Array, Array)>> {
+    static SLOT: OnceLock<MetalKernel> = OnceLock::new();
+    let &[rows, vocab] = logits.shape().as_slice() else {
+        return Ok(None);
+    };
+    let &[nodes, 48] = draws.shape().as_slice() else {
+        return Ok(None);
+    };
+    if !takes_top_k(filters.top_k)
+        || filters.temperature <= 0.0
+        || logits.dtype() != Dtype::Bfloat16
+        || seeds.dtype() != Dtype::Uint32
+        || seeds.shape().as_slice() != [rows, 2]
+        || draws.dtype() != Dtype::Uint32
+        || vocab < 4096
+    {
+        return Ok(None);
+    }
+    let Some(ids) =
+        super::topk::block_candidates(&logits.reshape_on([1, rows, vocab], t)?, CANDIDATES, t)?
+    else {
+        return Ok(None);
+    };
+    if SLOT.get().is_none() {
+        let built = MetalKernel::builder("ironmlx_dflash2_window_reject")
+            .inputs(&["ids", "logits", "seeds", "filters", "draws"])
+            .outputs(&["tokens", "certain"])
+            .source(include_str!("window_reject.metal"))
+            .build()?;
+        let _ = SLOT.set(built);
+    }
+    let values = Array::try_from((
+        &[
+            filters.temperature,
+            filters.top_p,
+            filters.min_p,
+            filters.top_k as f32,
+        ][..],
+        [4],
+    ))?;
+    let mut out = SLOT
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[&ids, logits, seeds, &values, draws])
+        .output_shapes(&[Shape::from([1, rows]), Shape::from([1, rows])])
+        .output_dtypes(&[Dtype::Uint32, Dtype::Uint32])
+        .template_int("V", vocab)
+        .template_int("C", CANDIDATES)
+        .template_int("N", nodes)
+        .grid(rows, 1, 1)
+        .threadgroup(1, 1, 1)
+        .stream(t)
+        .dispatch()?;
+    Ok(Some((out.take_at(0)?, out.take_at(0)?)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +403,7 @@ mod tests {
         const V: i32 = 8192;
         const ROWS: i32 = 8;
         let mut certain_rows = 0;
+        let mut masked_rows = 0;
         for round in 0..40u64 {
             let key = mlx::random::key(round)?;
             let x = mlx::random::normal()
@@ -287,8 +442,182 @@ mod tests {
                     assert_eq!(tokens[r], host[r], "round {round} row {r}");
                 }
             }
+            // The candidates a constrained window reads give the same picks.
+            let (ids, values) = window_candidates_on(&x, ().into())?.unwrap();
+            let (ids, values) = (ids.to_vec::<u32>()?, values.to_vec::<f32>()?);
+            let each = ids.len() / ROWS as usize;
+            for r in 0..ROWS as usize {
+                let picked = sample_candidates(
+                    &ids[r * each..(r + 1) * each],
+                    &values[r * each..(r + 1) * each],
+                    filters,
+                    u[r],
+                );
+                assert_eq!(picked.is_some(), certain[r] == 1, "round {round} row {r}");
+                if let Some(picked) = picked {
+                    assert_eq!(picked, tokens[r], "round {round} row {r}");
+                }
+            }
+            // A mask over the row: the candidates it leaves give the pick
+            // of the masked logits, wherever they settle it.
+            let refused = |token: u32| (token as u64 * 2_654_435_761 + round) % 5 == 0;
+            let additive: Vec<f32> = (0..V as u32)
+                .map(|token| {
+                    if refused(token) {
+                        f32::NEG_INFINITY
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let additive =
+                Array::try_from((additive.as_slice(), [1, V]))?.astype(Dtype::Bfloat16)?;
+            let masked = prepare_target_tokens_with_uniforms_batch(
+                &vec![&sampler; ROWS as usize],
+                &(&x + &additive),
+                &vec![&[][..]; ROWS as usize],
+            )?
+            .sample(&u)?;
+            for r in 0..ROWS as usize {
+                let (left, kept): (Vec<u32>, Vec<f32>) = ids[r * each..(r + 1) * each]
+                    .iter()
+                    .zip(&values[r * each..(r + 1) * each])
+                    .filter(|(&id, _)| !refused(id))
+                    .map(|(&id, &value)| (id, value))
+                    .unzip();
+                if let Some(picked) = sample_candidates(&left, &kept, filters, u[r]) {
+                    masked_rows += 1;
+                    assert_eq!(picked, masked[r], "masked round {round} row {r}");
+                }
+            }
         }
         assert!(certain_rows > 300, "only {certain_rows} rows certain");
+        assert!(masked_rows > 200, "only {masked_rows} masked rows settled");
+        Ok(())
+    }
+    /// Whatever children a draft drew, a row's token is a draw from its
+    /// filtered distribution, and a single draw is kept as often as the two
+    /// distributions overlap.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn rejection_sampling_keeps_the_target_distribution() -> Result<()> {
+        setup();
+        const V: i32 = 4096;
+        const ROWS: i32 = 16384;
+        const K: usize = 20;
+        let mut state = 0x1234_5678_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let x = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        // One row of logits for every trial: 20 tokens stand out.
+        let mut row = vec![-20.0_f32; V as usize];
+        let top: Vec<u32> = (0..K as u32).map(|i| 37 + i * 191).collect();
+        let heights = [
+            4.0, 3.5, 3.25, 2.5, 2.0, 1.75, 1.0, 0.5, 0.25, 0.0, -0.5, -0.75, -1.0, -1.5, -2.0,
+            -2.5, -3.0, -3.5, -4.0, -4.5_f32,
+        ];
+        for (token, height) in top.iter().zip(heights) {
+            row[*token as usize] = height;
+        }
+        let filters = WindowSampling {
+            temperature: 1.0,
+            top_k: K as i32,
+            top_p: 1.0,
+            min_p: 0.0,
+        };
+        let weights: Vec<f64> = heights.iter().map(|h| f64::from(*h).exp()).collect();
+        let total: f64 = weights.iter().sum();
+        let p: Vec<f64> = weights.iter().map(|w| w / total).collect();
+        // The draft's candidates: some of the target's tokens out of order,
+        // some it gives no weight, with probabilities of its own.
+        let candidates: Vec<u32> = (0..16)
+            .map(|i| {
+                if i % 3 == 2 {
+                    3000 + i
+                } else {
+                    top[(i * 5 % 16) as usize]
+                }
+            })
+            .collect();
+        let raw: Vec<f64> = (0..16)
+            .map(|i| 1.0 / (1.0 + ((i * 7) % 16) as f64))
+            .collect();
+        let raw_total: f64 = raw.iter().sum();
+        let q: Vec<f64> = raw.iter().map(|w| w / raw_total).collect();
+        let logits = Array::try_from((row.as_slice(), [1, V]))?;
+        let logits =
+            mlx::ops::shape::broadcast_to(&logits, &[ROWS, V][..])?.astype(Dtype::Bfloat16)?;
+        let mut draws = Vec::with_capacity(ROWS as usize * 48);
+        let mut seeds = Vec::with_capacity(ROWS as usize * 2);
+        let mut first = vec![u32::MAX; ROWS as usize];
+        for trial in 0..ROWS as usize {
+            // Draws without replacement, in the order of their Gumbel keys.
+            let mut keys: Vec<(f64, usize)> = (0..16)
+                .map(|i| {
+                    let u = ((next() >> 11) as f64 + 0.5) / (1_u64 << 53) as f64;
+                    (q[i].ln() - (-u.ln()).ln(), i)
+                })
+                .collect();
+            keys.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let shown = trial % 5;
+            let mut rank = [255_u32; 16];
+            for (turn, (_, i)) in keys.iter().take(shown).enumerate() {
+                rank[*i] = turn as u32;
+            }
+            if shown == 1 {
+                first[trial] = candidates[keys[0].1];
+            }
+            draws.extend(&candidates);
+            draws.extend(q.iter().map(|v| (*v as f32).to_bits()));
+            draws.extend(rank);
+            let seed = next();
+            seeds.extend([seed as u32, (seed >> 32) as u32]);
+        }
+        let draws = Array::try_from((draws.as_slice(), [ROWS, 48]))?;
+        let seeds = Array::try_from((seeds.as_slice(), [ROWS, 2]))?;
+        let (tokens, certain) =
+            reject_window_on(&logits, &seeds, filters, &draws, ().into())?.unwrap();
+        let (tokens, certain) = (tokens.to_vec::<u32>()?, certain.to_vec::<u32>()?);
+        assert!(certain.iter().all(|c| *c == 1));
+        // Each count of shown draws alone gives the target's distribution.
+        for shown in 0..5 {
+            let picked: Vec<u32> = tokens
+                .iter()
+                .enumerate()
+                .filter(|(trial, _)| trial % 5 == shown)
+                .map(|(_, token)| *token)
+                .collect();
+            let n = picked.len() as f64;
+            for (token, chance) in top.iter().zip(&p) {
+                let seen = picked.iter().filter(|t| *t == token).count() as f64 / n;
+                let slack = 5.0 * (chance * (1.0 - chance) / n).sqrt() + 1e-3;
+                assert!(
+                    (seen - chance).abs() < slack,
+                    "{shown} draws: token {token} at {seen:.4}, wants {chance:.4}"
+                );
+            }
+            assert!(picked.iter().all(|t| top.contains(t)));
+        }
+        // One draw is kept at the overlap of the two distributions.
+        let overlap: f64 = candidates
+            .iter()
+            .zip(&q)
+            .map(|(token, chance)| {
+                top.iter()
+                    .position(|t| t == token)
+                    .map_or(0.0, |i| chance.min(p[i]))
+            })
+            .sum();
+        let single: Vec<usize> = (0..ROWS as usize).filter(|trial| trial % 5 == 1).collect();
+        let kept =
+            single.iter().filter(|&&t| tokens[t] == first[t]).count() as f64 / single.len() as f64;
+        assert!(
+            (kept - overlap).abs() < 0.04,
+            "kept {kept:.3} of single draws, overlap {overlap:.3}"
+        );
         Ok(())
     }
 }

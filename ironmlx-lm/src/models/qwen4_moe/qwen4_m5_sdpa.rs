@@ -1,5 +1,6 @@
 //! Resident indexed attention for short Qwen4 MoE verifier windows.
 //! Keep each key in the same partial as a single query of its logical length.
+use crate::models::flash_core::kv_pack;
 use anyhow::Result;
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
 use std::sync::OnceLock;
@@ -15,6 +16,7 @@ fn kernel() -> Result<&'static MetalKernel> {
         ])
         .outputs(&["partials", "sums", "maxs"])
         .ensure_row_contiguous(false)
+        .header(kv_pack::READ)
         .source(include_str!("qwen4_m5_sdpa.metal"))
         .build()?;
     let _ = SLOT.set(built);
@@ -96,9 +98,12 @@ pub(super) fn resident_on(
         return Ok(None);
     }
     let end = offset + seq;
+    let packed = kv_pack::is_packed(k);
+    let width = if packed { kv_pack::PACKED_ROW } else { d };
     if q.dtype() != Dtype::Bfloat16
-        || k.shape().as_slice() != [1, 2, end - prefix.0.shape().as_slice()[2], d]
+        || k.shape().as_slice() != [1, 2, end - prefix.0.shape().as_slice()[2], width]
         || v.shape() != k.shape()
+        || kv_pack::is_packed(&prefix.0) != packed
         || offset < 2048
     {
         return Ok(None);
@@ -130,6 +135,7 @@ pub(super) fn resident_on(
         .template_int("GQA", 8)
         .template_int("BLOCKS", n)
         .template_int("RATIO", ratio)
+        .template_int("PACKED", i32::from(packed))
         .grid(32 * seq, heads / 2, n)
         .threadgroup(32, 4, 1)
         .stream(target)
@@ -168,9 +174,21 @@ pub(super) fn resident_on(
 /// context's length.
 pub(super) const WINDOW_PARTIALS: i32 = 128;
 
+/// Classes of positions (block % 32) a window sums packed keys in.
+const PACKED_CLASSES: i32 = 32;
+
+/// Longest history a prefill chunk reads from a BF16 copy of its packed rows.
+pub(super) const PACKED_COPY: i32 = 65536;
+
 /// Longest frozen history whose windows attend on the tensor units. Past it
 /// the pages a row selects lie too far apart for products over whole runs.
 const TENSOR_HISTORY: i32 = 8192;
+
+/// Whether a window over a packed history of `rows` frozen rows multiplies
+/// its codes in place, without unpacking.
+pub(super) fn reads_packed_in_place(rows: i32) -> bool {
+    rows > TENSOR_HISTORY
+}
 const TENSOR_HEADER: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
 
 fn built<'a>(
@@ -198,6 +216,36 @@ fn built<'a>(
 /// form `tree`. `window` holds their keys and values by row, `prefix` and
 /// `tail` the `base` positions before them, and `flags` a bitmap of each
 /// row's pages by class; every row reads its own pages of those and of its
+/// Rows from which a history is a frozen prefix: a state moves its keys and
+/// values there once, and leaves them until its next prefill.
+const FROZEN_ROWS: i32 = 2048;
+
+/// Unpacked frozen prefixes by the identity of their packed rows, which each
+/// entry keeps alive so no other array takes that identity. Every layer of a
+/// request holds two; a prefill and the end of a request drop them all.
+static UNPACKED: std::sync::Mutex<Vec<(usize, Array, Array)>> = std::sync::Mutex::new(Vec::new());
+const UNPACKED_ENTRIES: usize = 64;
+
+fn unpacked_prefix_on(packed: &Array, target: StreamOrDevice) -> Result<Array> {
+    let id = packed.id();
+    let mut held = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, rows)) = held.iter().find(|(key, _, _)| *key == id) {
+        return Ok(rows.clone());
+    }
+    let rows = kv_pack::unpack_on(packed, target)?;
+    if held.len() == UNPACKED_ENTRIES {
+        held.remove(0);
+    }
+    held.push((id, packed.clone(), rows.clone()));
+    Ok(rows)
+}
+
+/// Drops the unpacked prefixes: a prefill is about to move the rows of the
+/// states they belong to, or their request has ended.
+pub(super) fn drop_unpacked_prefixes() {
+    UNPACKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// own path, with the bits it has alone.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn window_on(
@@ -206,6 +254,7 @@ pub(super) fn window_on(
     prefix: &(Array, Array),
     tail: Option<&(Array, Array)>,
     window: (&Array, &Array),
+    window_read: Option<(&Array, &Array)>,
     flags: &Array,
     tree: &super::window_tree::WindowTree,
     base: i32,
@@ -215,7 +264,41 @@ pub(super) fn window_on(
     let &[1, heads @ 16, seq, d @ 256] = shape.as_slice() else {
         anyhow::bail!("window attention query layout");
     };
+    let own_tail = tail.is_some();
     let tail = tail.map_or(window, |(k, v)| (k, v));
+    // Packed 8-bit rows are read in place past the tensor route's history:
+    // the units multiply their codes, and a row's scale its score or
+    // weight. The tensor route reads them unpacked.
+    let packed = kv_pack::is_packed(&prefix.0);
+    let long = prefix.0.shape_at(2) > TENSOR_HISTORY;
+    let unpacked = if packed && !long {
+        // The window's rows come with what they read back as.
+        let (wk, wv) = match window_read {
+            Some((k, v)) => (k.clone(), v.clone()),
+            None => kv_pack::unpack_pair_on(window.0, window.1, target)?,
+        };
+        // A frozen prefix keeps its rows for the request: unpack it once.
+        let (pk, pv) = if prefix.0.shape_at(2) >= FROZEN_ROWS {
+            (
+                unpacked_prefix_on(&prefix.0, target)?,
+                unpacked_prefix_on(&prefix.1, target)?,
+            )
+        } else {
+            kv_pack::unpack_pair_on(&prefix.0, &prefix.1, target)?
+        };
+        let (tk, tv) = if own_tail {
+            kv_pack::unpack_pair_on(tail.0, tail.1, target)?
+        } else {
+            (wk.clone(), wv.clone())
+        };
+        Some([pk, pv, tk, tv, wk, wv])
+    } else {
+        None
+    };
+    let (prefix, tail, window) = match &unpacked {
+        Some([pk, pv, tk, tv, wk, wv]) => ((pk, pv), (tk, tv), (wk, wv)),
+        None => ((&prefix.0, &prefix.1), tail, window),
+    };
     // Each row's depth, then the rows of its path.
     let mut slots = Vec::with_capacity(9 * tree.rows());
     for (row, depth) in tree.depths().iter().enumerate() {
@@ -228,8 +311,14 @@ pub(super) fn window_on(
     let q = mlx::ops::shape::contiguous_on(q, false, target)?;
     // The frozen history keeps its length while a request decodes, so all of
     // its windows take one route; the two round differently.
-    let tensor = prefix.0.shape_at(2) <= TENSOR_HISTORY;
-    let classes = if tensor { 32 } else { WINDOW_PARTIALS };
+    let tensor = !long;
+    let classes = if tensor {
+        32
+    } else if packed {
+        PACKED_CLASSES
+    } else {
+        WINDOW_PARTIALS
+    };
     let shapes = [
         Shape::from([seq, heads, classes, d]),
         Shape::from([seq, heads, classes]),
@@ -256,7 +345,7 @@ pub(super) fn window_on(
         )?
         .dispatch_builder()
         .inputs(&[
-            &prefix.0, &prefix.1, tail.0, tail.1, window.0, window.1, &start, &slots,
+            prefix.0, prefix.1, tail.0, tail.1, window.0, window.1, &start, &slots,
         ])
         .output_shapes(&[held.clone(), held])
         .output_dtypes(&[Dtype::Bfloat16; 2])
@@ -283,7 +372,7 @@ pub(super) fn window_on(
         )?
         .dispatch_builder()
         .inputs(&[
-            &q, &prefix.0, &prefix.1, tail.0, tail.1, &own_k, &own_v, flags, &start, &slots,
+            &q, prefix.0, prefix.1, tail.0, tail.1, &own_k, &own_v, flags, &start, &slots,
         ])
         .output_shapes(&shapes)
         .output_dtypes(&[Dtype::Bfloat16, Dtype::Float32])
@@ -292,6 +381,42 @@ pub(super) fn window_on(
         .template_int("RUNS", runs)
         .grid(128 * classes, (seq + PAIR - 1) / PAIR, 2)
         .threadgroup(128, 1, 1)
+        .stream(target)
+        .dispatch()?
+    } else if packed {
+        static PACKED: OnceLock<MetalKernel> = OnceLock::new();
+        let header = format!("{TENSOR_HEADER}{}", kv_pack::READ);
+        // [KV head][row][query head], the eight heads of a product together.
+        let by_row = mlx::ops::shape::contiguous_on(
+            &mlx::ops::shape::transpose_axes_on(
+                &q.reshape_on([2, 8, seq, d], target)?,
+                [0, 2, 1, 3],
+                target,
+            )?,
+            false,
+            target,
+        )?;
+        built(
+            &PACKED,
+            "ironmlx_qwen4_m5_window_packed",
+            &[
+                "queries", "prefix_k", "prefix_v", "tail_k", "tail_v", "window_k", "window_v",
+                "flags", "offset", "slots",
+            ],
+            &["partials", "sums"],
+            &header,
+            include_str!("qwen4_m5_window_packed.metal"),
+        )?
+        .dispatch_builder()
+        .inputs(&[
+            &by_row, prefix.0, prefix.1, tail.0, tail.1, window.0, window.1, flags, &start, &slots,
+        ])
+        .output_shapes(&shapes)
+        .output_dtypes(&[Dtype::Bfloat16, Dtype::Float32])
+        .template_int("CLASSES", classes)
+        // One row of threadgroups: a row's two KV heads, then its classes.
+        .grid(256 * 2 * seq * classes, 1, 1)
+        .threadgroup(256, 1, 1)
         .stream(target)
         .dispatch()?
     } else {
@@ -311,7 +436,7 @@ pub(super) fn window_on(
         )?
         .dispatch_builder()
         .inputs(&[
-            &q, &prefix.0, &prefix.1, tail.0, tail.1, window.0, window.1, flags, &start, &slots,
+            &q, prefix.0, prefix.1, tail.0, tail.1, window.0, window.1, flags, &start, &slots,
         ])
         .output_shapes(&shapes)
         .output_dtypes(&[Dtype::Bfloat16, Dtype::Float32])
@@ -375,7 +500,8 @@ pub(super) fn prefill_on(
         return Ok(None);
     };
     let ks = k.shape();
-    let &[1, 2, rows, 256] = ks.as_slice() else {
+    let packed = kv_pack::is_packed(k);
+    let &[1, 2, rows, _] = ks.as_slice() else {
         return Ok(None);
     };
     if ratio != 4
@@ -383,8 +509,8 @@ pub(super) fn prefill_on(
         || seq <= 1
         || q.dtype() != Dtype::Bfloat16
         || v.shape() != ks
-        || k.dtype() != q.dtype()
-        || v.dtype() != q.dtype()
+        || v.dtype() != k.dtype()
+        || !(packed || (ks.as_slice()[3] == 256 && k.dtype() == q.dtype()))
         || selected.shape().as_slice() != [1, seq, 512]
         || ends.shape().as_slice() != [1, seq]
     {
@@ -396,12 +522,25 @@ pub(super) fn prefill_on(
         mlx::ops::sort::sort_on(&selected.astype_on(Dtype::Int32, target)?, -1, target)?
     };
     let ends = ends.astype_on(Dtype::Int32, target)?;
-    let dispatch = if tensor_units && pair_prefill() {
-        prefill_pair_on
-    } else {
-        prefill_vector_on
-    };
-    dispatch(q, k, v, &pages, &ends, target).map(Some)
+    if tensor_units && pair_prefill() {
+        // Up to PACKED_COPY rows, a chunk reads packed rows faster from one
+        // BF16 copy of the history than its tiles read them back one by one;
+        // the copy lives for this call. Both give the same bits.
+        if packed && len <= PACKED_COPY {
+            let head = |a: &Array| -> Result<Array> {
+                let rows = a.slice(&[0, 0, 0, 0][..], &[1, 2, len, kv_pack::PACKED_ROW][..])?;
+                kv_pack::unpack_on(&rows, target)
+            };
+            return prefill_pair_on(q, &head(k)?, &head(v)?, &pages, &ends, target).map(Some);
+        }
+        return prefill_pair_on(q, k, v, &pages, &ends, target).map(Some);
+    }
+    // The vector kernel takes packed rows unpacked.
+    let (k, v) = (
+        kv_pack::values_on(k, target)?,
+        kv_pack::values_on(v, target)?,
+    );
+    prefill_vector_on(q, &k, &v, &pages, &ends, target).map(Some)
 }
 
 fn prefill_vector_on(
@@ -496,16 +635,35 @@ fn prefill_pair_on(
     target: StreamOrDevice,
 ) -> Result<Array> {
     static ATTEND: OnceLock<MetalKernel> = OnceLock::new();
-    if ATTEND.get().is_none() {
-        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_pair")
-            .inputs(&[
-                "queries", "keys", "values", "pages", "counts", "ends", "scale", "ksize", "dims",
-            ])
-            .outputs(&["out"])
-            .header(MPP)
-            .source([PAIR_DIMS, include_str!("qwen4_m5_prefill_pair.metal")].concat())
-            .build()?;
-        let _ = ATTEND.set(kernel);
+    static PACKED: OnceLock<MetalKernel> = OnceLock::new();
+    let packed = kv_pack::is_packed(k);
+    let slot = if packed { &PACKED } else { &ATTEND };
+    if slot.get().is_none() {
+        let inputs = [
+            "queries", "keys", "values", "pages", "counts", "ends", "scale", "ksize", "dims",
+        ];
+        let kernel = if packed {
+            MetalKernel::builder("ironmlx_qwen4_m5_prefill_pair_packed")
+                .inputs(&inputs)
+                .outputs(&["out"])
+                .header([MPP, kv_pack::READ].concat())
+                .source(
+                    [
+                        PAIR_DIMS,
+                        include_str!("qwen4_m5_prefill_pair_packed.metal"),
+                    ]
+                    .concat(),
+                )
+                .build()?
+        } else {
+            MetalKernel::builder("ironmlx_qwen4_m5_prefill_pair")
+                .inputs(&inputs)
+                .outputs(&["out"])
+                .header(MPP)
+                .source([PAIR_DIMS, include_str!("qwen4_m5_prefill_pair.metal")].concat())
+                .build()?
+        };
+        let _ = slot.set(kernel);
     }
     let shape = q.shape();
     let PairInputs {
@@ -518,7 +676,7 @@ fn prefill_pair_on(
     } = pair_inputs_on(q, pages, target)?;
     let scale = Array::try_from((&[1.0f32 / 16.0][..], [1]))?;
     let size = Array::try_from((&[k.shape().as_slice()[2]][..], [1]))?;
-    let mut out = ATTEND
+    let mut out = slot
         .get()
         .unwrap()
         .dispatch_builder()
@@ -792,6 +950,7 @@ mod tests {
                 &pair(&[], 0, frozen),
                 tail.as_ref(),
                 (&window.0, &window.1),
+                None,
                 &flags_of(rows)?,
                 &tree,
                 base as i32,
@@ -817,6 +976,7 @@ mod tests {
                     &pair(&path, 0, seam),
                     Some(&pair(&path, seam, start)),
                     (&own.0, &own.1),
+                    None,
                     &flags_of(1)?,
                     &WindowTree::new(&[-1])?,
                     start as i32,

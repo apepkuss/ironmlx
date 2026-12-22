@@ -1,7 +1,8 @@
 // Block scores of a window's rows on the M5 tensor units: every SIMD group
 // takes 32 blocks for eight rows of four index heads, so all rows share one
 // read of the pooled keys. An element's dot product runs over the head
-// dimension alone: it has the same bits in every window.
+// dimension alone: it has the same bits in every window. `peaks` is the best
+// score of each tile of 32 blocks, which lets the selection skip most tiles.
 constexpr int D = 128, B = 32, HEADS = 4, M = 8 * HEADS;
 const int lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int tid = sg * 32 + lane;
@@ -55,10 +56,16 @@ if (count == B) {
   keep(S);
 }
 simdgroup_barrier(mem_flags::mem_threadgroup);
-if (lane < count)
-  for (int r = 0; r < seq; ++r) {
-    float sum = 0;
-    for (int h = 0; h < HEADS; ++h)
-      sum += mine[(r * HEADS + h) * B + lane];
-    scores[r * blocks[0] + (in_tail ? first : 0) + from + lane] = sum / scale[0];
-  }
+for (int r = 0; r < seq; ++r) {
+  float sum = 0;
+  for (int h = 0; h < HEADS; ++h)
+    sum += mine[(r * HEADS + h) * B + min(lane, B - 1)];
+  sum /= scale[0];
+  if (lane < count)
+    scores[r * blocks[0] + (in_tail ? first : 0) + from + lane] = sum;
+  // The tile's best block, as the selection orders scores.
+  const uint best =
+      simd_max(lane < count ? (isnan(sum) ? 0xffffffffu : as_type<uint>(max(0.f, sum))) : 0u);
+  if (lane == 0)
+    peaks[r * blocks[1] + at] = best;
+}

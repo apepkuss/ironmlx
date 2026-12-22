@@ -22,7 +22,7 @@ use super::scheduler_resolution::{
 use crate::Result;
 use anyhow::bail;
 use anyhow::Context;
-use ironmlx_lm::core::residency::NgramTableMode;
+use ironmlx_lm::core::residency::{KvPrecision, NgramTableMode};
 use ironmlx_lm::models::ModelArchitecture;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -211,6 +211,7 @@ struct PendingModelReload {
     mtp: Option<crate::core::engine_pool::EngineMtpSettings>,
     prompt_lookup: Option<PromptLookupConfig>,
     ngram_table: Option<NgramTableMode>,
+    kv_precision: Option<KvPrecision>,
     pinned: bool,
     set_default: bool,
     defer_when_busy: bool,
@@ -236,6 +237,7 @@ pub struct ModelLoadRequest {
     pub mtp: Option<crate::core::engine_pool::EngineMtpSettings>,
     pub prompt_lookup: Option<PromptLookupConfig>,
     pub ngram_table: Option<NgramTableMode>,
+    pub kv_precision: Option<KvPrecision>,
     pub pinned: bool,
     pub set_default: bool,
     pub reload_when_idle: bool,
@@ -258,6 +260,7 @@ impl ModelLoadRequest {
             mtp: self.mtp.clone(),
             prompt_lookup: self.prompt_lookup,
             ngram_table: self.ngram_table,
+            kv_precision: self.kv_precision,
             pinned: self.pinned,
         }
     }
@@ -275,6 +278,7 @@ pub struct EngineModelBuildRequest<'a> {
     pub mtp: Option<crate::core::engine_pool::EngineMtpSettings>,
     pub prompt_lookup: Option<PromptLookupConfig>,
     pub ngram_table: Option<NgramTableMode>,
+    pub kv_precision: Option<KvPrecision>,
     pub pinned: bool,
 }
 
@@ -294,6 +298,7 @@ pub fn build_engine_model_config(
         mtp,
         prompt_lookup,
         ngram_table,
+        kv_precision,
         pinned,
     } = request;
     // The model's own concurrency resolves exactly as `--max-sequences`
@@ -433,6 +438,7 @@ pub fn build_engine_model_config(
                 mtp: None,
                 prompt_lookup: None,
                 ngram_table: None,
+                kv_precision: None,
                 sampling_defaults: SamplingDefaults::default(),
                 default_max_output_tokens: None,
                 capabilities: EngineModelCapabilities::audio(),
@@ -465,6 +471,7 @@ pub fn build_engine_model_config(
                 mtp: None,
                 prompt_lookup: None,
                 ngram_table: None,
+                kv_precision: None,
                 sampling_defaults: SamplingDefaults::default(),
                 default_max_output_tokens: None,
                 capabilities: EngineModelCapabilities::image_generation(),
@@ -498,6 +505,7 @@ pub fn build_engine_model_config(
                 mtp: None,
                 prompt_lookup: None,
                 ngram_table: None,
+                kv_precision: None,
                 sampling_defaults: sampling_defaults_override,
                 default_max_output_tokens,
                 capabilities,
@@ -512,7 +520,10 @@ pub fn build_engine_model_config(
             mtp.as_ref().map(|settings| settings.model_dir.as_path()),
             mtp.as_ref().and_then(|settings| settings.draft_tokens),
             prompt_lookup,
-            ngram_table,
+            super::flash_load::StorageChoices {
+                ngram_table,
+                kv_precision,
+            },
             max_cache_cap_override,
         )?,
         max_cache_cap_override,
@@ -554,6 +565,7 @@ pub fn build_engine_model_config(
             mtp,
             prompt_lookup,
             ngram_table,
+            kv_precision,
             sampling_defaults,
             default_max_output_tokens,
             capabilities,
@@ -862,6 +874,7 @@ impl ModelManagement {
             mtp: parsed.mtp.clone(),
             prompt_lookup: parsed.prompt_lookup,
             ngram_table: parsed.ngram_table,
+            kv_precision: parsed.kv_precision,
             pinned: parsed.pinned,
             set_default: parsed.set_default,
             defer_when_busy: parsed.defer_when_busy,
@@ -995,6 +1008,7 @@ impl ModelManagement {
                 mtp: reload.mtp.clone(),
                 prompt_lookup: reload.prompt_lookup,
                 ngram_table: reload.ngram_table,
+                kv_precision: reload.kv_precision,
                 pinned: reload.pinned,
             },
         )
@@ -1075,6 +1089,7 @@ impl ModelManagement {
                         mtp: reload.mtp.clone(),
                         prompt_lookup: reload.prompt_lookup,
                         ngram_table: reload.ngram_table,
+                        kv_precision: reload.kv_precision,
                         pinned: reload.pinned,
                     },
                 );
@@ -1126,6 +1141,7 @@ fn decision_model_config(id: String, path: PathBuf, pinned: bool) -> EngineModel
         mtp: None,
         prompt_lookup: None,
         ngram_table: None,
+        kv_precision: None,
         sampling_defaults: SamplingDefaults::default(),
         default_max_output_tokens: None,
         capabilities: EngineModelCapabilities::decision(),
@@ -1245,6 +1261,7 @@ pub fn build_engine_model_config_for_pool(
             mtp: None,
             prompt_lookup: None,
             ngram_table: None,
+            kv_precision: None,
             sampling_defaults: SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities: EngineModelCapabilities::audio(),
@@ -1278,6 +1295,7 @@ pub fn build_engine_model_config_for_pool(
             mtp,
             prompt_lookup,
             ngram_table: model.ngram_table,
+            kv_precision: model.kv_precision,
             sampling_defaults: crate::core::runtime_config::SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities: crate::core::engine_pool::EngineModelCapabilities::for_architecture(
@@ -1320,6 +1338,7 @@ pub fn build_engine_model_config_for_pool(
             mtp: None,
             prompt_lookup: None,
             ngram_table: None,
+            kv_precision: None,
             sampling_defaults: crate::core::runtime_config::SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities: crate::core::engine_pool::EngineModelCapabilities::image_generation(),
@@ -1361,6 +1380,7 @@ pub fn build_engine_model_config_for_pool(
             mtp: None,
             prompt_lookup: None,
             ngram_table: None,
+            kv_precision: None,
             sampling_defaults: crate::core::runtime_config::SamplingDefaults::default(),
             default_max_output_tokens: None,
             capabilities,
@@ -1376,7 +1396,10 @@ pub fn build_engine_model_config_for_pool(
             mtp_model_dir: mtp.as_ref().map(|settings| settings.model_dir.as_path()),
             mtp_draft_tokens: mtp.as_ref().and_then(|settings| settings.draft_tokens),
             prompt_lookup,
-            ngram_table: model.ngram_table,
+            storage: super::flash_load::StorageChoices {
+                ngram_table: model.ngram_table,
+                kv_precision: model.kv_precision,
+            },
             max_cache_cap_override: None,
         },
     )?;
@@ -1401,6 +1424,7 @@ pub fn build_engine_model_config_for_pool(
         mtp,
         prompt_lookup,
         ngram_table: model.ngram_table,
+        kv_precision: model.kv_precision,
         // Like a model the App loads: requests that leave sampling out follow
         // the checkpoint's generation_config.json.
         sampling_defaults,

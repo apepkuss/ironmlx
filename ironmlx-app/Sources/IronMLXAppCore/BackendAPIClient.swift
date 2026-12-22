@@ -10,6 +10,7 @@ public protocol BackendModelManaging: Sendable {
         pinned: Bool,
         promptLookup: BackendPromptLookupConfig?,
         ngramTable: String?,
+        kvPrecision: String?,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings?
     ) async throws -> BackendModelAdminResponse
@@ -31,6 +32,7 @@ public extension BackendModelManaging {
             pinned: false,
             promptLookup: nil,
             ngramTable: nil,
+            kvPrecision: nil,
             audio: nil,
             decision: nil
         )
@@ -179,6 +181,7 @@ public struct BackendAPIClient: Sendable {
         pinned: Bool = false,
         promptLookup: BackendPromptLookupConfig? = nil,
         ngramTable: String? = nil,
+        kvPrecision: String? = nil,
         audio: BackendAudioResources? = nil,
         decision: BackendDecisionSettings? = nil
     ) async throws -> BackendModelAdminResponse {
@@ -190,6 +193,7 @@ public struct BackendAPIClient: Sendable {
             pinned: pinned,
             promptLookup: promptLookup,
             ngramTable: ngramTable,
+            kvPrecision: kvPrecision,
             reloadWhenIdle: false,
             samplingDefaults: .empty,
             audio: audio,
@@ -208,6 +212,7 @@ public struct BackendAPIClient: Sendable {
         mtpDraftTokens: Int? = nil,
         promptLookup: BackendPromptLookupConfig? = nil,
         ngramTable: String? = nil,
+        kvPrecision: String? = nil,
         reloadWhenIdle: Bool,
         samplingDefaults: BackendSamplingDefaults,
         audio: BackendAudioResources? = nil,
@@ -224,6 +229,7 @@ public struct BackendAPIClient: Sendable {
             mtpDraftTokens: mtpDraftTokens,
             promptLookup: promptLookup,
             ngramTable: ngramTable,
+            kvPrecision: kvPrecision,
             reloadWhenIdle: reloadWhenIdle,
             deferWhenBusy: nil,
             samplingDefaults: samplingDefaults,
@@ -279,6 +285,7 @@ public struct BackendAPIClient: Sendable {
         mtpDraftTokens: Int? = nil,
         promptLookup: BackendPromptLookupConfig? = nil,
         ngramTable: String? = nil,
+        kvPrecision: String? = nil,
         reloadWhenIdle: Bool,
         deferWhenBusy: Bool? = nil,
         samplingDefaults: BackendSamplingDefaults,
@@ -297,6 +304,7 @@ public struct BackendAPIClient: Sendable {
             mtpDraftTokens: mtpDraftTokens,
             promptLookup: promptLookup,
             ngramTable: ngramTable,
+            kvPrecision: kvPrecision,
             reloadWhenIdle: reloadWhenIdle,
             deferWhenBusy: deferWhenBusy,
             samplingDefaults: samplingDefaults,
@@ -403,6 +411,7 @@ public struct BackendAPIClient: Sendable {
         mtpDraftTokens: Int? = nil,
         promptLookup: BackendPromptLookupConfig? = nil,
         ngramTable: String? = nil,
+        kvPrecision: String? = nil,
         samplingDefaults: BackendSamplingDefaults = .empty,
         audio: BackendAudioResources? = nil,
         decision: BackendDecisionSettings? = nil
@@ -418,6 +427,7 @@ public struct BackendAPIClient: Sendable {
             mtpDraftTokens: mtpDraftTokens,
             promptLookup: promptLookup,
             ngramTable: ngramTable,
+            kvPrecision: kvPrecision,
             samplingDefaults: samplingDefaults,
             audio: audio,
             decision: decision
@@ -536,6 +546,7 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
     public var promptLookup: BackendPromptLookupConfig?
     /// `resident` or `stream`; absent keeps the model's default.
     public var ngramTable: String?
+    public var kvPrecision: String?
     public var reloadWhenIdle: Bool?
     public var deferWhenBusy: Bool?
     public var temperature: Double?
@@ -561,6 +572,7 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
         case mtpDraftTokens = "mtp_draft_tokens"
         case promptLookup = "prompt_lookup"
         case ngramTable = "ngram_table"
+        case kvPrecision = "kv_precision"
         case reloadWhenIdle = "reload_when_idle"
         case deferWhenBusy = "defer_when_busy"
         case temperature
@@ -582,6 +594,7 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
         mtpDraftTokens: Int? = nil,
         promptLookup: BackendPromptLookupConfig? = nil,
         ngramTable: String? = nil,
+        kvPrecision: String? = nil,
         reloadWhenIdle: Bool? = nil,
         deferWhenBusy: Bool? = nil,
         samplingDefaults: BackendSamplingDefaults = .empty,
@@ -601,6 +614,7 @@ public struct BackendLoadModelRequest: Codable, Equatable, Sendable {
         self.mtpDraftTokens = audio == nil && decision == nil ? mtpDraftTokens : nil
         self.promptLookup = audio == nil && decision == nil ? promptLookup : nil
         self.ngramTable = audio == nil && decision == nil ? ngramTable : nil
+        self.kvPrecision = audio == nil && decision == nil ? kvPrecision : nil
         self.reloadWhenIdle = reloadWhenIdle
         self.deferWhenBusy = deferWhenBusy
         self.temperature = audio == nil && decision == nil ? samplingDefaults.temperature : nil
@@ -631,6 +645,18 @@ public struct BackendNgramTableReport: Codable, Equatable, Sendable {
         case mode
         case tableBytes = "table_bytes"
         case availableBytes = "available_bytes"
+    }
+}
+
+/// What a load decided for a model's K/V precision: histories paged to the
+/// SSD stay `bf16` whatever was requested.
+public struct BackendKvPrecisionReport: Codable, Equatable, Sendable {
+    public var requested: String
+    public var mode: String
+
+    public init(requested: String, mode: String) {
+        self.requested = requested
+        self.mode = mode
     }
 }
 
@@ -700,6 +726,17 @@ public struct BackendSamplingDefaults: Codable, Equatable, Sendable {
         self.topP = topP
         self.topK = topK
         self.repetitionPenalty = repetitionPenalty
+    }
+
+    /// These defaults, with `other`'s where a field is not set.
+    public func falling(backTo other: BackendSamplingDefaults) -> BackendSamplingDefaults {
+        BackendSamplingDefaults(
+            defaultMaxOutputTokens: defaultMaxOutputTokens ?? other.defaultMaxOutputTokens,
+            temperature: temperature ?? other.temperature,
+            topP: topP ?? other.topP,
+            topK: topK ?? other.topK,
+            repetitionPenalty: repetitionPenalty ?? other.repetitionPenalty
+        )
     }
 
     public func filtered(for capabilities: BackendModelCapabilities?) -> BackendSamplingDefaults {
@@ -1051,6 +1088,7 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
     public var schedulerProfile: String?
     /// How the model holds its n-gram table, for a model that has one.
     public var ngramTable: BackendNgramTableReport? = nil
+    public var kvPrecision: BackendKvPrecisionReport? = nil
 
     public init(
         id: String,
@@ -1162,6 +1200,7 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
         case reasoning
         case schedulerProfile = "scheduler_profile"
         case ngramTable = "ngram_table"
+        case kvPrecision = "kv_precision"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1230,6 +1269,7 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
         self.reasoning = try container.decodeIfPresent(BackendModelReasoning.self, forKey: .reasoning)
         self.schedulerProfile = try container.decodeIfPresent(String.self, forKey: .schedulerProfile)
         self.ngramTable = try container.decodeIfPresent(BackendNgramTableReport.self, forKey: .ngramTable)
+        self.kvPrecision = try container.decodeIfPresent(BackendKvPrecisionReport.self, forKey: .kvPrecision)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1278,5 +1318,6 @@ public struct BackendLoadedModelInfo: Codable, Equatable, Sendable {
         try container.encodeIfPresent(reasoning, forKey: .reasoning)
         try container.encodeIfPresent(schedulerProfile, forKey: .schedulerProfile)
         try container.encodeIfPresent(ngramTable, forKey: .ngramTable)
+        try container.encodeIfPresent(kvPrecision, forKey: .kvPrecision)
     }
 }

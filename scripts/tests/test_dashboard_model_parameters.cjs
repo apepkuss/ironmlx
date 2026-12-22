@@ -361,3 +361,72 @@ test('the temperature field shows greedy when the checkpoint names no temperatur
   assert.match(open, /\['modal-temperature', saved\.temperature, generationDefaults\.temperature \?\? 0\]/);
   assert.match(html, /<input type="text" placeholder="0" id="modal-temperature">/);
 });
+
+test('the K/V precision choice shows for models whose backend offers it', () => {
+  const start = html.indexOf('  const I18N =');
+  const I18N = vm.runInNewContext(html.slice(start, html.indexOf('\n  };', start) + 5) + '\nI18N');
+  const element = extra => ({ style: {}, hidden: true, textContent: '', value: '', ...extra });
+  const select = Object.assign({
+    items: [],
+    set innerHTML(text) {
+      this.items = [...text.matchAll(/value="([^"]+)"/g)].map(match => ({ value: match[1], textContent: '' }));
+    },
+    get options() { return this.items; },
+  }, element());
+  const nodes = {
+    'modal-kv-precision': select,
+    'modal-kv-precision-section': element(),
+    'modal-kv-precision-status': element(),
+    'modal-ngram-table-section': element(),
+    'model-params-modal': { classList: { contains: () => true } },
+  };
+  const page = vm.createContext({
+    I18N, currentLang: 'zh-Hans', escapeAttr: value => value, dshModelCapacities: new Map(),
+    apiPost() {}, apiFetch() {}, paramsModalFormState: () => select.value,
+    document: { getElementById: id => nodes[id] },
+    window: { __CURRENT_PARAM_MODEL__: 'm', __MODEL_PARAMS__: {}, __PARAMS_MODAL_OPENED_STATE__: '' },
+  });
+  vm.runInContext(extract('resetModelStorageParams', 'renderDFlash2Params')
+    + extract('kvPrecisionParam', 'onModelParamsSaved'), page);
+  const section = nodes['modal-kv-precision-section'];
+  const line = nodes['modal-kv-precision-status'];
+
+  page.resetModelStorageParams('m');
+  page.onModelOptionsResult({ success: true, model: 'm', options: { resident_components: [] } });
+  assert.equal(section.style.display, 'none');
+  assert.equal(page.kvPrecisionParam('m'), '');
+
+  const options = { resident_components: [], kv_precision: { options: ['bf16', 'int8'], default: 'bf16' } };
+  page.onModelOptionsResult({ success: true, model: 'm', options });
+  assert.equal(section.style.display, '');
+  assert.deepEqual([...select.items].map(item => item.textContent), ['16 位', '8 位']);
+  assert.equal(select.value, 'bf16');
+  assert.equal(page.window.__PARAMS_MODAL_OPENED_STATE__, 'bf16', 'filling the field is not an edit');
+  assert.equal(page.kvPrecisionParam('m'), '', 'the default is not stored');
+  assert.equal(line.hidden, true, 'nothing is loaded');
+  select.value = 'int8';
+  assert.equal(page.kvPrecisionParam('m'), 'int8');
+
+  page.window.__MODEL_PARAMS__ = { m: { kv_precision: 'int8' } };
+  page.onModelOptionsResult({ success: true, model: 'm', options });
+  assert.equal(select.value, 'int8');
+  const shown = report => {
+    page.window.__RUNTIME_MODELS__ = report.runtime ? [{ id: 'm', kv_precision: report.runtime }] : [];
+    page.dshModelCapacities = new Map([['m', { kvPrecision: report.dflash2 }]]);
+    page.renderKvPrecision('m');
+    return line.hidden ? null : line.textContent;
+  };
+  assert.equal(shown({ runtime: { requested: 'int8', mode: 'int8' } }), '当前加载：8 位');
+  assert.equal(shown({ dflash2: { requested: 'int8', mode: 'int8' } }), '当前加载：8 位');
+  assert.equal(shown({ runtime: { requested: 'bf16', mode: 'bf16' } }), '当前加载：16 位');
+  assert.match(shown({ runtime: { requested: 'int8', mode: 'bf16' } }), /16 位，因为/);
+
+  for (const language of ['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko']) {
+    for (const key of ['mode', 'help_label', 'help', 'bf16', 'int8', 'now_bf16', 'now_int8', 'now_fallback']) {
+      assert.ok(I18N[language][`kv_precision_${key}`], `${language} ${key}`);
+    }
+    assert.ok(!('kv_quant_int8' in I18N[language]));
+    assert.doesNotMatch(I18N[language].kv_quant_desc, /Qwen4/);
+  }
+  assert.doesNotMatch(html.match(/<select id="cfg-kv-quant".*?<\/select>/)[0], /int8/);
+});

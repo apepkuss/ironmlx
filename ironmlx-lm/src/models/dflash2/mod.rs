@@ -591,6 +591,10 @@ pub trait DFlash2Target: crate::core::Model {
         self.dflash2_forward_target_on(ids, positions, cache, captures, mode, target)
     }
 
+    /// A request's stream has ended, however it ended: the target may drop
+    /// what it kept between that request's windows.
+    fn dflash2_request_ended(&self) {}
+
     /// Whether [`Self::dflash2_forward_window_on`] verifies proposal trees:
     /// the most rows of one, or 0.
     fn dflash2_window_tree_rows(&self) -> usize {
@@ -630,6 +634,34 @@ pub trait DFlash2Target: crate::core::Model {
         _target: StreamOrDevice,
     ) -> anyhow::Result<Option<(Array, Array)>> {
         Ok(None)
+    }
+
+    /// How this target's draft overstates its proposals, for the order a
+    /// proposal tree grows in: `[A1, B1, A2, B2]` in thousandths, with
+    /// logit(chance the target takes a proposal) = A + B logit(its
+    /// probability), the first pair for proposals after the anchor and the
+    /// second for the ones after those. `None` grows by the probabilities.
+    fn dflash2_tree_chances(&self) -> Option<[i32; 4]> {
+        None
+    }
+
+    /// Whether a prompt with nothing restored from a prefix cache prefills
+    /// its last token with the chunk before it, as a prompt of several chunks
+    /// and the rest of a restored one already do, rather than as one more
+    /// step of its own. The first token then comes from that chunk's last
+    /// row.
+    fn dflash2_unsplit_cold_prefill(&self) -> bool {
+        false
+    }
+
+    /// Whether a sampled request that asks for no seed draws its proposal
+    /// trees from the draft's distribution and verifies them by recursive
+    /// rejection sampling ([`chain::reject_window_on`]): more proposals are
+    /// kept and every token is still a draw from the target's distribution,
+    /// but the text then follows the windows, so a seeded request keeps the
+    /// sampling that does not.
+    fn dflash2_rejection_sampling(&self) -> bool {
+        false
     }
 
     /// `(first, specials)` where drafts of ordinary text can do with the

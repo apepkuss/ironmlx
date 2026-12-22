@@ -16,6 +16,13 @@ public struct ModelDFlash2Runtime: Equatable, Sendable {
     public var draftBits: Int
     public var tensorBatchMaxWidth: Int?
     public var maxCacheCap: Int?
+    /// `--ngram-table`; nil keeps the backend's choice for the model.
+    public var ngramTable: String?
+    /// The target's K/V precision, `bf16` or `int8`; nil keeps its default.
+    public var kvPrecision: String?
+    /// What a request gets for the fields it leaves out: the model's saved
+    /// parameters over its generation config.
+    public var samplingDefaults: BackendSamplingDefaults
 
     public init(
         targetModelID: String,
@@ -26,7 +33,10 @@ public struct ModelDFlash2Runtime: Equatable, Sendable {
         blockSize: Int,
         draftBits: Int,
         tensorBatchMaxWidth: Int? = nil,
-        maxCacheCap: Int? = nil
+        maxCacheCap: Int? = nil,
+        ngramTable: String? = nil,
+        kvPrecision: String? = nil,
+        samplingDefaults: BackendSamplingDefaults = .empty
     ) {
         self.targetModelID = targetModelID
         self.targetModelDir = targetModelDir
@@ -37,6 +47,9 @@ public struct ModelDFlash2Runtime: Equatable, Sendable {
         self.draftBits = draftBits
         self.tensorBatchMaxWidth = tensorBatchMaxWidth
         self.maxCacheCap = maxCacheCap
+        self.ngramTable = ngramTable
+        self.kvPrecision = kvPrecision
+        self.samplingDefaults = samplingDefaults
     }
 }
 
@@ -143,6 +156,7 @@ public enum ModelDFlash2RuntimeResolver {
         } else {
             draftBits = draftBitsOptions.first ?? 4
         }
+        let localModel = scanner.model(for: modelID)
         return ModelDFlash2Runtime(
             targetModelID: modelID,
             targetModelDir: targetModelDir,
@@ -157,7 +171,12 @@ public enum ModelDFlash2RuntimeResolver {
                 scanner: scanner,
                 parameterStore: parameterStore,
                 activeKvOffloadEnabled: false
-            )
+            ),
+            ngramTable: parameters?.ngramTableValue,
+            kvPrecision: parameters?.kvPrecisionValue,
+            samplingDefaults: (parameters?.samplingDefaults ?? .empty)
+                .filtered(for: localModel?.capabilities)
+                .falling(backTo: localModel?.generationDefaults ?? .empty)
         )
     }
 

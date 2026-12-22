@@ -164,17 +164,21 @@ import Testing
     #expect(await client.restoredAudio["tts"] == audio)
 }
 
-@Test func benchmarkExclusiveKeepsChosenNgramTableModes() async throws {
+@Test func benchmarkExclusiveKeepsChosenStorage() async throws {
     var streamed = loadedModel("moe", path: "/moe", isDefault: true)
     streamed.ngramTable = BackendNgramTableReport(requested: "stream", mode: "stream", tableBytes: 1)
+    streamed.kvPrecision = BackendKvPrecisionReport(requested: "int8", mode: "bf16")
     let client = MockBenchmarkModelClient(health: healthSnapshot(active: 0, queued: 0),
                                          loadedModels: [streamed])
     let coordinator = BenchmarkExclusiveSessionCoordinator()
     _ = try await coordinator.prepare(client: client, targetModel: "llm", targetModelPath: "/llm",
-                                      targetNgramTable: "resident")
+                                      targetNgramTable: "resident", targetKvPrecision: "int8")
     #expect(await client.requestedNgramTable["llm"] == .some("resident"))
+    #expect(await client.requestedKvPrecision["llm"] == .some("int8"))
     _ = try await coordinator.restore(client: client)
     #expect(await client.requestedNgramTable["moe"] == .some("stream"))
+    // What was asked for, not what paging to the SSD left it with.
+    #expect(await client.requestedKvPrecision["moe"] == .some("int8"))
 }
 
 private actor MockBenchmarkModelClient: BackendModelManaging {
@@ -184,6 +188,7 @@ private actor MockBenchmarkModelClient: BackendModelManaging {
     private(set) var calls: [String] = []
     private(set) var restoredAudio: [String: BackendAudioResources] = [:]
     private(set) var requestedNgramTable: [String: String?] = [:]
+    private(set) var requestedKvPrecision: [String: String?] = [:]
 
     init(health: HealthzSnapshot, loadedModels: [BackendLoadedModelInfo]) {
         self.health = health
@@ -230,12 +235,14 @@ private actor MockBenchmarkModelClient: BackendModelManaging {
         pinned: Bool,
         promptLookup: BackendPromptLookupConfig?,
         ngramTable: String?,
+        kvPrecision: String?,
         audio: BackendAudioResources?,
         decision: BackendDecisionSettings? = nil
     ) async throws -> BackendModelAdminResponse {
         calls.append("load:\(model):\(modelDir):\(setDefault):\(pinned)")
         restoredAudio[model] = audio
         requestedNgramTable[model] = ngramTable
+        requestedKvPrecision[model] = kvPrecision
         var loaded = loadedModel(model, path: modelDir, isDefault: setDefault, pinned: pinned)
         loaded.promptLookup = promptLookup
         loaded.ngramTable = ngramTable.map {

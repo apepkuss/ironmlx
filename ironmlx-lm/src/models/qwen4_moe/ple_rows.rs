@@ -2,6 +2,7 @@
 //! layout. No giant tensor is mapped/evaluated by MLX. This cache is shared
 //! model data; n-gram and convolution history belong to individual requests.
 use super::ple_index::PleIndex;
+use crate::core::load_observer::CancelFlag;
 use crate::core::paging_stats::{elapsed_us, PagingTelemetry};
 use crate::core::tensor_file::ModelTensorFiles;
 use anyhow::{ensure, Context, Result};
@@ -148,7 +149,7 @@ impl PleRows {
     }
 
     /// `lease`: keep the table GPU-resident with a residency lease.
-    pub(super) fn load_resident(&mut self, lease: bool) -> Result<()> {
+    pub(super) fn load_resident(&mut self, lease: bool, cancelled: &CancelFlag) -> Result<()> {
         self.resident = Some(super::qwen4_m5_ple::ResidentPle::load(
             &self.files,
             &self.shards,
@@ -157,6 +158,7 @@ impl PleRows {
             self.width,
             self.index.device_hash_parameters()?,
             lease,
+            cancelled,
         )?);
         Ok(())
     }

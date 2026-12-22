@@ -10,6 +10,23 @@ public enum BackendRuntimeFailureCode: String, Codable, Equatable, Sendable {
     }
 }
 
+/// Why a DFlash2 launch could not load its model, from the line the backend
+/// writes to stderr before it exits (`STARTUP_LOAD_FAILED_TAG` in serve.rs).
+public struct BackendStartupLoadFailure: Codable, Equatable, Sendable {
+    static let tag = "ironmlx_startup_load_failed "
+
+    public var code: String
+    public var message: String
+
+    public static func detect(in logText: String) -> Self? {
+        for line in logText.split(whereSeparator: \.isNewline).reversed() {
+            guard let tagged = line.range(of: tag) else { continue }
+            return try? JSONDecoder().decode(Self.self, from: Data(line[tagged.upperBound...].utf8))
+        }
+        return nil
+    }
+}
+
 public struct BackendInstanceConflictText: Equatable, Sendable {
     public var title: String
     public var message: String

@@ -110,11 +110,15 @@ func processReadyCallbackRunsBeforeModelRestoreCompletes() async throws {
             readyCount.value += 1
         }
     }
-    let deadline = Date().addingTimeInterval(2)
+    // The restore starts once the main actor gets to the launch, which a
+    // parallel run of the suite can hold for seconds: wait for the restore
+    // itself, with a bound only against a launch that never reaches it.
+    let deadline = Date().addingTimeInterval(60)
     while await !restorer.didStart, Date() < deadline {
         try await Task.sleep(for: .milliseconds(10))
     }
 
+    // The restorer holds its restore open: the callback has already run.
     #expect(await restorer.didStart)
     #expect(readyCount.value == 1)
     #expect(harness.supervisor.isRunning)
@@ -507,6 +511,32 @@ func backendExitDuringStartupFailsAtOnceWithoutAutomaticRecovery() async throws 
     #expect(harness.supervisor.lastEvent?.canRetry == true)
     #expect(harness.supervisor.lastIncident == nil)
     #expect(harness.incidentStore.records().isEmpty)
+}
+
+@Test @MainActor
+func startupLoadFailureKeepsTheReasonTheBackendGave() async throws {
+    let harness = try runtimeHarness(
+        launchPlan: { _ in
+            BackendProcessLaunchPlan(
+                processURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: [
+                    "-c",
+                    #"printf '%s\n' 'ironmlx_startup_load_failed {"code":"total_memory_limit_exceeded","message":"needs 38.6 GB"}' 'Error: refused' >&2; exit 1"#,
+                ]
+            )
+        },
+        readinessWaiter: { _, _ in
+            try await Task.sleep(for: .seconds(60))
+            throw RuntimeSupervisorTestError.readiness
+        }
+    )
+
+    let result = await harness.supervisor.restart()
+
+    #expect(!result.success)
+    #expect(result.errorCode == "total_memory_limit_exceeded")
+    #expect(result.error == "needs 38.6 GB")
+    #expect(harness.supervisor.lastEvent?.errorCode == .backendReadinessFailed)
 }
 
 @Test @MainActor

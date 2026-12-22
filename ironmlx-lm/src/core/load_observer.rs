@@ -37,12 +37,27 @@ struct WeightProgress {
     bytes_total: u64,
 }
 
+/// Whether a load was cancelled, for the parts of it that outlive the weight
+/// reads the observer follows: the loader hands it to model construction.
+#[derive(Debug, Clone, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    /// `Err(LoadCancelled)` once the load has been cancelled.
+    pub fn check(&self) -> crate::Result<()> {
+        if self.0.load(Ordering::SeqCst) {
+            return Err(LoadCancelled.into());
+        }
+        Ok(())
+    }
+}
+
 /// Progress sink and cancellation flag for weight loading. Shared through an
 /// `Arc`; the loader updates it from the loading thread while other threads
 /// read snapshots or cancel.
 #[derive(Debug, Default)]
 pub struct LoadObserver {
-    cancelled: AtomicBool,
+    cancelled: CancelFlag,
     progress: Mutex<WeightProgress>,
     #[cfg(test)]
     test_hooks: test_hooks::TestHooks,
@@ -60,11 +75,11 @@ impl LoadObserver {
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancelled.0.store(true, Ordering::SeqCst);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancelled.0.load(Ordering::SeqCst)
     }
 
     /// Start reporting `component`, resetting the done count to zero.
@@ -97,10 +112,11 @@ impl LoadObserver {
 
     /// `Err(LoadCancelled)` once the observer has been cancelled.
     pub(crate) fn check_cancelled(&self) -> crate::Result<()> {
-        if self.is_cancelled() {
-            return Err(LoadCancelled.into());
-        }
-        Ok(())
+        self.cancelled.check()
+    }
+
+    pub(crate) fn cancel_flag(&self) -> CancelFlag {
+        self.cancelled.clone()
     }
 
     fn progress(&self) -> std::sync::MutexGuard<'_, WeightProgress> {
