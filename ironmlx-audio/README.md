@@ -417,7 +417,9 @@ positions. Text is split at newlines or 600 characters, with at most 256 segment
 
 The depth decoder evaluates its residual once per 12-layer pass. Each layer
 still checks for cancellation and updates its own KV cache. Text and backbone
-stacks continue to evaluate every layer. Only `breeze-profile` builds accept
+stacks evaluate groups of up to 12 layers for dense GPU inputs of up to 512
+positions per forward pass. Longer inputs, CPU and quantized models retain
+per-layer evaluation. Only `breeze-profile` builds accept
 `IRONMLX_BREEZE_DEPTH_GROUP` (1, 2, 4, 6 or 12, default 12). To compare all
 five settings with byte-for-byte PCM checks, run
 [`benchmark_breeze_tts.py`](../scripts/benchmark_breeze_tts.py) with
@@ -442,6 +444,21 @@ This reduces sampling readbacks from 32 to two per frame. In profiles,
 `heads_and_validation` measures graph construction and `sampling` includes
 the initial EOS read. Deferred work runs in the next depth pass or in
 `frame_readback`. Compare the combined time across these stages.
+
+Each loaded model retains at most one reference embedding (16 MiB tensor
+limit) and one associated prompt snapshot (64 MiB of KV and hidden tensors)
+in memory. Changing the sample rate, channels, PCM samples or transcript
+replaces the voice and invalidates its snapshot. A snapshot hit requires
+the same text segment, instructions and CFG branch count. Reference-free
+requests bypass both caches. Sampling, generated frames and codec history
+remain request-local. Unloading the model releases both entries.
+
+In profiling records, `voice_hit` indicates reference reuse and `prefill_hits`
+counts matching segments. Skipped stages may be absent. Measure first use,
+new text with the same voice and exact repeats separately. Run the opt-in
+`cached_voice_switch_and_cancel` test with a local snapshot to verify cache
+replacement and cancellation. The next backbone update runs before sampling
+the next frame, allowing completed audio to be returned first.
 
 Streaming emits waveform after every four code frames (320 ms of generated
 audio), preserving convolution history, transposed-convolution overlap and codec

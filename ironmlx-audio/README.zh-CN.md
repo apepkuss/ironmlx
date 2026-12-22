@@ -432,10 +432,31 @@ python3 scripts/benchmark_breeze_tts.py --baseline "$OUT/baseline" --profile "$O
 因此采样相关的主机读回从每帧 32 次降至 2 次。跨版本比较应同时看完整请求和
 包含 Depth、输出头、采样及帧末读回的合计耗时。
 
+### 首包与音色缓存
+
+在 GPU 上运行非量化模型时，文本编码器和 Backbone 每次输入不超过 512 个位置时
+每 12 层求值一次，末组不足 12 层也会求值。较长输入、CPU 和量化模型仍逐层求值。
+每层都检查取消。当前帧的音频可以先交给调用者，下一帧的 Backbone 更新在下一次
+采样前执行。每个完整波形块仍含 4 帧（320 ms）。
+
+每个已加载的模型实例最多保留一个音色的参考嵌入（张量上限 16 MiB）和对应的
+一个完整提示词预填充状态（KV 和隐藏状态合计上限 64 MiB）。缓存只驻留内存。
+音频采样率、声道、浮点样本或参考文字改变时重新编码并替换该音色及其预填充。
+当前文本段、指令和 CFG 分支数量都相同才可复用预填充。无参考音频时跳过两项缓存。
+采样、随机数、帧生成和解码器状态仍由每次请求独立维护。模型卸载会释放缓存。
+
+计时记录中的 `voice_hit` 表示本次参考嵌入命中，`prefill_hits` 是本次复用预填充的段数。
+未执行的阶段可能不出现在 `stages` 中。比较首包时应分别统计首次合成、同音色新文本
+和相同提示词。使用本地快照执行切换及取消回归测试。
+
+```sh
+MLX_ENABLE_TF32=0 cargo test --release -p ironmlx-audio --lib breeze_tts::tests::cached_voice_switch_and_cancel -- --ignored --exact --test-threads=1
+```
+
 ### Depth Decoder 分组求值
 
 Depth Decoder 默认每 12 层同步求值一次，即每次前向计算到末层才对残差张量调用 `eval()`。
-文本编码器与 Backbone 仍逐层求值。每层保留取消检查和独立 KV 更新。分支初始化后的
+每层保留取消检查和独立 KV 更新。分支初始化后的
 归一化求值与采样流程保持不变。仅 `breeze-profile` 构建支持通过
 `IRONMLX_BREEZE_DEPTH_GROUP` 改变分组大小，可选 1、2、4、6、12，默认同为 12。
 

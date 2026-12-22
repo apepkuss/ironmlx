@@ -10,6 +10,8 @@ struct Stage {
 }
 
 pub(super) struct Profile {
+    pub voice_hit: bool,
+    pub prefill_hits: usize,
     pub depth_group: usize,
     pub depth_layer_evals: u64,
     start: Instant,
@@ -22,6 +24,8 @@ impl Profile {
     pub fn new() -> crate::Result<Self> {
         let start = Instant::now();
         Ok(Self {
+            voice_hit: false,
+            prefill_hits: 0,
             depth_group: depth_group()?,
             depth_layer_evals: 0,
             start,
@@ -48,6 +52,8 @@ impl Profile {
     pub fn finish(&mut self, samples: u64) {
         self.mark("other");
         let record = serde_json::json!({
+            "voice_hit": self.voice_hit,
+            "prefill_hits": self.prefill_hits,
             "depth_group": self.depth_group,
             "depth_layer_evals": self.depth_layer_evals,
             "samples": samples,

@@ -352,12 +352,14 @@ pub(super) fn local_mask(n: i32, w: i32) -> Result<Array> {
     )?)
 }
 pub(super) struct Stack {
+    dense: bool,
     layers: Vec<Layer>,
     norm: RmsNorm,
 }
 impl Stack {
     pub fn load(w: &WeightMap, p: &str, c: &StackConfig, text: bool) -> Result<Self> {
         Ok(Self {
+            dense: w.quant_meta().is_none(),
             layers: (0..c.num_hidden_layers)
                 .map(|i| Layer::load(w, &format!("{p}.layers.{i}"), c, text, i))
                 .collect::<Result<_>>()?,
@@ -373,7 +375,17 @@ impl Stack {
         cache: &mut Cache,
         control: &dyn SessionControl,
     ) -> Result<Array> {
-        self.forward_grouped(x, cache, control, 1, || {})
+        // Bound pending work for long prompts. Keep the original path on
+        // CPU and for quantized weights.
+        let group = if self.dense
+            && x.shape_at(1) <= 512
+            && mlx::default_device().device_type == mlx::DeviceType::Gpu
+        {
+            12
+        } else {
+            1
+        };
+        self.forward_grouped(x, cache, control, group, || {})
     }
 
     // Keep each layer's cache and cancellation boundary. Only defer the

@@ -24,6 +24,7 @@ use ironmlx_core::{
     weights::{QuantMeta, QuantMode, WeightMap, WeightSource},
 };
 use mlx::{ops, Array, Dtype};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
@@ -31,7 +32,7 @@ use std::{
 use transformer::{scalar, scale, Cache, Stack};
 
 // Materialize the depth residual once per 12-layer pass. Text and backbone
-// stacks keep their per-layer evaluation boundaries.
+// evaluation groups are selected separately by Stack::forward.
 const DEFAULT_DEPTH_GROUP: usize = 12;
 
 #[derive(Clone, Debug)]
@@ -85,7 +86,55 @@ impl BreezeOptions {
         Ok(())
     }
 }
+// One voice and one exact prefill per loaded model, never shared across
+// workers. Keep only tensor data and digests, not source audio or text.
+const MAX_VOICE_BYTES: usize = 16 << 20;
+const MAX_PREFILL_BYTES: usize = 64 << 20;
+type Fingerprint = [u8; 32];
+
+struct CachedVoice {
+    key: Fingerprint,
+    embedding: Array,
+    prefill: Option<(Fingerprint, PromptState)>,
+}
+
+fn voice_key(pcm: &PcmBuffer, transcript: &str) -> Fingerprint {
+    let mut hash = Sha256::new();
+    hash.update(pcm.format.sample_rate.to_le_bytes());
+    hash.update(pcm.format.channels.to_le_bytes());
+    hash.update((transcript.len() as u64).to_le_bytes());
+    hash.update(transcript.as_bytes());
+    for sample in &pcm.samples {
+        hash.update(sample.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+fn prompt_key(text: &str, options: &BreezeOptions) -> Fingerprint {
+    let mut hash = Sha256::new();
+    // Instructions are validated as nonempty. Guidance strength and sampling
+    // settings affect generation only; prefill depends on branch presence.
+    hash.update([u8::from(
+        options.instructions.is_some() && options.cfg_scale != 1.,
+    )]);
+    hash.update((text.len() as u64).to_le_bytes());
+    hash.update(text.as_bytes());
+    hash.update(
+        options
+            .instructions
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    hash.finalize().into()
+}
+
+fn tensor_bytes(x: &Array) -> usize {
+    x.size() * x.dtype().byte_size()
+}
+
 pub struct BreezeTts {
+    voice: Option<CachedVoice>,
     _weights: WeightMap,
     config: Config,
     tokenizer: tokenizers::Tokenizer,
@@ -184,6 +233,7 @@ impl BreezeTts {
             "invalid Breeze end-of-input embedding"
         );
         let model = Self {
+            voice: None,
             text: Stack::load(&w, "text_encoder", &config.text_encoder_config, true)?,
             backbone: Stack::load(&w, "backbone_model", &config.backbone_config, false)?,
             depth: Stack::load(
@@ -229,6 +279,38 @@ impl BreezeTts {
         );
         Ok(model)
     }
+    fn prepare_voice(
+        &mut self,
+        pcm: &PcmBuffer,
+        transcript: &str,
+        control: &dyn SessionControl,
+        #[cfg(feature = "breeze-profile")] profile: &mut profile::Profile,
+    ) -> Result<Array> {
+        let key = voice_key(pcm, transcript);
+        control.check()?;
+        if let Some(voice) = self.voice.as_ref().filter(|v| v.key == key) {
+            #[cfg(feature = "breeze-profile")]
+            {
+                profile.voice_hit = true;
+            }
+            return Ok(voice.embedding.clone());
+        }
+        let text = self.encode_text(&format!("[S0]{transcript}"), control)?;
+        let codes = self.codec.encode(pcm, control)?;
+        let audio = self.audio_embedding(&codes)?;
+        let eos = self.audio_embedding(&Array::zeros([1, 1, 16], Dtype::Int32)?)?;
+        let embedding = ops::concatenate(&[&text, &audio, &eos], 1)?;
+        embedding.eval()?;
+        control.check()?;
+        // Replacing the voice also invalidates its prompt cache.
+        self.voice = (tensor_bytes(&embedding) <= MAX_VOICE_BYTES).then(|| CachedVoice {
+            key,
+            embedding: embedding.clone(),
+            prefill: None,
+        });
+        Ok(embedding)
+    }
+
     fn encode_text(&self, text: &str, control: &dyn SessionControl) -> Result<Array> {
         let ids = self
             .tokenizer
@@ -285,8 +367,8 @@ impl BreezeTts {
         control: &dyn SessionControl,
         #[cfg(feature = "breeze-profile")] profile: &mut profile::Profile,
     ) -> Result<Vec<i32>> {
-        let hidden = &generation.hidden;
-        let uncond = generation.uncond.as_ref();
+        let hidden = &generation.state.hidden;
+        let uncond = generation.state.uncond.as_ref();
         let mut cache = self.depth.cache();
         let paired = uncond.filter(|_| {
             self.config.quantization.is_none()
@@ -441,11 +523,31 @@ fn sample(
     let sampled = mlx::random::categorical(&sorted).key(&draw).sample()?;
     checked(ops::take(&indices, &sampled, 0)?)
 }
-struct Generation {
+// Snapshot only the prefill. Decode appends new K/V with concatenate, so
+// replacing a layer in a session never modifies the cached MLX arrays.
+#[derive(Clone)]
+struct PromptState {
     cache: Cache,
     uncond_cache: Cache,
     hidden: Array,
     uncond: Option<Array>,
+}
+impl PromptState {
+    fn bytes(&self) -> usize {
+        self.cache
+            .iter()
+            .chain(&self.uncond_cache)
+            .flatten()
+            .map(|(k, v)| tensor_bytes(k) + tensor_bytes(v))
+            .sum::<usize>()
+            + tensor_bytes(&self.hidden)
+            + self.uncond.as_ref().map_or(0, tensor_bytes)
+    }
+}
+
+struct Generation {
+    state: PromptState,
+    previous: Option<Vec<i32>>,
     frames: usize,
     pending: Vec<i32>,
 }
@@ -510,11 +612,13 @@ impl TtsModel for BreezeTts {
                     source_frames <= u64::from(source_rate) * 60,
                     "Breeze reference exceeds 60 seconds"
                 );
-                let text = self.encode_text(&format!("[S0]{transcript}"), control)?;
-                let codes = self.codec.encode(&request.reference, control)?;
-                let audio = self.audio_embedding(&codes)?;
-                let eos = self.audio_embedding(&Array::zeros([1, 1, 16], Dtype::Int32)?)?;
-                Some(ops::concatenate(&[&text, &audio, &eos], 1)?)
+                Some(self.prepare_voice(
+                    &request.reference,
+                    transcript,
+                    control,
+                    #[cfg(feature = "breeze-profile")]
+                    &mut profile,
+                )?)
             } else {
                 ensure!(
                     options.ref_text.is_none(),
@@ -637,6 +741,67 @@ impl Session<'_> {
         }
         Ok(())
     }
+    fn prefill(&mut self) -> Result<PromptState> {
+        let key = prompt_key(&self.segments[self.segment], &self.options);
+        let cached = self
+            .reference
+            .as_ref()
+            .and(self.model.voice.as_ref())
+            .and_then(|v| v.prefill.as_ref())
+            .filter(|(k, _)| *k == key);
+        if let Some((_, state)) = cached {
+            #[cfg(feature = "breeze-profile")]
+            {
+                self.profile.prefill_hits += 1;
+            }
+            return Ok(state.clone());
+        }
+        let prompt = self.model.prompt(
+            &self.segments[self.segment],
+            self.options.instructions.as_deref(),
+            self.reference.as_ref(),
+            self.control,
+        )?;
+        mark!(self.profile, "text");
+        let mut cache = self.model.backbone.cache();
+        let hidden = last(
+            self.model
+                .backbone
+                .forward(prompt, &mut cache, self.control)?,
+        )?;
+        mark!(self.profile, "prefill");
+        let mut uncond_cache = self.model.backbone.cache();
+        let uncond = if self.options.instructions.is_some() && self.options.cfg_scale != 1. {
+            let prompt = self.model.prompt(
+                &self.segments[self.segment],
+                None,
+                self.reference.as_ref(),
+                self.control,
+            )?;
+            mark!(self.profile, "text");
+            let hidden = last(self.model.backbone.forward(
+                prompt,
+                &mut uncond_cache,
+                self.control,
+            )?)?;
+            mark!(self.profile, "prefill");
+            Some(hidden)
+        } else {
+            None
+        };
+        let state = PromptState {
+            cache,
+            uncond_cache,
+            hidden,
+            uncond,
+        };
+        if let Some(voice) = self.reference.as_ref().and(self.model.voice.as_mut()) {
+            self.control.check()?;
+            voice.prefill = (state.bytes() <= MAX_PREFILL_BYTES).then(|| (key, state.clone()));
+        }
+        Ok(state)
+    }
+
     fn step(&mut self) -> Result<TtsStep> {
         mark!(self.profile, "other");
         self.control.check()?;
@@ -674,52 +839,38 @@ impl Session<'_> {
         }
         if self.generation.is_none() {
             self.model.codec.reset_stream();
-            let prompt = self.model.prompt(
-                &self.segments[self.segment],
-                self.options.instructions.as_deref(),
-                self.reference.as_ref(),
-                self.control,
-            )?;
-            mark!(self.profile, "text");
-            let mut cache = self.model.backbone.cache();
-            let hidden = last(
-                self.model
-                    .backbone
-                    .forward(prompt, &mut cache, self.control)?,
-            )?;
-            mark!(self.profile, "prefill");
-            let mut uncond_cache = self.model.backbone.cache();
-            let uncond = if self.options.instructions.is_some() && self.options.cfg_scale != 1. {
-                let prompt = self.model.prompt(
-                    &self.segments[self.segment],
-                    None,
-                    self.reference.as_ref(),
-                    self.control,
-                )?;
-                mark!(self.profile, "text");
-                let hidden = last(self.model.backbone.forward(
-                    prompt,
-                    &mut uncond_cache,
-                    self.control,
-                )?)?;
-                mark!(self.profile, "prefill");
-                Some(hidden)
-            } else {
-                None
-            };
+            let state = self.prefill()?;
             self.generation = Some(Generation {
-                cache,
-                uncond_cache,
-                hidden,
-                uncond,
+                state,
+                previous: None,
                 frames: 0,
                 pending: Vec::new(),
             });
             return Ok(TtsStep::Progress);
         }
         let g = self.generation.as_mut().unwrap();
-        let mut logits = self.model.head.forward(&g.hidden)?;
-        if let Some(u) = &g.uncond {
+        // The next backbone state is only needed to sample the next frame.
+        // Let a complete chunk reach the caller before doing this work.
+        if let Some(frame) = g.previous.take() {
+            let codes = Array::try_from((frame.as_slice(), [1, 1, 16]))?;
+            let embeds = self.model.audio_embedding(&codes)?;
+            g.state.hidden = last(self.model.backbone.forward(
+                embeds.clone(),
+                &mut g.state.cache,
+                self.control,
+            )?)?;
+            mark!(self.profile, "backbone_cond");
+            if g.state.uncond.is_some() {
+                g.state.uncond = Some(last(self.model.backbone.forward(
+                    embeds,
+                    &mut g.state.uncond_cache,
+                    self.control,
+                )?)?);
+                mark!(self.profile, "backbone_uncond");
+            }
+        }
+        let mut logits = self.model.head.forward(&g.state.hidden)?;
+        if let Some(u) = &g.state.uncond {
             logits = guided(
                 &logits,
                 &self.model.head.forward(u)?,
@@ -775,22 +926,7 @@ impl Session<'_> {
         )?;
         g.frames += 1;
         g.pending.extend_from_slice(&frame);
-        let codes = Array::try_from((frame.as_slice(), [1, 1, 16]))?;
-        let embeds = self.model.audio_embedding(&codes)?;
-        g.hidden = last(self.model.backbone.forward(
-            embeds.clone(),
-            &mut g.cache,
-            self.control,
-        )?)?;
-        mark!(self.profile, "backbone_cond");
-        if g.uncond.is_some() {
-            g.uncond = Some(last(self.model.backbone.forward(
-                embeds,
-                &mut g.uncond_cache,
-                self.control,
-            )?)?);
-            mark!(self.profile, "backbone_uncond");
-        }
+        g.previous = Some(frame);
         if g.pending.len() >= 16 * 4 {
             let codes =
                 Array::try_from((g.pending.as_slice(), [1, (g.pending.len() / 16) as i32, 16]))?;

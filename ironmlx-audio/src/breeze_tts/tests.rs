@@ -484,3 +484,113 @@ fn real_depth_cfg_parity() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cache_keys_distinguish_voice_and_prompt_inputs() {
+    let mut pcm = PcmBuffer {
+        format: PcmFormat {
+            sample_rate: 24000,
+            channels: 1,
+        },
+        samples: vec![0., 0.1, 0., -0.1],
+    };
+    let key = voice_key(&pcm, "hello");
+    assert_ne!(key, voice_key(&pcm, "world"));
+    pcm.format.sample_rate = 22050;
+    assert_ne!(key, voice_key(&pcm, "hello"));
+    pcm.format.sample_rate = 24000;
+    pcm.format.channels = 2;
+    assert_ne!(key, voice_key(&pcm, "hello"));
+    pcm.format.channels = 1;
+    pcm.samples[1] += 0.01;
+    assert_ne!(key, voice_key(&pcm, "hello"));
+
+    let mut opts = BreezeOptions {
+        instructions: Some("calm".into()),
+        cfg_scale: 1.6,
+        ..Default::default()
+    };
+    let key = prompt_key("hello", &opts);
+    assert_ne!(key, prompt_key("world", &opts));
+    opts.temperature = 0.;
+    opts.cfg_scale = 2.;
+    assert_eq!(key, prompt_key("hello", &opts));
+    opts.cfg_scale = 1.;
+    assert_ne!(key, prompt_key("hello", &opts));
+    opts.cfg_scale = 1.6;
+    opts.instructions = Some("soft".into());
+    assert_ne!(key, prompt_key("hello", &opts));
+}
+
+#[test]
+#[ignore = "requires IRONMLX_BREEZE_SNAPSHOT"]
+fn cached_voice_switch_and_cancel() -> anyhow::Result<()> {
+    init();
+    let path = PathBuf::from(std::env::var("IRONMLX_BREEZE_SNAPSHOT")?);
+    let mut model = BreezeTts::load(&path, 600 * 24000)?;
+    let control = Control(Cell::new(false));
+    let request = |level: f32, text: &str| TtsRequest {
+        text: text.into(),
+        reference: PcmBuffer {
+            format: PcmFormat {
+                sample_rate: 24000,
+                channels: 1,
+            },
+            samples: (0..24000).map(|i| level * (i as f32 * 0.1).sin()).collect(),
+        },
+        language: Language::Auto,
+        seed: Some(36),
+        output_policy: OutputPolicy::Chunks,
+        breeze: Some(BreezeOptions {
+            instructions: Some("Speak softly.".into()),
+            ref_text: Some("Good morning.".into()),
+            cfg_scale: 1.6,
+            ..Default::default()
+        }),
+    };
+    let first = |model: &mut BreezeTts, level, text: &str| -> anyhow::Result<Vec<u32>> {
+        let mut session = model.start(request(level, text), &control)?;
+        loop {
+            match session.advance()? {
+                TtsStep::Progress => {}
+                TtsStep::Audio(c) => {
+                    return Ok(c.pcm.samples.into_iter().map(f32::to_bits).collect())
+                }
+                TtsStep::Finished(_) => anyhow::bail!("expected a waveform"),
+            }
+        }
+    };
+    let baseline = first(&mut model, 0.2, "Welcome back.")?;
+    let voice = model.voice.as_ref().unwrap();
+    let key = voice.key;
+    let (prompt, state) = voice.prefill.as_ref().unwrap();
+    let prompt = *prompt;
+    let length = state.cache[0].as_ref().unwrap().0.shape_at(2);
+    {
+        let mut session = model.start(request(0.2, "Welcome back."), &control)?;
+        assert!(matches!(session.advance()?, TtsStep::Progress));
+        control.0.set(true);
+        assert!(matches!(session.advance(), Err(AudioError::Cancelled)));
+        control.0.set(false);
+    }
+    assert_eq!(first(&mut model, 0.2, "Welcome back.")?, baseline);
+    let voice = model.voice.as_ref().unwrap();
+    assert_eq!(
+        voice.prefill.as_ref().unwrap().1.cache[0]
+            .as_ref()
+            .unwrap()
+            .0
+            .shape_at(2),
+        length
+    );
+    first(&mut model, 0.2, "See you later.")?;
+    let voice = model.voice.as_ref().unwrap();
+    assert_eq!(voice.key, key);
+    assert_ne!(voice.prefill.as_ref().unwrap().0, prompt);
+    drop(model.start(request(0.3, "Welcome back."), &control)?);
+    let voice = model.voice.as_ref().unwrap();
+    assert_ne!(voice.key, key);
+    assert!(voice.prefill.is_none());
+    assert_eq!(first(&mut model, 0.2, "Welcome back.")?, baseline);
+    Ok(())
+}
