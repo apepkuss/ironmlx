@@ -434,6 +434,15 @@ Each `depth_cfg` profile call covers both rows. At the default group size,
 initialization and 15 codebook steps require 16 layer-group evaluations per
 frame, down from 32 across `depth_cond` and `depth_uncond` for serial CFG.
 
+Only the first codebook can signal EOS. Read that ID immediately and pass
+each subsequent lazy ID to the next depth embedding in sampling order.
+A negative ID flags non-finite logits. Embedding lookups use a safe index
+until frame validation rejects the entire frame before backbone or codec use.
+This reduces sampling readbacks from 32 to two per frame. In profiles,
+`heads_and_validation` measures graph construction and `sampling` includes
+the initial EOS read. Deferred work runs in the next depth pass or in
+`frame_readback`. Compare the combined time across these stages.
+
 Streaming emits waveform after every four code frames (320 ms of generated
 audio), preserving convolution history, transposed-convolution overlap and codec
 attention state. This duration describes chunk size, not wall-clock latency.

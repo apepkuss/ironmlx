@@ -68,6 +68,8 @@ fn options_and_reserved_sampling() {
             #[cfg(feature = "breeze-profile")]
             &mut profile::Profile::new().unwrap()
         )
+        .unwrap()
+        .item::<i32>()
         .unwrap(),
         7
     );
@@ -79,6 +81,51 @@ fn options_and_reserved_sampling() {
     o = BreezeOptions::default();
     o.instructions = Some(" ".into());
     assert!(o.validate().is_err());
+}
+
+#[test]
+fn deferred_depth_sampling_preserves_draws_and_rejects_invalid_frames() -> anyhow::Result<()> {
+    init();
+    let logits = (0..2051)
+        .map(|i| ((i % 47) as f32 * 0.17).cos())
+        .collect::<Vec<_>>();
+    let x = Array::try_from((logits.as_slice(), [2051]))?;
+    for (temperature, top_k, top_p) in [(0., 0, 1.), (0.68, 50, 1.), (0.9, 0, 0.8)] {
+        let options = BreezeOptions {
+            temperature,
+            top_k,
+            top_p,
+            ..Default::default()
+        };
+        let draw = |input: &Array, key: &mut Array| {
+            sample(
+                input,
+                false,
+                &options,
+                key,
+                #[cfg(feature = "breeze-profile")]
+                &mut profile::Profile::new()?,
+            )
+        };
+        let mut eager = mlx::random::key(36)?;
+        let mut lazy = mlx::random::key(36)?;
+        let mut expected = vec![7];
+        let mut ids = vec![Array::try_from((&[7i32][..], []))?];
+        for _ in 0..15 {
+            expected.push(draw(&x, &mut eager)?.item::<i32>()?);
+            ids.push(draw(&x, &mut lazy)?);
+        }
+        assert_eq!(read_frame(&ids)?, expected);
+        assert_eq!(lazy.to_vec::<u32>()?, eager.to_vec::<u32>()?);
+        let mut bad = logits.clone();
+        bad[2047] = f32::NAN;
+        ids[3] = draw(&Array::try_from((bad.as_slice(), [2051]))?, &mut lazy)?;
+        assert!(read_frame(&ids)
+            .unwrap_err()
+            .to_string()
+            .contains("non-finite Breeze logits"));
+    }
+    Ok(())
 }
 #[test]
 fn local_mask_is_bidirectional_and_bounded() {

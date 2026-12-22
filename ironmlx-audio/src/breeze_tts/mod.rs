@@ -320,10 +320,17 @@ impl BreezeTts {
                 serial_cache = Some(uc);
             }
         }
-        let mut codes = vec![first];
+        // Consume each lazy ID in the next depth pass. Only the first code
+        // can be EOS, so the remaining IDs can be checked together before
+        // the frame reaches the backbone or audio codec.
+        let zero = Array::try_from((&[0i32][..], []))?;
+        let mut codes = Vec::with_capacity(16);
+        codes.push(Array::try_from((&[first][..], []))?);
         for i in 0..15 {
             control.check()?;
-            let ids = Array::try_from((&[codes[i] + i as i32 * 2051][..], [1, 1]))?;
+            // Never use an invalid-logit sentinel as an embedding index.
+            let offset = Array::try_from((&[i as i32 * 2051][..], [1, 1]))?;
+            let ids = ops::add(&ops::maximum(&codes[i], &zero)?, &offset)?;
             let input = self.depth_proj.forward(&self.depth_embed.forward(&ids)?)?;
             let head = self
                 .depth_head
@@ -359,12 +366,19 @@ impl BreezeTts {
             )?);
             mark!(profile, "sampling");
         }
+        let codes = read_frame(&codes)?;
+        mark!(profile, "frame_readback");
         #[cfg(feature = "breeze-profile")]
         {
             profile.depth_layer_evals += evals;
         }
         Ok(codes)
     }
+}
+fn read_frame(ids: &[Array]) -> Result<Vec<i32>> {
+    let codes = ops::stack(&ids.iter().collect::<Vec<_>>(), 0)?.to_vec::<i32>()?;
+    ensure!(codes.iter().all(|&id| id >= 0), "non-finite Breeze logits");
+    Ok(codes)
 }
 fn guided(cond: &Array, uncond: &Array, scale_value: f32) -> Result<Array> {
     Ok(ops::add(
@@ -378,7 +392,7 @@ fn sample(
     options: &BreezeOptions,
     key: &mut Array,
     #[cfg(feature = "breeze-profile")] profile: &mut profile::Profile,
-) -> Result<i32> {
+) -> Result<Array> {
     let width = if eos { 2052 } else { 2051 };
     let logits = logits.reshape([width])?.astype(Dtype::Float32)?;
     let mask: Vec<f32> = (0..width)
@@ -391,13 +405,16 @@ fn sample(
         })
         .collect();
     let mut logits = ops::add(&logits, &Array::try_from((mask.as_slice(), [width]))?)?;
-    ensure!(
-        ops::all(&ops::isfinite(&logits.slice([0], [2048])?)?, 0, false)?.item::<bool>()?,
-        "non-finite Breeze logits"
-    );
+    let finite = ops::all(&ops::isfinite(&logits.slice([0], [2048])?)?, 0, false)?;
     mark!(profile, "heads_and_validation");
+    // Carry validation with the sampled ID instead of forcing a separate
+    // synchronization for the flag. A negative code cannot be sampled.
+    let checked = |id: Array| -> Result<Array> {
+        let invalid = Array::try_from((&[-1i32][..], []))?;
+        Ok(ops::where_(&finite, &id.astype(Dtype::Int32)?, &invalid)?)
+    };
     if options.temperature == 0. {
-        return Ok(logits.argmax(-1, false)?.item::<u32>()? as i32);
+        return checked(logits.argmax(-1, false)?);
     }
     logits = scale(&logits, options.temperature.recip())?;
     // Sorting in ascending order follows mlx-lm's top-p sampler.
@@ -422,7 +439,7 @@ fn sample(
     let (next, draw) = mlx::random::split(key)?;
     *key = next;
     let sampled = mlx::random::categorical(&sorted).key(&draw).sample()?;
-    Ok(ops::take(&indices, &sampled, 0)?.item::<u32>()? as i32)
+    checked(ops::take(&indices, &sampled, 0)?)
 }
 struct Generation {
     cache: Cache,
@@ -716,7 +733,9 @@ impl Session<'_> {
             &mut self.key,
             #[cfg(feature = "breeze-profile")]
             &mut self.profile,
-        )?;
+        )?
+        .item::<i32>()?;
+        ensure!(first >= 0, "non-finite Breeze logits");
         mark!(self.profile, "sampling");
         if first == 2051 {
             mark!(self.profile, "other");

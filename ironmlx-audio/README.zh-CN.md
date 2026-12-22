@@ -419,9 +419,18 @@ python3 scripts/benchmark_breeze_tts.py --baseline "$OUT/baseline" --profile "$O
 `stages` 从模型 start 到合成完成，`first_pcm` 只到首个波形块生成。
 `reference_setup` 含参考编码与请求准备，`text` 和 `prefill` 含两路提示词准备和预填充。
 `depth_*` 和 `backbone_*` 分别是帧内码本解码、跨帧主干更新。
-`heads_and_validation` 到有限值检查读回为止，`sampling` 从该检查后到采样 ID 读回，
+`heads_and_validation` 统计输出头、保留码掩码和有限值检查的建图时间。
+`sampling` 统计采样建图，首个码本还包括结束标记判断所需的标量读回。
+其余 15 个码本的采样随下一次 Depth 前向或帧末读回求值。
+`frame_readback` 每帧一次，包含尚未执行的算子、整帧 ID 读回和校验。
 `codec_pcm` 包括波形解码和 PCM 入队。`other` 包括两次 advance 之间的运行时等待。
 计时沿用现有 MLX 求值边界，惰性算子可能在后一阶段执行。墙钟占比不能直接解释为 GPU 内核占比。
+
+每帧只有首个码本可以产生结束标记。其余码本按原顺序采样，直接用上一个 ID
+构建下一次嵌入查找，最后一次读回整帧。非有限的有效区 logits 会产生负值标记。
+嵌入查找使用安全索引，帧末校验会在更新 Backbone 或解码音频前拒绝异常帧。
+因此采样相关的主机读回从每帧 32 次降至 2 次。跨版本比较应同时看完整请求和
+包含 Depth、输出头、采样及帧末读回的合计耗时。
 
 ### Depth Decoder 分组求值
 
