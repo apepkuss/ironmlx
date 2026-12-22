@@ -2,6 +2,15 @@
 //! and Qwen3-TTS codec. No external inference process is used.
 mod codec;
 mod config;
+#[cfg(feature = "breeze-profile")]
+mod profile;
+
+macro_rules! mark {
+    ($timer:expr, $name:literal) => {
+        #[cfg(feature = "breeze-profile")]
+        $timer.mark($name);
+    };
+}
 mod transformer;
 use crate::{
     AudioError, Language, OutputPolicy, PcmBuffer, PcmChunk, PcmFormat, SessionControl,
@@ -266,21 +275,25 @@ impl BreezeTts {
     fn depth_frame(
         &self,
         first: i32,
-        hidden: &Array,
-        uncond: Option<&Array>,
+        generation: &Generation,
         options: &BreezeOptions,
         key: &mut Array,
         control: &dyn SessionControl,
+        #[cfg(feature = "breeze-profile")] profile: &mut profile::Profile,
     ) -> Result<Vec<i32>> {
+        let hidden = &generation.hidden;
+        let uncond = generation.uncond.as_ref();
         let mut cache = self.depth.cache();
         let mut uc = self.depth.cache();
         self.depth
             .forward(self.depth_proj.forward(hidden)?, &mut cache, control)?
             .eval()?;
+        mark!(profile, "depth_cond");
         if let Some(u) = uncond {
             self.depth
                 .forward(self.depth_proj.forward(u)?, &mut uc, control)?
                 .eval()?;
+            mark!(profile, "depth_uncond");
         }
         let mut codes = vec![first];
         for i in 0..15 {
@@ -288,6 +301,7 @@ impl BreezeTts {
             let ids = Array::try_from((&[codes[i] + i as i32 * 2051][..], [1, 1]))?;
             let input = self.depth_proj.forward(&self.depth_embed.forward(&ids)?)?;
             let h = self.depth.forward(input.clone(), &mut cache, control)?;
+            mark!(profile, "depth_cond");
             let head = self
                 .depth_head
                 .slice([i as i32, 0, 0], [i as i32 + 1, 1024, 2051])?
@@ -295,9 +309,18 @@ impl BreezeTts {
             let mut logits = ops::matmul(&h, &head)?;
             if uncond.is_some() {
                 let u = ops::matmul(&self.depth.forward(input, &mut uc, control)?, &head)?;
+                mark!(profile, "depth_uncond");
                 logits = guided(&logits, &u, options.cfg_scale)?;
             }
-            codes.push(sample(&logits, false, options, key)?);
+            codes.push(sample(
+                &logits,
+                false,
+                options,
+                key,
+                #[cfg(feature = "breeze-profile")]
+                profile,
+            )?);
+            mark!(profile, "sampling");
         }
         Ok(codes)
     }
@@ -308,7 +331,13 @@ fn guided(cond: &Array, uncond: &Array, scale_value: f32) -> Result<Array> {
         &scale(&ops::subtract(cond, uncond)?, scale_value)?,
     )?)
 }
-fn sample(logits: &Array, eos: bool, options: &BreezeOptions, key: &mut Array) -> Result<i32> {
+fn sample(
+    logits: &Array,
+    eos: bool,
+    options: &BreezeOptions,
+    key: &mut Array,
+    #[cfg(feature = "breeze-profile")] profile: &mut profile::Profile,
+) -> Result<i32> {
     let width = if eos { 2052 } else { 2051 };
     let logits = logits.reshape([width])?.astype(Dtype::Float32)?;
     let mask: Vec<f32> = (0..width)
@@ -325,6 +354,7 @@ fn sample(logits: &Array, eos: bool, options: &BreezeOptions, key: &mut Array) -
         ops::all(&ops::isfinite(&logits.slice([0], [2048])?)?, 0, false)?.item::<bool>()?,
         "non-finite Breeze logits"
     );
+    mark!(profile, "heads_and_validation");
     if options.temperature == 0. {
         return Ok(logits.argmax(-1, false)?.item::<u32>()? as i32);
     }
@@ -364,6 +394,8 @@ struct Generation {
 struct Session<'a> {
     model: &'a mut BreezeTts,
     control: &'a dyn SessionControl,
+    #[cfg(feature = "breeze-profile")]
+    profile: profile::Profile,
     options: BreezeOptions,
     segments: Vec<String>,
     segment: usize,
@@ -388,6 +420,8 @@ impl TtsModel for BreezeTts {
         request: TtsRequest,
         control: &'a dyn SessionControl,
     ) -> crate::Result<Box<dyn TtsSession + 'a>> {
+        #[cfg(feature = "breeze-profile")]
+        let mut profile = profile::Profile::new();
         let prepare = || -> Result<_> {
             control.check()?;
             let options = request.breeze.unwrap_or_default();
@@ -469,6 +503,7 @@ impl TtsModel for BreezeTts {
             Ok(e) => e,
             Err(e) => crate::error::invalid("breeze", format!("{e:#}")),
         })?;
+        mark!(profile, "reference_setup");
         self.codec.reset_stream();
         let seed = seed.unwrap_or_else(|| {
             std::time::SystemTime::now()
@@ -478,6 +513,8 @@ impl TtsModel for BreezeTts {
         });
         Ok(Box::new(Session {
             model: self,
+            #[cfg(feature = "breeze-profile")]
+            profile,
             control,
             options,
             segments,
@@ -543,6 +580,7 @@ impl Session<'_> {
         Ok(())
     }
     fn step(&mut self) -> Result<TtsStep> {
+        mark!(self.profile, "other");
         self.control.check()?;
         if let Some(c) = self.output.pop_front() {
             return Ok(TtsStep::Audio(c));
@@ -564,6 +602,8 @@ impl Session<'_> {
                 return self.step();
             }
             self.finished = true;
+            #[cfg(feature = "breeze-profile")]
+            self.profile.finish(self.total);
             return Ok(TtsStep::Finished(TtsSummary {
                 total_frames: self.total,
                 segments: self.segments.len(),
@@ -582,12 +622,14 @@ impl Session<'_> {
                 self.reference.as_ref(),
                 self.control,
             )?;
+            mark!(self.profile, "text");
             let mut cache = self.model.backbone.cache();
             let hidden = last(
                 self.model
                     .backbone
                     .forward(prompt, &mut cache, self.control)?,
             )?;
+            mark!(self.profile, "prefill");
             let mut uncond_cache = self.model.backbone.cache();
             let uncond = if self.options.instructions.is_some() && self.options.cfg_scale != 1. {
                 let prompt = self.model.prompt(
@@ -596,11 +638,14 @@ impl Session<'_> {
                     self.reference.as_ref(),
                     self.control,
                 )?;
-                Some(last(self.model.backbone.forward(
+                mark!(self.profile, "text");
+                let hidden = last(self.model.backbone.forward(
                     prompt,
                     &mut uncond_cache,
                     self.control,
-                )?)?)
+                )?)?;
+                mark!(self.profile, "prefill");
+                Some(hidden)
             } else {
                 None
             };
@@ -623,8 +668,17 @@ impl Session<'_> {
                 self.options.cfg_scale,
             )?;
         }
-        let first = sample(&logits, true, &self.options, &mut self.key)?;
+        let first = sample(
+            &logits,
+            true,
+            &self.options,
+            &mut self.key,
+            #[cfg(feature = "breeze-profile")]
+            &mut self.profile,
+        )?;
+        mark!(self.profile, "sampling");
         if first == 2051 {
+            mark!(self.profile, "other");
             let g = self.generation.take().unwrap();
             ensure!(g.frames > 0, "Breeze returned EOS before any audio frame");
             if !g.pending.is_empty() {
@@ -639,6 +693,9 @@ impl Session<'_> {
                     .astype(Dtype::Float32)?
                     .to_vec::<f32>()?;
                 self.emit(audio)?;
+                mark!(self.profile, "codec_pcm");
+                #[cfg(feature = "breeze-profile")]
+                self.profile.first_pcm();
             }
             self.model.codec.reset_stream();
             self.segment += 1;
@@ -649,11 +706,12 @@ impl Session<'_> {
         }
         let frame = self.model.depth_frame(
             first,
-            &g.hidden,
-            g.uncond.as_ref(),
+            g,
             &self.options,
             &mut self.key,
             self.control,
+            #[cfg(feature = "breeze-profile")]
+            &mut self.profile,
         )?;
         g.frames += 1;
         g.pending.extend_from_slice(&frame);
@@ -664,12 +722,14 @@ impl Session<'_> {
             &mut g.cache,
             self.control,
         )?)?;
+        mark!(self.profile, "backbone_cond");
         if g.uncond.is_some() {
             g.uncond = Some(last(self.model.backbone.forward(
                 embeds,
                 &mut g.uncond_cache,
                 self.control,
             )?)?);
+            mark!(self.profile, "backbone_uncond");
         }
         if g.pending.len() >= 16 * 4 {
             let codes =
@@ -682,6 +742,9 @@ impl Session<'_> {
                 .astype(Dtype::Float32)?
                 .to_vec::<f32>()?;
             self.emit(audio)?;
+            mark!(self.profile, "codec_pcm");
+            #[cfg(feature = "breeze-profile")]
+            self.profile.first_pcm();
         }
         Ok(TtsStep::Progress)
     }

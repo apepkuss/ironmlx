@@ -9,6 +9,10 @@ repository.workspace = true
 description = "Native audio model resources, signal processing, and speech inference contracts"
 publish = false
 
+[features]
+# Emit one timing record per completed synthesis to stderr (benchmarks only).
+breeze-profile = []
+
 [dependencies]
 earshot = "=1.2.2"
 ironmlx-core = { path = "../ironmlx-core" }

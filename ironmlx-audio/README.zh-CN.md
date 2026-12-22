@@ -372,3 +372,51 @@ MLX_ENABLE_TF32=0 cargo test -p ironmlx-audio --lib breeze_tts::tests::real_synt
 固定版本的 Python 基线生成方式见[离线音频工具](tools/README.zh-CN.md#breeze-网络数值对齐)。
 网络对齐检查中英文 token ID、文本投影、主干 logits、全部十五个 depth head
 和缓存后的下一帧输出。这些检查验证数值一致性，不代表主观音质或端到端延迟保证。
+
+### Breeze 分阶段计时
+
+在工作区根目录运行 [benchmark_breeze_tts.py](../scripts/benchmark_breeze_tts.py)。
+准备本地 MLX 安装目录、Breeze 快照、参考 WAV 及与之匹配的文字稿。
+两套 Release 服务分别使用临时目录、独立音色配置和自动选择的回环端口。
+请预留同时驻留两份模型的内存。脚本串行发请求，先让两套服务各合成一次首条输入预热，
+再交替执行 AB 和 BA。每对必须有相同的 PCM SHA-256。只在基准构建中启用
+`breeze-profile`，会在标准错误输出中为每条完成的合成写一行 `BREEZE_PROFILE` JSON。
+
+```sh
+export MLX_DIR=/path/to/mlx-install
+export SNAPSHOT=/path/to/breeze/snapshot
+export REFERENCE=/path/to/reference.wav
+export OUT=/path/to/new-evidence
+mkdir -p "$OUT"
+cargo build --release -p ironmlx
+cp target/release/ironmlx "$OUT/baseline"
+cargo build --release -p ironmlx --features ironmlx-audio/breeze-profile
+cp target/release/ironmlx "$OUT/profile"
+python3 scripts/benchmark_breeze_tts.py --baseline "$OUT/baseline" --profile "$OUT/profile" \
+  --metallib "$MLX_DIR/lib/mlx.metallib" --snapshot "$SNAPSHOT" \
+  --cases cases.json --reference "$REFERENCE" --out "$OUT/paired" --runs 2
+```
+
+`cases.json` 示例中需要替换参考文件的 SHA-256 和文字稿。请求使用同一模型、音色、固定种子和流式 PCM。
+脚本将配置原样复制到结果目录。
+
+```json
+{
+  "ref_sha256": "<sha256>",
+  "voice": {"id":"test-zh","name":"Test","language":"zh-CN","ref_text":"替换为参考录音的文字稿"},
+  "requests": {
+    "flight": {"model":"mlx-community/Breeze-TTS-2-mlx","voice":"test-zh","input":"上午十点四十分起飞。","instructions":"温柔自然的女声","seed":36,"temperature":0.68,"cfg_scale":1.6,"stream":true,"response_format":"pcm"}
+  }
+}
+```
+
+`runs.jsonl` 记录每次 HTTP 请求的逐次读取时间和累计字节数。24 kHz 单声道 s16le
+每秒 48,000 字节。网络读取可能拆分同一波形块。RTF 为请求到 EOF 的墙钟时长除以音频时长。
+`summary.json` 排除预热，按累计纳秒数计算各阶段占比，同时保留每个用例的统计和计时扰动。
+
+`stages` 从模型 start 到合成完成，`first_pcm` 只到首个波形块生成。
+`reference_setup` 含参考编码与请求准备，`text` 和 `prefill` 含两路提示词准备和预填充。
+`depth_*` 和 `backbone_*` 分别是帧内码本解码、跨帧主干更新。
+`heads_and_validation` 到有限值检查读回为止，`sampling` 从该检查后到采样 ID 读回，
+`codec_pcm` 包括波形解码和 PCM 入队。`other` 包括两次 advance 之间的运行时等待。
+计时沿用现有 MLX 求值边界，惰性算子可能在后一阶段执行。墙钟占比不能直接解释为 GPU 内核占比。

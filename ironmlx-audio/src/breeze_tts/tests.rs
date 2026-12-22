@@ -59,7 +59,18 @@ fn options_and_reserved_sampling() {
     logits[7] = 10.;
     let mut key = mlx::random::key(1).unwrap();
     let a = Array::try_from((logits.as_slice(), [2052])).unwrap();
-    assert_eq!(sample(&a, true, &o, &mut key).unwrap(), 7);
+    assert_eq!(
+        sample(
+            &a,
+            true,
+            &o,
+            &mut key,
+            #[cfg(feature = "breeze-profile")]
+            &mut profile::Profile::new()
+        )
+        .unwrap(),
+        7
+    );
     o.cfg_scale = f32::NAN;
     assert!(o.validate().is_err());
     o = BreezeOptions::default();
