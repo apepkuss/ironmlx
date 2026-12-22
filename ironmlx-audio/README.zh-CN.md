@@ -366,6 +366,8 @@ export IRONMLX_BREEZE_SNAPSHOT=/absolute/path/to/model/snapshot
 export IRONMLX_BREEZE_REFERENCE=/absolute/path/to/network-reference.safetensors
 MLX_ENABLE_TF32=0 cargo test -p ironmlx-audio --lib breeze_tts::tests::real_network_parity -- --ignored --nocapture
 MLX_ENABLE_TF32=0 cargo test -p ironmlx-audio --lib breeze_tts::tests::real_synthesis_acceptance -- --ignored --nocapture
+# 仅限 BF16 和 Metal
+MLX_ENABLE_TF32=0 cargo test --release -p ironmlx-audio --lib breeze_tts::tests::real_depth_cfg_parity -- --ignored --exact --test-threads=1
 ```
 
 每种精度分别运行上述命令。设置 `IRONMLX_BREEZE_OUTPUT` 可保存合成 WAV 证据。
@@ -428,6 +430,15 @@ Depth Decoder 默认每 12 层同步求值一次，即每次前向计算到末�
 归一化求值与采样流程保持不变。仅 `breeze-profile` 构建支持通过
 `IRONMLX_BREEZE_DEPTH_GROUP` 改变分组大小，可选 1、2、4、6、12，默认同为 12。
 
+在 GPU 上使用 BF16 权重且启用双分支 CFG 时，Depth Decoder 将同一位置的条件分支
+和无条件分支合成一个批次。两行共享投影权重读取，分别保留 KV 历史。投影内核沿用
+单行的累加顺序，输出头仍分开计算。15 个码本依次采样。CPU、量化模型和单分支
+请求保留原路径。Backbone 的两条提示词长度可能不同，仍分别处理。
+
+计时中的 `depth_cfg` 每次代表两条分支共同完成一次前向。默认每 12 层求值时，
+每帧有 1 次初始化和 15 次码本前向，合批后共 16 次层组求值。串行双分支共 32 次，
+分别计入 `depth_cond` 和 `depth_uncond`。
+
 用上节准备的同一份计时版和输入文件运行以下命令。脚本会同时加载五份模型，
 分别使用独立的回环端口，依次发送请求。在第一份文本上各预热一次，每换一个文本
 轮换分组顺序，第二轮反向执行。请指定新的输出目录并为原始 PCM 预留空间。
@@ -439,7 +450,7 @@ python3 scripts/benchmark_breeze_tts.py --depth-groups --profile "$OUT/profile" 
 ```
 
 `depth_group` 记录分组大小。`depth_layer_evals` 只统计每组末端实际调用的
-`eval()`，不含初始化后的归一化，也不代表 Metal 提交次数。脚本按两条分支实际
+`eval()`，不含初始化后的归一化，也不代表 Metal 提交次数。脚本按实际批次
 前向次数校验计数，并对每组和同轮逐层基线的完整 PCM 逐字节比较。发现差异即报错，
 保留原始样本。`runs.jsonl` 记录逐次计时、内存快照、音频文件名和 SHA-256。
 `summary.json` 按组汇总热请求的首字节和 RTF 中位数，以及该服务的 MLX 峰值分配。

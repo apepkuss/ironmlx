@@ -371,3 +371,69 @@ fn real_synthesis_acceptance() {
         Err(AudioError::Cancelled)
     ));
 }
+
+#[test]
+#[ignore = "requires IRONMLX_BREEZE_SNAPSHOT (BF16) and Metal"]
+fn real_depth_cfg_parity() -> anyhow::Result<()> {
+    init();
+    let path = PathBuf::from(std::env::var("IRONMLX_BREEZE_SNAPSHOT")?);
+    let model = BreezeTts::load(&path, 600 * 24000)?;
+    assert!(model.config.quantization.is_none());
+    assert_eq!(mlx::default_device().device_type, mlx::DeviceType::Gpu);
+    let c = Control(Cell::new(false));
+    let stack = &model.depth;
+    let (mut cond, mut uncond, mut paired) = (stack.cache(), stack.cache(), stack.cache());
+    let forward =
+        |x, cache: &mut Cache| stack.forward_grouped(x, cache, &c, DEFAULT_DEPTH_GROUP, || {});
+    // Distinct initial histories, then the same sampled prefix in both rows.
+    let hidden = (0..4096)
+        .map(|i| (i as f32 * 0.213).sin() + (i as f32 * 0.64).cos())
+        .collect::<Vec<_>>();
+    let h = Array::try_from((hidden.as_slice(), [2, 1, 2048]))?.astype(Dtype::Bfloat16)?;
+    let mut a = model
+        .depth_proj
+        .forward(&h.slice([0, 0, 0], [1, 1, 2048])?)?;
+    let mut b = model
+        .depth_proj
+        .forward(&h.slice([1, 0, 0], [2, 1, 2048])?)?;
+    for pos in 0..16 {
+        let pair = forward(ops::concatenate(&[&a, &b], 0)?, &mut paired)?;
+        let left = forward(a, &mut cond)?;
+        let right = forward(b, &mut uncond)?;
+        let exact =
+            |label: &str, layer: usize, x: &Array, y: &Array, both: &Array| -> anyhow::Result<()> {
+                let expected = ops::concatenate(&[x, y], 0)?;
+                assert_eq!(expected.shape(), both.shape());
+                let bits = |v: &Array| -> anyhow::Result<Vec<u32>> {
+                    Ok(v.astype(Dtype::Float32)?
+                        .to_vec::<f32>()?
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect())
+                };
+                let mismatch = bits(&expected)?
+                    .into_iter()
+                    .zip(bits(both)?)
+                    .position(|(l, r)| l != r);
+                assert_eq!(mismatch, None, "{label} at position {pos}, layer {layer}");
+                Ok(())
+            };
+        exact("hidden", paired.len(), &left, &right, &pair)?;
+        for (i, ((l, r), p)) in cond.iter().zip(&uncond).zip(&paired).enumerate() {
+            let (lk, lv) = l.as_ref().unwrap();
+            let (rk, rv) = r.as_ref().unwrap();
+            let (pk, pv) = p.as_ref().unwrap();
+            assert_eq!(pk.shape_at(2), pos + 1);
+            exact("key", i, lk, rk, pk)?;
+            exact("value", i, lv, rv, pv)?;
+        }
+        if pos < 15 {
+            let id = Array::try_from((&[pos * 2051 + 73][..], [1, 1]))?;
+            a = model.depth_proj.forward(&model.depth_embed.forward(&id)?)?;
+            b = a.clone();
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}

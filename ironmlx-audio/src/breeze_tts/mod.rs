@@ -288,7 +288,10 @@ impl BreezeTts {
         let hidden = &generation.hidden;
         let uncond = generation.uncond.as_ref();
         let mut cache = self.depth.cache();
-        let mut uc = self.depth.cache();
+        let paired = uncond.filter(|_| {
+            self.config.quantization.is_none()
+                && mlx::default_device().device_type == mlx::DeviceType::Gpu
+        });
         #[cfg(feature = "breeze-profile")]
         let group = profile.depth_group;
         #[cfg(not(feature = "breeze-profile"))]
@@ -299,29 +302,53 @@ impl BreezeTts {
                 .forward_grouped(x, cache, control, group, || evals += 1)
         };
 
-        forward(self.depth_proj.forward(hidden)?, &mut cache)?.eval()?;
-        mark!(profile, "depth_cond");
-        if let Some(u) = uncond {
-            forward(self.depth_proj.forward(u)?, &mut uc)?.eval()?;
-            mark!(profile, "depth_uncond");
+        // Batch only the two histories at the same depth position. Keep
+        // the input projections and codebook heads on their original GEMV path.
+        let initial = self.depth_proj.forward(hidden)?;
+        let mut serial_cache = None;
+        if let Some(u) = paired {
+            let both = ops::concatenate(&[&initial, &self.depth_proj.forward(u)?], 0)?;
+            forward(both, &mut cache)?.eval()?;
+            mark!(profile, "depth_cfg");
+        } else {
+            forward(initial, &mut cache)?.eval()?;
+            mark!(profile, "depth_cond");
+            if let Some(u) = uncond {
+                let mut uc = self.depth.cache();
+                forward(self.depth_proj.forward(u)?, &mut uc)?.eval()?;
+                mark!(profile, "depth_uncond");
+                serial_cache = Some(uc);
+            }
         }
         let mut codes = vec![first];
         for i in 0..15 {
             control.check()?;
             let ids = Array::try_from((&[codes[i] + i as i32 * 2051][..], [1, 1]))?;
             let input = self.depth_proj.forward(&self.depth_embed.forward(&ids)?)?;
-            let h = forward(input.clone(), &mut cache)?;
-            mark!(profile, "depth_cond");
             let head = self
                 .depth_head
                 .slice([i as i32, 0, 0], [i as i32 + 1, 1024, 2051])?
                 .reshape([1024, 2051])?;
-            let mut logits = ops::matmul(&h, &head)?;
-            if uncond.is_some() {
-                let u = ops::matmul(&forward(input, &mut uc)?, &head)?;
-                mark!(profile, "depth_uncond");
-                logits = guided(&logits, &u, options.cfg_scale)?;
-            }
+            let logits = if paired.is_some() {
+                // The sampled prefix is shared, but each row has its own KV history.
+                let both = ops::concatenate(&[&input, &input], 0)?;
+                let h = forward(both, &mut cache)?;
+                mark!(profile, "depth_cfg");
+                let cond = ops::matmul(&h.slice([0, 0, 0], [1, 1, 1024])?, &head)?;
+                let uc = ops::matmul(&h.slice([1, 0, 0], [2, 1, 1024])?, &head)?;
+                guided(&cond, &uc, options.cfg_scale)?
+            } else {
+                let h = forward(input.clone(), &mut cache)?;
+                mark!(profile, "depth_cond");
+                let cond = ops::matmul(&h, &head)?;
+                if let Some(uc) = &mut serial_cache {
+                    let u = ops::matmul(&forward(input, uc)?, &head)?;
+                    mark!(profile, "depth_uncond");
+                    guided(&cond, &u, options.cfg_scale)?
+                } else {
+                    cond
+                }
+            };
             codes.push(sample(
                 &logits,
                 false,

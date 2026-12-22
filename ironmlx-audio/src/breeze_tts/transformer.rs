@@ -5,7 +5,8 @@ use ironmlx_core::{
     nn::{activations::gelu_tanh, Linear, RmsNorm},
     weights::{WeightMap, WeightSource},
 };
-use mlx::{ops, Array, Dtype};
+use mlx::{ops, Array, Dtype, MetalKernel, Shape};
+use std::sync::OnceLock;
 
 pub(super) type Cache = Vec<Option<(Array, Array)>>;
 pub(super) fn scalar(v: f32, dtype: Dtype) -> Result<Array> {
@@ -37,6 +38,60 @@ fn linear(w: &WeightMap, p: &str, input: i32, output: i32) -> Result<Linear> {
     );
     Ok(layer)
 }
+
+// Only paired depth decoding supplies two rows. A normal two-row matmul
+// can choose GEMV-wide, whose dot-product reduction changes BF16 rounding.
+fn project(lin: &Linear, x: &Array) -> Result<Array> {
+    if x.shape_at(0) != 2 {
+        return lin.forward(x);
+    }
+    let k = lin.in_features() as i32;
+    let n = lin.out_features() as i32;
+    let params = lin.arrays();
+    // The kernel has no tail masks. Restrict it to the four dense
+    // [output, input] shapes in the current depth stack. Preserve the
+    // single-row path for other layouts (including projections with bias).
+    let weight = match params.as_slice() {
+        [w] if matches!((k, n), (1024, 256 | 1024 | 8192) | (8192, 1024))
+            && w.shape().as_slice() == [n, k]
+            && x.shape().as_slice() == [2, 1, k]
+            && x.dtype() == Dtype::Bfloat16
+            && w.dtype() == Dtype::Bfloat16 =>
+        {
+            *w
+        }
+        _ => {
+            let rows = ops::split_n(x, 2, 0)?;
+            return Ok(ops::concatenate(
+                &[&lin.forward(&rows[0])?, &lin.forward(&rows[1])?],
+                0,
+            )?);
+        }
+    };
+    static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+    if KERNEL.get().is_none() {
+        let kernel = MetalKernel::builder("ironmlx_breeze_cfg_projection")
+            .inputs(&["x", "weight"])
+            .outputs(&["out"])
+            .source(include_str!("cfg_projection.metal"))
+            .build()?;
+        let _ = KERNEL.set(kernel);
+    }
+    let mut out = KERNEL
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[x, weight])
+        .output_shapes(&[Shape::from([2, 1, n])])
+        .output_dtypes(&[Dtype::Bfloat16])
+        .template_int("K", k)
+        .template_int("N", n)
+        .grid(n * 8, 1, 1)
+        .threadgroup(128, 1, 1)
+        .dispatch()?;
+    Ok(out.take_at(0)?)
+}
+
 struct Attention {
     q: Linear,
     k: Linear,
@@ -156,17 +211,18 @@ impl Attention {
         causal: bool,
     ) -> Result<Array> {
         let shape = x.shape();
+        let batch = shape.as_slice()[0];
         let s = shape.as_slice()[1];
-        let reshape = |v: Array, h| -> Result<Array> { Ok(v.reshape([1, s, h, self.dim])?) };
-        let mut q = reshape(self.q.forward(x)?, self.heads)?;
-        let mut k = reshape(self.k.forward(x)?, self.kv)?;
+        let reshape = |v: Array, h| -> Result<Array> { Ok(v.reshape([batch, s, h, self.dim])?) };
+        let mut q = reshape(project(&self.q, x)?, self.heads)?;
+        let mut k = reshape(project(&self.k, x)?, self.kv)?;
         if let Some(n) = &self.qn {
             q = n.forward(&q)?;
             k = self.kn.as_ref().unwrap().forward(&k)?;
         }
         q = q.transpose_axes([0, 2, 1, 3])?;
         k = k.transpose_axes([0, 2, 1, 3])?;
-        let mut v = reshape(self.v.forward(x)?, self.kv)?.transpose_axes([0, 2, 1, 3])?;
+        let mut v = reshape(project(&self.v, x)?, self.kv)?.transpose_axes([0, 2, 1, 3])?;
         let offset = cache.as_ref().map_or(0, |(k, _)| k.shape().as_slice()[2]);
         let rope = |x: &Array| {
             mlx::fast::rope(
@@ -201,9 +257,10 @@ impl Attention {
         if causal {
             *cache = Some((k, v));
         }
-        self.o.forward(
+        project(
+            &self.o,
             &out.transpose_axes([0, 2, 1, 3])?
-                .reshape([1, s, self.heads * self.dim])?,
+                .reshape([batch, s, self.heads * self.dim])?,
         )
     }
 }
@@ -270,15 +327,14 @@ impl Layer {
         }
         let x = ops::add(x, &a)?;
         let z = self.n2.forward(&x)?;
-        let gate = self.gate.forward(&z)?;
+        let gate = project(&self.gate, &z)?;
         let gate = if self.text {
             gelu_tanh(&gate, ().into())?
         } else {
             ops::multiply(&gate, &gate.sigmoid()?)?
         };
-        let mut a = self
-            .down
-            .forward(&ops::multiply(&gate, &self.up.forward(&z)?)?)?;
+        let up = project(&self.up, &z)?;
+        let mut a = project(&self.down, &ops::multiply(&gate, &up)?)?;
         if let Some(n) = &self.post_mlp {
             a = n.forward(&a)?;
         }

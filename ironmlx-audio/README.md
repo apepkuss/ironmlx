@@ -423,6 +423,17 @@ five settings with byte-for-byte PCM checks, run
 [`benchmark_breeze_tts.py`](../scripts/benchmark_breeze_tts.py) with
 `--depth-groups` and the profiling binary. This loads five copies of the model.
 
+With dense BF16 weights on GPU, two-branch CFG batches the conditional and
+unconditional rows at each depth position. The projection kernel shares weight
+reads and preserves single-row accumulation order. Each row has its own KV
+history. Output heads run separately and the 15 codebooks are sampled in order.
+The backbone keeps separate prompts of potentially different lengths. CPU,
+quantized and single-branch requests keep their original execution paths.
+
+Each `depth_cfg` profile call covers both rows. At the default group size,
+initialization and 15 codebook steps require 16 layer-group evaluations per
+frame, down from 32 across `depth_cond` and `depth_uncond` for serial CFG.
+
 Streaming emits waveform after every four code frames (320 ms of generated
 audio), preserving convolution history, transposed-convolution overlap and codec
 attention state. This duration describes chunk size, not wall-clock latency.
@@ -439,6 +450,8 @@ export IRONMLX_BREEZE_SNAPSHOT=/absolute/path/to/model/snapshot
 export IRONMLX_BREEZE_REFERENCE=/absolute/path/to/network-reference.safetensors
 MLX_ENABLE_TF32=0 cargo test -p ironmlx-audio --lib breeze_tts::tests::real_network_parity -- --ignored --nocapture
 MLX_ENABLE_TF32=0 cargo test -p ironmlx-audio --lib breeze_tts::tests::real_synthesis_acceptance -- --ignored --nocapture
+# BF16 on Metal only
+MLX_ENABLE_TF32=0 cargo test --release -p ironmlx-audio --lib breeze_tts::tests::real_depth_cfg_parity -- --ignored --exact --test-threads=1
 ```
 
 Run each command once per precision variant. Set `IRONMLX_BREEZE_OUTPUT` to save

@@ -246,7 +246,7 @@ def depth_matrix(args, config, reference):
                     stages = trace["stages"]
                     forwards = sum(
                         stages.get(k, {}).get("calls", 0)
-                        for k in ("depth_cond", "depth_uncond")
+                        for k in ("depth_cond", "depth_uncond", "depth_cfg")
                     )
                     if (
                         not forwards
