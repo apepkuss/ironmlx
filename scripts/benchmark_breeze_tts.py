@@ -3,7 +3,7 @@
 
 import argparse
 import base64
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from hashlib import sha256
 import http.client
 import json
@@ -32,8 +32,8 @@ def request(port, path, body=None):
 
 
 @contextmanager
-def server(args, name, config, reference):
-    binary = getattr(args, name).resolve()
+def server(args, name, config, reference, group=None):
+    binary = (args.profile if group is not None else getattr(args, name)).resolve()
     log = args.out / f"{name}.log"
     with tempfile.TemporaryDirectory() as home, log.open("xb") as output:
         with socket.socket() as sock:
@@ -52,6 +52,9 @@ def server(args, name, config, reference):
             str(Path(home) / "voices"),
         ]
         env = dict(os.environ, HOME=home, MLX_ENABLE_TF32="0")
+        env.pop("IRONMLX_BREEZE_DEPTH_GROUP", None)
+        if group is not None:
+            env["IRONMLX_BREEZE_DEPTH_GROUP"] = str(group)
         proc = subprocess.Popen(cmd, env=env, cwd=home, stdout=output, stderr=output)
         try:
             for _ in range(300):
@@ -103,7 +106,7 @@ def server(args, name, config, reference):
                     proc.wait()
 
 
-def synthesize(port, body):
+def synthesize(port, body, pcm_path=None):
     payload = json.dumps(body).encode()
     pcm, reads = bytearray(), []
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=300)) as conn:
@@ -128,6 +131,8 @@ def synthesize(port, body):
         wall = time.perf_counter_ns() - start
     if not pcm or len(pcm) % 2 or not any(pcm):
         raise ValueError("invalid PCM")
+    if pcm_path is not None:
+        pcm_path.write_bytes(pcm)
     return dict(
         wall_ns=wall,
         first_ns=reads[0][0],
@@ -201,10 +206,104 @@ def summarize(path):
     )
 
 
+def read_trace(out, name, count, row):
+    lines = (out / f"{name}.log").read_text().splitlines()
+    timing = [s.split("BREEZE_PROFILE ", 1)[1] for s in lines if "BREEZE_PROFILE " in s]
+    if len(timing) != count:
+        raise ValueError("expected one timing record per profile request")
+    trace = json.loads(timing[-1])
+    if (
+        trace["samples"] != row["samples"]
+        or sum(s["ns"] for s in trace["stages"].values()) != trace["total_ns"]
+    ):
+        raise ValueError("timing or sample count mismatch")
+    return trace
+
+
+def depth_matrix(args, config, reference):
+    """Rotate group order by prompt, then reverse it on the paired pass."""
+    groups = [1, 2, 4, 6, 12]
+    cases = config["requests"]
+    with ExitStack() as stack, (args.out / "runs.jsonl").open("x") as records:
+        ports = {
+            g: stack.enter_context(server(args, f"group-{g}", config, reference, g))
+            for g in groups
+        }
+        count = 0
+        for run in range(args.runs + 1):
+            for i, (key, body) in enumerate(cases.items()):
+                if not run and i:
+                    break
+                count += 1
+                offset = (i + (run - 1) // 2) % len(groups) if run else 0
+                order = groups[offset:] + groups[:offset]
+                if run and run % 2 == 0:
+                    order.reverse()
+                for g in order:
+                    pcm = args.out / f"run-{run}-case-{i}-group-{g}.pcm"
+                    row = synthesize(ports[g], body, pcm)
+                    trace = read_trace(args.out, f"group-{g}", count, row)
+                    stages = trace["stages"]
+                    forwards = sum(
+                        stages.get(k, {}).get("calls", 0)
+                        for k in ("depth_cond", "depth_uncond")
+                    )
+                    if (
+                        not forwards
+                        or trace["depth_group"] != g
+                        or trace["depth_layer_evals"] != forwards * (12 // g)
+                    ):
+                        raise ValueError(f"unexpected Depth evaluation count for {g}")
+                    row.update(
+                        case=key,
+                        run=run,
+                        group=g,
+                        warmup=not run,
+                        trace=trace,
+                        pcm=pcm.name,
+                        memory=request(ports[g], "/healthz")["memory"],
+                    )
+                    print(json.dumps(row), file=records, flush=True)
+                    print(
+                        run,
+                        key,
+                        g,
+                        row["samples"],
+                        round(row["rtf"], 3),
+                        row["pcm_sha256"][:12],
+                        flush=True,
+                    )
+                baseline = (args.out / f"run-{run}-case-{i}-group-1.pcm").read_bytes()
+                for g in groups[1:]:
+                    if (
+                        args.out / f"run-{run}-case-{i}-group-{g}.pcm"
+                    ).read_bytes() != baseline:
+                        raise ValueError(f"PCM mismatch: {run} {key} group={g}")
+    rows = [
+        json.loads(line) for line in (args.out / "runs.jsonl").read_text().splitlines()
+    ]
+    summary = {}
+    for g in groups:
+        measured = [r for r in rows if r["group"] == g and not r["warmup"]]
+        summary[g] = dict(
+            requests=len(measured),
+            median_first_ms=median(r["first_ns"] for r in measured) / 1e6,
+            median_rtf=median(r["rtf"] for r in measured),
+            peak_mlx_bytes=max(r["memory"]["mlx_peak_bytes"] for r in measured),
+        )
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--baseline", type=Path)
+    mode.add_argument(
+        "--depth-groups",
+        action="store_true",
+        help="compare 1/2/4/6/12 layers per eval using five profile servers and save raw PCM",
+    )
     for key in (
-        "baseline",
         "profile",
         "metallib",
         "snapshot",
@@ -237,6 +336,9 @@ def main():
         raise ValueError("unexpected reference WAV")
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "cases.json").write_bytes(args.cases.read_bytes())
+    if args.depth_groups:
+        depth_matrix(args, config, reference)
+        return
     cases = config["requests"]
     with (
         server(args, "baseline", config, reference) as a,
@@ -256,25 +358,8 @@ def main():
                         row = synthesize(ports[name], cases[key])
                         row.update(case=key, run=run, variant=name, warmup=run == 0)
                         if name == "profile":
-                            lines = (args.out / "profile.log").read_text().splitlines()
-                            timing = [
-                                s.split("BREEZE_PROFILE ", 1)[1]
-                                for s in lines
-                                if "BREEZE_PROFILE " in s
-                            ]
                             count = (run - 1) * len(cases) + i + 2 if run else 1
-                            if len(timing) != count:
-                                raise ValueError(
-                                    "expected one timing record per profile request"
-                                )
-                            trace = json.loads(timing[-1])
-                            if (
-                                trace["samples"] != row["samples"]
-                                or sum(s["ns"] for s in trace["stages"].values())
-                                != trace["total_ns"]
-                            ):
-                                raise ValueError("timing or sample count mismatch")
-                            row["trace"] = trace
+                            row["trace"] = read_trace(args.out, name, count, row)
                         print(json.dumps(row), file=records, flush=True)
                         hashes.add(row["pcm_sha256"])
                         print(

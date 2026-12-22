@@ -17,7 +17,7 @@
 | 量化验收 | `quant_validation_matrix.py`、`affine56_prefill.py`、`mxfp_strict_decode.py` | 可配置模型的 HTTP 正确性、prefill/decode 与性能比较 |
 | 推测解码与缓存 | `benchmark_prompt_lookup_matrix.py`、`benchmark_dflash2_tensor_batching_gate.py`、`benchmark_turboquant_prefix_cache_matrix.py` | 输出一致性、生命周期、并发与性能矩阵；历史结果归档到 `reports/benchmarks/` |
 | TurboQuant 数值诊断 | `turboquant_kv_validate.sh`、`turboquant_kv_long_context_validate.sh` | 调用现存 Rust 诊断二进制，比较 KV 量化误差和长上下文性能 |
-| 语音合成 | [benchmark_breeze_tts.py](benchmark_breeze_tts.py) | [Breeze 计时说明](../ironmlx-audio/README.zh-CN.md#breeze-分阶段计时)，对比普通与计时版的 PCM、首包、实时率和阶段占比 |
+| 语音合成 | [benchmark_breeze_tts.py](benchmark_breeze_tts.py) | [Breeze 计时说明](../ironmlx-audio/README.zh-CN.md#breeze-分阶段计时)，对比普通与计时版的 PCM、首包、实时率和阶段占比，或用 `--depth-groups` 比较 Depth 分组求值并逐字节校验 PCM |
 | 视觉回归 | `vl_server_smoke.sh`、`gemma4_vl_semantic_check.sh` | 视觉 HTTP 冒烟及多图、分块语义检查 |
 | Gemma4 分析 | `gemma4_vl_profile.sh`、`gemma4_vl_profile_report.py`、`gemma4_drafter_active_kv_regression.py` | 视觉 profile 汇总及 drafter/Active KV 回归 |
 | 测试与输入 | `test_*.py`、`tests/`、`fixtures/` | 上述工具的单元测试、发布测试及固定输入 |

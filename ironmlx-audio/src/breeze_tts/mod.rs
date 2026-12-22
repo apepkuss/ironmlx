@@ -30,6 +30,10 @@ use std::{
 };
 use transformer::{scalar, scale, Cache, Stack};
 
+// Materialize the depth residual once per 12-layer pass. Text and backbone
+// stacks keep their per-layer evaluation boundaries.
+const DEFAULT_DEPTH_GROUP: usize = 12;
+
 #[derive(Clone, Debug)]
 pub struct BreezeOptions {
     pub ref_text: Option<String>,
@@ -285,14 +289,20 @@ impl BreezeTts {
         let uncond = generation.uncond.as_ref();
         let mut cache = self.depth.cache();
         let mut uc = self.depth.cache();
-        self.depth
-            .forward(self.depth_proj.forward(hidden)?, &mut cache, control)?
-            .eval()?;
+        #[cfg(feature = "breeze-profile")]
+        let group = profile.depth_group;
+        #[cfg(not(feature = "breeze-profile"))]
+        let group = DEFAULT_DEPTH_GROUP;
+        let mut evals = 0;
+        let mut forward = |x, cache: &mut Cache| {
+            self.depth
+                .forward_grouped(x, cache, control, group, || evals += 1)
+        };
+
+        forward(self.depth_proj.forward(hidden)?, &mut cache)?.eval()?;
         mark!(profile, "depth_cond");
         if let Some(u) = uncond {
-            self.depth
-                .forward(self.depth_proj.forward(u)?, &mut uc, control)?
-                .eval()?;
+            forward(self.depth_proj.forward(u)?, &mut uc)?.eval()?;
             mark!(profile, "depth_uncond");
         }
         let mut codes = vec![first];
@@ -300,7 +310,7 @@ impl BreezeTts {
             control.check()?;
             let ids = Array::try_from((&[codes[i] + i as i32 * 2051][..], [1, 1]))?;
             let input = self.depth_proj.forward(&self.depth_embed.forward(&ids)?)?;
-            let h = self.depth.forward(input.clone(), &mut cache, control)?;
+            let h = forward(input.clone(), &mut cache)?;
             mark!(profile, "depth_cond");
             let head = self
                 .depth_head
@@ -308,7 +318,7 @@ impl BreezeTts {
                 .reshape([1024, 2051])?;
             let mut logits = ops::matmul(&h, &head)?;
             if uncond.is_some() {
-                let u = ops::matmul(&self.depth.forward(input, &mut uc, control)?, &head)?;
+                let u = ops::matmul(&forward(input, &mut uc)?, &head)?;
                 mark!(profile, "depth_uncond");
                 logits = guided(&logits, &u, options.cfg_scale)?;
             }
@@ -321,6 +331,10 @@ impl BreezeTts {
                 profile,
             )?);
             mark!(profile, "sampling");
+        }
+        #[cfg(feature = "breeze-profile")]
+        {
+            profile.depth_layer_evals += evals;
         }
         Ok(codes)
     }
@@ -421,7 +435,7 @@ impl TtsModel for BreezeTts {
         control: &'a dyn SessionControl,
     ) -> crate::Result<Box<dyn TtsSession + 'a>> {
         #[cfg(feature = "breeze-profile")]
-        let mut profile = profile::Profile::new();
+        let mut profile = profile::Profile::new()?;
         let prepare = || -> Result<_> {
             control.check()?;
             let options = request.breeze.unwrap_or_default();

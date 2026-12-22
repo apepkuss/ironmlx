@@ -66,7 +66,7 @@ fn options_and_reserved_sampling() {
             &o,
             &mut key,
             #[cfg(feature = "breeze-profile")]
-            &mut profile::Profile::new()
+            &mut profile::Profile::new().unwrap()
         )
         .unwrap(),
         7
@@ -148,8 +148,11 @@ fn real_network_parity() {
         );
         let frame = r[&format!("{label}.frame")].to_vec::<i32>().unwrap();
         let mut dc = m.depth.cache();
-        m.depth
-            .forward(m.depth_proj.forward(&h).unwrap(), &mut dc, &c)
+        let depth = |x, cache: &mut Cache| {
+            m.depth
+                .forward_grouped(x, cache, &c, DEFAULT_DEPTH_GROUP, || {})
+        };
+        depth(m.depth_proj.forward(&h).unwrap(), &mut dc)
             .unwrap()
             .eval()
             .unwrap();
@@ -159,7 +162,7 @@ fn real_network_parity() {
                 .depth_proj
                 .forward(&m.depth_embed.forward(&ids).unwrap())
                 .unwrap();
-            let d = m.depth.forward(x, &mut dc, &c).unwrap();
+            let d = depth(x, &mut dc).unwrap();
             let head = m
                 .depth_head
                 .slice([i as i32, 0, 0], [i as i32 + 1, 1024, 2051])

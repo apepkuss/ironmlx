@@ -415,6 +415,14 @@ seconds, so their transcript remains aligned. Instruction and reference text are
 limited to 16384 UTF-8 bytes each; the assembled model prompt is bounded to 8192
 positions. Text is split at newlines or 600 characters, with at most 256 segments.
 
+The depth decoder evaluates its residual once per 12-layer pass. Each layer
+still checks for cancellation and updates its own KV cache. Text and backbone
+stacks continue to evaluate every layer. Only `breeze-profile` builds accept
+`IRONMLX_BREEZE_DEPTH_GROUP` (1, 2, 4, 6 or 12, default 12). To compare all
+five settings with byte-for-byte PCM checks, run
+[`benchmark_breeze_tts.py`](../scripts/benchmark_breeze_tts.py) with
+`--depth-groups` and the profiling binary. This loads five copies of the model.
+
 Streaming emits waveform after every four code frames (320 ms of generated
 audio), preserving convolution history, transposed-convolution overlap and codec
 attention state. This duration describes chunk size, not wall-clock latency.

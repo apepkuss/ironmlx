@@ -420,3 +420,26 @@ python3 scripts/benchmark_breeze_tts.py --baseline "$OUT/baseline" --profile "$O
 `heads_and_validation` 到有限值检查读回为止，`sampling` 从该检查后到采样 ID 读回，
 `codec_pcm` 包括波形解码和 PCM 入队。`other` 包括两次 advance 之间的运行时等待。
 计时沿用现有 MLX 求值边界，惰性算子可能在后一阶段执行。墙钟占比不能直接解释为 GPU 内核占比。
+
+### Depth Decoder 分组求值
+
+Depth Decoder 默认每 12 层同步求值一次，即每次前向计算到末层才对残差张量调用 `eval()`。
+文本编码器与 Backbone 仍逐层求值。每层保留取消检查和独立 KV 更新。分支初始化后的
+归一化求值与采样流程保持不变。仅 `breeze-profile` 构建支持通过
+`IRONMLX_BREEZE_DEPTH_GROUP` 改变分组大小，可选 1、2、4、6、12，默认同为 12。
+
+用上节准备的同一份计时版和输入文件运行以下命令。脚本会同时加载五份模型，
+分别使用独立的回环端口，依次发送请求。在第一份文本上各预热一次，每换一个文本
+轮换分组顺序，第二轮反向执行。请指定新的输出目录并为原始 PCM 预留空间。
+
+```sh
+python3 scripts/benchmark_breeze_tts.py --depth-groups --profile "$OUT/profile" \
+  --metallib "$MLX_DIR/lib/mlx.metallib" --snapshot "$SNAPSHOT" \
+  --cases cases.json --reference "$REFERENCE" --out "$OUT/groups" --runs 2
+```
+
+`depth_group` 记录分组大小。`depth_layer_evals` 只统计每组末端实际调用的
+`eval()`，不含初始化后的归一化，也不代表 Metal 提交次数。脚本按两条分支实际
+前向次数校验计数，并对每组和同轮逐层基线的完整 PCM 逐字节比较。发现差异即报错，
+保留原始样本。`runs.jsonl` 记录逐次计时、内存快照、音频文件名和 SHA-256。
+`summary.json` 按组汇总热请求的首字节和 RTF 中位数，以及该服务的 MLX 峰值分配。

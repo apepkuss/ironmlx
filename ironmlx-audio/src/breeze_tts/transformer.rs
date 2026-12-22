@@ -313,14 +313,30 @@ impl Stack {
     }
     pub fn forward(
         &self,
-        mut x: Array,
+        x: Array,
         cache: &mut Cache,
         control: &dyn SessionControl,
     ) -> Result<Array> {
-        for (layer, cache) in self.layers.iter().zip(cache) {
-            control.check()?;
-            x = layer.forward(&x, cache)?;
+        self.forward_grouped(x, cache, control, 1, || {})
+    }
+
+    // Keep each layer's cache and cancellation boundary. Only defer the
+    // materialization of the residual, including a final partial group.
+    pub fn forward_grouped(
+        &self,
+        mut x: Array,
+        cache: &mut Cache,
+        control: &dyn SessionControl,
+        group: usize,
+        mut on_eval: impl FnMut(),
+    ) -> Result<Array> {
+        for (layers, caches) in self.layers.chunks(group).zip(cache.chunks_mut(group)) {
+            for (layer, cache) in layers.iter().zip(caches) {
+                control.check()?;
+                x = layer.forward(&x, cache)?;
+            }
             x.eval()?;
+            on_eval();
         }
         self.norm.forward(&x)
     }
