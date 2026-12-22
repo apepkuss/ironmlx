@@ -23,7 +23,7 @@ Recorded validation covers:
 | Target (Flash) | `mlx-community/Qwen3.8-Flash-Next-4bit` |
 | Draft (Flash) | `incoai/Qwen3.8-Flash-Next-DFlash2` (BF16) |
 
-Text and image requests are served; video is not. The target loads its vision encoder on the first image request, and the draft cannot be loaded as a normal base model. Qwen3.8 27B Dense targets must use affine 4-bit or 8-bit; Qwen3.6 35B A3B targets have their own limits, described in [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe). Flash has its own [qualified recipe](#qwen38-flash-next). Other quantized or unquantized targets are not marked compatible by the App.
+Text and image requests are served; video is not. The target loads its vision encoder on the first image request, and the draft cannot be loaded as a normal base model. Qwen3.8 27B Dense targets must use affine 4-bit or 8-bit; Qwen3.6 35B A3B targets have their own limits, described in [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe). Flash has its own [qualified recipe](#qwen38-flash-next). See [Qwen4 35B A3B](#qwen4-35b-a3b) for the single-request pair. Other quantized or unquantized targets are not marked compatible by the App.
 
 ## Startup example
 
@@ -84,6 +84,20 @@ The MoE combination runs through its own target implementation and qualification
 Without the M5 profile, every greedy result, linear or tree, is token-identical to ordinary decoding of the same target. With the M5 profile active, greedy output can differ from ordinary decoding: ragged rows run ordinary batched kernels whose values are not bit-identical to the row's B1 decode, so a request's output can depend on which requests it was batched with; affine4 targets run M5 projections and expert kernels, whose reduction order differs between calls below 256 tokens and wider calls; eligible prefill projections above 128 rows use tiled GEMM; and long prompts take D256 NAX attention and the long-chunk GatedDeltaNet scan, which also change summation order. Prefill chunk shape can therefore affect output. A request served alone with the same execution configuration is reproducible. Linear windows are the default because the tree measured slower than linear windows at every bit width on M5 Max.
 
 The M5 profile (`--m5-dflash2-profile`) uses its own MoE table and never inherits the Qwen3.8 settings. When active it turns on, among others, the M5 tensor-unit affine4 projections and expert kernels, tiled prefill GEMM, eligible single-graph prefill, confidence-based single-request verification, batched drafting, ragged linear batching of concurrent requests, D256 NAX attention for long prompts (prefill from 2,048 keys, decode and verify from 8,193), per-shape split-K for the affine4 projections, startup warmup and GPU-resident weights. The startup log's `effective_settings` and the non-null values in `healthz.dflash2.m5_profile.settings` list exactly what is on. The affine4 projections run for affine4 targets only; they are deterministic, but their output differs from ordinary MLX decoding, and the execution fingerprint reports `projections=m5-affine4-v1` (other widths report `product-stable-v2`). MoE targets have no dense MLP, so they never use the Neural Engine (`ane_status` is `not_applicable`, or `disabled` with `--ane off`). `healthz.dflash2.m5_profile.target` reports `qwen36-moe`; a target outside the qualified recipes is rejected at startup.
+
+## Qwen4 35B A3B
+
+Pair `mlx-community/Qwen4-35B-A3B-4bit` (uniform affine 4-bit, group size 64)
+with `incoai/Qwen4-35B-A3B-DFlash2` (BF16). The server runs one active request
+at a time with linear verification and a default block size of 8. Keep the
+draft in BF16 and disable tree verification and position-keyed sampling.
+`Qwen4-35B-A3B-oQ4e-mtp` retains its embedded MTP and cannot use this draft.
+
+```bash
+ironmlx serve --model /path/to/Qwen4-35B-A3B-4bit \
+  --dflash2-model-dir /path/to/Qwen4-35B-A3B-DFlash2 \
+  --dflash2-draft-bits 0 --max-sequences 1
+```
 
 ## Qwen3.8 Flash-Next
 
@@ -168,7 +182,7 @@ Both greedy and sampled requests use DFlash2 verification. GreedyVerify preserve
 
 Stateful exact sampling remains the default. `--dflash2-position-keyed-sampling` switches positive-temperature requests to `PositionKeyedV1`, where every draw is a device-side function of seed, absolute output position and token ID after the configured penalties and top-k/top-p/min-p filters. This makes a serial linear window and a drafted/tree window choose the same token at the same position, independent of batch shape. The mode intentionally does not preserve the default sampler's same-seed token sequence.
 
-Public Chat/Responses sampling accepts `temperature` and `top_p`; Messages additionally accepts `top_k`. Omitted fields use checkpoint defaults; the recorded Qwen3.8 setup defaults to `top_k=20`.
+All three APIs accept `temperature`, `top_p`, `top_k`, `min_p`, `seed` and the three penalty controls listed in the [text and vision API](text-vision-api.md). Omitted fields use checkpoint defaults; the recorded Qwen3.8 setup defaults to `top_k=20`.
 A fixed seed promises reproducibility only within the same IronMLX/MLX versions, checkpoint, settings and execution shape, not across versions.
 
 ## HTTP protocols
@@ -202,12 +216,23 @@ under pressure and to admit requests. Flash-Next entries hold each layer's compl
 
 ## Health metrics
 
+Chat enables image attachments when `GET /healthz` reports
+`dflash2.supports_vision` as true. Both the image processor and target must
+support images. The encoder can still load on demand. Older servers that omit
+the field leave attachments disabled. Chat accepts up to four images per
+message. The HTTP limit is 32 images per request, including earlier messages.
+
+Each stored prefix accounts for the pixels, grid and order of the images it
+covers. Appending an image can reuse an earlier turn. Changing an image
+prevents reuse of the part containing that image.
+
 `GET /healthz` exposes a `dflash2` object with configuration and accumulated metrics. Prefix entry/byte/eviction counts describe the hot-memory artifact cache; logical prefix hits/misses/saves and reused-token counters can also include Flash disk records. They are not physical SSD operation counts. These numbers illustrate field shapes, not performance guarantees:
 
 ```json
 {
   "dflash2": {
     "enabled": true,
+    "supports_vision": true,
     "block_size": 4,
     "draft_quantization_bits": 4,
     "tree_max_nodes": 15,

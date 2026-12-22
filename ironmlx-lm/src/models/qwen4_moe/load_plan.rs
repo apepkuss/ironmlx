@@ -263,7 +263,10 @@ impl Qwen4LoadPlan {
         let mut vision = 0u64;
         let mut ple_tables = 0u64;
         for (name, info) in files.tensors() {
-            if name.starts_with("vision_tower.") || name.starts_with("visual.") {
+            if name.starts_with("vision_tower.")
+                || name.starts_with("visual.")
+                || name.starts_with("model.vision_tower.")
+            {
                 vision = vision
                     .checked_add(info.bytes())
                     .context("Flash vision bytes overflow")?;
@@ -421,7 +424,9 @@ impl Qwen4LoadPlan {
         let mut m5_projection_bytes = 0u64;
         let mut m5_headroom_bytes = 0u64;
         let mut m5_required_bytes = 0u64;
-        if m5.is_enabled() {
+        // Uniform affine-4 already stores both projections in a single
+        // buffer. The split shares that storage and uses no MTP tables.
+        if m5.is_enabled() && !super::config::uniform_affine4(&root) {
             // The M5 profile adds one joined copy of each branch HC down and
             // injection projection. Attention projections are joined on every
             // profile and their split views share the joined buffer.
@@ -477,6 +482,44 @@ impl Qwen4LoadPlan {
             } else {
                 m5 = super::qwen4_m5::Qwen4M5Profile::disabled_for_memory();
                 m5_projection_bytes = 0;
+            }
+        }
+        // A DFlash2 verification window keeps a tiled copy of the dense
+        // projections. Without room for it the window runs in two passes.
+        if m5.is_enabled()
+            && super::config::uniform_affine4(&root)
+            && budget.draft_bytes != 0
+            && std::env::var_os("IRONMLX_QWEN4_WINDOW").is_none_or(|v| v != "off")
+        {
+            let mut dense = 0u64;
+            for (name, info) in files.tensors() {
+                if [
+                    ".linear_attn.in_proj_",
+                    ".linear_attn.out_proj.",
+                    "_proj.",
+                    ".input_mix_weight_",
+                    "lm_head.",
+                ]
+                .iter()
+                .any(|part| name.contains(part))
+                    && !name.contains(".mlp.")
+                    && !name.contains("vision")
+                    && !name.contains("visual")
+                {
+                    dense = dense
+                        .checked_add(info.bytes())
+                        .context("Qwen4 window size overflow")?;
+                }
+            }
+            let window = crate::nn::m5_window::WindowTiles::bytes_for(dense);
+            if residency.usable_bytes.saturating_sub(residency.peak_bytes) >= window {
+                budget.fixed_weight_bytes = budget
+                    .fixed_weight_bytes
+                    .checked_add(window)
+                    .context("Qwen4 window budget overflow")?;
+                residency = budget.plan()?;
+                m5_projection_bytes = window;
+                m5 = m5.with_window();
             }
         }
         // The table takes only what experts, the M5 weights and the MTP
@@ -613,6 +656,7 @@ impl Qwen4LoadPlan {
             status = self.m5.status().as_str(),
             resident_ple_bytes = self.resident_ple_bytes,
             m5_projection_bytes = self.m5_projection_bytes,
+            verification_window = self.m5.window(),
             "Qwen4 MoE execution profile adopted"
         );
     }
@@ -669,6 +713,13 @@ impl Qwen4LoadPlan {
             .and_then(|n| n.checked_add(usize::try_from(self.prefill_temporary_bytes).ok()?))
             .context("Flash runtime reservation overflow")?;
         model.prefill_peak = Some(self.prefill_peak);
+        model.prefill_room_bytes = usize::try_from(
+            self.prefill_temporary_bytes.saturating_add(
+                self.residency
+                    .usable_bytes
+                    .saturating_sub(self.residency.peak_bytes),
+            ),
+        )?;
         model.request_cache_cost = (
             usize::try_from(self.request_cache_cost.0)?,
             usize::try_from(self.request_cache_cost.1)?,

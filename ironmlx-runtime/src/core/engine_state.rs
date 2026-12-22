@@ -51,6 +51,8 @@ pub struct CausalEngine<M: Model + DenseVlMethods + Send + 'static> {
     pub request_execution: RequestExecutionHandle,
     /// True when the SchedulerActor was started with paged SSD prefix cache.
     pub paged_prefix_cache_enabled: bool,
+    /// Whole-prompt checkpoints can reuse the last input token too.
+    pub prefix_cache_whole_prompt: bool,
     /// Maximum concurrent in-flight requests routed to the SchedulerActor.
     pub b_max: usize,
     /// Admission-window deadline (milliseconds) — drain-window timeout.
@@ -96,6 +98,7 @@ impl<M: Model + DenseVlMethods + Send + 'static> Clone for CausalEngine<M> {
             vision_input: self.vision_input.clone(),
             request_execution: self.request_execution.clone(),
             paged_prefix_cache_enabled: self.paged_prefix_cache_enabled,
+            prefix_cache_whole_prompt: self.prefix_cache_whole_prompt,
             b_max: self.b_max,
             admission_deadline_ms: self.admission_deadline_ms,
             admission_queue_max: self.admission_queue_max,
@@ -163,7 +166,9 @@ impl<M: Model + DenseVlMethods + Send + 'static> CausalEngine<M> {
             );
         if self.paged_prefix_cache_enabled && !self.request_execution.is_dflash2() {
             self.runtime_usage
-                .record_prefix_cache_eligible_tokens(u64::from(input_tokens.saturating_sub(1)));
+                .record_prefix_cache_eligible_tokens(u64::from(
+                    input_tokens.saturating_sub(u32::from(!self.prefix_cache_whole_prompt)),
+                ));
         }
         tracker
     }
@@ -1016,6 +1021,9 @@ where
     }
 
     let paged_prefix_cache_enabled = scheduler_actor_spawner.paged_prefix_cache().is_some();
+    let prefix_cache_whole_prompt = scheduler_actor_spawner
+        .paged_prefix_cache()
+        .is_some_and(PagedPrefixCacheConfig::continues_whole_prompt);
     let prompt_lookup_config = scheduler_actor_spawner.prompt_lookup_config();
     let prompt_lookup_enabled = prompt_lookup_config.is_some();
     let scheduler_handle = scheduler_actor_spawner.spawn(
@@ -1097,6 +1105,7 @@ where
         vision_input,
         request_execution: RequestExecutionHandle::Scheduler(Arc::new(scheduler_handle)),
         paged_prefix_cache_enabled,
+        prefix_cache_whole_prompt,
         b_max,
         admission_deadline_ms,
         admission_queue_max,
@@ -1229,6 +1238,10 @@ where
     M: Model + DenseVlMethods + ironmlx_lm::models::dflash2::DFlash2Target + Send + 'static,
 {
     let is_dspark = draft.is_inkling_dspark();
+    // Deferred vision weights can serve the first image even before the
+    // encoder is resident. Both the processor and the target must support it.
+    let supports_vision =
+        vision_input.validate_image_input().is_ok() && model.dflash2_supports_images();
     let checkpoint_block_size = usize::try_from(draft.config().dflash_config.block_size)
         .context("DFlash2 checkpoint block_size")?;
     let block_size =
@@ -1450,6 +1463,7 @@ where
             dflash2_handle.prefix_cache_hit_tokens.clone(),
             dflash2_handle.runtime_usage.clone(),
         )
+        .with_vision_support(supports_vision)
         .with_prefix_cache_disk(dflash2_handle.prefix_cache_disk.clone())
         .with_ragged_linear(dflash2_handle.ragged_linear.clone()),
         prompt_lookup: health::PromptLookupHealthConfig::disabled(),
@@ -1467,6 +1481,7 @@ where
         vision_input,
         request_execution: RequestExecutionHandle::DFlash2(Arc::new(dflash2_handle)),
         paged_prefix_cache_enabled: prefix_cache_enabled,
+        prefix_cache_whole_prompt: true,
         b_max,
         admission_deadline_ms: 0,
         admission_queue_max,

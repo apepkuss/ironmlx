@@ -23,7 +23,7 @@ fn kernel() -> Result<&'static MetalKernel> {
 
 /// Build one bitmap per Q1 partial class. Consecutive logical pages that
 /// share a partial are visited in increasing order, including the open page.
-fn page_flags_on(
+pub(super) fn page_flags_on(
     selected: &Array,
     start: &Array,
     seq: i32,
@@ -43,7 +43,7 @@ fn page_flags_on(
             threadgroup atomic_uint bits[CLASSES];
             for (uint i=lane; i<CLASSES; i+=128) atomic_store_explicit(&bits[i],0u,memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            int end = offset[0] + int(pos) + 1;
+            int end = (offset_shape[0] > 1 ? offset[pos] : offset[0] + int(pos)) + 1;
             // Include the open page. Its invisible suffix is checked in SDPA.
             for (int i=int(lane); i<=pages_shape[2]; i+=128) {
                 int p = i == pages_shape[2] ? (end%RATIO ? end/RATIO : -1) : pages[pos*pages_shape[2]+i];
@@ -53,7 +53,7 @@ fn page_flags_on(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint i=lane; i<CLASSES; i+=128)
-                flags[(pos*WORDS+word)*CLASSES+i]=atomic_load_explicit(&bits[i],memory_order_relaxed);
+                flags[(pos*threadgroups_per_grid.x+word)*CLASSES+i]=atomic_load_explicit(&bits[i],memory_order_relaxed);
             "#)
             .build()?;
         let _ = SLOT.set(built);
@@ -68,7 +68,6 @@ fn page_flags_on(
         .output_dtypes(&[Dtype::Uint32])
         .template_int("CLASSES", n / ratio)
         .template_int("RATIO", ratio)
-        .template_int("WORDS", words)
         .grid(128 * words, seq, 1)
         .threadgroup(128, 1, 1)
         .stream(target)
@@ -90,9 +89,12 @@ pub(super) fn resident_on(
     target: StreamOrDevice,
 ) -> Result<Option<Array>> {
     let shape = q.shape();
-    let &[1, heads @ 16, seq @ 1..=4, d @ 256] = shape.as_slice() else {
+    let &[1, heads @ 16, seq, d @ 256] = shape.as_slice() else {
         return Ok(None);
     };
+    if !(1..=crate::nn::product_stable_qmm::stable_rows()).contains(&seq) {
+        return Ok(None);
+    }
     let end = offset + seq;
     if q.dtype() != Dtype::Bfloat16
         || k.shape().as_slice() != [1, 2, end - prefix.0.shape().as_slice()[2], d]
@@ -101,8 +103,8 @@ pub(super) fn resident_on(
     {
         return Ok(None);
     }
-    let n = super::indexed_sdpa::blocks(end as usize)? as i32;
-    if seq > 1 && super::indexed_sdpa::blocks((offset + 1) as usize)? as i32 != n {
+    let n = super::indexed_sdpa::partials(end as usize)? as i32;
+    if seq > 1 && super::indexed_sdpa::partials((offset + 1) as usize)? as i32 != n {
         return Ok(None);
     }
     if n % ratio != 0 {
@@ -160,6 +162,186 @@ pub(super) fn resident_on(
         .stream(target)
         .dispatch()?;
     Ok(Some(out.take_at(0)?))
+}
+
+/// Classes of positions a window's keys are summed in, whatever the
+/// context's length.
+pub(super) const WINDOW_PARTIALS: i32 = 128;
+
+/// Longest frozen history whose windows attend on the tensor units. Past it
+/// the pages a row selects lie too far apart for products over whole runs.
+const TENSOR_HISTORY: i32 = 8192;
+const TENSOR_HEADER: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
+
+fn built<'a>(
+    slot: &'a OnceLock<MetalKernel>,
+    name: &str,
+    inputs: &[&str],
+    outputs: &[&str],
+    header: &str,
+    source: &str,
+) -> Result<&'a MetalKernel> {
+    if slot.get().is_none() {
+        let kernel = MetalKernel::builder(name)
+            .inputs(inputs)
+            .outputs(outputs)
+            .ensure_row_contiguous(false)
+            .header(header)
+            .source(source)
+            .build()?;
+        let _ = slot.set(kernel);
+    }
+    Ok(slot.get().unwrap())
+}
+
+/// The gated attention `[1, rows, heads * head_dim]` of a window whose rows
+/// form `tree`. `window` holds their keys and values by row, `prefix` and
+/// `tail` the `base` positions before them, and `flags` a bitmap of each
+/// row's pages by class; every row reads its own pages of those and of its
+/// own path, with the bits it has alone.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn window_on(
+    q: &Array,
+    gate: &Array,
+    prefix: &(Array, Array),
+    tail: Option<&(Array, Array)>,
+    window: (&Array, &Array),
+    flags: &Array,
+    tree: &super::window_tree::WindowTree,
+    base: i32,
+    target: StreamOrDevice,
+) -> Result<Array> {
+    let shape = q.shape();
+    let &[1, heads @ 16, seq, d @ 256] = shape.as_slice() else {
+        anyhow::bail!("window attention query layout");
+    };
+    let tail = tail.map_or(window, |(k, v)| (k, v));
+    // Each row's depth, then the rows of its path.
+    let mut slots = Vec::with_capacity(9 * tree.rows());
+    for (row, depth) in tree.depths().iter().enumerate() {
+        slots.push(*depth);
+        slots.extend(tree.path(row));
+        slots.resize(9 * (row + 1), 0);
+    }
+    let slots = Array::try_from((slots.as_slice(), [9 * tree.rows() as i32]))?;
+    let start = Array::try_from((&[base][..], [1]))?;
+    let q = mlx::ops::shape::contiguous_on(q, false, target)?;
+    // The frozen history keeps its length while a request decodes, so all of
+    // its windows take one route; the two round differently.
+    let tensor = prefix.0.shape_at(2) <= TENSOR_HISTORY;
+    let classes = if tensor { 32 } else { WINDOW_PARTIALS };
+    let shapes = [
+        Shape::from([seq, heads, classes, d]),
+        Shape::from([seq, heads, classes]),
+    ];
+    let mut parts = if tensor {
+        // The runs of 64 positions a row's path may touch from the window on.
+        let runs = if base % 64 + tree.rows() as i32 > 64 {
+            2
+        } else {
+            1
+        };
+        let held = Shape::from([seq * runs + 1, 2, 64, d]);
+        static TAILS: OnceLock<MetalKernel> = OnceLock::new();
+        let mut own = built(
+            &TAILS,
+            "ironmlx_qwen4_m5_window_tails",
+            &[
+                "prefix_k", "prefix_v", "tail_k", "tail_v", "window_k", "window_v", "offset",
+                "slots",
+            ],
+            &["keys", "values"],
+            "",
+            include_str!("qwen4_m5_window_tails.metal"),
+        )?
+        .dispatch_builder()
+        .inputs(&[
+            &prefix.0, &prefix.1, tail.0, tail.1, window.0, window.1, &start, &slots,
+        ])
+        .output_shapes(&[held.clone(), held])
+        .output_dtypes(&[Dtype::Bfloat16; 2])
+        .template_int("ROWS", seq)
+        .template_int("RUNS", runs)
+        .grid(d / 4, 128 * (seq * runs + 1), 1)
+        .threadgroup(d / 4, 2, 1)
+        .stream(target)
+        .dispatch()?;
+        let (own_k, own_v) = (own.take_at(0)?, own.take_at(0)?);
+        // Two rows fill the units' tiles and share a read of the history.
+        const PAIR: i32 = 2;
+        static ROWS: OnceLock<MetalKernel> = OnceLock::new();
+        built(
+            &ROWS,
+            "ironmlx_qwen4_m5_window_rows",
+            &[
+                "queries", "prefix_k", "prefix_v", "tail_k", "tail_v", "own_k", "own_v", "flags",
+                "offset", "slots",
+            ],
+            &["partials", "sums"],
+            TENSOR_HEADER,
+            include_str!("qwen4_m5_window_rows.metal"),
+        )?
+        .dispatch_builder()
+        .inputs(&[
+            &q, &prefix.0, &prefix.1, tail.0, tail.1, &own_k, &own_v, flags, &start, &slots,
+        ])
+        .output_shapes(&shapes)
+        .output_dtypes(&[Dtype::Bfloat16, Dtype::Float32])
+        .template_int("CLASSES", classes)
+        .template_int("ROWS", PAIR)
+        .template_int("RUNS", runs)
+        .grid(128 * classes, (seq + PAIR - 1) / PAIR, 2)
+        .threadgroup(128, 1, 1)
+        .stream(target)
+        .dispatch()?
+    } else {
+        // Query heads of one SIMD group.
+        const HEADS: i32 = 2;
+        static ATTEND: OnceLock<MetalKernel> = OnceLock::new();
+        built(
+            &ATTEND,
+            "ironmlx_qwen4_m5_window_attend",
+            &[
+                "queries", "prefix_k", "prefix_v", "tail_k", "tail_v", "window_k", "window_v",
+                "flags", "offset", "slots",
+            ],
+            &["partials", "sums"],
+            "",
+            include_str!("qwen4_m5_window_attend.metal"),
+        )?
+        .dispatch_builder()
+        .inputs(&[
+            &q, &prefix.0, &prefix.1, tail.0, tail.1, window.0, window.1, flags, &start, &slots,
+        ])
+        .output_shapes(&shapes)
+        .output_dtypes(&[Dtype::Bfloat16, Dtype::Float32])
+        .template_int("CLASSES", classes)
+        .template_int("HEADS", HEADS)
+        .grid(32 * seq, heads / HEADS, classes)
+        .threadgroup(32, 2, 1)
+        .stream(target)
+        .dispatch()?
+    };
+    static JOIN: OnceLock<MetalKernel> = OnceLock::new();
+    let (partials, sums) = (parts.take_at(0)?, parts.take_at(0)?);
+    let mut out = built(
+        &JOIN,
+        "ironmlx_qwen4_m5_window_join",
+        &["partials", "sums", "gate"],
+        &["out"],
+        "",
+        include_str!("qwen4_m5_window_join.metal"),
+    )?
+    .dispatch_builder()
+    .inputs(&[&partials, &sums, gate])
+    .output_shapes(&[Shape::from([1, seq, heads * d])])
+    .output_dtypes(&[Dtype::Bfloat16])
+    .template_int("CLASSES", classes)
+    .grid(d, seq * heads, 1)
+    .threadgroup(256, 1, 1)
+    .stream(target)
+    .dispatch()?;
+    Ok(out.take_at(0)?)
 }
 
 /// Whether tensor-unit prefill attends adjacent query pairs over the union of
@@ -536,6 +718,138 @@ mod tests {
             .unwrap()
             .astype(Dtype::Bfloat16)
             .unwrap()
+    }
+
+    /// Both window routes: a row of a tree has the bits it has as the only
+    /// row after its path, wherever the frozen history ends, and they are the
+    /// attention over the keys its flags select.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn window_rows_match_lone_rows_and_the_exact_attention() -> Result<()> {
+        use crate::models::qwen4_moe::window_tree::WindowTree;
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        if !(crate::nn::m5_affine4::tensor_unit_available() && mlx::metal::nax_available()?) {
+            return Ok(());
+        }
+        let t = StreamOrDevice::default();
+        let d = 256usize;
+        let parents = [-1, 0, 0, 1, 2, 3, 4, 5];
+        let tree = WindowTree::new(&parents)?;
+        let rows = parents.len();
+        for (base, frozen) in [(61, 61), (1030, 1021), (9000, 8990)] {
+            let unit = |count: usize, seed| {
+                let mut v = noise(count * d, seed);
+                for row in v.chunks_mut(d) {
+                    let scale = (row.iter().map(|x| x * x).sum::<f32>() / d as f32).sqrt();
+                    row.iter_mut().for_each(|x| *x /= scale);
+                }
+                v
+            };
+            let end = base + rows;
+            let (hk, hv) = (unit(2 * base, 1), noise(2 * base * d, 2));
+            let (wk, wv) = (unit(2 * rows, 3), noise(2 * rows * d, 4));
+            let q = bf16(unit(16 * rows, 5), &[1, 16, rows as i32, 256]);
+            let gate = bf16(noise(16 * rows * d, 6), &[1, rows as i32, 16, 256]);
+            let words = (end - 1) / 4096 + 1;
+            // Every third page, and the pages of the row's own path.
+            let reads = |page: usize| page.is_multiple_of(3) || page >= base / 4;
+            let mut flags = vec![0u32; words * 32];
+            for page in (0..end.div_ceil(4)).filter(|&p| reads(p)) {
+                flags[page / 1024 * 32 + page % 32] |= 1 << (page / 32 % 32);
+            }
+            let flags_of = |n: usize| {
+                Array::try_from((flags.repeat(n).as_slice(), [n as i32, words as i32, 32]))
+            };
+            // Positions `from..to` of both KV heads: the history, then `path`.
+            let span = |h: &[f32], w: &[f32], path: &[i32], from: usize, to: usize| {
+                let mut out = Vec::new();
+                for kv in 0..2 {
+                    for at in from..to {
+                        let (src, i) = if at < base {
+                            (h, kv * base + at)
+                        } else {
+                            (w, kv * rows + path[at - base] as usize)
+                        };
+                        out.extend_from_slice(&src[i * d..(i + 1) * d]);
+                    }
+                }
+                bf16(out, &[1, 2, (to - from) as i32, 256])
+            };
+            let pair = |path: &[i32], from, to| {
+                (
+                    span(&hk, &wk, path, from, to),
+                    span(&hv, &wv, path, from, to),
+                )
+            };
+            let all: Vec<i32> = (0..rows as i32).collect();
+            let window = pair(&all, base, end);
+            let tail = (frozen < base).then(|| pair(&[], frozen, base));
+            let got = window_on(
+                &q,
+                &gate,
+                &pair(&[], 0, frozen),
+                tail.as_ref(),
+                (&window.0, &window.1),
+                &flags_of(rows)?,
+                &tree,
+                base as i32,
+                t,
+            )?;
+            let line = |a: &Array, row: i32| -> Result<Vec<f32>> {
+                Ok(a.slice(&[0, row, 0][..], &[1, row + 1, 4096][..])?
+                    .astype(Dtype::Float32)?
+                    .to_vec::<f32>()?)
+            };
+            let gates = gate.astype(Dtype::Float32)?.to_vec::<f32>()?;
+            let queries = q.astype(Dtype::Float32)?.to_vec::<f32>()?;
+            for row in 0..rows {
+                let path = tree.path(row);
+                let start = base + path.len() - 1;
+                let r = row as i32;
+                let own = pair(&path, start, start + 1);
+                // The same history frozen elsewhere, on the same route.
+                let seam = if frozen > 8192 { start - 3 } else { start / 2 };
+                let alone = window_on(
+                    &q.slice(&[0, 0, r, 0][..], &[1, 16, r + 1, 256][..])?,
+                    &gate.slice(&[0, r, 0, 0][..], &[1, r + 1, 16, 256][..])?,
+                    &pair(&path, 0, seam),
+                    Some(&pair(&path, seam, start)),
+                    (&own.0, &own.1),
+                    &flags_of(1)?,
+                    &WindowTree::new(&[-1])?,
+                    start as i32,
+                    t,
+                )?;
+                let row_bits = line(&got, r)?;
+                assert_eq!(row_bits, line(&alone, 0)?, "base {base} row {row}");
+                let (keys, values) = pair(&path, 0, start + 1);
+                let keys = keys.astype(Dtype::Float32)?.to_vec::<f32>()?;
+                let values = values.astype(Dtype::Float32)?.to_vec::<f32>()?;
+                let (mut wrong, mut size) = (0f64, 0f64);
+                for head in 0..16 {
+                    let query = &queries[(head * rows + row) * d..][..d];
+                    let (mut sum, mut mass) = (vec![0f64; d], 0f64);
+                    for at in (0..=start).filter(|at| reads(at / 4)) {
+                        let i = (head / 8 * (start + 1) + at) * d;
+                        let dot: f64 = (0..d).map(|c| f64::from(query[c] * keys[i + c])).sum();
+                        let p = (dot / 16.0).exp();
+                        mass += p;
+                        (0..d).for_each(|c| sum[c] += p * f64::from(values[i + c]));
+                    }
+                    for (c, sum) in sum.iter().enumerate() {
+                        let g = f64::from(gates[(row * 16 + head) * d + c]);
+                        let want = sum / mass / (1.0 + (-g).exp());
+                        wrong += (f64::from(row_bits[head * d + c]) - want).powi(2);
+                        size += want * want;
+                    }
+                }
+                let error = (wrong / size).sqrt();
+                assert!(error < 6e-3, "base {base} row {row} error {error}");
+            }
+        }
+        Ok(())
     }
 
     /// The pair route reorders the dot-product and softmax sums and rounds

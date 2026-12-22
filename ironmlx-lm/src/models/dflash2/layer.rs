@@ -88,6 +88,7 @@ impl DFlash2DecoderLayer {
         context: &Array,
         mask: &Array,
         cache: &mut DFlash2KvCache,
+        kept: Option<&Array>,
         target: StreamOrDevice,
     ) -> Result<Array> {
         let residual = hidden;
@@ -95,7 +96,7 @@ impl DFlash2DecoderLayer {
         let (normed, kernel) = self.attention_conv.prepare_on(&normed, target)?;
         let attention = self
             .attention
-            .forward_on(&normed, context, mask, cache, target)?;
+            .forward_on(&normed, context, mask, cache, kept, target)?;
         let hidden = self
             .attention_conv
             .finish_with_residual_on(&attention, &kernel, residual, target)?;

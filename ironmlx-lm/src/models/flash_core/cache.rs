@@ -3,7 +3,7 @@
 //! n-gram history. No cache row may cross loaded model or layer identities.
 use super::layer_state::{LayerSnapshot, LayerState};
 use crate::core::cache::GatedDeltaCache;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use mlx::{Array, Dtype, StreamOrDevice};
 use std::sync::Arc;
 
@@ -357,6 +357,34 @@ impl FlashLayerCache {
                 }
                 _ => unreachable!("validated Flash layer kinds"),
             }
+        }
+        self.refresh_offsets();
+        self.prefixes.clear();
+        Ok(())
+    }
+
+    /// Keep the rows `path` of a verified window's tree, from its first row
+    /// down, and drop the others.
+    pub(crate) fn commit_tree_path(
+        &mut self,
+        path: &[i32],
+        ratio: i32,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        let [state] = self.rows.as_mut_slice() else {
+            anyhow::bail!("a window tree is one request's");
+        };
+        match state {
+            LayerState::Linear { .. } => {
+                let last = *path.last().context("empty window path")? as usize;
+                let kept = self
+                    .prefixes
+                    .first()
+                    .and_then(|rows| rows.get(last))
+                    .context("Flash recurrent row was not captured")?;
+                *state = LayerState::from_snapshot(kept, self.cap)?;
+            }
+            LayerState::Sparse(state) => state.commit_window_on(path, ratio, target)?,
         }
         self.refresh_offsets();
         self.prefixes.clear();

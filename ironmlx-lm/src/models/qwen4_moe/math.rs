@@ -153,7 +153,11 @@ pub(super) fn pool_norm_rope_on(
     let &[1, raw_seq, heads, h @ (128 | 256)] = shape.as_slice() else {
         return Ok(None);
     };
-    if !matches!(ratio, 1 | 4) || raw_seq % ratio != 0 || !(1..=4).contains(&(raw_seq / ratio)) {
+    if !matches!(ratio, 1 | 4)
+        || raw_seq % ratio != 0
+        || !(1..=crate::nn::product_stable_qmm::stable_rows()).contains(&(raw_seq / ratio))
+            && !crate::nn::product_stable_qmm::chunk_armed()
+    {
         return Ok(None);
     }
     let seq = raw_seq / ratio;
@@ -216,9 +220,14 @@ pub(super) fn qsa_rotary_on(
     use std::sync::OnceLock;
     let [q, k, index] = inputs;
     let dims = q.shape();
-    let &[1, seq @ 1..=4, 16, 256] = dims.as_slice() else {
+    let &[1, seq, 16, 256] = dims.as_slice() else {
         return Ok(None);
     };
+    if !(1..=crate::nn::product_stable_qmm::stable_rows()).contains(&seq)
+        && !crate::nn::product_stable_qmm::chunk_armed()
+    {
+        return Ok(None);
+    }
     if k.shape().as_slice() != [1, seq, 2, 256]
         || index.shape().as_slice() != [1, seq, 640]
         || pos.shape().as_slice() != [3, 1, seq]

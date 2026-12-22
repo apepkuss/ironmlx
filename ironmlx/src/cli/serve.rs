@@ -1424,6 +1424,13 @@ fn load_dflash2_router(
 ) -> Result<axum::Router> {
     startup.enter_stage(LoadStage::ReadingWeights)?;
     let observer = startup.observer();
+    // The uniform Qwen4 target currently certifies B1 verification.
+    if family == DFlash2TargetFamily::Qwen4Affine4 {
+        ironmlx_runtime::core::scheduler_resolution::limit_scheduler_b_max(
+            &mut resolved_scheduler,
+            1,
+        );
+    }
     let flash_plan = flash_load_plan(
         args,
         model_dir,
@@ -1531,6 +1538,35 @@ fn load_dflash2_router(
                 startup,
             )
         }
+        ironmlx_lm::models::ModelArchitecture::Qwen4Moe => {
+            let Some(ironmlx_runtime::core::flash_load::FlashPlan::Qwen4(plan)) =
+                flash_plan.as_ref()
+            else {
+                anyhow::bail!("Qwen4 load plan missing");
+            };
+            let model = plan.build_model(&loader, args.resident_weights)?;
+            record_flash_residency(args, model.weight_residency_report())?;
+            // Flash's retained weights were read and evaluated on the load
+            // thread; only the deferred vision tower remains cold.
+            let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
+                component_bytes.text,
+                plan.vision_weight_bytes as usize,
+            );
+            static_memory_estimate.allocated.vision = false;
+            drop(loader);
+            load_dflash2_model_router(
+                model,
+                family,
+                tokenizer,
+                args,
+                scheduler_config,
+                scheduler_runtime_profile,
+                static_memory_estimate,
+                vision_input,
+                load_timer,
+                startup,
+            )
+        }
         other => bail!("DFlash2 does not support the {other:?} target architecture"),
     }
 }
@@ -1591,6 +1627,12 @@ where
         draft
             .prewarm_on(&model)
             .context("DFlash2 drafter prewarm")?;
+    }
+    if model.dflash2_window_tree_rows() > 0 {
+        ironmlx_runtime::core::dflash2::prewarm_first_sample(
+            model.dflash2_target_spec().vocab_size,
+        )
+        .context("DFlash2 sampling prewarm")?;
     }
     mlx::clear_cache();
     load_timer.finish("prewarm");

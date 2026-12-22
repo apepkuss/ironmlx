@@ -366,6 +366,7 @@ private extension LocalModel {
 private struct DFlash2CompatibilitySignature: Equatable {
     var role: String
     var flashDraftRecipe: Bool = false
+    var qwen4DraftRecipe: Bool = false
     /// Target family (`qwen35_dense` or `qwen36_moe`); nil for drafts.
     var targetFamily: String? = nil
     var hiddenSize: Int?
@@ -379,7 +380,8 @@ private struct DFlash2CompatibilitySignature: Equatable {
     var targetLayerIDs: [Int]
 
     func isDraftCompatible(withTarget target: Self) -> Bool {
-        guard role == "draft", target.role == "target" else {
+        guard role == "draft", target.role == "target",
+              qwen4DraftRecipe == (target.targetFamily == "qwen4_affine4") else {
             return false
         }
         // Draft and target FFN widths are unrelated (a dense draft MLP and an
@@ -776,7 +778,7 @@ public struct LocalModelScanner: Sendable {
                         .sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
                     let family = targetSignature.targetFamily
                     let draftBitsOptions =
-                        family == "qwen38_flash_next"
+                        family == "qwen38_flash_next" || family == "qwen4_affine4"
                         ? [0]
                         : family == "qwen36_moe"
                             ? LocalModelDFlash2Info.moeDraftBitsOptions
@@ -1178,6 +1180,9 @@ public struct LocalModelScanner: Sendable {
                 type = "dflash2_drafter"
             }
             var runtimeCapabilities = kind == .base ? capabilities : nil
+            if dflash2Signature?.targetFamily == "qwen4_affine4" {
+                runtimeCapabilities?.supportsSpeculativeDecoding = true
+            }
             if kind == .base, ["inkling2", "inkling2_loop"].contains(config["model_type"] as? String ?? "") {
                 let manifest = try? ModelSnapshotVerifier().loadManifest(at: snapshot)
                 let bundled = manifest?.files.contains { $0.path == "mtp.safetensors" } ?? false
@@ -1647,6 +1652,25 @@ public struct LocalModelScanner: Sendable {
         }
         switch kind {
         case .base:
+            if normalizedString(config["model_type"]) == "qwen4-moe" {
+                guard let text = config["text_config"] as? [String: Any],
+                      let quant = config["quantization"] as? [String: Any], quant.count == 3,
+                      intValue(quant["bits"]) == 4, intValue(quant["group_size"]) == 64,
+                      normalizedString(quant["mode"]) == "affine",
+                      intValue(text["hidden_size"]) == 2048, intValue(text["num_hidden_layers"]) == 40,
+                      intValue(text["hc_count"]) == 4, intValue(text["num_experts"]) == 256,
+                      intValue(text["num_experts_per_tok"]) == 8, intValue(text["head_dim"]) == 256,
+                      intValue(text["num_attention_heads"]) == 16, intValue(text["num_key_value_heads"]) == 2,
+                      intValue(text["vocab_size"]) == 248320, intValue(text["max_position_embeddings"]) == 1048576,
+                      let eps = finitePositiveDouble(text["rms_norm_eps"]), eps == 1e-6,
+                      let rope = text["rope_parameters"] as? [String: Any],
+                      let theta = finitePositiveDouble(rope["rope_theta"]), theta == 10000000
+                else { return nil }
+                return DFlash2CompatibilitySignature(
+                    role: "target", targetFamily: "qwen4_affine4", hiddenSize: 2048, vocabSize: 248320,
+                    maxPositionEmbeddings: 1048576, targetLayerCount: 40, rmsNormEps: eps,
+                    ropeTheta: theta, targetLayerIDs: [])
+            }
             if normalizedString(config["model_type"]) == "qwen4-exp" {
                 guard let text = config["text_config"] as? [String: Any],
                     let quant = config["quantization"] as? [String: Any],
@@ -1709,12 +1733,13 @@ public struct LocalModelScanner: Sendable {
                   normalizedString(config["dtype"]) == "bfloat16",
                   normalizedString(config["hidden_act"]) == "silu",
                   boolValue(config["attention_bias"]) == false,
-                  boolValue(config["is_causal"]) == false,
+                  let causal = boolValue(config["is_causal"]),
                   let hiddenSize = positiveIntValue(config["hidden_size"]),
                   let intermediateSize = positiveIntValue(config["intermediate_size"]),
                   let vocabSize = positiveIntValue(config["vocab_size"]),
                   let maxPositionEmbeddings = positiveIntValue(config["max_position_embeddings"]),
-                  let targetLayerCount = positiveIntValue(config["num_target_layers"]),
+                  let targetLayerCount = positiveIntValue(config["num_target_layers"])
+                    ?? (causal && config["num_target_layers"] is NSNull ? 40 : nil),
                   let numHiddenLayers = positiveIntValue(config["num_hidden_layers"]),
                   let numAttentionHeads = positiveIntValue(config["num_attention_heads"]),
                   let numKeyValueHeads = positiveIntValue(config["num_key_value_heads"]),
@@ -1752,6 +1777,16 @@ public struct LocalModelScanner: Sendable {
             else {
                 return nil
             }
+            if causal {
+                guard hiddenSize == 2048, intermediateSize == 6144, vocabSize == 248320,
+                      maxPositionEmbeddings == 1048576, targetLayerCount == 40, numHiddenLayers == 5,
+                      numAttentionHeads == 16, numKeyValueHeads == 2, headDim == 128,
+                      slidingWindow == 2048, blockSize == 8, maskTokenID == 248077,
+                      convGroupSize == 16, intValue(dflash["conv_kernel_size"]) == 2,
+                      intValue(dflash["selector_rank"]) == 256, selectorTopK == 16,
+                      ropeTheta == 10000000, rmsNormEps == 1e-6,
+                      targetLayerIDs == [19, 23, 27, 31, 35] else { return nil }
+            }
             return DFlash2CompatibilitySignature(
                 role: "draft",
                 flashDraftRecipe: hiddenSize == 2560 && intermediateSize == 7680
@@ -1759,6 +1794,7 @@ public struct LocalModelScanner: Sendable {
                     && numAttentionHeads == 32 && numKeyValueHeads == 8 && headDim == 128
                     && slidingWindow == 2048 && blockSize == 8 && maskTokenID == 248077
                     && targetLayerIDs == [5, 15, 25, 35, 45],
+                qwen4DraftRecipe: causal,
                 hiddenSize: hiddenSize,
                 intermediateSize: intermediateSize,
                 vocabSize: vocabSize,
@@ -2248,7 +2284,9 @@ public struct LocalModelScanner: Sendable {
             })
         }
         if configJSON["model_type"] as? String == "qwen4_moe" {
-            missingFiles.append(contentsOf: ["tiktoken.model", "tokenizer_config.json"].filter {
+            let uniform = dflash2CompatibilitySignature(configJSON, kind: .base)?.targetFamily == "qwen4_affine4"
+            let native = FileManager.default.isReadableFile(atPath: url.appendingPathComponent("tiktoken.model").path)
+            missingFiles.append(contentsOf: [uniform && !native ? "tokenizer.json" : "tiktoken.model", "tokenizer_config.json"].filter {
                 !FileManager.default.isReadableFile(atPath: url.appendingPathComponent($0).path)
             })
         }
@@ -2331,7 +2369,10 @@ public struct LocalModelScanner: Sendable {
         {
             missingFiles.append("tokenizer.json")
         }
-        if manifest.compatibility.downloadOnly == true && !supportedEmbedding && !supportedASR && !supportedDiarization && !supportedBreeze
+        // Draft-only repositories are omitted from the base model promotion scan.
+        let supportedQwen4Draft = manifest.compatibility.artifactRole == ModelArtifactRole.dflash2Drafter
+            && dflash2CompatibilitySignature(configJSON, kind: .dflash2Draft)?.qwen4DraftRecipe == true
+        if manifest.compatibility.downloadOnly == true && !supportedQwen4Draft && !supportedEmbedding && !supportedASR && !supportedDiarization && !supportedBreeze
             && !isSupportedInklingSnapshot(configJSON, manifest: manifest) && !supportedFlashNext
         {
             readiness = LocalModelReadiness(

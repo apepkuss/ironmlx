@@ -48,6 +48,7 @@ mod webrtc;
 mod webrtc_audio;
 use ironmlx_runtime::core::runtime_health as health;
 mod diarizations;
+mod generation_options;
 pub mod model_manager;
 pub(crate) mod openai;
 pub(crate) mod responses;

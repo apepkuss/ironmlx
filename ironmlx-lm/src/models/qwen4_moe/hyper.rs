@@ -63,7 +63,12 @@ impl HyperWeights {
         // Activations share the checkpoint weight dtype.
         let dtype = weight.dtype();
         Ok(Self {
-            norm: math::GroupedRms::new(&weight, cfg.hidden_size, cfg.rms_norm_eps)?,
+            norm: math::GroupedRms::from_checkpoint(
+                &weight,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+                cfg.folded_norms,
+            )?,
             down,
             down_inject: None,
             final_projection: false,
@@ -104,10 +109,11 @@ impl HyperWeights {
         math::hc_mix_on(&projected, normed, self.streams, self.hidden, target)
     }
 
-    fn prepare_joint_down(&mut self) -> Result<()> {
+    fn prepare_joint_down(&mut self, folded: bool) -> Result<()> {
+        let bits = if folded { 4 } else { 8 };
         let eligible = |linear: &Linear| {
             linear.quantized_parts().is_some_and(|p| {
-                p.bits == 8
+                p.bits == bits
                     && p.group_size == 64
                     && p.mode == crate::core::weights::QuantMode::Affine
                     && p.bias.is_none()
@@ -183,8 +189,8 @@ impl HyperWeights {
         }
         if let Some(down) = self.down_inject.as_ref().filter(|_| {
             previous.residual.dtype() == mlx::Dtype::Bfloat16
-                && matches!(previous.residual.shape().as_slice(), [1, 1..=4, 8192])
-                && matches!(output.shape().as_slice(), [1, 1..=4, 2048])
+                && matches!(previous.residual.shape().as_slice(), [1, s, 8192] if (1..=crate::nn::product_stable_qmm::stable_rows()).contains(s))
+                && matches!(output.shape().as_slice(), [1, s, 2048] if (1..=crate::nn::product_stable_qmm::stable_rows()).contains(s))
                 && output.dtype() == mlx::Dtype::Bfloat16
         }) {
             let (residual, normed) = math::vector_inject_norm_on(
@@ -272,7 +278,7 @@ impl HyperWeights {
             && matches!(hyper.shape().as_slice(), [1, 1, 8192])
             || hyper.dtype() == mlx::Dtype::Bfloat16
                 && crate::nn::product_stable_qmm::q1_batch_armed()
-                && matches!(hyper.shape().as_slice(), [1, 2..=4, 8192]);
+                && matches!(hyper.shape().as_slice(), [1, s, 8192] if (2..=crate::nn::product_stable_qmm::stable_rows()).contains(s));
         let (input, injection) =
             if let Some(combined) = self.down_inject.as_ref().filter(|_| dedicated) {
                 let normed = math::vector_grouped_rms_on(hyper, &self.norm, target)?;
@@ -345,6 +351,33 @@ impl HyperConnection {
             .map(Linear::quantized_arrays))
     }
 
+    /// Tile the projections of the verification window; `None` without them.
+    pub(super) fn prepare_window_tiles(&self) -> Result<Option<Vec<mlx::Array>>> {
+        let HyperExecution::Compiled { weights, .. } = &self.inner else {
+            return Ok(None);
+        };
+        let w = weights
+            .lock()
+            .map_err(|_| anyhow::anyhow!("HC weights poisoned"))?;
+        let down = match &w.down_inject {
+            Some(joined) => joined,
+            None if w.final_projection => &w.down,
+            None => return Ok(None),
+        };
+        for linear in [down, &w.up] {
+            if !linear.prepare_window_tiles(StreamOrDevice::Default)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(
+            [down, &w.up]
+                .into_iter()
+                .filter_map(Linear::window_tiles)
+                .flat_map(|tiles| tiles.arrays())
+                .collect(),
+        ))
+    }
+
     pub(super) fn plain_weights(&self) -> Option<std::sync::Arc<std::sync::Mutex<HyperWeights>>> {
         match &self.inner {
             HyperExecution::Plain(w) => Some(w.clone()),
@@ -391,11 +424,12 @@ impl HyperConnection {
                 inner: HyperExecution::Plain(std::sync::Arc::new(std::sync::Mutex::new(weights))),
             });
         }
-        weights.prepare_joint_down()?;
+        weights.prepare_joint_down(cfg.folded_norms)?;
         let weights = std::sync::Arc::new(std::sync::Mutex::new(weights));
         let params = std::sync::Arc::clone(&weights);
         let graph = mlx::compile::compile(
             move |inputs| {
+                let _window = profile.window_scope();
                 let w = params
                     .lock()
                     .map_err(|_| mlx::Error::Mlx("Qwen4 HC parameters poisoned".into()))?;
@@ -488,6 +522,6 @@ impl HyperConnection {
         matches!(target, StreamOrDevice::Default)
             && (matches!(hyper.shape().as_slice(), [1, 1, _])
                 || (crate::nn::product_stable_qmm::q1_batch_armed()
-                    && matches!(hyper.shape().as_slice(), [1, 2..=4, _])))
+                    && matches!(hyper.shape().as_slice(), [1, s, _] if (2..=crate::nn::product_stable_qmm::stable_rows()).contains(s))))
     }
 }

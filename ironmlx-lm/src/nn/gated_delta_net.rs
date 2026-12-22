@@ -113,6 +113,23 @@ mod qwen4_token;
 impl GatedDeltaNet {
     /// The input projection that replaced the checkpoint's four, when they
     /// were fused into one buffer.
+    /// Tile both projections of a verification window.
+    pub(crate) fn prepare_window_tiles(&self, target: StreamOrDevice) -> Result<bool> {
+        let Some(input) = self.fused_input_projection() else {
+            return Ok(false);
+        };
+        Ok(input.prepare_window_tiles(target)? && self.out_proj.prepare_window_tiles(target)?)
+    }
+
+    pub(crate) fn window_arrays(&self) -> Vec<Array> {
+        [self.fused_input_projection(), Some(&self.out_proj)]
+            .into_iter()
+            .flatten()
+            .filter_map(Linear::window_tiles)
+            .flat_map(|tiles| tiles.arrays())
+            .collect()
+    }
+
     pub(crate) fn fused_input_projection(&self) -> Option<&Linear> {
         match &self.input_projections {
             GatedDeltaInputProjections::Fused { projection, .. } => Some(projection),
@@ -385,7 +402,17 @@ impl GatedDeltaNet {
         target: impl Into<StreamOrDevice>,
         layer_idx: i32,
     ) -> Result<Array> {
-        self.forward_with_prefixes_on(x, mask, per_row_lens, cache, target.into(), layer_idx, None)
+        self.forward_with_prefixes_on(
+            x,
+            mask,
+            per_row_lens,
+            cache,
+            target.into(),
+            layer_idx,
+            None,
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -398,6 +425,8 @@ impl GatedDeltaNet {
         target: StreamOrDevice,
         layer_idx: i32,
         mut prefixes: Option<&mut Vec<Array>>,
+        parents: Option<&Array>,
+        pending: Option<[&Array; 5]>,
     ) -> Result<Array> {
         // Signature parity with other layer-aware forward paths.
         let _ = layer_idx;
@@ -442,11 +471,19 @@ impl GatedDeltaNet {
             anyhow::ensure!(
                 self.flash_math
                     && batch == 1
-                    && (2..=4).contains(&seq)
+                    && (2..=super::product_stable_qmm::stable_rows()).contains(&seq)
                     && mask.is_none()
                     && per_row_lens.is_none()
                     && cache.as_deref().is_some_and(|c| c.offsets()[0] > 0),
                 "unsupported Qwen4 GDN prefix window"
+            );
+        }
+        if let Some(parents) = parents {
+            anyhow::ensure!(
+                prefixes.is_some()
+                    && parents.shape().as_slice() == [seq]
+                    && parents.dtype() == Dtype::Int32,
+                "a GDN window tree needs a parent for each row"
             );
         }
         if super::batch_stable_qmm::context_is_armed() && batch > 1 {
@@ -515,6 +552,10 @@ impl GatedDeltaNet {
             let _stable_linear = isolate.then(super::position_stable_linear::scope);
             let _stable_qmm = isolate.then(super::position_stable_qmm::scope);
 
+            // The gate projections run one position at a time, except in a
+            // window profile's prefill chunk, whose products all batch.
+            let single_gates = self.flash_math && !super::product_stable_qmm::chunk_armed();
+
             // Step 1a: in_proj_qkv + in_proj_z, then mask-zero qkv at pad
             // positions. The mask multiply stays bundled with qkv projection
             // because it is the immediate downstream consumer before conv1d.
@@ -547,7 +588,7 @@ impl GatedDeltaNet {
                     let projected_qkv = qkv.forward_on(x, target)?;
                     let projected_z = z.forward_on(x, target)?;
                     let gate = |projection: &Linear| {
-                        if self.flash_math {
+                        if single_gates {
                             projection.forward_singleton_gather_on(x, target)
                         } else {
                             projection.forward_on(x, target)
@@ -567,7 +608,7 @@ impl GatedDeltaNet {
                 } => {
                     if super::product_stable_qmm::is_armed()
                         || super::m5_affine4::armed()
-                        || (self.flash_math && seq <= 4)
+                        || (self.flash_math && seq <= super::product_stable_qmm::stable_rows())
                         || long_prefill
                     {
                         let output = projection.forward_on(x, target)?;
@@ -598,12 +639,12 @@ impl GatedDeltaNet {
                         (
                             qkv.forward_on(x, target)?,
                             z.forward_on(x, target)?,
-                            if self.flash_math {
+                            if single_gates {
                                 b.forward_singleton_gather_on(x, target)?
                             } else {
                                 b.forward_on(x, target)?
                             },
-                            if self.flash_math {
+                            if single_gates {
                                 a.forward_singleton_gather_on(x, target)?
                             } else {
                                 a.forward_on(x, target)?
@@ -643,7 +684,8 @@ impl GatedDeltaNet {
             (Some(output), Some(c))
                 if self.flash_math
                     && super::product_stable_qmm::q1_batch_armed()
-                    && (batch == 1 && seq <= 4 || seq == 1 && batch <= 4)
+                    && (batch == 1 && seq <= super::product_stable_qmm::stable_rows()
+                        || seq == 1 && batch <= 4)
                     && mask.is_none()
                     && tree.is_none()
                     && self.conv1d.bias().is_none()
@@ -656,6 +698,7 @@ impl GatedDeltaNet {
                     self.conv1d.weight(),
                     &self.a_log,
                     &self.dt_bias,
+                    parents,
                     target,
                 )?
             }
@@ -666,6 +709,7 @@ impl GatedDeltaNet {
                     && self.flash_math
                     && batch == 1
                     && seq > 4
+                    && prefixes.is_none()
                     && mask.is_none()
                     && tree.is_none()
                     && !capture_active
@@ -773,6 +817,10 @@ impl GatedDeltaNet {
             }
             _ => None,
         };
+        anyhow::ensure!(
+            parents.is_none() || fused_prep.is_some(),
+            "a GDN window tree needs the fused preparation"
+        );
         // Step 2a: prepend conv_state
         let conv_input = if let Some(p) = fused_prep.as_ref() {
             p.conv_input.clone()
@@ -1126,10 +1174,16 @@ impl GatedDeltaNet {
                 if let Some(m) = mask {
                     kernel_inputs.push(m);
                 }
+                kernel_inputs.extend(parents);
+                kernel_inputs.extend(pending.iter().flatten());
                 let mut output_shapes = vec![y_shape];
                 let mut output_dtypes = vec![in_dtype];
-                if !omit_state_output {
-                    output_shapes.push(if prefixes.is_some() {
+                // A tree's rows leave what replays them, not their states: a
+                // state is 2 MB and the window keeps one, and writing all of
+                // them would hold up the experts' reads behind this kernel.
+                let emit_state = !omit_state_output && (parents.is_none() || pending.is_some());
+                if emit_state {
+                    output_shapes.push(if prefixes.is_some() && parents.is_none() {
                         Shape::from([
                             len,
                             self.cfg.num_v_heads,
@@ -1142,9 +1196,21 @@ impl GatedDeltaNet {
                     output_dtypes.push(st_dtype);
                 }
                 static PREFIX_KERNEL: OnceLock<MetalKernel> = OnceLock::new();
-                let kernel = if prefixes.is_some() {
+                static TREE_KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+                static REPLAY_KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+                let kernel = if pending.is_some() {
+                    REPLAY_KERNEL.get_or_init(|| {
+                        build_gated_delta_kernel_impl(false, false, true, Prefixes::TreeAfter)
+                            .expect("Qwen4 GDN replay kernel")
+                    })
+                } else if parents.is_some() {
+                    TREE_KERNEL.get_or_init(|| {
+                        build_gated_delta_kernel_impl(false, false, false, Prefixes::Tree)
+                            .expect("Qwen4 GDN tree kernel")
+                    })
+                } else if prefixes.is_some() {
                     PREFIX_KERNEL.get_or_init(|| {
-                        build_gated_delta_kernel_impl(false, false, true, true)
+                        build_gated_delta_kernel_impl(false, false, true, Prefixes::Chain)
                             .expect("Qwen4 GDN prefix kernel")
                     })
                 } else {
@@ -1166,10 +1232,23 @@ impl GatedDeltaNet {
                     .stream(target)
                     .dispatch()?;
                 let y = outputs.take_at(0)?; // [B, len, Hv, Dv]
-                let new_state = (!omit_state_output)
-                    .then(|| outputs.take_at(0))
-                    .transpose()?; // [B, Hv, Dv, Dk]
-                if let Some(prefixes) = prefixes.as_mut() {
+                let new_state = emit_state.then(|| outputs.take_at(0)).transpose()?; // [B, Hv, Dv, Dk]
+                if let (Some(prefixes), true) = (prefixes.as_mut(), parents.is_some()) {
+                    // The convolution after each row, which the preparation
+                    // wrote whole, the replay's inputs, and the state the
+                    // rows start from if this kernel computed it.
+                    let keep = self.cfg.conv_kernel_size - 1;
+                    for t in 0..len {
+                        prefixes.push(conv_input.slice_on(
+                            [0, t * keep, 0],
+                            [1, (t + 1) * keep, self.cfg.conv_dim()],
+                            target,
+                        )?);
+                    }
+                    prefixes.extend([k, v, g, beta]);
+                    prefixes.extend(new_state.clone());
+                    Ok((y, new_state.or_else(|| state_in.cloned())))
+                } else if let Some(prefixes) = prefixes.as_mut() {
                     let states = new_state.as_ref().expect("prefix kernel emits state");
                     let keep = self.cfg.conv_kernel_size - 1;
                     for t in 0..len {
@@ -1323,7 +1402,11 @@ impl GatedDeltaNet {
                 (batch, seq, self.cfg.num_v_heads, self.cfg.head_v_dim),
                 target,
             )?;
-            let normed = if self.flash_math && self.prefill_fused && batch == 1 && seq > 4 {
+            let normed = if self.flash_math
+                && self.prefill_fused
+                && batch == 1
+                && seq > super::product_stable_qmm::stable_rows()
+            {
                 crate::models::flash_core::math::sigmoid_gated_rms_impl(
                     &y,
                     &z_per_head,
@@ -1379,34 +1462,13 @@ impl GatedDeltaNet {
         if let Some(rows) = capture.rows.as_ref() {
             // A tree's accepted path: replay its rows in place (state only).
             let batch = capture.k.shape().as_slice()[0];
-            let counts: Array = (&[accepted_len_i32][..], &[1_i32][..]).try_into()?;
-            let new_state = commit_rows_kernel()
-                .dispatch_builder()
-                .inputs(&[
-                    &capture.k,
-                    &capture.v,
-                    &capture.g,
-                    &capture.beta,
-                    cache.recurrent_state(),
-                    &counts,
-                    rows,
-                ])
-                .output_shapes(&[Shape::from((
-                    batch,
-                    self.cfg.num_v_heads,
-                    self.cfg.head_v_dim,
-                    self.cfg.head_k_dim,
-                ))])
-                .output_dtypes(&[Dtype::Float32])
-                .grid(32, self.cfg.head_v_dim, batch * self.cfg.num_v_heads)
-                .threadgroup(32, 4, 1)
-                .template_int("Dk", self.cfg.head_k_dim)
-                .template_int("Dv", self.cfg.head_v_dim)
-                .template_int("Hk", self.cfg.num_k_heads)
-                .template_int("Hv", self.cfg.num_v_heads)
-                .stream(target)
-                .dispatch()?
-                .take_at(0)?;
+            let new_state = replay_rows_on(
+                [&capture.k, &capture.v, &capture.g, &capture.beta],
+                cache.recurrent_state(),
+                rows,
+                accepted_len_i32,
+                target,
+            )?;
             let keep = self.cfg.conv_kernel_size - 1;
             let conv_dims = capture.conv_input.shape();
             let conv_dims = conv_dims.as_slice();
@@ -2138,6 +2200,35 @@ fn commit_kernel() -> &'static MetalKernel {
     })
 }
 
+/// `state` (`[B, Hv, Dv, Dk]`) after the first `count` of `rows`, which name
+/// tokens of `[k, v, g, beta]` (`[B, T, ..]`), in the verify's arithmetic.
+pub(crate) fn replay_rows_on(
+    [k, v, g, beta]: [&Array; 4],
+    state: &Array,
+    rows: &Array,
+    count: i32,
+    target: StreamOrDevice,
+) -> Result<Array> {
+    let &[batch, value_heads, value_dim, key_dim] = state.shape().as_slice() else {
+        return Err(anyhow!("GatedDelta replay state layout"));
+    };
+    let counts: Array = (vec![count; batch as usize].as_slice(), [batch]).try_into()?;
+    Ok(commit_rows_kernel()
+        .dispatch_builder()
+        .inputs(&[k, v, g, beta, state, &counts, rows])
+        .output_shapes(&[Shape::from((batch, value_heads, value_dim, key_dim))])
+        .output_dtypes(&[Dtype::Float32])
+        .grid(32, value_dim, batch * value_heads)
+        .threadgroup(32, 4, 1)
+        .template_int("Dk", key_dim)
+        .template_int("Dv", value_dim)
+        .template_int("Hk", k.shape().as_slice()[2])
+        .template_int("Hv", value_heads)
+        .stream(target)
+        .dispatch()?
+        .take_at(0)?)
+}
+
 /// [`commit_kernel`] over the steps `rows[0..count)` of a single-row verify
 /// (a tree's accepted path), each step's arithmetic unchanged.
 fn commit_rows_kernel() -> &'static MetalKernel {
@@ -2188,11 +2279,11 @@ fn commit_rows_kernel() -> &'static MetalKernel {
 }
 
 pub(crate) fn build_gated_delta_kernel(masked: bool) -> Result<MetalKernel> {
-    build_gated_delta_kernel_impl(masked, false, true, false)
+    build_gated_delta_kernel_impl(masked, false, true, Prefixes::None)
 }
 
 fn build_gated_delta_no_state_kernel(masked: bool) -> Result<MetalKernel> {
-    build_gated_delta_kernel_impl(masked, false, false, false)
+    build_gated_delta_kernel_impl(masked, false, false, Prefixes::None)
 }
 
 /// Build a `gated_delta_step` kernel for the first chunk of a stream, where
@@ -2200,15 +2291,52 @@ fn build_gated_delta_no_state_kernel(masked: bool) -> Result<MetalKernel> {
 /// `state_in` input: it initializes the per-thread register tile to 0 and still
 /// emits the same `state_out` shape as the regular kernel.
 pub(crate) fn build_gated_delta_zero_state_kernel(masked: bool) -> Result<MetalKernel> {
-    build_gated_delta_kernel_impl(masked, true, true, false)
+    build_gated_delta_kernel_impl(masked, true, true, Prefixes::None)
 }
+
+/// Whether the kernel emits the state after every token, and whether a token
+/// continues the one before it or the row `parents` names (-1: the input
+/// state). A tree emits no token's state; after a pending replay it takes
+/// that in first and emits the state its tokens start from.
+#[derive(Clone, Copy, PartialEq)]
+enum Prefixes {
+    None,
+    Chain,
+    Tree,
+    TreeAfter,
+}
+
+/// Takes the kept rows of the window before into `state`, as
+/// [`commit_rows_kernel`] does, and stores it. `kept` is their count, then
+/// the rows.
+const REPLAY_PENDING: &str = r#"
+        for (int t = 0; t < kept[0]; ++t) {
+          const int r = kept[t + 1];
+          auto rk = kept_k + (r * Hk + hk_idx) * Dk;
+          const float rg = kept_g[r * Hv + hv_idx];
+          float kv_mem = 0.0f;
+          float kk[n_per_t];
+          for (int i = 0; i < n_per_t; ++i) {
+            kk[i] = static_cast<float>(rk[n_per_t * dk_idx + i]);
+            state[i] = state[i] * rg;
+            kv_mem += state[i] * kk[i];
+          }
+          kv_mem = simd_sum(kv_mem);
+          auto delta = (kept_v[(r * Hv + hv_idx) * Dv + dv_idx] - kv_mem) * kept_beta[r * Hv + hv_idx];
+          for (int i = 0; i < n_per_t; ++i) state[i] = state[i] + kk[i] * delta;
+        }
+        for (int i = 0; i < n_per_t; ++i) o_state[n_per_t * dk_idx + i] = state[i];
+"#;
 
 fn build_gated_delta_kernel_impl(
     masked: bool,
     zero_state: bool,
     emit_state: bool,
-    all_prefixes: bool,
+    prefixes: Prefixes,
 ) -> Result<MetalKernel> {
+    let all_prefixes = prefixes != Prefixes::None;
+    let replay = prefixes == Prefixes::TreeAfter;
+    let tree = replay || prefixes == Prefixes::Tree;
     let mask_clause = if masked {
         "mask[b_idx * T + t]"
     } else {
@@ -2266,12 +2394,14 @@ fn build_gated_delta_kernel_impl(
           auto s_idx = n_per_t * dk_idx + i;
           {state_init}
         }}
+        {tree_init}
 
         // g, beta: [B, T, Hv]
         auto g_ = g + b_idx * T * Hv;
         auto beta_ = beta + b_idx * T * Hv;
 
         for (int t = 0; t < T; ++t) {{
+          {tree_load}
           if ({mask_clause}) {{
             float kv_mem = 0.0f;
             for (int i = 0; i < n_per_t; ++i) {{
@@ -2301,6 +2431,7 @@ fn build_gated_delta_kernel_impl(
             y[dv_idx] = static_cast<InT>(0);
           }}
           {prefix_store}
+          {tree_store}
           // Advance pointers to the next time step.
           q_ += Hk * Dk;
           k_ += Hk * Dk;
@@ -2312,11 +2443,33 @@ fn build_gated_delta_kernel_impl(
         {state_store}
         "#,
         mask_clause = mask_clause,
+        tree_init = if tree {
+            format!(
+                "{}
+                float rows[8][n_per_t], base[n_per_t];
+                for (int i = 0; i < n_per_t; ++i) base[i] = state[i];",
+                if replay { REPLAY_PENDING } else { "" }
+            )
+        } else {
+            String::new()
+        },
+        tree_load = if tree {
+            "const int parent = parents[t];
+            for (int i = 0; i < n_per_t; ++i)
+              state[i] = parent < 0 ? base[i] : rows[parent][i];"
+        } else {
+            ""
+        },
+        tree_store = if tree {
+            "for (int i = 0; i < n_per_t; ++i) rows[t][i] = state[i];"
+        } else {
+            ""
+        },
         state_in_ptr = state_in_ptr,
         state_init = state_init,
         state_out_ptr = state_out_ptr,
         state_store = if all_prefixes { "" } else { state_store },
-        prefix_store = if all_prefixes {
+        prefix_store = if all_prefixes && emit_state && !replay {
             format!("{state_store} o_state += Hv * Dv * Dk;")
         } else {
             String::new()
@@ -2334,6 +2487,22 @@ fn build_gated_delta_kernel_impl(
     };
 
     let inputs: &[&str] = match (masked, zero_state) {
+        (false, false) if replay => &[
+            "q",
+            "k",
+            "v",
+            "g",
+            "beta",
+            "state_in",
+            "T",
+            "parents",
+            "kept_k",
+            "kept_v",
+            "kept_g",
+            "kept_beta",
+            "kept",
+        ],
+        (false, false) if tree => &["q", "k", "v", "g", "beta", "state_in", "T", "parents"],
         (false, false) => &["q", "k", "v", "g", "beta", "state_in", "T"],
         (true, false) => &["q", "k", "v", "g", "beta", "state_in", "T", "mask"],
         (false, true) => &["q", "k", "v", "g", "beta", "T"],
@@ -2345,7 +2514,11 @@ fn build_gated_delta_kernel_impl(
     } else {
         &["y"]
     };
-    let name = if all_prefixes {
+    let name = if replay {
+        "ironmlx_qwen4_m5_gdn_replay_tree"
+    } else if tree {
+        "ironmlx_qwen4_m5_gdn_tree"
+    } else if all_prefixes {
         "ironmlx_qwen4_m5_gdn_prefixes"
     } else {
         name

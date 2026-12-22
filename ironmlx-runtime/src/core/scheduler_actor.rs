@@ -2195,6 +2195,13 @@ where
 impl SchedulerActorMtpMode<ironmlx_lm::models::Gemma4Model> for SchedulerActorGemma4Drafter {
     type MidAdmitHandle = SchedulerActorGemma4DrafterMidAdmitHandle;
 
+    fn can_start_rolling_mid_admit(
+        &self,
+        sched: &Scheduler<ironmlx_lm::models::Gemma4Model>,
+    ) -> bool {
+        sched.gemma4_drafter_stats().is_none() || sched.gemma4_drafter_at_batch_window_boundary()
+    }
+
     fn mid_admit_request_id(handle: &Self::MidAdmitHandle) -> RequestId {
         match handle {
             SchedulerActorGemma4DrafterMidAdmitHandle::Generic(handle) => handle.request_id,
@@ -2299,7 +2306,7 @@ impl SchedulerActorMtpMode<ironmlx_lm::models::Gemma4Model> for SchedulerActorGe
         sched: &mut Scheduler<ironmlx_lm::models::Gemma4Model>,
         model: &ironmlx_lm::models::Gemma4Model,
         counters: &SchedulerActorMtpCounters,
-        _admission_pending: bool,
+        admission_pending: bool,
     ) -> Result<Vec<StepEvent>> {
         let action = self
             .exact_episode
@@ -2311,7 +2318,11 @@ impl SchedulerActorMtpMode<ironmlx_lm::models::Gemma4Model> for SchedulerActorGe
         {
             counters.mtp_step_count.fetch_add(1, Ordering::Relaxed);
             let drafter = self.drafter.blocking_lock();
-            let events = sched.step_gemma4_drafter_batch(model, &drafter)?;
+            let events = if admission_pending {
+                sched.step_gemma4_drafter_batch_without_postfill(model, &drafter)?
+            } else {
+                sched.step_gemma4_drafter_batch(model, &drafter)?
+            };
             counters.store_stats(sched.gemma4_drafter_stats());
             events
         } else {
@@ -2336,6 +2347,11 @@ impl SchedulerActorMtpMode<ironmlx_lm::models::Gemma4Model> for SchedulerActorGe
         request: GenerateRequest,
     ) -> Result<Self::MidAdmitHandle> {
         self.exact_episode = None;
+        if sched.gemma4_drafter_stats().is_some()
+            && !sched.rolling_speculative_sampling_eligible(&request, false)
+        {
+            sched.retire_gemma4_drafter_at_batch_window_boundary()?;
+        }
         if sched.gemma4_drafter_stats().is_some() {
             sched
                 .admit_mid_begin_gemma4_drafter(request, model)
@@ -6928,6 +6944,49 @@ pub(crate) mod tests {
 
         drop(handle);
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn rolling_mtp_admission_respects_both_rows_samplers() -> anyhow::Result<()> {
+        let greedy = Sampler::greedy();
+        let sampled = greedy.with_temperature(1.5).with_seed(42);
+        let penalized = greedy.with_presence_penalty(0.5);
+        for (active, joining, keep_mtp) in [
+            (greedy, greedy, true),
+            (greedy, sampled, false),
+            (sampled, greedy, false),
+            (greedy, penalized, false),
+            (penalized, sampled, false),
+        ] {
+            let mut scheduler = test_scheduler(2, 64);
+            let mut first = mk_req(11);
+            first.sampler = active;
+            let id = scheduler.admit(first)?;
+            let counters = test_mtp_counters();
+            let model = SchedulerActorFakeModel;
+            let mut mode = SchedulerActorMtp::new(SchedulerActorFakeMtpHead, 1);
+            mode.prefill_admitted(&mut scheduler, &model, &counters)?;
+            assert!(scheduler.mtp_stats().is_some());
+            while !mode.can_start_rolling_mid_admit(&scheduler) {
+                mode.step(&mut scheduler, &model, &counters, true)?;
+            }
+            let prior = scheduler.get(id).unwrap().generated_tokens.clone();
+            let mut second = mk_req(12);
+            second.sampler = joining;
+            let mut handle = mode.begin_mid_admit(&mut scheduler, &model, second)?;
+            assert_eq!(
+                scheduler.mtp_stats().is_some(),
+                keep_mtp,
+                "{active:?} + {joining:?}"
+            );
+            assert!(mode.advance_mid_admit_chunk(&mut scheduler, &model, &mut handle)?);
+            let (next, _) = mode.finalize_mid_admit(&mut scheduler, &model, handle, &counters)?;
+            assert_eq!(scheduler.get(id).unwrap().generated_tokens, prior);
+            let events = mode.step(&mut scheduler, &model, &counters, false)?;
+            assert!(events.iter().any(|event| event.id == id));
+            assert!(events.iter().any(|event| event.id == next));
+        }
+        Ok(())
     }
 
     #[test]

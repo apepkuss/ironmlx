@@ -396,7 +396,10 @@ impl QsaAttention {
                 }
             };
             if prefill || indexed {
-                return index_scores::select_blocks_on(&scores, offset, rows, ratio, picks, target);
+                let start = Array::try_from((&[offset][..], [1]))?;
+                return index_scores::select_blocks_on(
+                    &scores, offset, rows, ratio, picks, &start, target,
+                );
             }
             let mut valid = Vec::with_capacity((rows * blocks) as usize);
             for t in 0..rows {

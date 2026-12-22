@@ -767,6 +767,14 @@ async fn prepare_openai_request(
     constraint_native_output: Option<NativeOutputDecoderConfig>,
     protocol: RequestProtocol,
 ) -> std::result::Result<(PreparedOpenAiRequest, u32), Response> {
+    if req.top_k.is_some()
+        || req.min_p.is_some_and(|p| p != 0.0)
+        || req.repetition_penalty.is_some_and(|p| p != 1.0)
+        || req.stop.as_ref().is_some_and(|s| !s.as_slice().is_empty())
+        || req.ironmlx.and_then(|o| o.priority).is_some()
+    {
+        return Err(protocol.invalid_request("DiffusionGemma does not support top_k, min_p, repetition_penalty, stop sequences or ironmlx.priority".to_owned()));
+    }
     if req.frequency_penalty.is_some_and(|value| value != 0.0)
         || req.presence_penalty.is_some_and(|value| value != 0.0)
     {

@@ -25,10 +25,53 @@ impl ResidentPle {
         files: &ModelTensorFiles,
         shards: &[String],
         rows: u64,
+        head_sizes: Option<&[u64]>,
         width: usize,
         hash: Array,
         lease: bool,
     ) -> Result<Self> {
+        if let Some(sizes) = head_sizes {
+            ensure!(
+                width == WIDTH && sizes.len() == SLABS && shards.len() == SLABS,
+                "invalid G64 PLE layout"
+            );
+            let mut slabs = Vec::with_capacity(SLABS);
+            for (name, &count) in shards.iter().zip(sizes) {
+                let count = usize::try_from(count)?;
+                let mut data = vec![0u8; count * 72];
+                for start in (0..count).step_by(32768) {
+                    let n = (count - start).min(32768);
+                    for (part, offset, stride) in
+                        [("weight", 0, 64), ("scales", 64, 4), ("biases", 68, 4)]
+                    {
+                        let column = files.read_rows(
+                            &format!("{name}.{part}"),
+                            start as u64,
+                            n as u64,
+                            n * stride,
+                        )?;
+                        for (dst, src) in data[start * 72..]
+                            .chunks_exact_mut(72)
+                            .zip(column.chunks_exact(stride))
+                        {
+                            dst[offset..offset + stride].copy_from_slice(src);
+                        }
+                    }
+                }
+                let slab = Array::from_bytes(&data, &[i32::try_from(count)?, 18], Dtype::Uint32)?;
+                slab.eval()?;
+                slabs.push(slab);
+            }
+            files.validate_sources()?;
+            let lease = if lease { Self::lease(&slabs) } else { None };
+            // Uneven heads use the vocabulary offsets in the hash buffer.
+            return Ok(Self {
+                slabs,
+                hash,
+                rows_per_slab: 0,
+                lease,
+            });
+        }
         ensure!(
             width == WIDTH && shards.len() == 128 && rows.is_multiple_of(128),
             "unsupported resident Qwen4 PLE layout"
@@ -121,18 +164,21 @@ impl ResidentPle {
         &self,
         tokens: &Array,
         history: &super::ple_index::PleHistory,
+        parents: &Array,
         t: StreamOrDevice,
     ) -> Result<Array> {
         static HASH: OnceLock<MetalKernel> = OnceLock::new();
         if HASH.get().is_none() {
             let k = MetalKernel::builder("ironmlx_qwen4_m5_ple_hash")
-                .inputs(&["ids", "history", "p"])
+                .inputs(&["ids", "history", "p", "parents"])
                 .outputs(&["rows"])
                 .source(
                     r#"
                     uint pos=thread_position_in_grid.y,head=thread_position_in_grid.x;
-                    ulong first=ids[pos],prev=pos>0?ids[pos-1]:history[1];
-                    ulong older=pos>=2?ids[pos-2]:(pos==1?history[1]:history[0]);
+                    // The two tokens before this one on its path.
+                    const int a=parents[pos],b=a>=0?parents[a]:a-1;
+                    ulong first=ids[pos],prev=a>=0?ids[a]:history[2+a];
+                    ulong older=b>=0?ids[b]:history[2+b];
                     ulong mixed=first*p[0] ^ prev*p[1];
                     if(head>=8) mixed^=(prev==p[35]?p[35]:older)*p[2];
                     rows[pos*16+head]=uint(mixed%p[3+head]+p[19+head]);
@@ -147,7 +193,7 @@ impl ResidentPle {
             .get()
             .unwrap()
             .dispatch_builder()
-            .inputs(&[tokens, &prev, &self.hash])
+            .inputs(&[tokens, &prev, &self.hash, parents])
             .output_shapes(&[Shape::from([seq, 16])])
             .output_dtypes(&[Dtype::Uint32])
             .grid(16, seq, 1)
@@ -159,6 +205,9 @@ impl ResidentPle {
             .map_err(Into::into)
     }
     pub(super) fn gather(&self, indices: &Array, target: StreamOrDevice) -> Result<Array> {
+        if self.rows_per_slab == 0 {
+            return self.gather_heads(indices, target);
+        }
         static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
         if KERNEL.get().is_none() {
             let mut names = vec![String::from("rows")];
@@ -196,6 +245,60 @@ impl ResidentPle {
             .output_shapes(&[Shape::from([rows, WIDTH as i32])])
             .output_dtypes(&[Dtype::Bfloat16])
             .template_int("ROWS_PER_SLAB", self.rows_per_slab)
+            .grid(WIDTH as i32, rows, 1)
+            .threadgroup(32, 4, 1)
+            .stream(target)
+            .dispatch()?;
+        Ok(out.take_at(0)?)
+    }
+
+    fn gather_heads(&self, indices: &Array, target: StreamOrDevice) -> Result<Array> {
+        static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+        if KERNEL.get().is_none() {
+            let mut names = vec!["rows".to_owned(), "p".to_owned()];
+            let mut source = String::from(
+                r#"
+                uint c=thread_position_in_grid.x,i=thread_position_in_grid.y,row=rows[i];
+                uint h=0;
+                for(uint j=1;j<16;j++) h+=uint(row>=p[19+j]);
+                uint local=row-uint(p[19+h]);
+                const device uint* table;
+                switch(h){"#,
+            );
+            for i in 0..SLABS {
+                names.push(format!("slab{i}"));
+                source.push_str(&format!("case {i}: table=slab{i};break;"));
+            }
+            source.push_str(
+                r#"default: out[i*128+c]=0;return;}
+                auto bytes=reinterpret_cast<const device uchar*>(table+size_t(local)*18);
+                const uint v=(bytes[c/2]>>(4*(c%2)))&15u;
+                auto params=reinterpret_cast<const device bfloat*>(bytes+64);
+                out[i*128+c]=bfloat(metal::fma(float(v),float(params[c/64]),float(params[2+c/64])));
+            "#,
+            );
+            let k = MetalKernel::builder("ironmlx_qwen4_ple_g64")
+                .inputs(&names.iter().map(String::as_str).collect::<Vec<_>>())
+                .outputs(&["out"])
+                .source(source)
+                .build()?;
+            let _ = KERNEL.set(k);
+        }
+        if let Some(lease) = &self.lease {
+            let _ = lease.bind_on(target);
+        }
+        let rows = i32::try_from(indices.size())?;
+        let inputs = [indices, &self.hash]
+            .into_iter()
+            .chain(self.slabs.iter())
+            .collect::<Vec<_>>();
+        let mut out = KERNEL
+            .get()
+            .unwrap()
+            .dispatch_builder()
+            .inputs(&inputs)
+            .output_shapes(&[Shape::from([rows, WIDTH as i32])])
+            .output_dtypes(&[Dtype::Bfloat16])
             .grid(WIDTH as i32, rows, 1)
             .threadgroup(32, 4, 1)
             .stream(target)

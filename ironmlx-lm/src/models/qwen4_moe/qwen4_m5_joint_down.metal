@@ -33,36 +33,3 @@ if (slot < 8) {
 }
 if (slot < 4) {
   float value = 0;
-  for (uint k = lane * 8; k < 512; k += 256) {
-    auto ax = *reinterpret_cast<const device vec<bfloat, 8> *>(shared + token * 512 + k);
-    uint off = (row + slot) * 512 + k;
-    auto code = *reinterpret_cast<const device vec<uchar, 8> *>(
-        reinterpret_cast<const device uchar *>(sw) + off);
-    float dot = 0, sum = 0;
-    for (uint j = 0; j < 8; ++j) {
-      sum += float(ax[j]);
-      dot += float(ax[j]) * float(code[j]);
-    }
-    value += float(ss[off / 128]) * dot + sum * float(sb[off / 128]);
-  }
-  bfloat val = bfloat(simd_sum(value));
-  if (lane == 0)
-    partial[8][slot] = bfloat(float(val) * float(prob[token]));
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (slot == 0 && lane < 4 * STREAMS) {
-  uint col = lane % 4;
-  bfloat z = 0;
-  for (uint r = 0; r < 8; ++r)
-    z = bfloat(z + partial[r][col]);
-  bfloat result = bfloat(z + partial[8][col]);
-  if constexpr (STREAMS == 4) {
-    {
-      uint h = lane / 4, i = (4 * token + h) * 2048 + row + col;
-      volatile bfloat update = gate[token * 4 + h] * result;
-      y[i] = residual[i] + update;
-    }
-  } else {
-    y[token * 2048 + row + lane] = result;
-  }
-}

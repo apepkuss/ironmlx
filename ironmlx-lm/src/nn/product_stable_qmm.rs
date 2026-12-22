@@ -157,6 +157,52 @@ pub(crate) fn q1_batch_armed() -> bool {
     Q1_BATCH.get()
 }
 
+thread_local! {
+    static WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// An eight-row verification window: projections with window tiles run
+/// on the tensor units, and the position-stable kernels take eight rows.
+pub(crate) struct WindowScope(bool);
+impl Drop for WindowScope {
+    fn drop(&mut self) {
+        WINDOW.set(self.0);
+    }
+}
+pub(crate) fn window_scope() -> WindowScope {
+    WindowScope(WINDOW.replace(true))
+}
+pub(crate) fn window_armed() -> bool {
+    WINDOW.get()
+}
+thread_local! {
+    static CHUNK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A prefill chunk of a window profile: the decode-sized fused kernels
+/// whose rows are independent take it whole.
+pub(crate) struct ChunkScope(bool);
+impl Drop for ChunkScope {
+    fn drop(&mut self) {
+        CHUNK.set(self.0);
+    }
+}
+pub(crate) fn chunk_scope() -> ChunkScope {
+    ChunkScope(CHUNK.replace(true))
+}
+pub(crate) fn chunk_armed() -> bool {
+    CHUNK.get()
+}
+
+/// Most rows a position-stable pass takes in the current scope.
+pub(crate) fn stable_rows() -> i32 {
+    if window_armed() {
+        8
+    } else {
+        4
+    }
+}
+
 /// Use the upstream batched QMV with M=1 for every logical position.
 /// Its weight batch strides are zero. This keeps the single-token reduction
 /// and encodes the whole verification window in one GPU dispatch.
@@ -177,7 +223,7 @@ pub(crate) fn q1_batch_on(
         return Ok(None);
     };
     let rows: i32 = batch.iter().product();
-    if !(2..=4).contains(&rows) {
+    if !(2..=stable_rows()).contains(&rows) {
         return Ok(None);
     }
     let x = x.reshape_on([rows, 1, k], target)?;

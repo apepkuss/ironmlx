@@ -25,7 +25,7 @@ DFlash2 当前通过独立执行路径提供三类入口：
 
 支持文本与图片请求，不支持视频。Target 在首个图片请求时加载视觉编码器；DFlash2 draft
 不能作为普通 base model 加载。Qwen3.8 27B Dense target 必须使用 affine 4-bit 或 affine 8-bit；Qwen3.6 35B A3B
-target 的限制见 [Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)。Flash 使用[独立配方](#qwen38-flash-next)。其他量化格式和
+target 的限制见 [Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)。Flash 使用[独立配方](#qwen38-flash-next)。Qwen4 的单请求组合见 [Qwen4 35B A3B](#qwen4-35b-a3b)。其他量化格式和
 非量化 target 不会被 App 标记为 DFlash2 兼容。
 
 ## 启动示例
@@ -128,6 +128,19 @@ M5 tensor-unit affine4 投影与专家 kernel、tiled 预填充 GEMM、符合条
 `not_applicable`，使用 `--ane off` 时为 `disabled`）。`healthz.dflash2.m5_profile.target` 显示 `qwen36-moe`；不在已认定配方内的 target
 在启动时即被拒绝。
 
+## Qwen4 35B A3B
+
+将 `mlx-community/Qwen4-35B-A3B-4bit`（统一 Affine 4-bit，分组大小 64）
+与 `incoai/Qwen4-35B-A3B-DFlash2`（BF16）配对。服务一次处理一个活跃请求，
+使用线性验证，默认块宽为 8。请保留 BF16 草稿，关闭树验证和按位置采样。
+`Qwen4-35B-A3B-oQ4e-mtp` 继续使用内置 MTP，无法与此草稿配对。
+
+```bash
+ironmlx serve --model /path/to/Qwen4-35B-A3B-4bit \
+  --dflash2-model-dir /path/to/Qwen4-35B-A3B-DFlash2 \
+  --dflash2-draft-bits 0 --max-sequences 1
+```
+
 ## Qwen3.8 Flash-Next
 
 已验证的组合为 `mlx-community/Qwen3.8-Flash-Next-4bit`（affine 4-bit、group 32）
@@ -210,8 +223,7 @@ Greedy 和非 Greedy 请求都使用 DFlash2 verify。GreedyVerify 保持与普�
 逐字节一致；SampledVerify 使用精确 speculative sampling，包括概率接受、拒绝后的
 残差采样、bonus token 采样和请求级可复现 PRNG。
 
-公开 sampling 字段仍遵循各协议契约：Chat Completions 与 Responses 接受
-`temperature`、`top_p`，Anthropic Messages 额外接受 `top_k`。请求未指定字段时，
+三组 API 均支持 `temperature`、`top_p`、`top_k`、`min_p`、`seed` 和三种惩罚参数，详见[文本与视觉 API](text-vision-api.md)。请求未指定字段时，
 使用 checkpoint 的 generation defaults；已验收 Qwen3.8 配置默认提供
 `top_k=20`。固定 seed 只承诺同一 IronMLX/MLX、checkpoint、配置和执行形态下的
 可复现性，不是跨版本随机序列兼容承诺。
@@ -262,6 +274,14 @@ HTTP transport、严格字段校验、错误 envelope 与断连语义见
 
 ## `/healthz`
 
+App 根据 `GET /healthz` 返回的 `dflash2.supports_vision` 决定是否在 Chat 中启用图片附件。
+图片预处理器和主模型都支持图片时，该字段在首次加载视觉编码器前就为真。
+旧版服务未返回此字段时，Chat 会关闭图片附件。Chat 每条消息最多添加 4 张图片，
+HTTP 每次请求最多包含 32 张图片，计入历史消息中的图片。
+
+开启前缀缓存后，每个缓存边界会记录所覆盖图片的像素、网格和顺序的摘要。
+追加图片可以复用之前的对话前缀。替换图片后，包含被替换图片的前缀不会命中。
+
 `GET /healthz` 的 `dflash2` 对象公开配置与累计指标。前缀条目数、字节数和淘汰数仍指
 热内存中的 artifact；逻辑命中、未命中、保存操作及复用 token 计数也可包含 Flash 的
 磁盘记录，不代表物理 SSD 操作次数。以下数值仅用于展示字段形状：
@@ -270,6 +290,7 @@ HTTP transport、严格字段校验、错误 envelope 与断连语义见
 {
   "dflash2": {
     "enabled": true,
+    "supports_vision": true,
     "block_size": 4,
     "draft_quantization_bits": 4,
     "tree_max_nodes": 15,

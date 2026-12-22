@@ -166,6 +166,7 @@ public struct HealthzSnapshot: Codable, Equatable, Sendable {
 
     public struct DFlash2Info: Codable, Equatable, Sendable {
         public var enabled: Bool
+        public var supportsVision: Bool? = nil
         public var checkpointBlockSize: Int?
         public var blockSize: Int?
         public var maxDraftTokens: Int?
@@ -206,6 +207,7 @@ public struct HealthzSnapshot: Codable, Equatable, Sendable {
 
         enum CodingKeys: String, CodingKey {
             case enabled
+            case supportsVision = "supports_vision"
             case checkpointBlockSize = "checkpoint_block_size"
             case blockSize = "block_size"
             case maxDraftTokens = "max_draft_tokens"
@@ -331,7 +333,7 @@ public struct LegacyHealthAdapter {
                     capabilities: BackendModelCapabilities(
                         runtimeKind: "causal",
                         supportsStreaming: true,
-                        supportsVision: false,
+                        supportsVision: dflash2.supportsVision ?? false,
                         supportsMtp: false,
                         supportsPromptLookup: false,
                         supportsSpeculativeDecoding: true,

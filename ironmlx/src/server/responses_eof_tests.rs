@@ -180,10 +180,11 @@ async fn reasoning_replay_response(
                 // The fake model has no native template. Only inject its
                 // decoder dialect and committed tokens; all response loops,
                 // input normalization and SSE/JSON serialization are real.
-                prepared.native_output = native_reasoning.then_some(NativeOutputDecoderConfig {
-                    dialect: ironmlx_lm::core::native_output::NativeOutputDialect::Qwen35,
-                    reasoning_enabled: true,
-                });
+                prepared.native_output.native =
+                    native_reasoning.then_some(NativeOutputDecoderConfig {
+                        dialect: ironmlx_lm::core::native_output::NativeOutputDialect::Qwen35,
+                        reasoning_enabled: true,
+                    });
                 prepared.injected_events = Some(
                     tokens
                         .iter()

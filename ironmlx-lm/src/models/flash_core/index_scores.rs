@@ -10,9 +10,12 @@ pub(crate) fn compute(
 ) -> Result<Option<mlx::Array>> {
     use std::sync::OnceLock;
     let shape = query.shape();
-    let &[1, 4, seq @ 1..=4, 128] = shape.as_slice() else {
+    let &[1, 4, seq, 128] = shape.as_slice() else {
         return Ok(None);
     };
+    if !(1..=crate::nn::product_stable_qmm::stable_rows()).contains(&seq) {
+        return Ok(None);
+    }
     let shape = keys.shape();
     let &[1, 1, blocks, 128] = shape.as_slice() else {
         return Ok(None);
@@ -178,12 +181,151 @@ pub(crate) fn reduce_heads(
 /// decode from receiving an empty fused bitmap.
 pub(crate) const RADIX_BLOCK_LIMIT: i32 = 8192;
 
+/// [`compute`] for a window over a long history: up to eight rows share one
+/// read of the pooled keys on the M5 tensor units. A row has the same bits in
+/// every window; [`compute`] rounds its dot products in another order.
+pub(crate) fn window_scores_on(
+    query: &mlx::Array,
+    keys: &mlx::Array,
+    tail: Option<&mlx::Array>,
+    target: mlx::StreamOrDevice,
+) -> Result<mlx::Array> {
+    const GROUPS: i32 = 2;
+    static KERNEL: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
+    let &[1, 4, rows @ 1..=8, 128] = query.shape().as_slice() else {
+        anyhow::bail!("window index query layout");
+    };
+    anyhow::ensure!(
+        std::iter::once(keys).chain(tail).all(|a| {
+            a.dtype() == mlx::Dtype::Bfloat16
+                && matches!(a.shape().as_slice(), [1, 1, n, 128] if *n > 0)
+        }) && query.dtype() == mlx::Dtype::Bfloat16,
+        "window pooled key layout"
+    );
+    if KERNEL.get().is_none() {
+        let kernel = mlx::MetalKernel::builder("ironmlx_qsa_window_scores")
+            .inputs(&["query", "keys", "tail", "scale", "blocks"])
+            .outputs(&["scores"])
+            .header(
+                "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
+                 using namespace mpp::tensor_ops;\n",
+            )
+            .source(include_str!("window_scores.metal"))
+            .build()?;
+        let _ = KERNEL.set(kernel);
+    }
+    let count = |a: &mlx::Array| a.shape_at(2);
+    let extra = tail.map_or(0, count);
+    let blocks = count(keys) + extra;
+    let per_group = 32 * GROUPS;
+    let groups = (count(keys) + per_group - 1) / per_group + (extra + per_group - 1) / per_group;
+    let scale = mlx::Array::try_from((&[128f32.sqrt()][..], [1]))?;
+    let total = mlx::Array::try_from((&[blocks][..], [1]))?;
+    let mut out = KERNEL
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[query, keys, tail.unwrap_or(keys), &scale, &total])
+        .output_shapes(&[mlx::Shape::from([1, rows, blocks])])
+        .output_dtypes(&[mlx::Dtype::Float32])
+        .template_int("GROUPS", GROUPS)
+        .grid(groups * 32 * GROUPS, 1, 1)
+        .threadgroup(32 * GROUPS, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(out.take_at(0)?)
+}
+
+/// The pages each row of a window attends, as [`select_blocks_on`]'s flags
+/// `[rows, words, 32]`, for histories past its register window. Row `r`
+/// ends at position `ends[r]` and reads `map` as in [`remap_on`].
+pub(crate) fn window_pages_on(
+    scores: &mlx::Array,
+    ends: &[i32],
+    map: &mlx::Array,
+    common: i32,
+    target: mlx::StreamOrDevice,
+) -> Result<mlx::Array> {
+    static KERNEL: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
+    if KERNEL.get().is_none() {
+        let kernel = mlx::MetalKernel::builder("ironmlx_qsa_window_pages")
+            .inputs(&["scores", "ends", "remap", "extent"])
+            .outputs(&["flags"])
+            .source(include_str!("window_pages.metal"))
+            .build()?;
+        let _ = KERNEL.set(kernel);
+    }
+    let rows = i32::try_from(ends.len())?;
+    let words = (ends.iter().copied().max().unwrap_or(1) - 1) / 4096 + 1;
+    let extent = mlx::Array::try_from((&[common, words, map.shape_at(1)][..], [3]))?;
+    let ends = mlx::Array::try_from((ends, [rows]))?;
+    let mut out = KERNEL
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[scores, &ends, map, &extent])
+        .output_shapes(&[mlx::Shape::from([rows, words, 32])])
+        .output_dtypes(&[mlx::Dtype::Uint32])
+        .grid(1024, rows, 1)
+        .threadgroup(1024, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(out.take_at(0)?)
+}
+
+/// The scores of a window whose rows read different pooled keys for the
+/// blocks past the first `common`: row `r` takes column `common + map[r][j]`
+/// for block `common + j` (-1: a block past the row's own position).
+pub(crate) fn remap_on(
+    scores: &mlx::Array,
+    map: &mlx::Array,
+    common: i32,
+    target: mlx::StreamOrDevice,
+) -> Result<mlx::Array> {
+    static KERNEL: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
+    if KERNEL.get().is_none() {
+        let kernel = mlx::MetalKernel::builder("ironmlx_qsa_remap_scores")
+            .inputs(&["scores", "map", "common"])
+            .outputs(&["out"])
+            .source(
+                "const uint b = thread_position_in_grid.x, row = thread_position_in_grid.y;
+                 const uint extra = map_shape[1], n = common[0] + extra;
+                 const int from = b < uint(common[0]) ? int(b)
+                     : common[0] + map[row * extra + b - common[0]];
+                 out[row * n + b] = from < common[0] && b >= uint(common[0])
+                     ? 0.f : scores[row * scores_shape[2] + from];",
+            )
+            .build()?;
+        let _ = KERNEL.set(kernel);
+    }
+    let &[rows, extra] = map.shape().as_slice() else {
+        anyhow::bail!("block map must be a matrix");
+    };
+    let first = mlx::Array::try_from((&[common][..], [1]))?;
+    let mut out = KERNEL
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[scores, map, &first])
+        .output_shapes(&[mlx::Shape::from([1, rows, common + extra])])
+        .output_dtypes(&[mlx::Dtype::Float32])
+        .grid(common + extra, rows, 1)
+        .threadgroup(256, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(out.take_at(0)?)
+}
+
+/// The `picks` best blocks of each row. `start` holds the position of every
+/// row, or the first row's alone when the rows follow one another from
+/// `offset` on.
 pub(crate) fn select_blocks_on(
     scores: &mlx::Array,
     offset: i32,
     seq: i32,
     ratio: i32,
     picks: i32,
+    start: &mlx::Array,
     target: mlx::StreamOrDevice,
 ) -> Result<(mlx::Array, Option<mlx::Array>)> {
     use mlx::{Array, Dtype};
@@ -202,10 +344,9 @@ pub(crate) fn select_blocks_on(
                 .build()?;
             let _ = RADIX.set(kernel);
         }
-        let start = Array::try_from((&[offset][..], [1]))?;
         let items = (((blocks + 255) / 256) as u32).next_power_of_two() as i32;
-        let n = if seq <= 4 && offset >= 2048 {
-            super::indexed_sdpa::blocks((offset + seq) as usize)? as i32
+        let n = if seq <= crate::nn::product_stable_qmm::stable_rows() && offset >= 2048 {
+            super::indexed_sdpa::partials((offset + seq) as usize)? as i32
         } else {
             0
         };
@@ -223,7 +364,7 @@ pub(crate) fn select_blocks_on(
             .get()
             .unwrap()
             .dispatch_builder()
-            .inputs(&[scores, &start])
+            .inputs(&[scores, start])
             .output_shapes(&[
                 mlx::Shape::from([1, seq, picks]),
                 mlx::Shape::from([seq, words, classes.max(1)]),
@@ -247,8 +388,13 @@ pub(crate) fn select_blocks_on(
     }
     // Prefill rows past the radix window: the same cutoff with keys reread
     // from memory, in place of a partition and sort over every page. Decode
-    // rows keep the partitioned path, which also yields their flags.
-    if picks == 512 && blocks > RADIX_BLOCK_LIMIT && seq > 4 && scores.dtype() == Dtype::Float32 {
+    // rows keep the partitioned path, which also yields their flags; Qwen4's
+    // verification windows take the cutoff too, whatever their width.
+    if picks == 512
+        && blocks > RADIX_BLOCK_LIMIT
+        && (seq > 4 || crate::nn::product_stable_qmm::window_armed())
+        && scores.dtype() == Dtype::Float32
+    {
         static WIDE: std::sync::OnceLock<mlx::MetalKernel> = std::sync::OnceLock::new();
         if WIDE.get().is_none() {
             let kernel = mlx::MetalKernel::builder("ironmlx_qsa_select_pages_wide")
@@ -259,12 +405,11 @@ pub(crate) fn select_blocks_on(
                 .build()?;
             let _ = WIDE.set(kernel);
         }
-        let start = Array::try_from((&[offset][..], [1]))?;
         let mut output = WIDE
             .get()
             .unwrap()
             .dispatch_builder()
-            .inputs(&[scores, &start])
+            .inputs(&[scores, start])
             .output_shapes(&[mlx::Shape::from([1, seq, picks])])
             .output_dtypes(&[Dtype::Int32])
             .template_int("RATIO", ratio)
@@ -274,6 +419,10 @@ pub(crate) fn select_blocks_on(
             .dispatch()?;
         return Ok((output.take_at(0)?, None));
     }
+    anyhow::ensure!(
+        start.size() == 1,
+        "partitioned page selection takes consecutive rows"
+    );
     let counts = if seq == 1 {
         None
     } else {

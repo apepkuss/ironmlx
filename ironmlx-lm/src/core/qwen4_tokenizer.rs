@@ -21,8 +21,17 @@ pub(crate) struct Qwen4Tokenizer {
 impl Qwen4Tokenizer {
     pub(crate) fn load(path: &Path) -> Result<(Self, Vec<Vec<u8>>, [u8; 32])> {
         use sha2::{Digest, Sha256};
-        let ranks =
-            std::fs::read(path.join("tiktoken.model")).context("reading Qwen4 vocabulary")?;
+        let native = path.join("tiktoken.model");
+        let json_vocab = !native.exists()
+            && crate::models::qwen4_moe::config::uniform_affine4(&serde_json::from_reader(
+                std::fs::File::open(path.join("config.json"))?,
+            )?);
+        let ranks = std::fs::read(if json_vocab {
+            path.join("tokenizer.json")
+        } else {
+            native
+        })
+        .context("reading Qwen4 vocabulary")?;
         let config = std::fs::read(path.join("tokenizer_config.json"))?;
         let json: Value = serde_json::from_slice(&config)?;
         let specials = json["added_tokens_decoder"]
@@ -33,10 +42,7 @@ impl Qwen4Tokenizer {
         identity.update(&config);
         let mut encoder = HashMap::with_capacity(BASE_VOCAB as usize);
         let mut token_bytes = vec![Vec::new(); VOCAB as usize];
-        for line in std::str::from_utf8(&ranks)?.lines() {
-            let (bytes, rank) = line.split_once(' ').context("malformed Qwen4 BPE rank")?;
-            let id: u32 = rank.parse()?;
-            let bytes = STANDARD.decode(bytes)?;
+        let mut insert = |bytes: Vec<u8>, id: u32| -> Result<()> {
             ensure!(
                 id < BASE_VOCAB && !bytes.is_empty(),
                 "invalid Qwen4 BPE entry"
@@ -46,6 +52,47 @@ impl Qwen4Tokenizer {
                 "duplicate Qwen4 BPE entry"
             );
             token_bytes[id as usize] = bytes;
+            Ok(())
+        };
+        if json_vocab {
+            // HF ByteLevel maps the bytes outside its printable set to
+            // consecutive Unicode scalars starting at U+0100.
+            #[derive(serde::Deserialize)]
+            struct File {
+                model: Bpe,
+            }
+            #[derive(serde::Deserialize)]
+            struct Bpe {
+                vocab: HashMap<String, u32>,
+            }
+            let mut next = 256;
+            let mut byte_map = HashMap::new();
+            for byte in 0u8..=255 {
+                let code = match byte {
+                    33..=126 | 161..=172 | 174..=255 => u32::from(byte),
+                    _ => {
+                        next += 1;
+                        next - 1
+                    }
+                };
+                byte_map.insert(char::from_u32(code).unwrap(), byte);
+            }
+            let vocab: File = serde_json::from_slice(&ranks)?;
+            for (token, id) in vocab.model.vocab {
+                let bytes = token
+                    .chars()
+                    .map(|c| byte_map.get(&c).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .context("invalid Qwen4 ByteLevel token")?;
+                insert(bytes, id)?;
+            }
+        } else {
+            for line in std::str::from_utf8(&ranks)?.lines() {
+                let (bytes, rank) = line.split_once(' ').context("malformed Qwen4 BPE rank")?;
+                let id: u32 = rank.parse()?;
+                let bytes = STANDARD.decode(bytes)?;
+                insert(bytes, id)?;
+            }
         }
         ensure!(
             encoder.len() == BASE_VOCAB as usize

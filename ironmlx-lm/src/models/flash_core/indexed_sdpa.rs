@@ -4,6 +4,16 @@ use anyhow::{ensure, Context, Result};
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
 use std::sync::OnceLock;
 
+/// Partials a query of `n` keys is summed in: MLX's for the paths that
+/// reproduce its decode, a fixed few for Qwen4's verification window, whose
+/// rows then never change partition within a window.
+pub(crate) fn partials(n: usize) -> Result<usize> {
+    if crate::nn::product_stable_qmm::window_armed() {
+        return Ok(128);
+    }
+    blocks(n)
+}
+
 pub(crate) fn blocks(n: usize) -> Result<usize> {
     static ARCH: OnceLock<std::result::Result<String, String>> = OnceLock::new();
     let arch = ARCH

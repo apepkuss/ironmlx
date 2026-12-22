@@ -2295,9 +2295,13 @@ where
                 &draft_tokens,
             )?;
             let sampling_start = Instant::now();
-            let resolution = if self.request.sampler.is_pipelinable() {
-                let verified_ids = mlx::ops::reduction::argmax(&verified_logits, -1, false)?;
-                let verified_tokens: Vec<u32> = verified_ids.to_vec()?;
+            let resolution = if self.request.sampler.temperature <= 0.0 {
+                let verified_tokens = sample_logits_positions(
+                    &verified_logits,
+                    self.request.sampler,
+                    &self.history,
+                    &mut self.prng_state,
+                )?;
                 resolve_speculative_tokens(&draft_tokens, &verified_tokens)?
             } else {
                 resolve_exact_deterministic_target_logits(
@@ -2462,7 +2466,7 @@ where
         let mut input_hidden = self.last_hidden.clone();
         let mut input_token = current_token;
         let start_pos = (self.history.len() - 1) as i32;
-        let draft_uniforms = if self.request.sampler.is_pipelinable() {
+        let draft_uniforms = if self.request.sampler.temperature <= 0.0 {
             vec![0.0; draft_budget]
         } else {
             let mut draft_prng = split_speculative_draft_prng(&mut self.prng_state)?;
@@ -2486,7 +2490,7 @@ where
             add_elapsed_us(&mut self.stats.draft_forward_us, draft_forward_start);
             let draft_logits = constrain_speculative_logits(constraint, &output.logits, &[])?;
             let sampling_start = Instant::now();
-            let (next_token, distribution) = if self.request.sampler.is_pipelinable() {
+            let (next_token, distribution) = if self.request.sampler.temperature <= 0.0 {
                 sample_draft_logits_position(
                     &draft_logits,
                     self.request.sampler,

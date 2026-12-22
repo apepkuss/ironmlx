@@ -6,7 +6,9 @@
 const uint row = threadgroup_position_in_grid.y;
 const uint lane = thread_position_in_threadgroup.x;
 const uint sg = simdgroup_index_in_threadgroup;
-const uint valid = min(uint(scores_shape[2]), (uint(start[0]) + row + 1) / RATIO);
+// The row's own position, or consecutive ones from the only one given.
+const uint end = uint(start_shape[0] > 1 ? start[row] : start[0] + int(row)) + 1;
+const uint valid = min(uint(scores_shape[2]), end / RATIO);
 const uint keep = min(valid, 512u);
 if (valid == 0) {
   selected[row * 512 + lane] = -1;

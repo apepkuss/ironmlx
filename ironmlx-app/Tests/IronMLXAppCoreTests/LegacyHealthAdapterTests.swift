@@ -212,6 +212,19 @@ import Testing
     #expect(dflash2Model.id == "mlx-community/Qwen3.8-27B-4bit")
     #expect(dflash2Model.dflash2?.latestGenerationTPS == 49.2)
     #expect(dflash2Model.scheduler == "dflash2")
+    // A single-actor server has no loaded-model list. Chat must follow
+    // the served target even when its vision encoder is still cold.
+    #expect(!dflash2Model.capabilities.supportsVision)
+    var wire = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(dflash2Snapshot)) as? [String: Any])
+    var info = try #require(wire["dflash2"] as? [String: Any])
+    for supported in [true, false] {
+        info["supports_vision"] = supported
+        wire["dflash2"] = info
+        let data = try JSONSerialization.data(withJSONObject: wire)
+        let decoded = try JSONDecoder().decode(HealthzSnapshot.self, from: data)
+        let served = try #require(LegacyHealthAdapter().legacyStatus(from: decoded).runtimeModels.first)
+        #expect(served.capabilities.supportsVision == supported)
+    }
     // The exclusive DFlash2 server never applies a scheduler profile.
     #expect(dflash2Model.schedulerProfile == "default")
     #expect(dflash2Model.usage.cumulativeTokens == 1_024)

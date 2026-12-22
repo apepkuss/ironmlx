@@ -14,7 +14,7 @@ IronMLX 提供兼容 OpenAI Responses、Chat Completions 和 Anthropic Messages 
 
 Chat Completions、Responses 和 Messages 会忽略请求顶层及嵌套协议对象中未声明的字段，不进行类型转换、参数别名映射或能力推断。顶层 `enable_thinking` 不会生效；Chat 应使用 `chat_template_kwargs.enable_thinking`。已声明字段仍执行类型、范围、支持的变体和能力契约校验；错误 JSON、非法采样参数、不支持的工具／内容类型和非法 JSON Schema 仍会被拒绝。此策略不改变音频、图像或管理接口。
 
-顶层及嵌套的未知协议字段路径会合并为每请求一条 DEBUG 日志（`ignored unsupported request fields`），不记录字段值。在 App 的「设置 → 日志级别」中选择 DEBUG，重新发送请求，再到「日志 → 运行日志」选择 ironmlx-server 查看，也可读取 `~/.ironmlx/logs/backend.log`。日志页的级别筛选只筛选已有记录，不会开启 DEBUG 记录；默认 INFO 不记录这些诊断。路径使用 JSON Pointer 格式，例如 `/messages/0/content/0/cache_control`；字段名中的 `~` 和 `/` 分别转义为 `~0` 和 `~1`。工具输入、JSON Schema、metadata 和模板 kwargs 等声明为自由内容的字段，其内部键不会被误报为未知协议字段，也不记录字段值。对于解析器接受的重复键，日志按最终生效的后值记录；原有拒绝重复字段的校验保持不变。
+顶层及嵌套的未知协议字段路径会合并为每请求一条 DEBUG 日志（`ignored unsupported request fields`），不记录字段值。在 App 的「设置 → 日志级别」中选择 DEBUG，重新发送请求，再到「日志 → 运行日志」选择 ironmlx-server 查看，也可读取 `~/.ironmlx/logs/backend.log`。日志页的级别筛选只筛选已有记录，不会开启 DEBUG 记录；默认 INFO 不记录这些诊断。路径使用 JSON Pointer 格式，例如 `/messages/0/content/0/client_hint`；字段名中的 `~` 和 `/` 分别转义为 `~0` 和 `~1`。工具输入、JSON Schema、metadata 和模板 kwargs 等声明为自由内容的字段，其内部键不会被误报为未知协议字段，也不记录字段值。对于解析器接受的重复键，日志按最终生效的后值记录；原有拒绝重复字段的校验保持不变。
 
 固定 CLI 服务在启动时选择模型；App 与 EnginePool 按请求 `model` 或明确的默认模型分派。图片、思考和工具能力取决于模型与原生模板，见[支持的模型](supported-models.md)。[DFlash2 配置](dflash2-server-api.md)说明其服务与采样限制。
 
@@ -276,9 +276,7 @@ JSON Schema 契约见[通用约束](#json-schema)。
   `encrypted_content`。
 - 不支持 reasoning summary、refusal typed item、OpenAI file ID、音频输入/输出、
   图片输出或图片形式的 function output；这些能力不会以普通 `output_text` 伪装。
-- sampling 公开字段仅为 `temperature`（有限数且位于 `[0, 2]`）和 `top_p`
-  （有限数且位于 `(0, 1]`）。`top_k`、`repetition_penalty` 不是 Responses
-  标准字段，会与其他未声明字段一起被忽略，不改变现有采样设置。
+- 采样参数与停止序列见下文「请求级生成参数」。
 
 ## OpenAI Chat Completions
 
@@ -308,7 +306,7 @@ JSON Schema 契约见[通用约束](#json-schema)。
 | `reasoning_effort` | string | 否 | 原生模板默认值；Inkling 为 `medium` | Qwen3.8 的 low/medium/xhigh；Inkling 的 none/minimal/low/medium/high/xhigh/max；要求匹配模板。 |
 | `chat_template_kwargs` | object | 否 | — | IronMLX 扩展：enable_thinking 等受支持模板参数。 |
 
-两个预算字段均省略或为 null 时，App 与 CLI 多模型服务使用所选模型的 `default_max_output_tokens`（App 的 **MAX OUTPUT TOKENS**），未配置再回退到 256；固定单模型 CLI 服务回退到 256。同时提供两个字段时，两者都必须是正整数，即使首选字段已决定预算。输入加最终输出预算超出有效上下文容量时返回 413；输出预算不会修改 **MAX CONTEXT TOKENS**。两个惩罚参数只影响当前请求，不修改模型默认值；DiffusionGemma 拒绝非零惩罚。
+两个预算字段均省略或为 null 时，App 与 CLI 多模型服务使用所选模型的 `default_max_output_tokens`（App 的 **MAX OUTPUT TOKENS**），未配置再回退到 256；固定单模型 CLI 服务回退到 256。同时提供两个字段时，两者都必须是正整数，即使首选字段已决定预算。因果推理会把输出预算限制在输入后剩余的上下文空间内。若连一个输出 token 都无法容纳，服务返回 413。输出预算不会修改 **MAX CONTEXT TOKENS**。两个惩罚参数只影响当前请求，不修改模型默认值；DiffusionGemma 拒绝非零惩罚。
 
 ### 请求示例
 
@@ -471,7 +469,7 @@ Chat tools 当前边界：
 
 ### 限制
 
-仅接受 function 工具与受支持原生模板。旧 functions/function_call、未声明的 top_k 与 repetition_penalty 会被忽略。Qwen3.8 reasoning_effort 接受 low/medium/xhigh，原生默认 xhigh；chat_template_kwargs.enable_thinking:false 关闭思考，preserve_thinking:false 不回传历史 reasoning_content。需要独立思考条目/块时使用 Responses/Messages。
+仅接受 function 工具与受支持原生模板。旧 functions/function_call 会被忽略。Qwen3.8 reasoning_effort 接受 low/medium/xhigh，原生默认 xhigh；chat_template_kwargs.enable_thinking:false 关闭思考，preserve_thinking:false 不回传历史 reasoning_content。需要独立思考条目/块时使用 Responses/Messages。
 
 ## Anthropic Messages
 
@@ -511,9 +509,9 @@ curl http://127.0.0.1:9068/v1/messages \
 | `content` | array | text、thinking 或 tool_use 类型化块；保留原顺序。 |
 | `content[].thinking / signature` | string, conditional | 本地思考文本与完整性签名；重放时保持两者不变。 |
 | `content[].id / name / input` | string / string / object, conditional | tool_use ID、工具名称与已解析的 JSON 参数。 |
-| `stop_reason` | string or null | end_turn、max_tokens 或 tool_use；流式未结束时为 null。 |
-| `stop_sequence` | null | 未提供受支持的 stop-sequence 请求字段。 |
-| `usage` | object | input_tokens、output_tokens 与可选 output_tokens_details.thinking_tokens。 |
+| `stop_reason` | string or null | end_turn、max_tokens、stop_sequence 或 tool_use；流式未结束时为 null。 |
+| `stop_sequence` | string or null | 自定义停止词命中时返回原字符串。 |
+| `usage` | object | input_tokens、cache_read_input_tokens、cache_creation_input_tokens、output_tokens 与可选 output_tokens_details.thinking_tokens。 |
 
 ```json
 {
@@ -531,6 +529,8 @@ curl http://127.0.0.1:9068/v1/messages \
   "stop_sequence": null,
   "usage": {
     "input_tokens": 8,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
     "output_tokens": 2
   }
 }
@@ -542,7 +542,7 @@ curl http://127.0.0.1:9068/v1/messages \
 
 ```text
 event: message_start
-data: {"type":"message_start","message":{"id":"msg_example","type":"message","role":"assistant","content":[],"model":"your-model-id","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":8,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg_example","type":"message","role":"assistant","content":[],"model":"your-model-id","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":8,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
@@ -554,7 +554,7 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":8,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2}}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -734,11 +734,38 @@ user message 中用同一 ID 提交 `tool_result`：
 
 ### 限制
 
-旧 output_format 和未声明的 repetition_penalty 会被忽略。托管/服务器工具、MCP、computer use、Web Search 或 Code Execution 不受支持。思考历史必须使用本地生成的签名，不能重放 Claude 托管签名、redacted/omitted/交错 thinking。
+旧 output_format 会被忽略。托管/服务器工具、MCP、computer use、Web Search 或 Code Execution 不受支持。思考历史必须使用本地生成的签名，不能重放 Claude 托管签名、redacted/omitted/交错 thinking。
 
 ## 通用约束
 
+### 请求级生成参数
+
+三组因果推理 API 均接受以下顶层参数。省略时沿用模型配置。请求不会修改模型默认值。
+
+| 字段 | 范围与行为 |
+| --- | --- |
+| `temperature`、`top_p` | Messages 的温度范围为 [0,1]，另外两组为 [0,2]。top_p 在 (0,1] 内。 |
+| `top_k`、`min_p` | top_k 为正整数。min_p 在 [0,1] 内，0 关闭。 |
+| `seed` | 无符号 64 位整数。复现采样时需固定版本、权重、参数和执行方式。 |
+| `repetition_penalty` | 正数，1 关闭。 |
+| `frequency_penalty`、`presence_penalty` | [-2,2]，0 关闭。 |
+
+Chat Completions 和 Responses 支持 `stop` 字符串或字符串数组，Messages 支持 `stop_sequences` 字符串数组。最多 16 个非空字符串，每个不超过 1024 个 UTF-8 字节。只匹配可见正文，流式和非流式均省略命中的停止词，不匹配思考和工具参数。结构化输出与非空停止序列同时指定会返回 400。DiffusionGemma 不支持这些停止序列、top_k、非零 min_p、非中性惩罚或本地优先级扩展。
+
+### 前缀缓存用量
+
+Chat 的 `usage.prompt_tokens_details.cached_tokens` 和 Responses 的 `usage.input_tokens_details.cached_tokens` 属于输入总量的子集。Messages 将输入拆分为三部分，三者之和等于总输入量。
+
+- `cache_read_input_tokens` 统计实际复用的前缀。
+- `cache_creation_input_tokens` 统计本次新存入内存或已接受写入队列的前缀，多个检查点及内存、SSD 两级不重复计数。异步落盘可能稍后完成。
+- `input_tokens` 统计余下输入。SSE 在预填充后发送 `message_start`，在 `message_delta` 再次提供累计用量。
+
+Messages 在顶层、工具定义、系统文本和消息的 text、image、tool_use、tool_result 块接受 `"cache_control":{"type":"ephemeral"}` 作为兼容提示。本地缓存仍按服务端配置自动选择边界，提示不会开启已禁用的缓存或指定保存位置。没有云端 TTL 保证，传入 ttl 会返回 400。
+
 ### 请求优先级
+
+三组 API 都可传 `"ironmlx":{"priority":"background"}` 或 `foreground`。与显式 default 或 flex 冲突时返回 400。Messages 的 `service_tier` 接受 auto 和 standard_only，两者都不改变本地调度优先级。
+
 
 Chat Completions 与 Responses 接受 `service_tier:auto/default`，使用前台优先级。
 `flex` 在普通因果与 DFlash2 服务中以后台优先级运行，可被前台请求抢占；
@@ -776,7 +803,7 @@ Schema 校验采用 OpenCode 2.2.5 使用的 Draft 2020-12 语义。固定版本
 
 ### 输出预算
 
-输入（包括模板与图片）加请求输出预算必须符合有效上下文容量，超限返回 413 request_token_capacity_exceeded。max_output_tokens/max_tokens 包含思考、正文与工具调用。
+因果推理的输入包括模板与图片。若输入后连一个输出 token 都无法容纳，服务返回 413 `request_token_capacity_exceeded`。若仍有空间，服务会将过大的输出预算缩减到剩余容量。达到缩减后的上限时，响应沿用该协议的长度截断信号。max_output_tokens/max_tokens 包含思考、正文与工具调用。
 
 对于具有精确原生思考模板的 causal Qwen3.5/3.6/3.8 和 Gemma4/Unified，启用思考时会为正文/工具调用预留 min(floor(总输出预算/4),1024) token，另保留原生通道标记空间，其余用于思考。三套协议采用相同策略，不提高总预算，也不自动重试。关闭/不支持思考、DiffusionGemma 或不足以容纳通道标记的小额预算保留原行为。
 
@@ -836,7 +863,7 @@ IronMLX 扩展。客户端应按 HTTP status 和 `error.type` 判断错误类别
 | 404 | `model_not_found` | 未知或被禁用的模型 | 无 |
 | 409 | `load_cancelled`、`load_in_progress` | 所需的模型加载已被取消，或该模型正以其他设置加载；待其结束后重试 | 无 |
 | 413 | `request_body_too_large` | HTTP request body 超过 32 MiB | 无 |
-| 413 | `request_token_capacity_exceeded` | 输入 token 与请求输出预算超过模型上下文容量；`error.details` 提供容量明细 | 无 |
+| 413 | `request_token_capacity_exceeded` | 因果推理的输入未给输出留下空间，`error.details` 提供容量明细 | 无 |
 | 503 | `scheduler_queue_full`、`scheduler_unavailable`、`scheduler_reply_lost` | 调度器暂时不可用 | `5` 秒 |
 | 503 | `memory_budget_exceeded`、`memory_pressure`、`prefill_peak_unsafe`、`vision_prefill_peak_unsafe`、`cold_materialization_unsafe`、`prefix_store_backpressure` | 内存 governor 或存储背压暂时拒绝请求 | `5` 秒 |
 | 503 | `gpu_memory_insufficient`、`max_loaded_models_reached`、`model_memory_limit_exceeded`、`total_memory_limit_exceeded`、`kv_memory_budget_exceeded` | 内存或模型池暂时无法容纳请求所需的模型 | `5` 秒；加载使模型进入 failed 状态时无（见下文） |

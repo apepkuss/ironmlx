@@ -6,6 +6,8 @@
 //! engine.
 
 mod attention;
+mod block_attention;
+pub mod chain;
 mod config;
 mod conv;
 mod dspark;
@@ -82,6 +84,10 @@ fn load_linear(loader: &Loader, prefix: &str, draft_bits: Option<i32>) -> Result
         bits,
     ))
 }
+
+/// What [`DFlash2Target::dflash2_start_verify_on`] computed ahead: the
+/// target's own arrays, in its own order.
+pub struct DFlash2VerifyStart(pub Vec<Array>);
 
 /// Target-model output required by one DFlash2 draft/verify cycle.
 /// Identity of one loaded model for state that belongs to the loaded instance
@@ -464,7 +470,8 @@ impl DFlash2TargetCacheCost {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DFlash2TargetForwardMode {
-    /// Prompt ingestion; no speculative verify routing is active.
+    /// Prompt ingestion; no speculative verify routing is active. Nothing
+    /// reads a chunk's `hidden` but its last row, which may be all it holds.
     Prefill,
     /// One-token target-only decode used as the measured control path when
     /// speculative drafting is not currently profitable.
@@ -526,6 +533,90 @@ pub trait DFlash2Target: crate::core::Model {
         false
     }
 
+    /// Whether the drafter's affine4 projections run on the target's one-pass
+    /// window kernels (`nn::m5_window`).
+    fn dflash2_draft_window_kernels(&self) -> bool {
+        false
+    }
+
+    /// Whether each single-request window picks its verify width from the
+    /// drafter's path probabilities: for verifiers that take every width in
+    /// one pass at a small cost per row.
+    fn dflash2_path_width_policy(&self) -> bool {
+        false
+    }
+
+    /// Tokens per prefill chunk of a prompt of `prompt_len` tokens, given the
+    /// configured size. A target may take larger chunks where their working
+    /// memory stays within what its load planned.
+    fn dflash2_prefill_chunk_tokens(&self, configured: usize, _prompt_len: usize) -> usize {
+        configured
+    }
+
+    /// Text positions `[3, 1, len]` of a prefill chunk.
+    fn dflash2_prefill_positions(&self, start: i32, len: i32) -> Result<Array> {
+        crate::core::model_input::build_position_ids(start, len)
+    }
+
+    /// Run the part of a verify that does not depend on its width over every
+    /// proposal in `ids` (`[1, W]`), so the device works while the host picks
+    /// the width; `parents` (`[W]` i32) names the row each row follows. Reads
+    /// `cache` only. `None` where the verifier has no such part; a later
+    /// verify of the same tokens may pass the result to
+    /// [`Self::dflash2_forward_started_on`] or
+    /// [`Self::dflash2_forward_window_on`].
+    fn dflash2_start_verify_on(
+        &self,
+        _ids: &Array,
+        _parents: &Array,
+        _cache: &[LayerCache],
+        _target: StreamOrDevice,
+    ) -> Result<Option<DFlash2VerifyStart>> {
+        Ok(None)
+    }
+
+    /// [`Self::dflash2_forward_target_on`] for the first tokens of a started
+    /// chain, with the same result.
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_forward_started_on(
+        &self,
+        _start: DFlash2VerifyStart,
+        ids: &Array,
+        positions: &Array,
+        cache: Option<&mut [LayerCache]>,
+        captures: &[usize],
+        mode: DFlash2TargetForwardMode,
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        self.dflash2_forward_target_on(ids, positions, cache, captures, mode, target)
+    }
+
+    /// Whether [`Self::dflash2_forward_window_on`] verifies proposal trees:
+    /// the most rows of one, or 0.
+    fn dflash2_window_tree_rows(&self) -> usize {
+        0
+    }
+
+    /// Verify one request's proposals as a tree. Row 0 of `ids` is the last
+    /// committed token, at position `start`; row `i` follows row
+    /// `parents[i]`, whose arithmetic it continues as if their path had been
+    /// decoded token by token. `cache` keeps its position until
+    /// [`Self::dflash2_commit_tree_on`] picks a path. `started` may hold the
+    /// first tokens' [`Self::dflash2_start_verify_on`].
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_forward_window_on(
+        &self,
+        _started: Option<DFlash2VerifyStart>,
+        _ids: &Array,
+        _parents: &[i32],
+        _start: i32,
+        _cache: &mut [LayerCache],
+        _captures: &[usize],
+        _target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        anyhow::bail!("target does not verify proposal trees in one window")
+    }
+
     /// Draft-only projection onto a fixed subset of the target vocabulary:
     /// `(logits [.., N], token ids [N])`. `None` projects drafts onto the full
     /// vocabulary with [`Self::dflash2_project_hidden_on`]. Verification is
@@ -541,6 +632,20 @@ pub trait DFlash2Target: crate::core::Model {
         Ok(None)
     }
 
+    /// `(first, specials)` where drafts of ordinary text can do with the
+    /// first token ids: proposals take only ids below `first` when the recent
+    /// text holds none from there up to `specials`. Verification is
+    /// unaffected.
+    fn dflash2_common_vocab(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// [`Self::dflash2_project_hidden_on`] for proposals from the ids below
+    /// [`Self::dflash2_common_vocab`]'s first bound.
+    fn dflash2_project_common_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
+        self.dflash2_project_hidden_on(hidden, target)
+    }
+
     /// Whether drafts use a draft vocabulary that lacks `token`.
     fn dflash2_draft_vocab_lacks(&self, _token: u32) -> anyhow::Result<bool> {
         Ok(false)
@@ -552,6 +657,12 @@ pub trait DFlash2Target: crate::core::Model {
     /// window before paying for a wide speculative probe.
     fn dflash2_sequential_verify_cost(&self) -> bool {
         false
+    }
+
+    /// Width including the anchor before a B1 verify needs a second pass.
+    /// Most verifiers have no such discontinuity in their supported range.
+    fn dflash2_verify_tile_width(&self) -> Option<usize> {
+        None
     }
 
     fn dflash2_window_cost_budget_policy(&self) -> bool {
@@ -637,6 +748,12 @@ pub trait DFlash2Target: crate::core::Model {
         _target: StreamOrDevice,
     ) -> Result<DFlash2TargetOutput> {
         anyhow::bail!("target does not support image inputs")
+    }
+
+    /// Position IDs for a single linear verification window. The caller
+    /// includes the multimodal RoPE delta in the starting position.
+    fn dflash2_verify_positions(&self, start: i32, len: i32) -> anyhow::Result<Array> {
+        crate::core::model_input::build_position_ids(start, len)
     }
 
     #[allow(clippy::too_many_arguments)]

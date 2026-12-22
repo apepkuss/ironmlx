@@ -29,6 +29,7 @@ pub(crate) mod m1_gpu;
 pub(crate) mod m5_affine4;
 pub(crate) mod m5_attention;
 pub(crate) mod m5_tree_attention;
+pub(crate) mod m5_window;
 pub mod mlp;
 pub(crate) mod moe_fast_path;
 pub mod moe_m5_experts;

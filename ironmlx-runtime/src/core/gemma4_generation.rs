@@ -1086,7 +1086,7 @@ impl<'m> Gemma4DrafterGenerationStream<'m> {
         let verified_logits = self.model.project_hidden_on(&verified.hidden, ())?;
         add_elapsed_us(&mut self.stats.projection_us, projection_start);
         let sampling_start = Instant::now();
-        let (resolution, verified_tokens) = if self.request.sampler.is_pipelinable() {
+        let (resolution, verified_tokens) = if self.request.sampler.temperature <= 0.0 {
             let verified_tokens = sample_logits_positions(
                 &verified_logits,
                 self.request.sampler,
@@ -1230,7 +1230,7 @@ impl<'m> Gemma4DrafterGenerationStream<'m> {
         let mut input_token = current_token;
         let kv_valid_len = (self.history.len() - 1) as i32;
         let draft_position = draft_position_for_shared_kv(kv_valid_len);
-        let draft_uniforms = if self.request.sampler.is_pipelinable() {
+        let draft_uniforms = if self.request.sampler.temperature <= 0.0 {
             vec![0.0; draft_budget]
         } else {
             let mut draft_prng = split_speculative_draft_prng(&mut self.prng_state)?;
@@ -1252,7 +1252,7 @@ impl<'m> Gemma4DrafterGenerationStream<'m> {
             )?;
             add_elapsed_us(&mut self.stats.draft_forward_us, draft_forward_start);
             let sampling_start = Instant::now();
-            let (next_token, distribution) = if self.request.sampler.is_pipelinable() {
+            let (next_token, distribution) = if self.request.sampler.temperature <= 0.0 {
                 sample_draft_logits_position(
                     &output.logits,
                     self.request.sampler,

@@ -39,6 +39,87 @@ pub(super) fn candidates(logits: &Array, k: i32, target: StreamOrDevice) -> Resu
     ))
 }
 
+/// The `k` largest BF16 logits of each row by block maxima, in two small
+/// passes instead of sorting the vocabulary. Largest first; the lower index
+/// of equal logits first. `None` for layouts it does not take.
+pub(super) fn block_candidates(
+    logits: &Array,
+    k: i32,
+    target: StreamOrDevice,
+) -> Result<Option<Array>> {
+    const BLOCK: i32 = 64;
+    let [batch, length, width] = *logits.shape().as_slice() else {
+        return Ok(None);
+    };
+    let blocks = (width + BLOCK - 1) / BLOCK;
+    if logits.dtype() != Dtype::Bfloat16 || !(1..=32).contains(&k) || blocks < k {
+        return Ok(None);
+    }
+    let rows = batch * length;
+    static MAXIMA: OnceLock<MetalKernel> = OnceLock::new();
+    static SELECT: OnceLock<MetalKernel> = OnceLock::new();
+    if MAXIMA.get().is_none() {
+        let built = MetalKernel::builder("ironmlx_dflash2_block_maxima")
+            .inputs(&["x"])
+            .outputs(&["maxima"])
+            .source(
+                r#"
+                const uint block = thread_position_in_grid.x / 32, row = thread_position_in_grid.y;
+                const uint lane = thread_index_in_simdgroup;
+                float best = -INFINITY;
+                for (uint i = block * B + lane; i < min(uint(N), (block + 1) * B); i += 32)
+                  best = max(best, float(x[row * N + i]));
+                best = simd_max(best);
+                if (lane == 0)
+                  maxima[row * BLOCKS + block] = bfloat(best);
+                "#,
+            )
+            .build()?;
+        let _ = MAXIMA.set(built);
+    }
+    if SELECT.get().is_none() {
+        let built = MetalKernel::builder("ironmlx_dflash2_block_topk")
+            .inputs(&["x", "maxima"])
+            .outputs(&["ids"])
+            .source(include_str!("block_topk.metal"))
+            .build()?;
+        let _ = SELECT.set(built);
+    }
+    let maxima = MAXIMA
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[logits])
+        .output_shapes(&[Shape::from([rows, blocks])])
+        .output_dtypes(&[Dtype::Bfloat16])
+        .template_int("N", width)
+        .template_int("B", BLOCK)
+        .template_int("BLOCKS", blocks)
+        .grid(32 * blocks, rows, 1)
+        .threadgroup(128, 1, 1)
+        .stream(target)
+        .dispatch()?
+        .take_at(0)?;
+    Ok(Some(
+        SELECT
+            .get()
+            .unwrap()
+            .dispatch_builder()
+            .inputs(&[logits, &maxima])
+            .output_shapes(&[Shape::from([batch, length, k])])
+            .output_dtypes(&[Dtype::Uint32])
+            .template_int("N", width)
+            .template_int("B", BLOCK)
+            .template_int("BLOCKS", blocks)
+            .template_int("K", k)
+            .grid(256 * rows, 1, 1)
+            .threadgroup(256, 1, 1)
+            .stream(target)
+            .dispatch()?
+            .take_at(0)?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +146,10 @@ mod tests {
             let reference = mlx::ops::cast::astype(&x, Dtype::Float32)?.to_vec::<f32>()?;
             for k in [1, 16, 64] {
                 let actual = candidates(&x, k, ().into())?.unwrap().to_vec::<u32>()?;
+                let blocks = block_candidates(&x, k, ().into())?;
+                if let Some(blocks) = blocks {
+                    assert_eq!(blocks.to_vec::<u32>()?, actual, "block top-k N={n} K={k}");
+                }
                 for row in 0..3_usize {
                     let values = &reference[row * n as usize..(row + 1) * n as usize];
                     let mut order = (0..n as u32).collect::<Vec<_>>();

@@ -166,6 +166,21 @@ impl PleIndex {
         })
     }
 
+    pub(crate) fn head_sizes(&self) -> &[u64] {
+        &self.head_sizes
+    }
+
+    /// MLX-LM stores the unpadded vocabulary of each head separately.
+    pub(crate) fn head_row(&self, row: u64) -> Result<(u64, u64)> {
+        let head = self.offsets.partition_point(|&offset| offset <= row) - 1;
+        let local = row - self.offsets[head];
+        ensure!(
+            local < self.head_sizes[head],
+            "PLE row outside head vocabulary"
+        );
+        Ok((head as u64, local))
+    }
+
     pub fn row_count(&self) -> u64 {
         self.rows
     }
@@ -265,6 +280,23 @@ mod tests {
             alignment: 128,
             shard_count: 128,
         }
+    }
+    #[test]
+    fn qwen4_head_boundaries_exclude_shard_padding() {
+        let mut cfg = spec();
+        cfg.vocab_size_base = 10_000_000;
+        cfg.ple_layer_index = 0;
+        cfg.heads_per_ngram = 8;
+        cfg.ngram_size = 3;
+        let index = PleIndex::new(cfg).unwrap();
+        let mut start = 0;
+        for (i, &n) in index.head_sizes().iter().enumerate() {
+            assert_eq!(index.head_row(start).unwrap(), (i as u64, 0));
+            assert_eq!(index.head_row(start + n - 1).unwrap(), (i as u64, n - 1));
+            start += n;
+        }
+        assert_eq!(start, 160_003_086);
+        assert!(index.head_row(start).is_err());
     }
     fn fixture() -> serde_json::Value {
         serde_json::from_str(include_str!(concat!(

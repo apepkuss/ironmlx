@@ -531,6 +531,204 @@ impl DSparkWindowPolicy {
     }
 }
 
+/// Verify width of each window from the drafter's path probabilities.
+///
+/// For a target whose verify takes every width in one pass, a window costs a
+/// base plus a little per verified proposal, and every window drafts the whole
+/// block. The drafter reports the probability of each proposal given the ones
+/// before it, so the expected tokens of every prefix are known before the
+/// verify. The policy verifies the prefix that gains the most time at the
+/// request's running cost per token:
+/// `argmax_w tokens(w) * us_per_token - cost(w)`, the width that maximizes
+/// tokens per second over the whole response rather than in one window.
+///
+/// The probabilities are calibrated by counted acceptances per depth and
+/// probability bin, starting from counts measured on code and knowledge
+/// prompts; the cost line follows this request's own windows. Widths depend on
+/// the drafter alone, never on the target's draw, so sampling stays exact.
+#[derive(Debug, Clone)]
+pub(crate) struct PathWidthPolicy {
+    /// (accepted, attempted) per [kind][bin]: a row's first proposal by its
+    /// depth, the third kind for all deeper, then every other proposal.
+    accept: [[(f64, f64); Self::BINS.len()]; 4],
+    /// Decayed sums of 1, w, w^2, y, w*y over windows of width w and y us.
+    line: Option<[f64; 5]>,
+    /// Decayed tokens and time of the request's windows.
+    pace: (f64, f64),
+}
+
+impl Default for PathWidthPolicy {
+    fn default() -> Self {
+        Self {
+            accept: Self::PRIOR
+                .map(|rates| rates.map(|rate| (rate * Self::PRIOR_WEIGHT, Self::PRIOR_WEIGHT))),
+            line: None,
+            pace: (0.0, 0.0),
+        }
+    }
+}
+
+impl PathWidthPolicy {
+    /// Upper probability bounds of the calibration bins.
+    const BINS: [f64; 10] = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.97, f64::INFINITY];
+    const PRIOR: [[f64; 10]; 4] = [
+        [0.12, 0.19, 0.18, 0.26, 0.35, 0.50, 0.56, 0.58, 0.73, 0.96],
+        [0.15, 0.14, 0.18, 0.32, 0.37, 0.43, 0.51, 0.64, 0.74, 0.95],
+        [0.10, 0.12, 0.12, 0.24, 0.48, 0.45, 0.62, 0.66, 0.76, 0.96],
+        [0.11, 0.19, 0.31, 0.41, 0.45, 0.50, 0.50, 0.50, 0.50, 0.50],
+    ];
+    const PRIOR_WEIGHT: f64 = 16.0;
+    /// Cost of a verified proposal relative to the window's base on an M5 Max.
+    const SLOPE: f64 = 0.075;
+    /// Windows over which the cost line and the pace forget.
+    const DECAY: f64 = 0.97;
+    /// Tokens of a typical window, until the request has its own pace.
+    const PRIOR_TOKENS: f64 = 2.8;
+    const PRIOR_WINDOWS: f64 = 6.0;
+
+    fn bin(log_probability: f32) -> usize {
+        let probability = f64::from(log_probability.exp());
+        Self::BINS
+            .iter()
+            .position(|bound| probability < *bound)
+            .unwrap_or(Self::BINS.len() - 1)
+    }
+
+    /// Window time by width: (base, per proposal), in units of the base
+    /// until a window was measured.
+    fn cost_line(&self) -> (f64, f64) {
+        let Some([n, w, ww, y, wy]) = self.line else {
+            return (1.0, Self::SLOPE);
+        };
+        let slope = (n * wy - w * y) / (n * ww - w * w);
+        let base = (y - slope * w) / n;
+        if base > 0.0 && slope > 0.0 && slope.is_finite() {
+            (base, slope)
+        } else {
+            let base = y / (n + Self::SLOPE * w);
+            (base, Self::SLOPE * base)
+        }
+    }
+
+    /// The calibration row of every proposal of a tree. `parents` counts
+    /// rows: 0 is the window's anchor and `i + 1` proposal `i`.
+    fn kinds(parents: &[i32]) -> Vec<usize> {
+        let mut depths: Vec<usize> = Vec::with_capacity(parents.len());
+        let mut kinds = Vec::with_capacity(parents.len());
+        for (node, &parent) in parents.iter().enumerate() {
+            let depth = match usize::try_from(parent) {
+                Ok(row) if row > 0 => depths[row - 1] + 1,
+                _ => 0,
+            };
+            depths.push(depth);
+            kinds.push(if parents[..node].contains(&parent) {
+                3
+            } else {
+                depth.min(2)
+            });
+        }
+        kinds
+    }
+
+    /// [`Self::tree_width`] of a chain.
+    pub(crate) fn width(&self, confidence: &[f32]) -> usize {
+        let parents: Vec<i32> = (0..confidence.len() as i32).collect();
+        self.tree_width(confidence, &parents)
+    }
+
+    /// How many of a tree's leading proposals to verify, at least one, given
+    /// the row each follows and its log-probability after that row.
+    pub(crate) fn tree_width(&self, confidence: &[f32], parents: &[i32]) -> usize {
+        let (base, slope) = self.cost_line();
+        let prior = (
+            Self::PRIOR_TOKENS * Self::PRIOR_WINDOWS,
+            (base + 3.5 * slope) * Self::PRIOR_WINDOWS,
+        );
+        let us_per_token = (self.pace.1 + prior.1) / (self.pace.0 + prior.0);
+        let (mut best, mut gain) = ((f64::NEG_INFINITY, 1), 0.0);
+        // The probability that each row is on the accepted path.
+        let mut reach = vec![1.0];
+        for (node, (value, kind)) in confidence.iter().zip(Self::kinds(parents)).enumerate() {
+            let (accepted, attempted) = self.accept[kind][Self::bin(*value)];
+            let row = reach[parents[node] as usize] * accepted / attempted;
+            reach.push(row);
+            gain += row * us_per_token - slope;
+            if gain > best.0 {
+                best = (gain, node + 1);
+            }
+        }
+        best.1.min(confidence.len().max(1))
+    }
+
+    /// [`Self::observe_tree`] for a chain that kept its first `accepted`
+    /// proposals.
+    pub(crate) fn observe(
+        &mut self,
+        confidence: &[f32],
+        width: usize,
+        accepted: usize,
+        window_us: u64,
+        steady: bool,
+    ) {
+        let parents: Vec<i32> = (0..confidence.len() as i32).collect();
+        let path: Vec<i32> = (0..=accepted.min(width) as i32).collect();
+        self.observe_tree(confidence, &parents, width, &path, window_us, steady);
+    }
+
+    /// A window that verified the first `width` proposals and kept the rows
+    /// `path`, the anchor first. `steady` is false when it also paid a
+    /// one-time cost (the context after a prefill).
+    pub(crate) fn observe_tree(
+        &mut self,
+        confidence: &[f32],
+        parents: &[i32],
+        width: usize,
+        path: &[i32],
+        window_us: u64,
+        steady: bool,
+    ) {
+        for (node, (value, kind)) in confidence
+            .iter()
+            .zip(Self::kinds(parents))
+            .enumerate()
+            .take(width)
+        {
+            if path.contains(&parents[node]) {
+                let stat = &mut self.accept[kind][Self::bin(*value)];
+                stat.0 += f64::from(u8::from(path.contains(&(node as i32 + 1))));
+                stat.1 += 1.0;
+            }
+        }
+        if !steady {
+            return;
+        }
+        let w = width as f64;
+        let mut sample = window_us as f64;
+        let sums = match &mut self.line {
+            Some(sums) => sums,
+            None => {
+                // Two pseudo-windows carry the prior shape at this scale.
+                let base = sample / (1.0 + Self::SLOPE * w);
+                let wide = base * (1.0 + 7.0 * Self::SLOPE);
+                self.line
+                    .insert([4.0, 14.0, 98.0, 2.0 * (base + wide), 14.0 * wide])
+            }
+        };
+        // Interference only adds time: bound what one slow window can move.
+        let [n, sw, ww, y, wy] = *sums;
+        let slope = (n * wy - sw * y) / (n * ww - sw * sw);
+        let expected = (y - slope * sw) / n + slope * w;
+        if expected > 0.0 {
+            sample = sample.min(1.25 * expected);
+        }
+        for (sum, value) in sums.iter_mut().zip([1.0, w, w * w, sample, w * sample]) {
+            *sum = *sum * Self::DECAY + value;
+        }
+        self.pace.0 = self.pace.0 * Self::DECAY + path.len() as f64;
+        self.pace.1 = self.pace.1 * Self::DECAY + sample;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum DFlash2DraftBudgetPolicy {
     Legacy(QwenMtpDraftPolicyState),
@@ -542,6 +740,19 @@ impl DFlash2DraftBudgetPolicy {
         if let Self::WindowCost(policy) = &mut self {
             policy.sequential_calibration = enabled;
             policy.plan_next(false);
+        }
+        self
+    }
+
+    pub(crate) fn with_verify_tile_width(mut self, width: Option<usize>) -> Self {
+        if let (Self::WindowCost(policy), Some(width)) = (&mut self, width) {
+            // The anchor occupies one row. A wider verification requires
+            // two projection/attention passes, not just one additional row.
+            if (2..=policy.max_draft_tokens).contains(&width) && !policy.sequential_calibration {
+                policy.tile_budget = Some(width - 1);
+                policy.current = width - 1;
+                policy.plan_next(false);
+            }
         }
         self
     }
@@ -936,6 +1147,8 @@ fn table_slope(cost: &[CostStat]) -> f64 {
 #[derive(Debug, Clone)]
 pub(crate) struct DFlash2WindowCostPolicy {
     max_draft_tokens: usize,
+    /// Largest draft that fits beside the anchor in one verifier tile.
+    tile_budget: Option<usize>,
     /// Budget chosen for exploitation.
     current: usize,
     /// Budget of the next window: `current`, or a calibration/probe budget.
@@ -1033,6 +1246,7 @@ impl DFlash2WindowCostPolicy {
         }
         let mut policy = Self {
             max_draft_tokens,
+            tile_budget: None,
             current: max_draft_tokens,
             next: max_draft_tokens,
             role: DFlash2WindowRole::Calibrate,
@@ -1062,14 +1276,19 @@ impl DFlash2WindowCostPolicy {
         self.next.min(self.max_draft_tokens)
     }
 
-    /// Calibration budgets in run order: the widest budget (deepest
+    /// Default calibration budgets in run order: the widest budget (deepest
     /// acceptance evidence), budget 1, their midpoint (a cost line through
     /// three points) and one ordinary window (budget 0 cannot be predicted
     /// from speculative windows).
     fn calibration_budgets(&self) -> Vec<usize> {
         let max = self.max_draft_tokens;
         let mut unique = Vec::new();
-        let order = if self.sequential_calibration {
+        let order = if let Some(single) = self.tile_budget {
+            // Measure both sides of the step. Otherwise the calibration
+            // midpoint (4 drafts plus an anchor) misses the full first tile.
+            unique.push(single);
+            [1, max, single + 1, 0]
+        } else if self.sequential_calibration {
             [0, 1, max.div_ceil(2), max]
         } else {
             [max, 1, max.div_ceil(2), 0]
@@ -1211,7 +1430,7 @@ impl DFlash2WindowCostPolicy {
         let catch_up = width > 0 && self.previous_width.is_none_or(|previous| previous == 0);
         if !catch_up {
             self.apply_seed(regime, width, measured);
-            if width > 0 && self.long_context() {
+            if width > 0 && self.long_context() && self.tile_budget.is_none() {
                 self.observe_line(regime, width, measured);
             }
             let cost = &mut self.cost[width];
@@ -1344,7 +1563,7 @@ impl DFlash2WindowCostPolicy {
     /// measured speculative budgets. Budget 0 runs a different (ordinary)
     /// window and is only ever measured.
     fn predicted_window_us(&self, budget: usize) -> Option<f64> {
-        if budget > 0 {
+        if budget > 0 && self.tile_budget.is_none() {
             if let Some(cost) = self.line.as_ref().and_then(|line| line.predict(budget)) {
                 return Some(cost);
             }
@@ -1357,6 +1576,10 @@ impl DFlash2WindowCostPolicy {
             return None;
         }
         let points: Vec<(f64, f64)> = (1..=self.max_draft_tokens)
+            .filter(|&b| {
+                self.tile_budget
+                    .is_none_or(|end| (b <= end) == (budget <= end))
+            })
             .filter_map(|b| measured(b).map(|cost| (b as f64, cost)))
             .collect();
         let x = budget as f64;
@@ -3067,6 +3290,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tiled_verify_calibrates_the_cost_step_without_smoothing_it_away() {
+        let mut policy = DFlash2DraftBudgetPolicy::new(DFlash2BudgetPolicyKind::WindowCost, 7)
+            .with_verify_tile_width(Some(4));
+        assert_eq!(policy.current_budget(), 3);
+        let costs = [10000, 14000, 15000, 16000, 30000, 31000, 32000, 33000];
+        for _ in 0..96 {
+            let b = policy.current_budget();
+            policy.observe(MtpDraftPolicyWindow::from_measured_components(
+                b,
+                b.min(3),
+                b.min(3) + 1,
+                costs[b],
+                131072,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ));
+        }
+        let state = window_cost_state(&policy);
+        assert_eq!(state.current, 3);
+        for (b, cost) in costs.iter().enumerate() {
+            assert!(
+                (state.predicted_window_us(b).unwrap() - *cost as f64).abs() < 0.01,
+                "budget {b}"
+            );
+        }
+        assert_eq!(
+            DFlash2DraftBudgetPolicy::new(DFlash2BudgetPolicyKind::WindowCost, 7)
+                .with_verify_tile_width(None)
+                .current_budget(),
+            7
+        );
+        assert_eq!(
+            DFlash2DraftBudgetPolicy::new(DFlash2BudgetPolicyKind::WindowCost, 2)
+                .with_verify_tile_width(Some(4))
+                .current_budget(),
+            2
+        );
+    }
+
     fn fixed_window(budget: usize, accepted: usize, window_us: u64) -> MtpDraftPolicyWindow {
         MtpDraftPolicyWindow::from_measured_components(
             budget,
@@ -3159,6 +3427,85 @@ mod tests {
             },
             120,
         );
+    }
+
+    /// Alternatives count apart from a row's first proposal, and a node is
+    /// worth its whole path.
+    #[test]
+    fn tree_width_follows_paths() {
+        let log = |values: &[f32]| values.iter().map(|p| p.ln()).collect::<Vec<_>>();
+        // 0 -> {1, 2}, 1 -> 3, 2 -> 4
+        let parents = [0, 0, 1, 2];
+        assert_eq!(PathWidthPolicy::kinds(&parents), [0, 3, 1, 1]);
+        assert_eq!(PathWidthPolicy::kinds(&[0, 1, 2, 3]), [0, 1, 2, 2]);
+        let policy = PathWidthPolicy::default();
+        let sure = log(&[0.5, 0.45, 0.99, 0.99]);
+        assert_eq!(policy.tree_width(&sure, &parents), 4);
+        assert_eq!(
+            policy.tree_width(&log(&[0.99, 0.01, 0.01, 0.01]), &parents),
+            1
+        );
+        // Only proposals after a kept row were tried.
+        let mut policy = PathWidthPolicy::default();
+        let before = policy.accept;
+        policy.observe_tree(&sure, &parents, 4, &[0, 2, 4], 10_000, true);
+        let tried = |kind: usize, p: f32| {
+            let bin = PathWidthPolicy::bin(p.ln());
+            let (a, b) = (policy.accept[kind][bin], before[kind][bin]);
+            (a.0 - b.0, a.1 - b.1)
+        };
+        assert_eq!(tried(0, 0.5), (0.0, 1.0));
+        assert_eq!(tried(3, 0.45), (1.0, 1.0));
+        assert_eq!(tried(1, 0.99), (1.0, 1.0));
+    }
+
+    #[test]
+    fn path_width_verifies_confident_prefixes_and_drops_unlikely_tails() {
+        let policy = PathWidthPolicy::default();
+        let log = |p: &[f32]| p.iter().map(|p| p.ln()).collect::<Vec<_>>();
+        assert_eq!(policy.width(&log(&[0.99; 7])), 7);
+        assert_eq!(policy.width(&log(&[0.1; 7])), 1);
+        assert_eq!(
+            policy.width(&log(&[0.99, 0.99, 0.99, 0.1, 0.1, 0.1, 0.1])),
+            3
+        );
+        // One proposal is always verified, and nothing beyond the block.
+        assert_eq!(policy.width(&log(&[0.01])), 1);
+        assert_eq!(policy.width(&[]), 1);
+    }
+
+    #[test]
+    fn path_width_follows_the_measured_cost_per_proposal() {
+        let drafts: Vec<f32> = [0.75_f32; 7].iter().map(|p| p.ln()).collect();
+        let width = |per_proposal: u64| {
+            let mut policy = PathWidthPolicy::default();
+            for step in 0..200_usize {
+                let w = 1 + step % 7;
+                let us = 8_000 + per_proposal * w as u64;
+                policy.observe(&drafts, w, w.min(step % 4), us, true);
+            }
+            let (base, slope) = policy.cost_line();
+            assert!((base / 8_000.0 - 1.0).abs() < 0.05, "{base}");
+            assert!((slope - per_proposal as f64).abs() < 100.0, "{slope}");
+            policy.width(&drafts)
+        };
+        assert!(width(300) > width(4_000));
+    }
+
+    #[test]
+    fn path_width_bounds_one_slow_window() {
+        let drafts = [0.0_f32; 7];
+        let mut policy = PathWidthPolicy::default();
+        for _ in 0..50 {
+            policy.observe(&drafts, 4, 4, 10_000, true);
+        }
+        let before = policy.cost_line().0;
+        policy.observe(&drafts, 4, 4, 10_000_000, true);
+        assert!(policy.cost_line().0 < before * 1.05);
+        // A window that also paid for the prompt's context teaches no cost.
+        let line = policy.line;
+        policy.observe(&drafts, 4, 4, 10_000_000, false);
+        assert_eq!(policy.line, line);
     }
 
     /// Diagnostic comparison of the legacy and window-cost policies on the

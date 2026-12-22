@@ -345,6 +345,7 @@ async fn anthropic_actor_scheduler_path_emits_6_event_sequence() {
             handle.clone(),
         )),
         paged_prefix_cache_enabled: false,
+        prefix_cache_whole_prompt: false,
         b_max: 4,
         admission_deadline_ms: 5,
         admission_queue_max: 32,

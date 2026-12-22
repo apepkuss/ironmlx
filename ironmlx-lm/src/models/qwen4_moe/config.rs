@@ -2,6 +2,16 @@
 pub use crate::models::flash_core::config::{FlashRope, FlashTextConfig};
 use anyhow::Result;
 
+/// MLX-LM's uniform affine conversion. Mixed oQ checkpoints carry
+/// per-module overrides and keep their own tensor and tokenizer layout.
+pub fn uniform_affine4(root: &serde_json::Value) -> bool {
+    root["model_type"] == "qwen4_moe"
+        && root["quantization"] == serde_json::json!({"group_size":64,"bits":4,"mode":"affine"})
+        && root
+            .get("quantization_config")
+            .is_none_or(|q| q == &root["quantization"])
+}
+
 /// Parse a Qwen4 MoE `config.json`; any other checkpoint is an error.
 pub fn from_root(root: &serde_json::Value) -> Result<FlashTextConfig> {
     FlashTextConfig::parse(root, "qwen4_moe", "qwen4_moe_text")

@@ -10,6 +10,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use super::generation_options::{validate_stop, IronMlxOptions, OutputConfig, Sampling};
 #[cfg(test)]
 use axum::http::header;
 use axum::{
@@ -99,6 +100,22 @@ pub struct ResponsesRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<i32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub ironmlx: Option<IronMlxOptions>,
+    #[serde(default)]
+    pub stop: Option<super::generation_options::Stop>,
     #[serde(default)]
     pub reasoning: Option<ReasoningRequest>,
     #[serde(default)]
@@ -598,24 +615,17 @@ fn validate_advisory_fields(req: &ResponsesRequest) -> anyhow::Result<()> {
             "max_output_tokens must be greater than zero"
         );
     }
-    if let Some(temperature) = req.temperature {
-        anyhow::ensure!(
-            temperature.is_finite() && (0.0..=2.0).contains(&temperature),
-            "temperature must be finite and between 0 and 2"
-        );
-    }
-    if let Some(top_p) = req.top_p {
-        anyhow::ensure!(
-            top_p.is_finite() && top_p > 0.0 && top_p <= 1.0,
-            "top_p must be finite and in (0, 1]"
-        );
-    }
-    if let Some(tier) = req.service_tier.as_deref() {
-        anyhow::ensure!(
-            matches!(tier, "auto" | "default" | "flex"),
-            "service_tier must be `auto`, `default`, or `flex`"
-        );
-    }
+    Sampling::from(req).validate(2.0)?;
+    req.ironmlx
+        .unwrap_or_default()
+        .validate_tier(req.service_tier.as_deref())?;
+    validate_stop(
+        req.stop.as_ref().map_or(&[], |s| s.as_slice()),
+        !matches!(
+            parse_response_text_format(req.text.as_ref())?,
+            StructuredOutputFormat::Text
+        ),
+    )?;
     if let Some(truncation) = req.truncation.as_deref() {
         anyhow::ensure!(
             truncation == "disabled",
@@ -628,7 +638,6 @@ fn validate_advisory_fields(req: &ResponsesRequest) -> anyhow::Result<()> {
             "unsupported include value `{include}`"
         );
     }
-    parse_response_text_format(req.text.as_ref())?;
     if let Some(stream_options) = &req.stream_options {
         anyhow::ensure!(
             stream_options.is_object(),
@@ -1155,9 +1164,14 @@ impl ResponsesRequest {
                 max_completion_tokens: None,
                 temperature: self.temperature,
                 top_p: self.top_p,
-                frequency_penalty: None,
-                presence_penalty: None,
-                seed: None,
+                top_k: self.top_k,
+                min_p: self.min_p,
+                repetition_penalty: self.repetition_penalty,
+                frequency_penalty: self.frequency_penalty,
+                presence_penalty: self.presence_penalty,
+                seed: self.seed,
+                ironmlx: self.ironmlx,
+                stop: self.stop,
                 reasoning_effort: None,
                 chat_template_kwargs: reasoning.template_kwargs(),
             },
@@ -1201,7 +1215,7 @@ struct PreparedResponse {
     temperature: Option<f32>,
     top_p: Option<f32>,
     tool_context: Option<ToolContext>,
-    native_output: Option<NativeOutputDecoderConfig>,
+    native_output: OutputConfig,
     reasoning: ReasoningRequest,
     tool_aliases: ToolAliases,
 }
@@ -1411,7 +1425,7 @@ where
         temperature,
         top_p,
         tool_context,
-        native_output,
+        native_output: OutputConfig::new(native_output, chat.stop),
         reasoning,
         tool_aliases,
     })
@@ -2386,9 +2400,9 @@ where
     let mut decoder = match GeneratedOutputDecoder::new_with_native(
         &state.tokenizer,
         tool_context.as_ref().map(ToolContext::decoder_config),
-        native_output,
+        native_output.native,
     ) {
-        Ok(decoder) => decoder,
+        Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
         Err(error) => {
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -2429,7 +2443,7 @@ where
                 format!("{error:#}"),
             );
         }
-        if let Some(reason) = event.finish_reason {
+        if let Some(reason) = decoder.finish_reason(event.finish_reason) {
             output.finish_reason = reason;
             finished = true;
             break;
@@ -2530,9 +2544,9 @@ where
         let mut decoder = match GeneratedOutputDecoder::new_with_native(
             &tokenizer,
             tool_context.as_ref().map(ToolContext::decoder_config),
-            native_output,
+            native_output.native,
         ) {
-            Ok(decoder) => decoder,
+            Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
             Err(error) => {
                 let frame = formatter.failed(format!("{error:#}"));
                 let _ = tx.send(Ok(frame)).await;
@@ -2586,7 +2600,7 @@ where
                     return;
                 }
             }
-            if let Some(reason) = event.finish_reason {
+            if let Some(reason) = decoder.finish_reason(event.finish_reason) {
                 output.finish_reason = reason;
                 finished = true;
                 break;
@@ -2898,18 +2912,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_sampling_contract_ignores_nonstandard_but_rejects_invalid_fields() {
-        for field in ["top_k", "repetition_penalty"] {
-            let mut body = serde_json::json!({"model": "local", "input": "hi"});
-            body.as_object_mut()
-                .unwrap()
-                .insert(field.to_owned(), serde_json::json!(1));
-            serde_json::from_value::<ResponsesRequest>(body)
-                .unwrap()
-                .normalize()
-                .unwrap();
-        }
-
+    fn responses_sampling_contract_rejects_invalid_fields() {
         for body in [
             serde_json::json!({"model": "local", "input": "hi", "temperature": -0.1}),
             serde_json::json!({"model": "local", "input": "hi", "temperature": 2.1}),

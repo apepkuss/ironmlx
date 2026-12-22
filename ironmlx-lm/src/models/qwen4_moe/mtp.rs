@@ -330,7 +330,10 @@ impl MtpSpeculativeModel for Qwen4TextModel {
                     cfg.norm_topk_prob,
                 )?;
                 if self.qwen4_m5.is_enabled() {
-                    DraftExperts::Dedicated(Box::new(super::qwen4_m5::Experts::new(block)?))
+                    DraftExperts::Dedicated(Box::new(super::qwen4_m5::Experts::new(
+                        block,
+                        Default::default(),
+                    )?))
                 } else {
                     DraftExperts::Ordinary(Box::new(block))
                 }

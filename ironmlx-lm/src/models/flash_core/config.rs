@@ -18,6 +18,9 @@ pub struct FlashRope {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct FlashTextConfig {
+    /// Set only after identifying MLX-LM's packed Qwen4 tensors.
+    #[serde(skip)]
+    pub(crate) folded_norms: bool,
     pub model_type: String,
     pub hidden_size: i32,
     pub vocab_size: u32,

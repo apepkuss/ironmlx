@@ -68,6 +68,24 @@ impl DFlash2KvCache {
         (self.len() + append).min(self.max_size)
     }
 
+    /// Forget the newest `rows` retained rows: context of proposals the
+    /// target rejected after a chained draft had appended it.
+    pub(super) fn trim_newest(&mut self, rows: i32, target: StreamOrDevice) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let len = self.len();
+        anyhow::ensure!(
+            (0..len).contains(&rows) && self.processed >= rows,
+            "DFlash2 cache trim of {rows} rows past its {len}"
+        );
+        for array in [&mut self.keys, &mut self.values].into_iter().flatten() {
+            *array = slice_seq(array, 0, len - rows, target)?;
+        }
+        self.processed -= rows;
+        Ok(())
+    }
+
     pub(super) fn stack_rows_on(rows: &[&Self], target: StreamOrDevice) -> Result<Self> {
         let first = rows
             .first()
@@ -340,7 +358,9 @@ impl DFlash2KvCache {
 /// rows slow. Only draft values change; window-sized contexts and short
 /// prompts keep the product-stable route.
 fn long_context_catch_up(rows: i32, end: i32) -> bool {
-    rows > 64 && end > 8192
+    // Under the window kernels a window's context has at most eight rows;
+    // anything longer follows a prefill, whatever the prompt's length.
+    rows > 64 && end > 8192 || rows > 8 && crate::nn::product_stable_qmm::window_armed()
 }
 
 /// Rows `[from, to)` of a `[B, H, S, D]` array along the sequence axis.
@@ -357,6 +377,7 @@ fn slice_seq(array: &Array, from: i32, to: i32, target: StreamOrDevice) -> Resul
 }
 
 pub(super) struct DFlash2Attention {
+    causal: bool,
     input_projections: DFlash2InputProjections,
     o_proj: Linear,
     q_norm: RmsNorm,
@@ -436,6 +457,7 @@ impl DFlash2Attention {
             DFlash2InputProjections::Separate { q, k, v }
         };
         Ok(Self {
+            causal: cfg.is_causal,
             input_projections,
             o_proj: load_linear(loader, &format!("{prefix}.o_proj"), draft_bits)?,
             q_norm: RmsNorm::from_loader(loader, &format!("{prefix}.q_norm"), cfg.rms_norm_eps)?,
@@ -483,6 +505,7 @@ impl DFlash2Attention {
         context: &Array,
         mask: &Array,
         cache: &mut DFlash2KvCache,
+        kept: Option<&Array>,
         target: StreamOrDevice,
     ) -> Result<Array> {
         let xshape = x.shape();
@@ -570,16 +593,37 @@ impl DFlash2Attention {
         let q = self.q_norm.forward_on(&q, target)?;
         let context_k = self.k_norm.forward_on(&context_k, target)?;
         let proposal_k = self.k_norm.forward_on(&proposal_k, target)?;
-        let q = mlx::fast::rope_on(
-            &q,
-            self.head_dim,
-            false,
-            Some(self.rope_theta),
-            1.0,
-            proposal_start,
-            None,
-            target,
-        )?;
+        // A chained draft knows its first position only on the device: `kept`
+        // of the context rows precede it.
+        let start = kept
+            .map(|kept| {
+                let base = Array::try_from((&[context_start][..], [1]))?;
+                mlx::ops::binary::add_on(kept, &base, target)
+            })
+            .transpose()?;
+        let rotate = |x: &Array| match &start {
+            Some(start) => mlx::fast::rope_with_array_offset_on(
+                x,
+                self.head_dim,
+                false,
+                Some(self.rope_theta),
+                1.0,
+                start,
+                None,
+                target,
+            ),
+            None => mlx::fast::rope_on(
+                x,
+                self.head_dim,
+                false,
+                Some(self.rope_theta),
+                1.0,
+                proposal_start,
+                None,
+                target,
+            ),
+        };
+        let q = rotate(&q)?;
         let context_k = mlx::fast::rope_on(
             &context_k,
             self.head_dim,
@@ -590,16 +634,7 @@ impl DFlash2Attention {
             None,
             target,
         )?;
-        let proposal_k = mlx::fast::rope_on(
-            &proposal_k,
-            self.head_dim,
-            false,
-            Some(self.rope_theta),
-            1.0,
-            proposal_start,
-            None,
-            target,
-        )?;
+        let proposal_k = rotate(&proposal_k)?;
 
         let (keys, values) = cache.append_with_proposal_on(
             &context_k,
@@ -612,14 +647,23 @@ impl DFlash2Attention {
         // GQA heads x block rows (the masked vector kernel rereads them per
         // row); query row r sees keys from the window start + r, as `mask`.
         let context_after = keys.shape().as_slice()[2] - query_len;
-        let window = mlx::fast::window_attention_on(
-            &q,
-            &keys,
-            &values,
-            self.scale,
-            context_after - cache.max_size(),
-            target,
-        )?;
+        // The unmasked proposal kernel only clips the left edge.
+        let window = if self.causal {
+            if crate::nn::product_stable_qmm::window_armed() {
+                super::block_attention::attend_on(&q, &keys, &values, mask, self.scale, target)?
+            } else {
+                None
+            }
+        } else {
+            mlx::fast::window_attention_on(
+                &q,
+                &keys,
+                &values,
+                self.scale,
+                context_after - cache.max_size(),
+                target,
+            )?
+        };
         let output = match window {
             Some(output) => output,
             None => mlx::fast::scaled_dot_product_attention_on(
@@ -890,7 +934,8 @@ impl DFlash2Attention {
         };
         // One fused attention dispatch for every row when all keys sit inside
         // the sliding window (no key is masked).
-        let fused = contexts.len() <= 4
+        let fused = !self.causal
+            && contexts.len() <= 4
             && d == 128
             && q.dtype() == mlx::Dtype::Bfloat16
             && caches

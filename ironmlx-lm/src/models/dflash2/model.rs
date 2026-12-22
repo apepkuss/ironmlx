@@ -73,6 +73,15 @@ impl DFlash2DraftCache {
         Ok(())
     }
 
+    /// Forget the newest `rows` context rows of every layer.
+    pub fn trim_newest(&mut self, rows: usize, target: StreamOrDevice) -> Result<()> {
+        let rows = i32::try_from(rows)?;
+        for layer in &mut self.layers {
+            layer.trim_newest(rows, target)?;
+        }
+        Ok(())
+    }
+
     pub fn position_signature(&self) -> Result<(i32, i32)> {
         let first = self
             .layers
@@ -332,6 +341,56 @@ impl DFlash2DraftModel {
         }
     }
 
+    /// See [`NativeDraft::propose_chained_on`]; `None` where the pair cannot
+    /// chain drafts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_chained_on<T: DFlash2Target>(
+        &self,
+        model: &T,
+        anchor: &Array,
+        proposals: usize,
+        hidden: &Array,
+        kept: &Array,
+        cache: &mut DFlash2DraftCache,
+        t: StreamOrDevice,
+    ) -> Result<Option<(Array, Array)>> {
+        match &self.0 {
+            DraftKind::Native(d) => {
+                d.propose_chained_on(model, anchor, proposals, hidden, kept, cache, t)
+            }
+            DraftKind::Inkling { .. } => Ok(None),
+        }
+    }
+
+    /// See [`NativeDraft::propose_rows_on`]; `None` where the pair has no
+    /// device-side proposal trees.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_rows_on<T: DFlash2Target>(
+        &self,
+        model: &T,
+        anchor: &Array,
+        [proposals, nodes]: [usize; 2],
+        common: bool,
+        hidden: &Array,
+        kept: Option<&Array>,
+        cache: &mut DFlash2DraftCache,
+        t: StreamOrDevice,
+    ) -> Result<Option<[Array; 3]>> {
+        match &self.0 {
+            DraftKind::Native(d) => d.propose_rows_on(
+                model,
+                anchor,
+                [proposals, nodes],
+                common,
+                hidden,
+                kept,
+                cache,
+                t,
+            ),
+            DraftKind::Inkling { .. } => Ok(None),
+        }
+    }
+
     /// Start a DSpark proposal block of up to `limit` positions after
     /// `anchor` (`[1, 1]`); `None` for other drafters.
     pub fn dspark_begin<T: DFlash2Target>(
@@ -424,7 +483,17 @@ impl NativeDraft {
         }
         let config = DFlash2Config::from_loader(loader)?;
         target.dflash2_validate_draft_config(&config)?;
-        Self::from_validated_config(loader, config, draft_bits)
+        let draft = Self::from_validated_config(loader, config, draft_bits)?;
+        if target.dflash2_draft_window_kernels() {
+            let mut projections = vec![&draft.fc, draft.selector.projection()];
+            for layer in &draft.layers {
+                projections.extend(layer.projections());
+            }
+            for projection in projections {
+                projection.prepare_window_tiles(StreamOrDevice::default())?;
+            }
+        }
+        Ok(draft)
     }
     pub fn from_loader(
         loader: &Loader,
@@ -566,6 +635,41 @@ impl NativeDraft {
                 self.propose_greedy_on(target_model, &block, &context, &mut cache, target)?;
             mlx::transforms::eval(&[&tokens])?;
         }
+        // Drafts chained behind a verify take every verified row as context.
+        for rows in 2..=self.config.dflash_config.block_size {
+            let mut cache = self.make_cache(0)?;
+            let anchor = Array::try_from((&[1000_u32][..], [1, 1]))?;
+            let dtype = target_model.dflash2_embed_on(&anchor, target)?.dtype();
+            let context = Array::zeros((1_i32, rows, context_dim), dtype)?;
+            let kept = Array::try_from((&[1_i32][..], [1]))?;
+            let proposals = usize::try_from(self.config.dflash_config.block_size - 1)?;
+            if let Some((tokens, path)) = self.propose_chained_on(
+                target_model,
+                &anchor,
+                proposals,
+                &context,
+                &kept,
+                &mut cache,
+                target,
+            )? {
+                mlx::transforms::eval(&[&tokens, &path])?;
+            }
+            for common in [false, true] {
+                let mut cache = self.make_cache(0)?;
+                if let Some(rows) = self.propose_rows_on(
+                    target_model,
+                    &anchor,
+                    [proposals, proposals],
+                    common,
+                    &context,
+                    Some(&kept),
+                    &mut cache,
+                    target,
+                )? {
+                    mlx::transforms::eval(&rows.each_ref())?;
+                }
+            }
+        }
         // Ragged multi-request proposals of every certified batch width.
         let max_batch = target_model
             .dflash2_verify_capabilities()
@@ -647,6 +751,9 @@ impl NativeDraft {
         // Single-request drafts take the M5 route when the projections live
         // in the resident M5 layout.
         let _m5_draft = self.m5_scope(false);
+        let _window = target_model
+            .dflash2_draft_window_kernels()
+            .then(crate::nn::product_stable_qmm::window_scope);
         let _native_walk = target_model
             .dflash2_draft_fast_paths()
             .then(super::selector::native_walk_scope);
@@ -657,8 +764,27 @@ impl NativeDraft {
             let anchor = input_ids.to_vec::<u32>()?;
             cache.note_tokens(target_model, &anchor[..1])?;
         }
-        let (proposal_hidden, logits, vocab_ids, anchor) =
-            self.proposal_lattice_on(target_model, input_ids, target_hidden, cache, target, false)?;
+        let (proposal_hidden, logits, vocab_ids, anchor) = self.proposal_lattice_on(
+            target_model,
+            input_ids,
+            target_hidden,
+            cache,
+            target,
+            false,
+            None,
+            false,
+        )?;
+        if target_model.dflash2_draft_window_kernels() && vocab_ids.is_none() {
+            if let Some((tokens, confidence)) =
+                self.selector
+                    .select_path_on(&proposal_hidden, &logits, &anchor, target)?
+            {
+                let confidence = with_confidence
+                    .then(|| confidence.reshape_on((-1,), target))
+                    .transpose()?;
+                return Ok((tokens, confidence));
+            }
+        }
         let confidence = if with_confidence {
             let logits = mlx::ops::cast::astype_on(&logits, mlx::Dtype::Float32, target)?;
             let top = mlx::ops::reduction::max_on(&logits, &[-1][..], false, target)?;
@@ -675,6 +801,86 @@ impl NativeDraft {
             target,
         )?;
         Ok((tokens, confidence))
+    }
+
+    /// The next window's greedy proposals and their path log-probabilities,
+    /// drafted behind a verify the host has not read yet: `target_hidden`
+    /// holds every verified row, of which the first `kept` (`[1]`) stay, and
+    /// `anchor` (`[1, 1]`) is the token after them. The caller then settles
+    /// the cache with [`DFlash2DraftCache::trim_newest`].
+    #[allow(clippy::too_many_arguments)]
+    fn propose_chained_on<T: DFlash2Target>(
+        &self,
+        target_model: &T,
+        anchor: &Array,
+        proposals: usize,
+        target_hidden: &Array,
+        kept: &Array,
+        cache: &mut DFlash2DraftCache,
+        target: StreamOrDevice,
+    ) -> Result<Option<(Array, Array)>> {
+        if !target_model.dflash2_draft_window_kernels() {
+            return Ok(None);
+        }
+        let _window = crate::nn::product_stable_qmm::window_scope();
+        let masks = vec![self.config.dflash_config.mask_token_id; proposals];
+        let masks = Array::try_from((masks.as_slice(), [1, i32::try_from(proposals)?]))?;
+        let input = mlx::ops::shape::concatenate_on(&[anchor, &masks], 1, target)?;
+        let (hidden, logits, _, anchor) = self.proposal_lattice_on(
+            target_model,
+            &input,
+            target_hidden,
+            cache,
+            target,
+            false,
+            Some(kept),
+            false,
+        )?;
+        let path = self
+            .selector
+            .select_path_on(&hidden, &logits, &anchor, target)?
+            .ok_or_else(|| anyhow!("DFlash2 chained draft needs the path kernels"))?;
+        Ok(Some((path.0, path.1.reshape_on((-1,), target)?)))
+    }
+
+    /// The next window's proposals as a tree of `nodes` nodes over `proposals`
+    /// positions after `anchor` (`[1, 1]`): tokens, the row each follows and
+    /// its log-probability (see [`selector::DFlash2CandidateSelector::select_rows_on`]).
+    /// `target_hidden` is the context to take in; with `kept` (`[1]`) only
+    /// its first rows stay, as in [`Self::propose_chained_on`]. `common`
+    /// proposes from [`DFlash2Target::dflash2_common_vocab`] alone.
+    #[allow(clippy::too_many_arguments)]
+    fn propose_rows_on<T: DFlash2Target>(
+        &self,
+        target_model: &T,
+        anchor: &Array,
+        [proposals, nodes]: [usize; 2],
+        common: bool,
+        target_hidden: &Array,
+        kept: Option<&Array>,
+        cache: &mut DFlash2DraftCache,
+        target: StreamOrDevice,
+    ) -> Result<Option<[Array; 3]>> {
+        if !target_model.dflash2_draft_window_kernels() {
+            return Ok(None);
+        }
+        let _window = crate::nn::product_stable_qmm::window_scope();
+        let mask = self.config.dflash_config.mask_token_id;
+        let masks = vec![mask; proposals];
+        let masks = Array::try_from((masks.as_slice(), [1, i32::try_from(proposals)?]))?;
+        let input = mlx::ops::shape::concatenate_on(&[anchor, &masks], 1, target)?;
+        let (hidden, logits, _, anchor) = self.proposal_lattice_on(
+            target_model,
+            &input,
+            target_hidden,
+            cache,
+            target,
+            false,
+            kept,
+            common,
+        )?;
+        self.selector
+            .select_rows_on(&hidden, &logits, &anchor, nodes, mask, target)
     }
 
     /// Greedy proposals for rows at different draft-cache positions (each
@@ -784,7 +990,8 @@ impl NativeDraft {
             });
             let context_after =
                 cache.layers[0].len_after_append(target_hidden.shape().as_slice()[1]);
-            masks.push(build_block_mask(
+            masks.push(proposal_mask(
+                self.config.is_causal,
                 input_dims[1],
                 context_after,
                 self.config.sliding_window,
@@ -809,7 +1016,7 @@ impl NativeDraft {
             target,
         )?;
         let (logits, vocab_ids) =
-            draft_logits_on(target_model, &proposal_hidden, true, &[], target)?;
+            draft_logits_on(target_model, &proposal_hidden, true, &[], false, target)?;
         let anchor = mlx::ops::indexing::slice_strided_on(
             input_ids,
             &[0_i32, 0][..],
@@ -850,8 +1057,16 @@ impl NativeDraft {
             let anchor = input_ids.to_vec::<u32>()?;
             cache.note_tokens(target_model, &anchor[..1])?;
         }
-        let (proposal_hidden, logits, vocab_ids, anchor) =
-            self.proposal_lattice_on(target_model, input_ids, target_hidden, cache, target, true)?;
+        let (proposal_hidden, logits, vocab_ids, anchor) = self.proposal_lattice_on(
+            target_model,
+            input_ids,
+            target_hidden,
+            cache,
+            target,
+            true,
+            None,
+            false,
+        )?;
         self.selector.select_tree_on(
             before_readback,
             &proposal_hidden,
@@ -922,6 +1137,7 @@ impl NativeDraft {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn proposal_lattice_on<T: DFlash2Target>(
         &self,
         target_model: &T,
@@ -930,6 +1146,8 @@ impl NativeDraft {
         cache: &mut DFlash2DraftCache,
         target: StreamOrDevice,
         tree: bool,
+        kept: Option<&Array>,
+        common: bool,
     ) -> Result<(Array, Array, Option<Array>, Array)> {
         self.validate_proposal(input_ids, target_hidden, cache, tree)?;
         let input_shape = input_ids.shape();
@@ -944,13 +1162,20 @@ impl NativeDraft {
             .hidden_norm
             .forward_on(&self.fc.forward_on(target_hidden, target)?, target)?;
         let context_after = cache.layers[0].len_after_append(hidden_dims[1]);
-        let mask = build_block_mask(
+        let mask = proposal_mask(
+            self.config.is_causal,
             input_dims[1],
             context_after,
             self.config.sliding_window,
             hidden.dtype(),
             target,
         )?;
+        let mask = match kept {
+            Some(kept) => {
+                hide_rejected_context(&mask, kept, context_after, hidden_dims[1], target)?
+            }
+            None => mask,
+        };
         // Hand the context projection and every layer to the GPU as soon as
         // it is built: drafting starts while the rest of its graph is encoded.
         let staged = target_model.dflash2_draft_fast_paths();
@@ -958,7 +1183,7 @@ impl NativeDraft {
             mlx::transforms::async_eval(&[&context, &hidden])?;
         }
         for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            hidden = layer.forward_on(&hidden, &context, &mask, layer_cache, target)?;
+            hidden = layer.forward_on(&hidden, &context, &mask, layer_cache, kept, target)?;
             if staged {
                 mlx::transforms::async_eval(&[&hidden])?;
             }
@@ -978,7 +1203,7 @@ impl NativeDraft {
         };
         // Trees draft on the draft vocabulary too (when the target has one).
         let (logits, vocab_ids) =
-            draft_logits_on(target_model, &proposal_hidden, true, &extra, target)?;
+            draft_logits_on(target_model, &proposal_hidden, true, &extra, common, target)?;
         let anchor = mlx::ops::indexing::slice_strided_on(
             input_ids,
             &[0_i32, 0][..],
@@ -998,6 +1223,7 @@ fn draft_logits_on<T: DFlash2Target>(
     proposal_hidden: &Array,
     subset: bool,
     extra: &[u32],
+    common: bool,
     target: StreamOrDevice,
 ) -> Result<(Array, Option<Array>)> {
     let _row_stable = target_model
@@ -1010,10 +1236,12 @@ fn draft_logits_on<T: DFlash2Target>(
             return Ok((logits, Some(ids)));
         }
     }
-    Ok((
-        target_model.dflash2_project_hidden_on(proposal_hidden, target)?,
-        None,
-    ))
+    let logits = if common {
+        target_model.dflash2_project_common_on(proposal_hidden, target)?
+    } else {
+        target_model.dflash2_project_hidden_on(proposal_hidden, target)?
+    };
+    Ok((logits, None))
 }
 
 pub(super) fn build_block_mask(
@@ -1023,9 +1251,24 @@ pub(super) fn build_block_mask(
     dtype: Dtype,
     target: StreamOrDevice,
 ) -> Result<Array> {
+    proposal_mask(false, query_len, context_len, sliding_window, dtype, target)
+}
+
+fn proposal_mask(
+    causal: bool,
+    query_len: i32,
+    context_len: i32,
+    sliding_window: i32,
+    dtype: Dtype,
+    target: StreamOrDevice,
+) -> Result<Array> {
     let key_len = context_len + query_len;
     let mut values = vec![0.0_f32; (query_len * key_len) as usize];
     for query in 0..query_len {
+        if causal {
+            let start = (query * key_len + context_len + query + 1) as usize;
+            values[start..((query + 1) * key_len) as usize].fill(f32::NEG_INFINITY);
+        }
         for key in 0..context_len {
             if context_len + query - key >= sliding_window {
                 values[(query * key_len + key) as usize] = f32::NEG_INFINITY;
@@ -1034,6 +1277,34 @@ pub(super) fn build_block_mask(
     }
     let mask: Array = (&values[..], &[1_i32, 1, query_len, key_len][..]).try_into()?;
     mlx::ops::cast::astype_on(&mask, dtype, target).map_err(Into::into)
+}
+
+/// `mask` with the context rows past the `kept` ones hidden. The context's
+/// `rows` rows end at key `context_len`.
+fn hide_rejected_context(
+    mask: &Array,
+    kept: &Array,
+    context_len: i32,
+    rows: i32,
+    target: StreamOrDevice,
+) -> Result<Array> {
+    let total = *mask.shape().as_slice().last().expect("rank-4 mask");
+    // Distance past the last context row that could stay; the proposals
+    // after the context are never hidden.
+    let order: Vec<i32> = (0..total)
+        .map(|key| {
+            if key < context_len {
+                key - (context_len - rows)
+            } else {
+                -1
+            }
+        })
+        .collect();
+    let order = Array::try_from((order.as_slice(), [1, 1, 1, total]))?;
+    let kept = kept.reshape_on([1, 1, 1, 1], target)?;
+    let hidden = order.greater_equal(&kept)?;
+    let never = Array::try_from((&[f32::NEG_INFINITY][..], ()))?.astype_on(mask.dtype(), target)?;
+    Ok(mlx::ops::indexing::where_on(&hidden, &never, mask, target)?)
 }
 
 fn validate_tensor_manifest(loader: &Loader, cfg: &DFlash2Config) -> Result<()> {
@@ -1179,6 +1450,26 @@ mod tests {
             .to_vec::<f32>()
             .expect("read candidate");
         assert_eq!(reference, candidate, "{label}");
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn qwen4_causal_draft_clips_both_window_edges() {
+        let mask = proposal_mask(true, 3, 4, 4, Dtype::Float32, StreamOrDevice::default())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        for (i, v) in mask.into_iter().enumerate() {
+            let (q, k) = (i / 7, i % 7);
+            assert_eq!(
+                v,
+                if (q + 1..=q + 4).contains(&k) {
+                    0.0
+                } else {
+                    f32::NEG_INFINITY
+                }
+            );
+        }
     }
 
     #[test]

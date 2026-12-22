@@ -83,8 +83,14 @@ impl DFlash2CandidateSelector {
         }
         let batch = dims[0];
         let length = dims[1];
-        let candidates = if let Some(indices) = super::topk::candidates(logits, self.top_k, target)?
-        {
+        let blocks = if native_walk_armed() {
+            super::topk::block_candidates(logits, self.top_k, target)?
+        } else {
+            None
+        };
+        let candidates = if let Some(indices) = blocks {
+            indices
+        } else if let Some(indices) = super::topk::candidates(logits, self.top_k, target)? {
             indices
         } else {
             let partition = mlx::ops::sort::argpartition_on(logits, -self.top_k, -1, target)?;
@@ -180,6 +186,165 @@ impl DFlash2CandidateSelector {
         }
         let refs = path.iter().collect::<Vec<_>>();
         mlx::ops::shape::stack_on(&refs, 1, target).map_err(Into::into)
+    }
+
+    /// What the one-dispatch walks read: 16 candidates of each position, the
+    /// projected hidden state and the codebooks. `None` for layouts the
+    /// kernels do not take.
+    fn walk_inputs_on(
+        &self,
+        hidden: &Array,
+        logits: &Array,
+        anchor_ids: &Array,
+        target: StreamOrDevice,
+    ) -> Result<Option<[Array; 2]>> {
+        use mlx::Dtype;
+        let [batch, _, width] = *logits.shape().as_slice() else {
+            return Ok(None);
+        };
+        let rank = i32::try_from(self.hidden_projection.out_features())?;
+        // Logits may cover the first token ids alone.
+        if width > self.vocab_size
+            || self.top_k != 16
+            || rank != 256
+            || anchor_ids.dtype() != Dtype::Uint32
+            || i32::try_from(anchor_ids.size())? != batch
+            || [&self.predecessor_codebook, &self.successor_codebook]
+                .iter()
+                .any(|a| {
+                    a.dtype() != Dtype::Bfloat16 || a.shape().as_slice() != [self.vocab_size, rank]
+                })
+        {
+            return Ok(None);
+        }
+        let Some(candidates) = super::topk::block_candidates(logits, self.top_k, target)? else {
+            return Ok(None);
+        };
+        let projected = self.hidden_projection.forward_on(hidden, target)?;
+        Ok((projected.dtype() == Dtype::Bfloat16).then_some([candidates, projected]))
+    }
+
+    /// Up to `nodes` proposals as a tree grown best first on the device:
+    /// their tokens (`[1, nodes]`), the row each follows (`[nodes]`, 0 the
+    /// anchor and `i + 1` node `i`) and their log-probability after it. Any
+    /// leading part of it is a tree of its own. `reserved` is never proposed.
+    pub(super) fn select_rows_on(
+        &self,
+        hidden: &Array,
+        logits: &Array,
+        anchor_ids: &Array,
+        nodes: usize,
+        reserved: u32,
+        target: StreamOrDevice,
+    ) -> Result<Option<[Array; 3]>> {
+        use mlx::{Dtype, MetalKernel, Shape};
+        static KERNEL: std::sync::OnceLock<MetalKernel> = std::sync::OnceLock::new();
+        let [1, length, width] = *logits.shape().as_slice() else {
+            return Ok(None);
+        };
+        anyhow::ensure!((1..=32).contains(&nodes), "invalid proposal tree size");
+        let Some([candidates, projected]) =
+            self.walk_inputs_on(hidden, logits, anchor_ids, target)?
+        else {
+            return Ok(None);
+        };
+        if KERNEL.get().is_none() {
+            let built = MetalKernel::builder("ironmlx_dflash2_tree_walk")
+                .inputs(&[
+                    "candidates",
+                    "logits",
+                    "hidden",
+                    "anchor",
+                    "pred",
+                    "succ",
+                    "reserved",
+                ])
+                .outputs(&["tokens", "parents", "confidence"])
+                .source(include_str!("tree_walk.metal"))
+                .build()?;
+            let _ = KERNEL.set(built);
+        }
+        let reserved = Array::try_from((&[reserved][..], [1]))?;
+        let nodes = i32::try_from(nodes)?;
+        let mut out = KERNEL
+            .get()
+            .unwrap()
+            .dispatch_builder()
+            .inputs(&[
+                &candidates,
+                logits,
+                &projected,
+                anchor_ids,
+                &self.predecessor_codebook,
+                &self.successor_codebook,
+                &reserved,
+            ])
+            .output_shapes(&[
+                Shape::from([1, nodes]),
+                Shape::from([nodes]),
+                Shape::from([nodes]),
+            ])
+            .output_dtypes(&[Dtype::Uint32, Dtype::Int32, Dtype::Float32])
+            .template_int("L", length)
+            .template_int("N", nodes)
+            .template_int("V", width)
+            .grid(512, 1, 1)
+            .threadgroup(512, 1, 1)
+            .stream(target)
+            .dispatch()?;
+        Ok(Some([out.take_at(0)?, out.take_at(0)?, out.take_at(0)?]))
+    }
+
+    /// [`Self::select_greedy_on`] in two small dispatches over the full
+    /// vocabulary, with the log-probability of each chosen token among its
+    /// position's candidates given the one before it. `None` for layouts the
+    /// kernels do not take.
+    pub(super) fn select_path_on(
+        &self,
+        hidden: &Array,
+        logits: &Array,
+        anchor_ids: &Array,
+        target: StreamOrDevice,
+    ) -> Result<Option<(Array, Array)>> {
+        use mlx::{Dtype, MetalKernel, Shape};
+        static KERNEL: std::sync::OnceLock<MetalKernel> = std::sync::OnceLock::new();
+        let [batch, length, width] = *logits.shape().as_slice() else {
+            return Ok(None);
+        };
+        let Some([candidates, projected]) =
+            self.walk_inputs_on(hidden, logits, anchor_ids, target)?
+        else {
+            return Ok(None);
+        };
+        if KERNEL.get().is_none() {
+            let built = MetalKernel::builder("ironmlx_dflash2_path_walk")
+                .inputs(&["candidates", "logits", "hidden", "anchor", "pred", "succ"])
+                .outputs(&["tokens", "confidence"])
+                .source(include_str!("path_walk.metal"))
+                .build()?;
+            let _ = KERNEL.set(built);
+        }
+        let mut out = KERNEL
+            .get()
+            .unwrap()
+            .dispatch_builder()
+            .inputs(&[
+                &candidates,
+                logits,
+                &projected,
+                anchor_ids,
+                &self.predecessor_codebook,
+                &self.successor_codebook,
+            ])
+            .output_shapes(&[Shape::from([batch, length]), Shape::from([batch, length])])
+            .output_dtypes(&[Dtype::Uint32, Dtype::Float32])
+            .template_int("L", length)
+            .template_int("V", width)
+            .grid(512 * batch, 1, 1)
+            .threadgroup(512, 1, 1)
+            .stream(target)
+            .dispatch()?;
+        Ok(Some((out.take_at(0)?, out.take_at(0)?)))
     }
 
     /// Build a bounded best-first tree from one proposal lattice. Candidate
@@ -454,6 +619,80 @@ mod tests {
             .all(|(node, parent)| *parent == -1 || (*parent as usize) < node));
         assert!(first.leaf_paths().len() <= 4);
         assert!(first.depths().into_iter().all(|depth| depth <= 3));
+    }
+
+    /// The device grows the host's best-first tree.
+    #[test]
+    #[serial(mlx_metal)]
+    fn device_tree_matches_the_host_tree() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        const V: i32 = 4096;
+        let noise = |shape: &[i32], seed: u64, scale: f32| -> Result<Array> {
+            let x = mlx::random::normal()
+                .shape(shape)
+                .key(&mlx::random::key(seed)?)
+                .sample()?;
+            let scale = Array::try_from((&[scale][..], ()))?;
+            Ok((&x * &scale).astype(mlx::Dtype::Bfloat16)?)
+        };
+        let t = StreamOrDevice::default();
+        for round in 0..12 {
+            let selector = DFlash2CandidateSelector::from_components(
+                noise(&[V, 256], round * 7 + 1, 0.4)?,
+                noise(&[V, 256], round * 7 + 2, 0.4)?,
+                Linear::new_fp(noise(&[256, 64], round * 7 + 3, 0.1)?, None),
+                16,
+                V,
+            );
+            let hidden = noise(&[1, 7, 64], round * 7 + 4, 1.0)?;
+            let logits = noise(&[1, 7, V], round * 7 + 5, 2.0)?;
+            let anchor = Array::try_from((&[17_u32][..], [1, 1]))?;
+            let host = selector.select_tree_on(
+                &mut || Ok(()),
+                &hidden,
+                &logits,
+                None,
+                &anchor,
+                7,
+                16,
+                t,
+            )?;
+            let [tokens, parents, confidence] = selector
+                .select_rows_on(&hidden, &logits, &anchor, 7, V as u32, t)?
+                .expect("walk kernels");
+            // The device rounds scores to BF16, so near-equal nodes may swap.
+            let paths = |tokens: &[u32], rows: &[i32]| {
+                let mut paths: Vec<Vec<u32>> = Vec::new();
+                for (token, &row) in tokens.iter().zip(rows) {
+                    let mut path = match usize::try_from(row) {
+                        Ok(row) if row > 0 => paths[row - 1].clone(),
+                        _ => Vec::new(),
+                    };
+                    path.push(*token);
+                    paths.push(path);
+                }
+                paths
+            };
+            let rows: Vec<i32> = host.parents.iter().map(|p| p + 1).collect();
+            let host_paths = paths(&host.tokens, &rows);
+            let parents = parents.to_vec::<i32>()?;
+            assert!(parents.iter().zip(0..).all(|(&row, node)| row <= node));
+            let shared = paths(&tokens.to_vec::<u32>()?, &parents)
+                .iter()
+                .filter(|path| host_paths.contains(path))
+                .count();
+            assert!(shared >= 6, "round {round}: {shared} of 7 paths shared");
+            assert!(confidence.to_vec::<f32>()?.iter().all(|c| *c <= 0.0));
+            // A reserved token is never proposed, the others move up.
+            let reserved = host.tokens[0];
+            let [tokens, ..] = selector
+                .select_rows_on(&hidden, &logits, &anchor, 7, reserved, t)?
+                .expect("walk kernels");
+            assert!(!tokens.to_vec::<u32>()?.contains(&reserved));
+        }
+        Ok(())
     }
 
     #[test]

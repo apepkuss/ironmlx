@@ -35,6 +35,21 @@ impl Clone for DraftSlot {
     }
 }
 
+/// A verification window's rows before a path of them is kept.
+#[derive(Clone)]
+pub(crate) struct WindowRows {
+    /// `[1, kv_heads, rows, head_dim]`.
+    pub keys: Array,
+    pub values: Array,
+    /// `[1, rows, indexer_head_dim]`.
+    pub raw: Array,
+    /// `[3, 1, rows]`.
+    pub positions: Array,
+    /// Pooled keys of the blocks the rows in `completes` complete, in order.
+    pub blocks: Option<Array>,
+    pub completes: Vec<i32>,
+}
+
 #[derive(Clone)]
 pub struct QsaState {
     draft: Option<DraftSlot>,
@@ -51,6 +66,7 @@ pub struct QsaState {
     pub(crate) resident_prefix: Option<(Array, Array)>,
     pub(crate) position_prefix: Option<Array>,
     pub positions: Option<Array>,
+    pub(crate) window: Option<WindowRows>,
     pub offset: i32,
     #[cfg(unix)]
     pub(crate) active: Option<std::sync::Arc<crate::core::active_pages::ActivePagesPool>>,
@@ -101,14 +117,101 @@ impl QsaState {
         ratio: i32,
         target: StreamOrDevice,
     ) -> Result<()> {
-        if freeze && self.position_prefix.is_none() && self.offset >= 2048 {
+        if freeze {
+            self.freeze_positions_on(ratio, target)?;
+        }
+        self.positions = Some(append(&self.positions, chunk, 2, target)?);
+        Ok(())
+    }
+
+    pub(crate) fn freeze_positions_on(&mut self, ratio: i32, target: StreamOrDevice) -> Result<()> {
+        if self.position_prefix.is_none() && self.offset >= 2048 {
             if let Some(full) = &self.positions {
                 let n = self.offset / ratio * ratio;
                 self.position_prefix = Some(full.slice_on([0, 0, 0], [3, 1, n], target)?);
                 self.positions = Some(full.slice_on([0, 0, n], [3, 1, self.offset], target)?);
             }
         }
-        self.positions = Some(append(&self.positions, chunk, 2, target)?);
+        Ok(())
+    }
+
+    /// Append `path`, rows of the pending window from its first row on, to
+    /// every history and drop the others.
+    pub(crate) fn commit_window_on(
+        &mut self,
+        path: &[i32],
+        ratio: i32,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        let window = self.window.take().context("no pending QSA window")?;
+        let rows = window.positions.shape().as_slice()[2];
+        let count = i32::try_from(path.len())?;
+        ensure!(
+            path.first() == Some(&0)
+                && path.windows(2).all(|r| r[0] < r[1])
+                && path.last().is_some_and(|&r| r < rows)
+                && self
+                    .offset
+                    .checked_add(count)
+                    .is_some_and(|end| end <= self.cap),
+            "invalid QSA window path"
+        );
+        let indices = Array::try_from((path, [count]))?;
+        let keep = |a: &Array, axis: usize| -> Result<Array> {
+            if count == rows {
+                return Ok(a.clone());
+            }
+            if path.last() == Some(&(count - 1)) {
+                let (start, mut stop) = (vec![0; a.ndim()], a.shape().as_slice().to_vec());
+                stop[axis] = count;
+                return Ok(a.slice_on(start.as_slice(), stop.as_slice(), target)?);
+            }
+            Ok(mlx::ops::indexing::take_on(
+                a,
+                &indices,
+                axis as i32,
+                target,
+            )?)
+        };
+        self.positions = Some(append(
+            &self.positions,
+            &keep(&window.positions, 2)?,
+            2,
+            target,
+        )?);
+        let length = |a: Option<&Array>, axis: usize| a.map_or(0, |a| a.shape().as_slice()[axis]);
+        let limit = self.cap - length(self.raw_prefix.as_ref(), 1);
+        super::history::append_on(
+            &mut self.raw_index_keys,
+            &keep(&window.raw, 1)?,
+            1,
+            limit,
+            target,
+        )?;
+        let limit = self.cap - length(self.resident_prefix.as_ref().map(|(k, _)| k), 2);
+        for (history, rows) in [
+            (&mut self.keys, &window.keys),
+            (&mut self.values, &window.values),
+        ] {
+            super::history::append_on(history, &keep(rows, 2)?, 2, limit, target)?;
+        }
+        if let Some(blocks) = &window.blocks {
+            let width = blocks.shape().as_slice()[3];
+            for (i, row) in (0..).zip(&window.completes) {
+                if !path.contains(row) {
+                    continue;
+                }
+                let block = blocks.slice_on([0, 0, i, 0], [1, 1, i + 1, width], target)?;
+                let keys = if self.raw_prefix.is_some() && self.block_keys.is_some() {
+                    &mut self.block_tail
+                } else {
+                    &mut self.block_keys
+                };
+                *keys = Some(append(keys, &block, 2, target)?);
+            }
+            self.retained_block_ratio = Some(ratio);
+        }
+        self.offset += count;
         Ok(())
     }
     pub(crate) fn pooled_keys_on(&self, target: StreamOrDevice) -> Result<Option<Array>> {
@@ -150,6 +253,7 @@ impl QsaState {
         self.positions = None;
         self.retained_block_ratio = None;
         self.resident_prefix = None;
+        self.window = None;
         self.offset = 0;
         #[cfg(unix)]
         {
@@ -178,6 +282,7 @@ impl QsaState {
             resident_prefix: None,
             position_prefix: None,
             positions: None,
+            window: None,
             offset: 0,
             #[cfg(unix)]
             active: None,
@@ -231,6 +336,7 @@ impl QsaState {
             (0..=self.offset).contains(&offset),
             "invalid QSA rollback offset"
         );
+        self.window = None;
         let frozen = self
             .position_prefix
             .as_ref()

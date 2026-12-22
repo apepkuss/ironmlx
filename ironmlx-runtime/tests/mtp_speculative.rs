@@ -305,6 +305,15 @@ fn minimal_tokenizer() -> Tokenizer {
 
 #[test]
 fn mtp_stream_commits_accepted_prefix_without_replay_after_partial_reject() {
+    check_partial_reject(Sampler::greedy());
+}
+
+#[test]
+fn mtp_stream_verifies_zero_temperature_penalties_without_sampling() {
+    check_partial_reject(Sampler::greedy().with_repetition_penalty(1.1));
+}
+
+fn check_partial_reject(sampler: Sampler) {
     let model = FakeMtpModel::new();
     let mtp = FakeMtpHead;
     let tokenizer = minimal_tokenizer();
@@ -312,7 +321,7 @@ fn mtp_stream_commits_accepted_prefix_without_replay_after_partial_reject() {
         priority: Default::default(),
         prompt_ids: vec![1, 2],
         max_new_tokens: 3,
-        sampler: Sampler::greedy(),
+        sampler,
         stop_token_ids: vec![127],
         prefill_chunk_size: 0,
         decode_cadence_mid_chunk_cap: 256,
@@ -331,6 +340,7 @@ fn mtp_stream_commits_accepted_prefix_without_replay_after_partial_reject() {
     assert_eq!(first.token, 10);
     let stats = stream.stats();
     assert_eq!(stats.windows, 1);
+    assert_eq!(stats.exact_sampling_windows, 0);
     assert_eq!(stats.drafted_tokens, 2);
     assert_eq!(stats.accepted_draft_tokens, 1);
     assert_eq!(stats.rollback_count, 1);

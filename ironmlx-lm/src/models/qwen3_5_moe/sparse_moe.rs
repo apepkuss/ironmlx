@@ -266,7 +266,7 @@ fn router_topk_scores_and_indices(
         && k == 8
         && num_experts == 256
         && logits.dtype() == mlx::Dtype::Bfloat16
-        && matches!(shape, [1..=4, 256])
+        && matches!(shape, [s, 256] if (1..=crate::nn::product_stable_qmm::stable_rows()).contains(s))
     {
         return crate::models::qwen4_moe::qwen4_m5::router_rank_on(logits, norm_topk_prob, target);
     }
@@ -451,6 +451,42 @@ pub(crate) struct CompactExpertWeights {
 }
 
 impl RoutedExperts {
+    /// A short Qwen4 prefill chunk's routes in per-expert tiles.
+    fn qwen4_rows_on(
+        &self,
+        x: &Array,
+        inds: &Array,
+        weights: &Array,
+        target: StreamOrDevice,
+    ) -> Result<Option<Array>> {
+        let GateUpPath::Split { gate, up } = &self.gate_up else {
+            return Ok(None);
+        };
+        let affine4 = |meta: &QuantMeta| {
+            meta.bits == 4
+                && meta.group_size == 64
+                && meta.mode == crate::core::weights::QuantMode::Affine
+        };
+        let (Some(gb), Some(ub), Some(db)) = (&gate.biases, &up.biases, &self.down_biases) else {
+            return Ok(None);
+        };
+        if ![&gate.meta, &up.meta, &self.down_meta]
+            .into_iter()
+            .all(affine4)
+        {
+            return Ok(None);
+        }
+        crate::models::qwen4_moe::m5_rows::routed_on(
+            x,
+            inds,
+            weights,
+            [&gate.weight, &gate.scales, gb],
+            [&up.weight, &up.scales, ub],
+            [&self.down_weight, &self.down_scales, db],
+            target,
+        )
+    }
+
     fn qwen4_window_on(
         &self,
         x: &Array,
@@ -1076,10 +1112,17 @@ impl RoutedExperts {
         }
         if crate::nn::product_stable_qmm::q1_batch_armed()
             && matches!(options.activation, RoutedActivation::SwiGlu)
-            && (1..=4).contains(&bs)
+            && (1..=crate::nn::product_stable_qmm::stable_rows()).contains(&bs)
             && k == 8
         {
             if let Some(y) = self.qwen4_window_on(x, inds, weights, None, target)? {
+                return Ok(y);
+            }
+        }
+        if crate::nn::product_stable_qmm::chunk_armed()
+            && matches!(options.activation, RoutedActivation::SwiGlu)
+        {
+            if let Some(y) = self.qwen4_rows_on(x, inds, weights, target)? {
                 return Ok(y);
             }
         }
@@ -1808,7 +1851,7 @@ impl SparseMoeBlock {
             }
 
             if crate::nn::product_stable_qmm::q1_batch_armed()
-                && (1..=4).contains(&bs)
+                && (1..=crate::nn::product_stable_qmm::stable_rows()).contains(&bs)
                 && !super::timing_ablation::skips(super::timing_ablation::SHARED_EXPERT)
                 && !super::timing_ablation::skips(super::timing_ablation::ROUTED_EXPERTS)
             {

@@ -42,6 +42,9 @@ impl DraftContextAccess for QsaState {
     }
 }
 
+#[path = "window_attention.rs"]
+mod window;
+
 pub struct QsaAttention {
     q: Linear,
     k: Linear,
@@ -64,13 +67,16 @@ pub struct QsaAttention {
 /// Widest window outside verification that may restructure a QSA history:
 /// freeze the raw index or move keys and values into a resident prefix.
 /// Those happen only on M5 windows this wide or on a single decode token.
-const RESTRUCTURE_MAX_WIDTH: i32 = 4;
+/// Four, or the whole verification window under its scope.
+fn restructure_max_width() -> i32 {
+    crate::nn::product_stable_qmm::stable_rows()
+}
 
 /// Whether a forward of `width` tokens outside verification only appends to
 /// every QSA history, so its rollback point needs no history handle (see
 /// [`QsaState::rollback_point_for`]).
 pub(super) fn forward_appends_only(width: usize) -> bool {
-    width > RESTRUCTURE_MAX_WIDTH as usize
+    width > restructure_max_width() as usize
 }
 
 fn positions(start: i32, length: i32, stride: i32) -> Result<Array> {
@@ -160,6 +166,25 @@ impl QsaAttention {
         )
     }
 
+    /// Tile the projections of the verification window; `None` without them.
+    pub(super) fn prepare_window_tiles(&self) -> Result<Option<Vec<Array>>> {
+        let Some(joint) = &self.joint_projection else {
+            return Ok(None);
+        };
+        for linear in [joint, &self.out] {
+            if !linear.prepare_window_tiles(StreamOrDevice::Default)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(
+            [joint, &self.out]
+                .into_iter()
+                .filter_map(Linear::window_tiles)
+                .flat_map(|tiles| tiles.arrays())
+                .collect(),
+        ))
+    }
+
     /// The buffers of the joint input projection, when the checkpoint's
     /// projections were replaced by one.
     pub(super) fn joint_projection_arrays(&self) -> Option<Vec<Array>> {
@@ -175,10 +200,11 @@ impl QsaAttention {
     ) -> Result<Self> {
         let linear = |name| Linear::from_loader(source, &format!("{prefix}.{name}"));
         let norm = |name, group| {
-            GroupedRms::new(
+            GroupedRms::from_checkpoint(
                 source.tensor(&format!("{prefix}.{name}.weight"))?,
                 group,
                 cfg.rms_norm_eps,
+                cfg.folded_norms,
             )
         };
         let rope = &cfg.rope_parameters;
@@ -191,7 +217,7 @@ impl QsaAttention {
         ];
         let joint_projection = if projections.iter().all(|linear| {
             linear.quantized_parts().is_some_and(|parts| {
-                parts.bits == 8
+                (parts.bits == 8 || (cfg.folded_norms && parts.bits == 4))
                     && parts.group_size == 64
                     && parts.mode == crate::core::weights::QuantMode::Affine
                     && parts.weight.dtype() == Dtype::Uint32
@@ -260,6 +286,102 @@ impl QsaAttention {
             && state.allows_resident_prefix()
     }
 
+    /// Pool the completed blocks `state` has no key for yet, up to `blocks`.
+    fn extend_blocks_on(
+        &self,
+        state: &mut QsaState,
+        blocks: i32,
+        seq: i32,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        let ratio = self.cfg.indexer_compress_ratio;
+        let hd = self.cfg.indexer_head_dim;
+        let frozen = state
+            .raw_prefix
+            .as_ref()
+            .map_or(0, |a| a.shape().as_slice()[1]);
+        // Read by position below the history length, so spare rows are fine.
+        let raw = state
+            .raw_index_keys
+            .as_ref()
+            .context("missing QSA raw index")?
+            .buffer()
+            .clone();
+        let count = |a: &Option<Array>| a.as_ref().map_or(0, |v| v.shape().as_slice()[2]);
+        let previous = count(&state.block_keys) + count(&state.block_tail);
+        ensure!(previous <= blocks, "QSA block cache exceeds raw history");
+        if previous < blocks {
+            let raw = raw.slice_on(
+                [0, previous * ratio - frozen, 0],
+                [1, blocks * ratio - frozen, hd],
+                target,
+            )?;
+            let start = previous * ratio;
+            let frozen_positions = state
+                .position_prefix
+                .as_ref()
+                .map_or(0, |p| p.shape().as_slice()[2]);
+            // A restored prefix can lack a pooled index. Reconstruct only when
+            // the requested interval crosses the frozen position boundary.
+            let complete;
+            let (history, origin) = if start < frozen_positions {
+                complete = state.position_history_on(target)?;
+                (complete.as_ref().context("QSA position history")?, 0)
+            } else {
+                (
+                    state.positions.as_ref().context("QSA position tail")?,
+                    frozen_positions,
+                )
+            };
+            let block_positions = mlx::ops::indexing::slice_strided_on(
+                history,
+                &[0, 0, start - origin][..],
+                &[3, 1, blocks * ratio - origin][..],
+                &[1, 1, ratio][..],
+                target,
+            )?;
+            let fast = if self.m5.is_enabled()
+                && (seq <= restructure_max_width() && blocks - previous <= 4
+                    || crate::nn::product_stable_qmm::chunk_armed())
+                && ratio == 4
+            {
+                super::math::pool_norm_rope_on(
+                    &raw.reshape_on([1, (blocks - previous) * ratio, 1, hd], target)?,
+                    &self.index_k_norm,
+                    &self.index_rope,
+                    &block_positions,
+                    ratio,
+                    target,
+                )?
+            } else {
+                None
+            };
+            let pooled = if let Some(pooled) = fast {
+                pooled
+            } else {
+                let pooled = raw
+                    .reshape_on([1, blocks - previous, ratio, hd], target)?
+                    .astype_on(Dtype::Float32, target)?
+                    .mean_on(2, false, target)?
+                    .astype_on(raw.dtype(), target)?;
+                let pooled = grouped_residual_rms_on(&pooled, &self.index_k_norm, target)?
+                    .reshape_on([1, 1, blocks - previous, hd], target)?;
+                let (cos, sin) = self
+                    .m5
+                    .cos_sin_on(&self.index_rope, &block_positions, target)?;
+                let (pooled, _) = self.index_rope.apply(&pooled, &pooled, &cos, &sin)?;
+                pooled
+            };
+            if state.raw_prefix.is_some() && state.block_keys.is_some() {
+                state.block_tail = Some(append(&state.block_tail, &pooled, 2, target)?);
+            } else {
+                state.block_keys = Some(append(&state.block_keys, &pooled, 2, target)?);
+            }
+        }
+        state.retained_block_ratio = Some(ratio);
+        Ok(())
+    }
+
     fn sparse_mask_on(
         &self,
         projected: &Array,
@@ -276,7 +398,7 @@ impl QsaAttention {
         let raw = projected
             .slice(&[0, 0, heads, 0][..], &[1, seq, heads + 1, hd][..])?
             .reshape_on([1, seq, hd], target)?;
-        if ((self.m5.is_enabled() && seq <= RESTRUCTURE_MAX_WIDTH) || seq == 1)
+        if ((self.m5.is_enabled() && seq <= restructure_max_width()) || seq == 1)
             && state.allows_resident_prefix()
         {
             state.freeze_raw_on(cfg.indexer_compress_ratio, target)?;
@@ -292,8 +414,6 @@ impl QsaAttention {
             state.cap - frozen,
             target,
         )?;
-        // Read by position below the history length, so spare rows are fine.
-        let raw = state.raw_index_keys.as_ref().unwrap().buffer().clone();
         let total = state.offset + seq;
         let ratio = cfg.indexer_compress_ratio;
         let blocks = total / ratio;
@@ -350,74 +470,7 @@ impl QsaAttention {
                 .cos_sin_on(&self.index_rope, chunk_positions, target)?;
             self.index_rope.apply(&query, &query, &cos, &sin)?.0
         };
-        let count = |a: &Option<Array>| a.as_ref().map_or(0, |v| v.shape().as_slice()[2]);
-        let previous = count(&state.block_keys) + count(&state.block_tail);
-        ensure!(previous <= blocks, "QSA block cache exceeds raw history");
-        if previous < blocks {
-            let raw = raw.slice_on(
-                [0, previous * ratio - frozen, 0],
-                [1, blocks * ratio - frozen, hd],
-                target,
-            )?;
-            let start = previous * ratio;
-            let frozen_positions = state
-                .position_prefix
-                .as_ref()
-                .map_or(0, |p| p.shape().as_slice()[2]);
-            // A restored prefix can lack a pooled index. Reconstruct only when
-            // the requested interval crosses the frozen position boundary.
-            let complete;
-            let (history, origin) = if start < frozen_positions {
-                complete = state.position_history_on(target)?;
-                (complete.as_ref().context("QSA position history")?, 0)
-            } else {
-                (
-                    state.positions.as_ref().context("QSA position tail")?,
-                    frozen_positions,
-                )
-            };
-            let block_positions = mlx::ops::indexing::slice_strided_on(
-                history,
-                &[0, 0, start - origin][..],
-                &[3, 1, blocks * ratio - origin][..],
-                &[1, 1, ratio][..],
-                target,
-            )?;
-            let fast = if self.m5.is_enabled() && seq <= 4 && blocks - previous <= 4 && ratio == 4 {
-                super::math::pool_norm_rope_on(
-                    &raw.reshape_on([1, (blocks - previous) * ratio, 1, hd], target)?,
-                    &self.index_k_norm,
-                    &self.index_rope,
-                    &block_positions,
-                    ratio,
-                    target,
-                )?
-            } else {
-                None
-            };
-            let pooled = if let Some(pooled) = fast {
-                pooled
-            } else {
-                let pooled = raw
-                    .reshape_on([1, blocks - previous, ratio, hd], target)?
-                    .astype_on(Dtype::Float32, target)?
-                    .mean_on(2, false, target)?
-                    .astype_on(raw.dtype(), target)?;
-                let pooled = grouped_residual_rms_on(&pooled, &self.index_k_norm, target)?
-                    .reshape_on([1, 1, blocks - previous, hd], target)?;
-                let (cos, sin) = self
-                    .m5
-                    .cos_sin_on(&self.index_rope, &block_positions, target)?;
-                let (pooled, _) = self.index_rope.apply(&pooled, &pooled, &cos, &sin)?;
-                pooled
-            };
-            if state.raw_prefix.is_some() && state.block_keys.is_some() {
-                state.block_tail = Some(append(&state.block_tail, &pooled, 2, target)?);
-            } else {
-                state.block_keys = Some(append(&state.block_keys, &pooled, 2, target)?);
-            }
-        }
-        state.retained_block_ratio = Some(ratio);
+        self.extend_blocks_on(state, blocks, seq, target)?;
         let prefix = state
             .block_keys
             .as_ref()
@@ -464,7 +517,10 @@ impl QsaAttention {
                     divide_on(&scores, &scale, target)?
                 }
             };
-            super::index_scores::select_blocks_on(&scores, offset, rows, ratio, picks, target)
+            let start = Array::try_from((&[offset][..], [1]))?;
+            super::index_scores::select_blocks_on(
+                &scores, offset, rows, ratio, picks, &start, target,
+            )
         };
         let (selected, flags) = if tile_rows >= seq {
             select_rows(&query, state.offset, seq)?
@@ -596,7 +652,11 @@ impl QsaAttention {
             cfg.num_key_value_heads,
             cfg.head_dim,
         );
-        if let Some(combined) = self.joint_projection.as_ref().filter(|_| seq <= 4) {
+        if let Some(combined) = self
+            .joint_projection
+            .as_ref()
+            .filter(|_| seq <= restructure_max_width())
+        {
             let q_end = heads * hd * 2;
             let k_end = q_end + kv * hd;
             let v_end = k_end + kv * hd;
@@ -644,10 +704,18 @@ impl QsaAttention {
             }
             None => positions(cache.offset, seq, 1)?,
         };
+        if let Some(gated) = self.attend_window_on(
+            [&query, &key, &value, &index],
+            cache,
+            &chunk_positions,
+            target,
+        )? {
+            return Ok(gated);
+        }
         let mut state = cache.clone();
         state.append_positions_on(
             &chunk_positions,
-            ((self.m5.is_enabled() && seq <= RESTRUCTURE_MAX_WIDTH) || seq == 1)
+            ((self.m5.is_enabled() && seq <= restructure_max_width()) || seq == 1)
                 && state.allows_resident_prefix()
                 && state.block_keys.is_some(),
             self.cfg.indexer_compress_ratio,
@@ -793,7 +861,7 @@ impl QsaAttention {
             // Prefill chunks write into spare rows instead of copying the
             // whole history at every chunk; the prefill kernels read the
             // buffer itself. Verification and decode keep their appends.
-            let prefill = !verify && seq > RESTRUCTURE_MAX_WIDTH;
+            let prefill = !verify && seq > restructure_max_width();
             let append = if prefill {
                 history::append_reserving_on
             } else {
@@ -1214,7 +1282,7 @@ mod tests {
         state.retained_block_ratio = Some(4);
         // A window that may freeze the raw index keeps every handle.
         assert!(state
-            .rollback_point_for(forward_appends_only(RESTRUCTURE_MAX_WIDTH as usize))
+            .rollback_point_for(forward_appends_only(restructure_max_width() as usize))
             .lengths
             .is_none());
         let point = state.rollback_point_for(forward_appends_only(8));
@@ -1259,7 +1327,7 @@ mod tests {
         assert!(state.raw_prefix.is_some());
         // A window that may move keys into a resident prefix keeps every handle.
         assert!(state
-            .rollback_point_for(forward_appends_only(RESTRUCTURE_MAX_WIDTH as usize))
+            .rollback_point_for(forward_appends_only(restructure_max_width() as usize))
             .lengths
             .is_none());
         let point = state.rollback_point_for(forward_appends_only(8));

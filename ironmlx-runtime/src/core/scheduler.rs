@@ -1746,6 +1746,73 @@ fn pack_greedy_acceptance_on(
         .map_err(Into::into)
 }
 
+fn sample_mtp_first_tokens(
+    logits: &Array,
+    sampler: Sampler,
+    prompt: &[u32],
+    prng: &mut Array,
+    constraint: Option<&mut ironmlx_lm::core::constrained::ConstraintSession>,
+) -> Result<Vec<u32>> {
+    let masked = if let Some(constraint) = constraint {
+        let row = slice_logits_row(logits, 0)?;
+        Some(ironmlx_lm::core::constrained::apply_token_mask(
+            &row,
+            &constraint.compute_mask()?,
+        )?)
+    } else {
+        None
+    };
+    if sampler.temperature <= 0.0 && !sampler.is_pipelinable() {
+        let row = masked.as_ref().unwrap_or(logits).reshape([1, -1])?;
+        return ironmlx_core::sampler::greedy_penalized_batch(&sampler, &row, &[prompt]);
+    }
+    match masked {
+        Some(row) => Ok(vec![sampler.sample(&row, prompt, prng)?]),
+        None => sample_logits_positions(logits, sampler, prompt, prng),
+    }
+}
+
+fn resolve_penalized_draft(
+    draft_tokens: &[u32],
+    verified_logits: &Array,
+    sampler: Sampler,
+    history: &[u32],
+) -> Result<SpeculativeResolution> {
+    // Position i sees the draft prefix up to i. Only rows through
+    // the first mismatch can be committed, so those prefixes are exact.
+    let mut tokens = history.to_vec();
+    tokens.extend_from_slice(draft_tokens);
+    let histories = (history.len()..=tokens.len())
+        .map(|end| &tokens[..end])
+        .collect::<Vec<_>>();
+    let rows = verified_logits.reshape([i32::try_from(histories.len())?, -1])?;
+    let verified = ironmlx_core::sampler::greedy_penalized_batch(&sampler, &rows, &histories)?;
+    resolve_speculative_tokens(draft_tokens, &verified)
+}
+
+fn resolve_mtp_target_logits(
+    draft_tokens: &[u32],
+    verified_logits: &Array,
+    sampler: Sampler,
+    history: &[u32],
+    prng_state: &mut Array,
+) -> Result<SpeculativeResolution> {
+    if sampler.is_pipelinable() {
+        let verified = sample_logits_positions(verified_logits, sampler, history, prng_state)?;
+        resolve_speculative_tokens(draft_tokens, &verified)
+    } else if sampler.temperature <= 0.0 {
+        resolve_penalized_draft(draft_tokens, verified_logits, sampler, history)
+    } else {
+        resolve_exact_deterministic_target_logits(
+            draft_tokens,
+            verified_logits,
+            sampler,
+            history,
+            prng_state,
+        )
+    }
+}
+
 fn resolve_packed_greedy_acceptance(
     packed: &[u32],
     packed_stride: usize,
@@ -3398,24 +3465,6 @@ fn publish_immutable_prefix_blocks(
     Ok(published)
 }
 
-fn try_restore_paged_prefix_for_prompt(
-    config: Option<&PagedPrefixCacheConfig>,
-    prefix_lru_cache: Option<&PrefixLruCacheHandle>,
-    cache: &mut [LayerCache],
-    prompt_ids: &[u32],
-    fingerprint: &PrefixFingerprint,
-) -> Result<Option<i32>> {
-    try_restore_paged_prefix_for_prompt_row(
-        config,
-        prefix_lru_cache,
-        cache,
-        0,
-        prompt_ids,
-        fingerprint,
-        0,
-    )
-}
-
 /// Where a prompt prefilled from `start` ends its penultimate chunk, the
 /// prefix saved for reuse: before a chat prompt's generation suffix (what
 /// its next turn shares, see [`PagedPrefixCacheConfig::turn_reusable_len`])
@@ -3498,6 +3547,7 @@ fn split_save_is_redundant(
 }
 
 fn try_save_turn_boundary_prefix(
+    usage: &CachedPromptTokens,
     config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     cache: &mut [LayerCache],
@@ -3514,6 +3564,7 @@ fn try_save_turn_boundary_prefix(
         fingerprint,
     ) {
         Ok(Some(key)) => {
+            usage.record_save(prompt_ids.len());
             tracing::debug!("prefix cache turn boundary accepted: row={row} key={key}");
         }
         Ok(None) => {}
@@ -3862,10 +3913,15 @@ fn save_flash_prefix_for_row(
     cached_len: i32,
     save_mode: crate::core::cache::prefix_save::PrefixSaveMode,
     preferred: bool,
+    last_logits: Option<&Array>,
 ) -> Result<Option<String>> {
-    let Some((entry, _)) = prefix_entry_for_row(cache, cache_row)? else {
+    let Some((mut entry, _)) = prefix_entry_for_row(cache, cache_row)? else {
         return Ok(None);
     };
+    if let Some(logits) = last_logits {
+        mlx::transforms::eval(&[logits])?;
+        entry.last_logits = Some(logits.clone());
+    }
     save_flash_prefix_entry(
         store,
         prefix_lru_cache,
@@ -4490,6 +4546,7 @@ fn save_paged_prefix_for_prompt_row(
             cached_len,
             config.save_mode,
             preferred,
+            last_logits,
         );
     }
     let Some((key, permit)) =
@@ -5500,6 +5557,7 @@ fn forward_batched_text_prefill<M: Model>(
 }
 
 fn try_save_batched_text_prefix_row(
+    usage: &CachedPromptTokens,
     prefix_cache_config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     cache: &mut [LayerCache],
@@ -5516,6 +5574,7 @@ fn try_save_batched_text_prefix_row(
         &PrefixFingerprint::text(),
     ) {
         Ok(Some(key)) => {
+            usage.record_save(prompt_ids.len());
             tracing::debug!(
                 "prefix cache batched text boundary accepted ({label}): row={row} key={key}"
             );
@@ -5537,6 +5596,7 @@ fn try_save_batched_text_prefix_row(
 /// positions for a model that derives them from the cache.
 #[allow(clippy::too_many_arguments)]
 fn forward_batched_text_cold_miss_with_paged_prefix<M: Model>(
+    cached_prompt_tokens: &[CachedPromptTokens],
     model: &M,
     cache: &mut [LayerCache],
     prompt_ids: &[Vec<u32>],
@@ -5589,6 +5649,7 @@ fn forward_batched_text_cold_miss_with_paged_prefix<M: Model>(
             continue;
         }
         try_save_batched_text_prefix_row(
+            &cached_prompt_tokens[row],
             prefix_cache_config,
             prefix_lru_cache,
             cache,
@@ -5631,6 +5692,7 @@ fn forward_batched_text_cold_miss_with_paged_prefix<M: Model>(
             continue;
         }
         try_save_batched_text_prefix_row(
+            &cached_prompt_tokens[row],
             prefix_cache_config,
             prefix_lru_cache,
             cache,
@@ -5710,6 +5772,7 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
         .collect();
     if replay_from.iter().all(|&pos| pos == 0) && prompt_ids.iter().all(|ids| ids.len() > 1) {
         match forward_batched_text_cold_miss_with_paged_prefix(
+            cached_prompt_tokens,
             model,
             cache,
             prompt_ids,
@@ -5778,6 +5841,7 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
                     &PrefixFingerprint::text(),
                 ) {
                     Ok(Some(key)) => {
+                        cached_prompt_tokens[row].record_save(split_at[row]);
                         tracing::debug!(
                             "prefix cache batched text prefix accepted: row={row} key={key}"
                         );
@@ -5801,6 +5865,7 @@ fn forward_batched_text_with_paged_prefix<M: Model>(
                         &PrefixFingerprint::text(),
                     ) {
                         Ok(Some(key)) => {
+                            cached_prompt_tokens[row].record_save(ids.len());
                             tracing::debug!(
                                 "paged SSD prefix cache saved batched text prompt: row={row} key={key}"
                             );
@@ -5934,7 +5999,9 @@ fn batched_vl_last_position_ids(
         .map_err(anyhow::Error::from)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_save_batched_vl_prefix_row(
+    usage: &CachedPromptTokens,
     prefix_cache_config: Option<&PagedPrefixCacheConfig>,
     prefix_lru_cache: Option<&PrefixLruCacheHandle>,
     cache: &mut [LayerCache],
@@ -5952,6 +6019,7 @@ fn try_save_batched_vl_prefix_row(
         fingerprint,
     ) {
         Ok(Some(key)) => {
+            usage.record_save(prompt_ids.len());
             tracing::debug!(
                 "prefix cache batched VL boundary accepted ({label}): row={row} key={key}"
             );
@@ -5968,6 +6036,7 @@ fn try_save_batched_vl_prefix_row(
 /// [`forward_batched_text_cold_miss_with_paged_prefix`] for image prompts.
 #[allow(clippy::too_many_arguments)]
 fn forward_batched_vl_cold_miss_with_paged_prefix<M: Model + DenseVlMethods>(
+    cached_prompt_tokens: &[CachedPromptTokens],
     model: &M,
     cache: &mut [LayerCache],
     prompt_ids: &[Vec<i32>],
@@ -6054,6 +6123,7 @@ fn forward_batched_vl_cold_miss_with_paged_prefix<M: Model + DenseVlMethods>(
             continue;
         }
         try_save_batched_vl_prefix_row(
+            &cached_prompt_tokens[row],
             prefix_cache_config,
             prefix_lru_cache,
             cache,
@@ -6105,6 +6175,7 @@ fn forward_batched_vl_cold_miss_with_paged_prefix<M: Model + DenseVlMethods>(
             continue;
         }
         try_save_batched_vl_prefix_row(
+            &cached_prompt_tokens[row],
             prefix_cache_config,
             prefix_lru_cache,
             cache,
@@ -6321,6 +6392,7 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
         }
     } else if cold {
         match forward_batched_vl_cold_miss_with_paged_prefix(
+            cached_prompt_tokens,
             model,
             cache,
             prompt_ids,
@@ -6494,6 +6566,7 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
                     fingerprint,
                 ) {
                     Ok(Some(key)) => {
+                        cached_prompt_tokens[row].record_save(split_at[row]);
                         tracing::debug!(
                             "prefix cache batched VL prefix accepted: row={row} key={key}"
                         );
@@ -6517,6 +6590,7 @@ fn forward_batched_vl_with_paged_prefix<M: Model + DenseVlMethods>(
                         fingerprint,
                     ) {
                         Ok(Some(key)) => {
+                            cached_prompt_tokens[row].record_save(ids_u32.len());
                             tracing::debug!(
                                 "paged SSD prefix cache saved batched VL prompt: row={row} key={key}"
                             );
@@ -9256,7 +9330,7 @@ impl<M: Model> Scheduler<M> {
             return None;
         }
         let state = self.slots.iter().find_map(Option::as_ref)?;
-        (!state.finished && state.generated_tokens.is_empty() && !state.sampler.is_pipelinable())
+        (!state.finished && state.generated_tokens.is_empty() && state.sampler.temperature > 0.0)
             .then(|| NeuralExactRegime::new(source, state.prompt_ids.len(), state.sampler))
     }
 
@@ -9282,6 +9356,22 @@ impl<M: Model> Scheduler<M> {
             all_greedy &= state.sampler.is_pipelinable();
         }
         saw_active && (active == 1 || all_greedy || rowwise_sampling)
+    }
+
+    /// A rolling batch must obey the same sampling restrictions as a fresh
+    /// batch. Without per-row verification, every live row must be greedy.
+    pub(crate) fn rolling_speculative_sampling_eligible(
+        &self,
+        request: &GenerateRequest,
+        rowwise_sampling: bool,
+    ) -> bool {
+        rowwise_sampling
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .filter(|row| !row.finished)
+                .all(|row| request.sampler.is_pipelinable() && row.sampler.is_pipelinable())
     }
 
     fn native_mtp_exact_verify_eligible_for_shape(
@@ -9446,6 +9536,11 @@ impl<M: Model> Scheduler<M> {
             self.mtp_at_batch_window_boundary(),
             "native MTP rolling qualification requires a batch-window boundary"
         );
+        if !self
+            .rolling_speculative_sampling_eligible(request, model.supports_rowwise_mtp_sampling())
+        {
+            return Ok(false);
+        }
         let active_rows = self
             .slots
             .iter()
@@ -11986,6 +12081,15 @@ impl<M: Model> Scheduler<M> {
                             Some(resolve_speculative_tokens(&ctx.draft_tokens, &verified)?);
                         continue;
                     }
+                    if ctx.sampler.temperature <= 0.0 {
+                        resolutions[ctx_idx] = Some(resolve_penalized_draft(
+                            &ctx.draft_tokens,
+                            &row_logits,
+                            ctx.sampler,
+                            &ctx.history,
+                        )?);
+                        continue;
+                    }
                     let token_start = compact_samplers.len();
                     compact_samplers.extend(std::iter::repeat_n(&ctx.sampler, verify_len as usize));
                     compact_histories.extend((0..verify_len as usize).map(|position| {
@@ -14338,6 +14442,9 @@ impl<M: Model> Scheduler<M> {
                     checkpoint,
                 ) {
                     Ok(Some(key)) => {
+                        if let Some(state) = &self.slots[row_idx] {
+                            state.cached_prompt_tokens.record_save(new_pos as usize);
+                        }
                         tracing::debug!("paged SSD prefix cache MTP saved: key={key}");
                     }
                     Ok(None) => {}
@@ -14378,16 +14485,13 @@ impl<M: Model> Scheduler<M> {
                 add_elapsed_us(&mut stats.projection_us, projection_start);
                 let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
                 let sampling_start = Instant::now();
-                let first_tokens = if let Some(constraint) = next_constraint.as_mut() {
-                    let row_logits = slice_logits_row(&first_logits, 0)?;
-                    let row_logits = ironmlx_lm::core::constrained::apply_token_mask(
-                        &row_logits,
-                        &constraint.compute_mask()?,
-                    )?;
-                    vec![sampler.sample(&row_logits, &prompt_ids, &mut compact_prng)?]
-                } else {
-                    sample_logits_positions(&first_logits, sampler, &prompt_ids, &mut compact_prng)?
-                };
+                let first_tokens = sample_mtp_first_tokens(
+                    &first_logits,
+                    sampler,
+                    &prompt_ids,
+                    &mut compact_prng,
+                    next_constraint.as_mut(),
+                )?;
                 add_elapsed_us(&mut stats.sampling_us, sampling_start);
                 self.scatter_prng_state_from_rows(&[row_idx], &compact_prng)?;
                 *first_tokens
@@ -14695,6 +14799,8 @@ impl<M: Model> Scheduler<M> {
             .as_ref()
             .ok_or_else(|| anyhow!("temp_mtp_scheduler_for_row: row slot absent"))?;
         let mut temp = self.temp_scheduler_with_parent_budget::<M>()?;
+        // Restores are accounted on the temporary row, which is dropped after prefill.
+        temp.share_runtime_usage(Arc::clone(&self.runtime_usage));
         if let Some(config) = self.paged_prefix_cache.as_ref() {
             temp.enable_paged_prefix_cache(config.clone())?;
         }
@@ -16670,7 +16776,8 @@ impl<M: Model> Scheduler<M> {
         // next: where the draft distribution is close to the target's, both
         // pick the same token. The target still samples every position from
         // its own distribution, so the output distribution does not change.
-        let mut coupled = if sampler.is_pipelinable() || draft_budget == 0 {
+        // At zero temperature the target alone needs to apply penalties.
+        let mut coupled = if sampler.temperature <= 0.0 || draft_budget == 0 {
             None
         } else {
             let mut peek = compact_prng.clone();
@@ -16919,7 +17026,9 @@ impl<M: Model> Scheduler<M> {
                 )?;
                 add_elapsed_us(&mut stats.projection_us, projection_start);
                 let sampling_start = Instant::now();
-                let settled = if speculative_masks.is_none() && !sampler.requires_sampling_history()
+                let settled = if sampler.temperature > 0.0
+                    && speculative_masks.is_none()
+                    && !sampler.requires_sampling_history()
                 {
                     // Nothing of the window has been read back yet: the
                     // target's candidates, the uniforms, the draft and the
@@ -16959,7 +17068,7 @@ impl<M: Model> Scheduler<M> {
                     } else {
                         verified_logits
                     };
-                    let resolution = resolve_exact_deterministic_target_logits(
+                    let resolution = resolve_mtp_target_logits(
                         &draft_tokens,
                         &verified_logits,
                         sampler,
@@ -17824,11 +17933,12 @@ impl<M: Model> Scheduler<M> {
         // Single-row batches use the single-stream model API so text and VL
         // requests avoid right-pad masks that have no semantic work at B=1.
 
-        // A model that does not split off the last token (see
-        // `prefill_splits_at_split_point`) keeps the whole prompt's last
-        // logits with its entry, so the same text prompt sent again restores
-        // all of it and samples from them.
-        let keeps_whole_prompt_logits = model.prefers_unsplit_b1_prefill();
+        // A whole-turn template skips the redundant N-1 save. Keep the
+        // last logits with N so exact repeats can also reuse that entry.
+        let keeps_whole_prompt_logits = (model.prefers_unsplit_b1_prefill() && !any_vl)
+            || paged_prefix_cache_config
+                .as_ref()
+                .is_some_and(PagedPrefixCacheConfig::continues_whole_prompt);
         let mut restored_whole_prompt = false;
         let logits_result: anyhow::Result<Array> = (|| -> anyhow::Result<Array> {
             let prefill_cache = self
@@ -17896,16 +18006,24 @@ impl<M: Model> Scheduler<M> {
                     } else {
                         PrefixFingerprint::text()
                     };
-                    if let Some(start_pos) = try_restore_paged_prefix_for_prompt(
+                    if let Some(restored) = restore_paged_prefix_for_prompt_row(
                         paged_prefix_cache_config.as_ref(),
                         prefix_lru_cache.as_ref(),
                         prefill_cache,
+                        0,
                         &prompt_ids_u32,
                         &vl_prefix_fingerprint,
+                        0,
+                        keeps_whole_prompt_logits,
                     )? {
+                        let start_pos = restored.len;
                         self.runtime_usage
                             .record_prefix_cache_hit_tokens(start_pos as u64);
                         cached_prompt_tokens[0].record(start_pos as usize);
+                        if let Some(logits) = restored.whole_prompt_logits {
+                            restored_whole_prompt = true;
+                            return Ok(logits);
+                        }
                         let (vision_embeds_full, vision_rows_start) = match pv {
                             Some(pv) => vision_embeds_after_prefix(
                                 model,
@@ -17945,6 +18063,7 @@ impl<M: Model> Scheduler<M> {
                             &mut |cache| {
                                 if save_split {
                                     try_save_turn_boundary_prefix(
+                                        &cached_prompt_tokens[0],
                                         paged_prefix_cache_config.as_ref(),
                                         prefix_lru_cache.as_ref(),
                                         cache,
@@ -18061,6 +18180,7 @@ impl<M: Model> Scheduler<M> {
                         };
                         match saved {
                             Ok(Some(key)) => {
+                                cached_prompt_tokens[0].record_save(prefix_len as usize);
                                 tracing::debug!("prefix cache VL boundary accepted: key={key}");
                             }
                             Ok(None) => {}
@@ -18226,6 +18346,7 @@ impl<M: Model> Scheduler<M> {
                         &mut |cache| {
                             if save_split {
                                 try_save_turn_boundary_prefix(
+                                    &cached_prompt_tokens[0],
                                     paged_prefix_cache_config.as_ref(),
                                     prefix_lru_cache.as_ref(),
                                     cache,
@@ -18289,6 +18410,7 @@ impl<M: Model> Scheduler<M> {
                     };
                     match saved {
                         Ok(Some(key)) => {
+                            cached_prompt_tokens[0].record_save(prefix_len as usize);
                             tracing::debug!("prefix cache boundary accepted: key={key}");
                         }
                         Ok(None) => {}
@@ -18401,7 +18523,7 @@ impl<M: Model> Scheduler<M> {
                         &prompt_ids,
                     )
             }) {
-                let saved = if keeps_whole_prompt_logits && !prefix_fingerprint.is_vl() {
+                let saved = if keeps_whole_prompt_logits {
                     try_save_whole_prompt_with_logits(
                         paged_prefix_cache_config.as_ref(),
                         prefix_lru_cache.as_ref(),
@@ -18421,6 +18543,7 @@ impl<M: Model> Scheduler<M> {
                 };
                 match saved {
                     Ok(Some(key)) => {
+                        cached_prompt_tokens[0].record_save(prompt_ids.len());
                         tracing::debug!("prefix cache boundary accepted: key={key}");
                     }
                     Ok(None) => {}
@@ -19460,7 +19583,11 @@ impl<M: Model> Scheduler<M> {
         } else {
             self.make_model_cache_for_rows(model, &[row_idx], cap_for_temp, dtype, turboquant_bits)?
         };
-        let keeps_whole_prompt_logits = model.prefers_unsplit_b1_prefill() && !is_vl;
+        let keeps_whole_prompt_logits = (model.prefers_unsplit_b1_prefill() && !is_vl)
+            || self
+                .paged_prefix_cache
+                .as_ref()
+                .is_some_and(PagedPrefixCacheConfig::continues_whole_prompt);
         let mut whole_prompt_logits = None;
         let prefix_restored_start = if immutable_in_place {
             immutable_restored_start.unwrap_or(0)
@@ -19941,6 +20068,9 @@ impl<M: Model> Scheduler<M> {
             };
             match saved {
                 Ok(Some(key)) => {
+                    if let Some(state) = &self.slots[handle.row_idx] {
+                        state.cached_prompt_tokens.record_save(chunk_end as usize);
+                    }
                     tracing::debug!(
                         "prefix cache boundary accepted during mid-admit chunk: key={key}"
                     );
@@ -20042,6 +20172,9 @@ impl<M: Model> Scheduler<M> {
                 };
                 match saved {
                     Ok(Some(key)) => {
+                        if let Some(state) = &self.slots[row_idx] {
+                            state.cached_prompt_tokens.record_save(prompt_ids.len());
+                        }
                         tracing::debug!("paged SSD prefix cache saved during mid-admit: key={key}");
                     }
                     Ok(None) => {}
@@ -20169,6 +20302,10 @@ impl<M: Model> Scheduler<M> {
                 self.phase
             ));
         }
+        anyhow::ensure!(
+            self.rolling_speculative_sampling_eligible(&req, model.supports_rowwise_mtp_sampling()),
+            "mtp rolling admission requires per-row verification for non-greedy requests"
+        );
         let id = self.admit(req)?;
         let row_idx = self
             .slots
@@ -20591,6 +20728,9 @@ impl<M: Model> Scheduler<M> {
                 checkpoint,
             ) {
                 Ok(Some(key)) => {
+                    if let Some(state) = &self.slots[handle.row_idx] {
+                        state.cached_prompt_tokens.record_save(new_pos as usize);
+                    }
                     tracing::debug!("paged SSD prefix cache MTP mid-admit saved: key={key}");
                 }
                 Ok(None) => {}
@@ -20645,19 +20785,15 @@ impl<M: Model> Scheduler<M> {
         add_elapsed_us(&mut stats.projection_us, projection_start);
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
         let sampling_start = Instant::now();
-        let first_tokens = if let Some(constraint) = self.slots[row_idx]
-            .as_mut()
-            .and_then(|state| state.constraint.as_mut())
-        {
-            let row_logits = slice_logits_row(&first_logits, 0)?;
-            let row_logits = ironmlx_lm::core::constrained::apply_token_mask(
-                &row_logits,
-                &constraint.compute_mask()?,
-            )?;
-            vec![sampler.sample(&row_logits, &prompt_ids, &mut compact_prng)?]
-        } else {
-            sample_logits_positions(&first_logits, sampler, &prompt_ids, &mut compact_prng)?
-        };
+        let first_tokens = sample_mtp_first_tokens(
+            &first_logits,
+            sampler,
+            &prompt_ids,
+            &mut compact_prng,
+            self.slots[row_idx]
+                .as_mut()
+                .and_then(|state| state.constraint.as_mut()),
+        )?;
         add_elapsed_us(&mut stats.sampling_us, sampling_start);
         self.scatter_prng_state_from_rows(&[row_idx], &compact_prng)?;
         let first_token = *first_tokens
@@ -20861,6 +20997,10 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
                 self.phase
             ));
         }
+        anyhow::ensure!(
+            self.rolling_speculative_sampling_eligible(&req, false),
+            "gemma4_drafter rolling admission requires per-row verification for non-greedy requests"
+        );
         let id = self.admit(req)?;
         let row_idx = self
             .slots
@@ -21224,6 +21364,9 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             &handle.prefix_fingerprint,
         ) {
             Ok(Some(key)) => {
+                if let Some(state) = &self.slots[handle.row_idx] {
+                    state.cached_prompt_tokens.record_save(new_pos as usize);
+                }
                 tracing::debug!("paged SSD prefix cache Gemma4 drafter mid-admit saved: key={key}");
             }
             Ok(None) => {}
@@ -21282,19 +21425,15 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
         add_elapsed_us(&mut stats.projection_us, projection_start);
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
         let sampling_start = Instant::now();
-        let first_tokens = if let Some(constraint) = self.slots[row_idx]
-            .as_mut()
-            .and_then(|state| state.constraint.as_mut())
-        {
-            let row_logits = slice_logits_row(&first_logits, 0)?;
-            let row_logits = ironmlx_lm::core::constrained::apply_token_mask(
-                &row_logits,
-                &constraint.compute_mask()?,
-            )?;
-            vec![sampler.sample(&row_logits, &prompt_ids, &mut compact_prng)?]
-        } else {
-            sample_logits_positions(&first_logits, sampler, &prompt_ids, &mut compact_prng)?
-        };
+        let first_tokens = sample_mtp_first_tokens(
+            &first_logits,
+            sampler,
+            &prompt_ids,
+            &mut compact_prng,
+            self.slots[row_idx]
+                .as_mut()
+                .and_then(|state| state.constraint.as_mut()),
+        )?;
         add_elapsed_us(&mut stats.sampling_us, sampling_start);
         self.scatter_prng_state_from_rows(&[row_idx], &compact_prng)?;
         let first_token = *first_tokens
@@ -21420,6 +21559,15 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
                 Err(e)
             }
         }
+    }
+
+    pub(crate) fn retire_gemma4_drafter_at_batch_window_boundary(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.gemma4_drafter_at_batch_window_boundary(),
+            "Gemma4 drafter can retire only at a batch-window boundary"
+        );
+        self.gemma4_drafter_state = None;
+        Ok(())
     }
 
     pub fn gemma4_drafter_at_batch_window_boundary(&self) -> bool {
@@ -22231,6 +22379,9 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
                     &prefix_fingerprint,
                 ) {
                     Ok(Some(key)) => {
+                        if let Some(state) = &self.slots[row_idx] {
+                            state.cached_prompt_tokens.record_save(new_pos as usize);
+                        }
                         tracing::debug!("paged SSD prefix cache Gemma4 drafter saved: key={key}");
                     }
                     Ok(None) => {}
@@ -22262,19 +22413,15 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
         add_elapsed_us(&mut stats.projection_us, projection_start);
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
         let sampling_start = Instant::now();
-        let first_tokens = if let Some(constraint) = self.slots[row_idx]
-            .as_mut()
-            .and_then(|state| state.constraint.as_mut())
-        {
-            let row_logits = slice_logits_row(&first_logits, 0)?;
-            let row_logits = ironmlx_lm::core::constrained::apply_token_mask(
-                &row_logits,
-                &constraint.compute_mask()?,
-            )?;
-            vec![sampler.sample(&row_logits, &prompt_ids, &mut compact_prng)?]
-        } else {
-            sample_logits_positions(&first_logits, sampler, &prompt_ids, &mut compact_prng)?
-        };
+        let first_tokens = sample_mtp_first_tokens(
+            &first_logits,
+            sampler,
+            &prompt_ids,
+            &mut compact_prng,
+            self.slots[row_idx]
+                .as_mut()
+                .and_then(|state| state.constraint.as_mut()),
+        )?;
         add_elapsed_us(&mut stats.sampling_us, sampling_start);
         self.scatter_prng_state_from_rows(&[row_idx], &compact_prng)?;
         let first_token = *first_tokens.first().ok_or_else(|| {
@@ -23234,7 +23381,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             .min(effective_max_draft_tokens)
             .min(remaining);
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
-        let mut draft_prng = if sampler.is_pipelinable() {
+        let mut draft_prng = if sampler.temperature <= 0.0 {
             None
         } else {
             Some(split_speculative_draft_prng(&mut compact_prng)?)
@@ -23362,19 +23509,13 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
         };
         add_elapsed_us(&mut stats.projection_us, projection_start);
         let sampling_start = Instant::now();
-        let resolution = if sampler.is_pipelinable() {
-            let verified_tokens =
-                sample_logits_positions(&verified_logits, sampler, &history, &mut compact_prng)?;
-            resolve_speculative_tokens(&draft_tokens, &verified_tokens)?
-        } else {
-            resolve_exact_deterministic_target_logits(
-                &draft_tokens,
-                &verified_logits,
-                sampler,
-                &history,
-                &mut compact_prng,
-            )?
-        };
+        let resolution = resolve_mtp_target_logits(
+            &draft_tokens,
+            &verified_logits,
+            sampler,
+            &history,
+            &mut compact_prng,
+        )?;
         add_elapsed_us(&mut stats.sampling_us, sampling_start);
         let accepted_draft_len = resolution.accepted_draft_len;
         let rollback_count = usize::from(resolution.needs_rollback);
@@ -23526,7 +23667,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             } else {
                 output.logits.clone()
             };
-            let (next_token, distribution) = if sampler.is_pipelinable() {
+            let (next_token, distribution) = if sampler.temperature <= 0.0 {
                 sample_draft_logits_position(&logits, sampler, &draft_history, None)?
             } else {
                 sample_draft_logits_position_with_uniform(
@@ -26971,6 +27112,14 @@ mod tests {
 
         assert_eq!((cached0.get(), cached1.get()), (3, 2));
         assert_eq!(
+            hit.runtime_usage
+                .snapshot(true)
+                .prefix_cache
+                .unwrap()
+                .hit_tokens,
+            5
+        );
+        assert_eq!(
             hit_events,
             vec![
                 StepEvent {
@@ -27205,6 +27354,14 @@ mod tests {
         let hit_events = hit
             .prefill_admitted_mtp_batch(&hit_model, &FakeMtpHead, hit_cfg)
             .expect("hit VL MTP batch prefill");
+        assert_eq!(
+            hit.runtime_usage
+                .snapshot(true)
+                .prefix_cache
+                .unwrap()
+                .hit_tokens,
+            prompts.iter().map(|p| p.len() as u64 - 1).sum::<u64>()
+        );
 
         assert_eq!(
             hit_events,
@@ -27334,6 +27491,106 @@ mod tests {
         assert_eq!(stats.rollback_count, 0);
         assert_eq!(stats.draft_host_sync_count, 0);
         assert_eq!(stats.verify_accept_host_sync_count, stats.windows);
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn mtp_zero_temperature_penalties_follow_accepted_history_without_rng() -> anyhow::Result<()> {
+        let mut s = Scheduler::<ScriptedMtpSchedulerModel>::new(
+            1,
+            128,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )?;
+        // The scripted winner has logit 100. Token 4 wins by one at
+        // count 49, then loses by one after the first draft is accepted.
+        let sampler = Sampler::greedy()
+            .with_frequency_penalty(2.0)
+            .with_presence_penalty(1.0);
+        let mut request = mtp_req(vec![4; 49], 3);
+        request.stop_token_ids.clear();
+        request.sampler = sampler;
+        let id = s.admit(request)?;
+        assert!(s
+            .fresh_neural_exact_qualification_regime(NeuralExactSource::QwenMtp)
+            .is_none());
+        let key = s.prng_key_for_row(0)?;
+        let model = ScriptedMtpSchedulerModel::new(3, vec![4, 4], vec![vec![4, 4, 5]]);
+        let cfg = MtpSpeculativeConfig::new(2, sampler)?;
+        s.prefill_admitted_mtp_single(&model, &FakeMtpHead, cfg)?;
+        s.step_mtp_single(&model, &FakeMtpHead)?;
+        s.step_mtp_single(&model, &FakeMtpHead)?;
+        // The ordinary configured sampler breaks equal scores toward the last token.
+        assert_eq!(s.get(id).unwrap().generated_tokens, [3, 4, 31]);
+        assert_eq!(s.prng_key_for_row(0)?, key);
+        let stats = s.mtp_stats().unwrap();
+        assert_eq!(stats.drafted_tokens, 2);
+        assert_eq!(stats.accepted_draft_tokens, 1);
+        assert_eq!(stats.rollback_count, 1);
+        assert_eq!(stats.exact_sampling_windows, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires IRONMLX_QWEN4_SNAPSHOT with embedded MTP and an Apple GPU"]
+    #[serial(mlx_metal)]
+    fn qwen4_mtp_zero_temperature_matches_ordinary_token_ids() -> anyhow::Result<()> {
+        use ironmlx_lm::core::{residency::ResidentWeightsMode, tokenizer::Tokenizer};
+        use ironmlx_lm::models::qwen4_moe::{
+            load_plan::{Qwen4LoadPlan, Qwen4LoadRequest},
+            mtp::embedded_weight_bytes,
+        };
+
+        let path = std::path::PathBuf::from(std::env::var("IRONMLX_QWEN4_SNAPSHOT")?);
+        let req = Qwen4LoadRequest::new(92 << 30, 1, 4096, 2048, embedded_weight_bytes(&path)?)
+            .with_environment()?;
+        let plan = Qwen4LoadPlan::inspect(&path, &req)?;
+        let loader = plan.open_loader(&path)?;
+        let model = plan.build_model(&loader, ResidentWeightsMode::Auto)?;
+        let head = model.load_mtp_head(&ironmlx_lm::core::Loader::open_mtp(&path)?)?;
+        let prompt = Tokenizer::from_model_dir(&path)?.encode(
+            "Complete the sequence: red blue red blue red blue red blue",
+            false,
+        )?;
+        let generate = |sampler: Sampler, mtp: bool| -> anyhow::Result<Vec<u32>> {
+            let mut scheduler = Scheduler::new(1, 4096, model.model_meta())?;
+            let mut request = mtp_req(prompt.clone(), 32);
+            request.sampler = sampler;
+            request.stop_token_ids.clear();
+            let id = scheduler.admit(request)?;
+            if mtp {
+                let cfg = MtpSpeculativeConfig::new(2, sampler)?;
+                scheduler.prefill_admitted_mtp_single(&model, &head, cfg)?;
+                for _ in 1..32 {
+                    scheduler.step_mtp_single(&model, &head)?;
+                }
+                assert!(scheduler.mtp_stats().unwrap().drafted_tokens > 0);
+            } else {
+                scheduler.prefill_admitted(&model)?;
+                for _ in 1..32 {
+                    scheduler.step(&model)?;
+                }
+            }
+            let tokens = scheduler.get(id).unwrap().generated_tokens.clone();
+            assert_eq!(tokens.len(), 32);
+            Ok(tokens)
+        };
+        let greedy = Sampler::greedy();
+        for sampler in [
+            greedy,
+            greedy.with_frequency_penalty(0.5),
+            greedy.with_presence_penalty(1.0),
+            greedy.with_repetition_penalty(1.1),
+            greedy
+                .with_frequency_penalty(0.5)
+                .with_presence_penalty(-0.25)
+                .with_repetition_penalty(1.1),
+        ] {
+            let ordinary = generate(sampler, false)?;
+            let accelerated = generate(sampler, true)?;
+            eprintln!("{sampler:?} ordinary={ordinary:?} mtp={accelerated:?}");
+            assert_eq!(accelerated, ordinary, "{sampler:?}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -28215,6 +28472,36 @@ mod tests {
             .expect("linear cache"),
         )]);
         assert!(scheduler.prompt_lookup_can_start_rolling_mid_admit());
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn prompt_lookup_zero_temperature_penalties_reject_a_repeated_draft() -> anyhow::Result<()> {
+        let mut scheduler = Scheduler::<ScriptedMtpSchedulerModel>::new(
+            1,
+            128,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )?;
+        let mut prompt = vec![1; 48];
+        prompt.extend([1, 2, 3, 4, 1, 2, 3]);
+        let mut req = mtp_req(prompt, 6);
+        req.sampler = Sampler::greedy()
+            .with_frequency_penalty(2.0)
+            .with_presence_penalty(1.0);
+        let id = scheduler.admit(req)?;
+        let model = ScriptedMtpSchedulerModel::new(4, Vec::new(), vec![vec![1, 2, 3, 4, 5]]);
+        scheduler.prefill_admitted_prompt_lookup(&model, prompt_lookup_cfg())?;
+        let key = scheduler.prng_key_for_row(0)?;
+        scheduler.step_prompt_lookup(&model)?;
+        // Draft 1 has logit 100 and occurs 50 times. It loses to unseen
+        // tokens after penalties, with ties resolved as in ordinary decode.
+        assert_eq!(scheduler.get(id).unwrap().generated_tokens, [4, 31]);
+        assert_eq!(scheduler.prng_key_for_row(0)?, key);
+        let stats = scheduler.prompt_lookup_stats().unwrap();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.accepted_tokens, 0);
+        assert_eq!(stats.rollback_count, 1);
+        Ok(())
     }
 
     #[test]
@@ -34329,7 +34616,8 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         let config = crate::core::cache::PagedPrefixCacheConfig::new(&root, "vl-test", 2, 32)
-            .expect("prefix config");
+            .expect("prefix config")
+            .with_continues_whole_prompt(true);
         let run = |request: GenerateRequest| {
             let mut scheduler = Scheduler::<StepDecodeMaskModel>::new(
                 1,
@@ -34349,6 +34637,10 @@ mod tests {
 
         // Turn 1: image A.
         run(vl_req(vec![1, pad, 2], &[0.0]));
+        let repeat = run(vl_req(vec![1, pad, 2], &[0.0]));
+        assert!(repeat.vision_grid_lens().is_empty());
+        assert!(repeat.forward_seq_lens().is_empty());
+        assert!(repeat.hidden_seq_lens().is_empty());
         // A later prompt extends it and appends image C: turn 1's whole
         // prompt (which covers A only) is restored, and only C is encoded.
         let appended = run(vl_req(vec![1, pad, 2, 3, pad, 4], &[0.0, 5.0]));

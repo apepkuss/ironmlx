@@ -19,9 +19,7 @@ use crate::core::dflash2::{
     DFlash2TextGenerationStream,
 };
 use crate::core::dflash2_step_diagnostic::DFlash2StepDiagnostic;
-use crate::core::generation_types::{
-    CachedPromptTokens, GenerateEvent, GenerateRequest, RequestPriority,
-};
+use crate::core::generation_types::{GenerateEvent, GenerateRequest, RequestPriority};
 use crate::core::memory_budget::BudgetState;
 use crate::core::runtime_health::DFlash2RaggedLinearCounters;
 use crate::core::scheduler::{GenerationError, RequestId, SchedulerError, StepEvent};
@@ -1992,14 +1990,16 @@ where
                         continue;
                     }
                 };
-                for stream in &streams {
-                    worker_runtime_usage.record_prefix_cache_lookup(
-                        stream.metrics().prompt_tokens as u64,
-                        stream.prefix_cache_hit_tokens() as u64,
-                    );
-                    worker_prefix_cache_counters
-                        .hit_tokens
-                        .fetch_add(stream.prefix_cache_hit_tokens() as u64, Ordering::Relaxed);
+                if prefix_cache_enabled {
+                    for stream in &streams {
+                        worker_runtime_usage.record_prefix_cache_lookup(
+                            stream.metrics().prompt_tokens as u64,
+                            stream.prefix_cache_hit_tokens() as u64,
+                        );
+                        worker_prefix_cache_counters
+                            .hit_tokens
+                            .fetch_add(stream.prefix_cache_hit_tokens() as u64, Ordering::Relaxed);
+                    }
                 }
                 worker_prefix_cache_counters.publish(prefix_cache.as_ref());
                 // Prefill and first-token materialization completed while
@@ -2025,9 +2025,7 @@ where
                         .send(Ok(AdmitReply {
                             request_id,
                             event_rx,
-                            cached_prompt_tokens: CachedPromptTokens::new(
-                                stream.prefix_cache_hit_tokens(),
-                            ),
+                            cached_prompt_tokens: stream.prefix_usage(),
                         }))
                         .is_err()
                     {

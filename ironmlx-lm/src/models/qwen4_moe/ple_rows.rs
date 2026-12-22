@@ -29,6 +29,7 @@ pub struct PleRows {
     index: PleIndex,
     width: usize,
     row_bytes: usize,
+    group: usize,
     capacity: usize,
     staging_bytes: usize,
     rows: HashMap<u64, (usize, u64)>,
@@ -56,9 +57,15 @@ impl PleRows {
             width > 0 && width <= i32::MAX as usize && width.is_multiple_of(32),
             "PLE affine-4 width must divide by 32 and fit MLX dimensions"
         );
+        let per_head = files.info(&format!("{prefix}.0.weight")).is_some();
+        let group = if per_head { 64 } else { 32 };
+        ensure!(
+            !per_head || width == 128 && index.heads() == 16,
+            "invalid per-head PLE layout"
+        );
         let row_bytes = width
             .checked_div(2)
-            .and_then(|n| n.checked_add(width / 32 * 4))
+            .and_then(|n| n.checked_add(width / group * 4))
             .context("PLE row size overflow")?;
         let capacity = cache_bytes / (row_bytes + ENTRY_OVERHEAD);
         ensure!(capacity > 0, "PLE cache cannot fit one complete row");
@@ -72,10 +79,26 @@ impl PleRows {
         );
         let mut shards = Vec::new();
         let mut first = 0u64;
-        while first < index.row_count() {
-            let (shard, local) = index.shard_row(first)?;
+        let total = if per_head {
+            index.head_sizes().iter().sum()
+        } else {
+            index.row_count()
+        };
+        let address = |row| {
+            if per_head {
+                index.head_row(row)
+            } else {
+                index.shard_row(row)
+            }
+        };
+        while first < total {
+            let (shard, local) = address(first)?;
             ensure!(local == 0, "invalid PLE shard boundary");
-            let name = format!("{prefix}.shards.{shard}");
+            let name = if per_head {
+                format!("{prefix}.{shard}")
+            } else {
+                format!("{prefix}.shards.{shard}")
+            };
             let weight = files
                 .info(&format!("{name}.weight"))
                 .context("missing PLE shard")?;
@@ -89,7 +112,7 @@ impl PleRows {
                     .info(&format!("{name}.{suffix}"))
                     .context("missing PLE quantization row")?;
                 ensure!(
-                    info.dtype == "BF16" && info.shape == [count, (width / 32) as u64],
+                    info.dtype == "BF16" && info.shape == [count, (width / group) as u64],
                     "invalid PLE {suffix}"
                 );
             }
@@ -97,7 +120,7 @@ impl PleRows {
                 .checked_add(count - 1)
                 .context("PLE shard range overflow")?;
             ensure!(
-                last < index.row_count() && index.shard_row(last)? == (shard, count - 1),
+                last < total && address(last)? == (shard, count - 1),
                 "PLE checkpoint shard geometry disagrees with hash table"
             );
             first = last + 1;
@@ -111,6 +134,7 @@ impl PleRows {
             index,
             width,
             row_bytes,
+            group,
             capacity,
             staging_bytes,
             rows: HashMap::new(),
@@ -129,6 +153,7 @@ impl PleRows {
             &self.files,
             &self.shards,
             self.index.row_count(),
+            (self.group == 64).then(|| self.index.head_sizes()),
             self.width,
             self.index.device_hash_parameters()?,
             lease,
@@ -182,10 +207,18 @@ impl PleRows {
         self.payload.len() + self.rows.len() * ENTRY_OVERHEAD
     }
 
+    fn physical_row(&self, row: u64) -> Result<(u64, u64)> {
+        if self.group == 64 {
+            self.index.head_row(row)
+        } else {
+            self.index.shard_row(row)
+        }
+    }
+
     fn read_lookup_rows(&self, rows: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
         let mut runs: Vec<(usize, u64, u64, u64)> = Vec::new();
         for &row in rows {
-            let (shard, local) = self.index.shard_row(row)?;
+            let (shard, local) = self.physical_row(row)?;
             if let Some(last) = runs.last_mut() {
                 if last.0 == shard as usize && last.1 + last.3 == local && last.2 + last.3 == row {
                     last.3 += 1;
@@ -219,7 +252,11 @@ impl PleRows {
             }
         }
         let mut parts = parts.into_iter();
-        let sizes = [self.width / 2, self.width / 32 * 2, self.width / 32 * 2];
+        let sizes = [
+            self.width / 2,
+            self.width / self.group * 2,
+            self.width / self.group * 2,
+        ];
         let mut output = Vec::with_capacity(rows.len());
         for (_, _, row, count) in runs {
             let columns: Vec<_> = parts.by_ref().take(3).collect();
@@ -255,7 +292,11 @@ impl PleRows {
             let rows = indices
                 .iter()
                 .map(|&row| -> Result<u32> {
-                    ensure!(row < self.index.row_count(), "invalid resident PLE row");
+                    if self.group == 64 {
+                        self.index.head_row(row)?;
+                    } else {
+                        ensure!(row < self.index.row_count(), "invalid resident PLE row");
+                    }
                     Ok(u32::try_from(row)?)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -274,7 +315,7 @@ impl PleRows {
         );
         // Validate all addresses and sources before touching the cache.
         for &row in indices {
-            self.index.shard_row(row)?;
+            self.physical_row(row)?;
         }
         self.files.validate_sources()?;
         let missing: Vec<_> = indices
@@ -369,11 +410,11 @@ impl PleRows {
             let slot = self.rows[&row].0;
             let bytes = &self.payload[slot * self.row_bytes..(slot + 1) * self.row_bytes];
             let scales = self.width / 2;
-            let biases = scales + self.width / 32 * 2;
+            let biases = scales + self.width / self.group * 2;
             for column in 0..self.width {
                 let byte = bytes[column / 2];
                 let quant = (byte >> (4 * (column % 2))) & 15;
-                let offset = column / 32 * 2;
+                let offset = column / self.group * 2;
                 let bf16 = |start| {
                     f32::from_bits(
                         (u16::from_le_bytes(bytes[start..start + 2].try_into().unwrap()) as u32)

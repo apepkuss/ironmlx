@@ -17,7 +17,7 @@ use thiserror::Error;
 use crate::core::chat_prefix::ChatTurnBoundary;
 use crate::core::dflash2_budget::{
     DFlash2BudgetPolicyKind, DFlash2DraftBudgetPolicy, DFlash2PolicyDomain, DFlash2WindowRole,
-    DSparkWindowPolicy,
+    DSparkWindowPolicy, PathWidthPolicy,
 };
 use crate::core::generation_types::{GenerateEvent, GenerateRequest};
 use crate::core::speculative::{
@@ -33,10 +33,11 @@ use ironmlx_lm::core::model_input::{
     slice_vision_embeds_rows, vl_rope_delta,
 };
 use ironmlx_lm::core::speculative_ops::{resolve_speculative_tokens, SpeculativeResolution};
+use ironmlx_lm::models::dflash2::chain;
 use {
     ironmlx_core::sampler::prepare_target_tokens_with_uniforms_batch,
     ironmlx_core::sampler::prepare_uniforms, ironmlx_core::sampler::sample_position_keyed_v1_batch,
-    ironmlx_core::sampler::PreparedTargetTokenSampling,
+    ironmlx_core::sampler::CompactTopKRows, ironmlx_core::sampler::PreparedTargetTokenSampling,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -825,11 +826,18 @@ impl DFlash2PrefixCache {
         save: DFlash2PrefixSave<'_>,
         shortfall: &dyn Fn(usize) -> usize,
     ) -> Result<Option<u64>> {
+        self.insert_with_usage(save, shortfall).map(|(id, _)| id)
+    }
+
+    fn insert_with_usage(
+        &mut self,
+        save: DFlash2PrefixSave<'_>,
+        shortfall: &dyn Fn(usize) -> usize,
+    ) -> Result<(Option<u64>, bool)> {
         let saved = self.insert_in_memory(save, shortfall)?;
-        if save.role == DFlash2PrefixRole::Boundary {
-            self.store_on_disk(&save, saved, shortfall);
-        }
-        Ok(saved)
+        let queued =
+            save.role == DFlash2PrefixRole::Boundary && self.store_on_disk(&save, saved, shortfall);
+        Ok((saved, queued))
     }
 
     /// Whether prefill positions can be stored.
@@ -844,21 +852,22 @@ impl DFlash2PrefixCache {
         save: &DFlash2PrefixSave<'_>,
         saved: Option<u64>,
         shortfall: &dyn Fn(usize) -> usize,
-    ) {
+    ) -> bool {
         let Some(disk) = &self.disk else {
-            return;
+            return false;
         };
         let tokens = save.token_ids.len();
         match self.disk_save(disk, save, saved, shortfall) {
             Ok(Some(disk_save)) => {
                 let bytes = disk_save.payload_bytes();
-                if !disk.submit(disk_save) {
-                    tracing::info!(
-                        tokens,
-                        bytes,
-                        "DFlash2 prefix artifact not written to disk: the write queue is full"
-                    );
+                if disk.submit(disk_save) {
+                    return true;
                 }
+                tracing::info!(
+                    tokens,
+                    bytes,
+                    "DFlash2 prefix artifact not written to disk: the write queue is full"
+                );
             }
             Ok(None) => {}
             Err(error) => {
@@ -870,6 +879,7 @@ impl DFlash2PrefixCache {
                 );
             }
         }
+        false
     }
 
     /// What the disk store lacks of `save`: the positions after the longest
@@ -1896,6 +1906,26 @@ fn experimental_fixed_budget(maximum: usize) -> Result<Option<usize>> {
     Ok(Some(value.min(maximum)))
 }
 
+/// Proposals drafted behind the window before them.
+struct ChainedDraft {
+    /// `[1, proposals]`.
+    tokens: Array,
+    /// The row each proposal of a tree follows; `None` for a chain.
+    parents: Option<Array>,
+    /// Each proposal's log-probability after the one it follows.
+    confidence: Array,
+}
+
+impl ChainedDraft {
+    fn from_rows([tokens, parents, confidence]: [Array; 3]) -> Self {
+        Self {
+            tokens,
+            parents: Some(parents),
+            confidence,
+        }
+    }
+}
+
 /// Text-only, single-request DFlash2 stream with greedy and exact sampled decoding.
 pub struct DFlash2TextGenerationStream<'m, M>
 where
@@ -1923,6 +1953,15 @@ where
     draft_policy: DFlash2DraftBudgetPolicy,
     /// Verify-width policy of single-request greedy DSpark text windows.
     dspark_policy: Option<DSparkWindowPolicy>,
+    /// Verify width from the drafter's path probabilities, for targets with
+    /// one-pass windows.
+    path_policy: Option<PathWidthPolicy>,
+    /// The next window's proposals and their path log-probabilities, drafted
+    /// on the device behind the last verify. The draft cache already holds
+    /// the context in `pending_context_hidden`.
+    chained: Option<ChainedDraft>,
+    /// What window trees draw their uniforms from, once one sampled.
+    sample_key: Option<u64>,
     experimental_fixed_budget: Option<usize>,
     /// Confidence-verify threshold and draft width (see [`confidence_verify`]).
     confidence_verify: Option<(f32, usize)>,
@@ -1939,6 +1978,7 @@ where
     counters: DFlash2Counters,
     constraint: Option<ConstraintSession>,
     prefix_cache_hit_tokens: usize,
+    prefix_cache_saved_tokens: usize,
     target_cache_cap: i32,
     p2_options: DFlash2P2Options,
     /// MRoPE position delta of a VL prompt: the token at history index `i`
@@ -2677,7 +2717,7 @@ where
             )?);
             last_hidden = Some(slice_sequence_position_batched(
                 &output.hidden,
-                chunk_len - 1,
+                output.hidden.shape_at(1) - 1,
                 StreamOrDevice::default(),
             )?);
             mlx::transforms::eval(&[
@@ -2771,8 +2811,14 @@ where
                     max_draft_tokens,
                     policy_domain(model, draft),
                 )
-                .with_sequential_calibration(model.dflash2_sequential_verify_cost()),
+                .with_sequential_calibration(model.dflash2_sequential_verify_cost())
+                .with_verify_tile_width(model.dflash2_verify_tile_width()),
                 dspark_policy: None,
+                chained: None,
+                sample_key: None,
+                path_policy: model
+                    .dflash2_path_width_policy()
+                    .then(PathWidthPolicy::default),
                 experimental_fixed_budget: experimental_fixed_budget(max_draft_tokens)?,
                 confidence_verify: confidence_verify(max_draft_tokens)?,
                 ragged_budget: ragged_group_budget(max_draft_tokens)?,
@@ -2789,6 +2835,7 @@ where
                 counters: DFlash2Counters::default(),
                 constraint,
                 prefix_cache_hit_tokens: 0,
+                prefix_cache_saved_tokens: 0,
                 target_cache_cap: cap,
                 p2_options: options,
                 rope_delta: 0,
@@ -2989,9 +3036,12 @@ where
 
         let mut inkling_first_logits = None;
         // The longest position of this prompt the prefix cache holds.
+        let mut prefix_cache_saved_tokens = 0;
         let mut cached_position = position;
         // The longest position of this prompt the disk store was given.
         let mut stored_position = position;
+        let prefill_chunk_size =
+            model.dflash2_prefill_chunk_tokens(request.prefill_chunk_size, prompt_len);
         while position < prompt_len_i32 {
             // Experimental, default off: at each bulk chunk boundary release
             // cached buffers sized for the previous chunk (attention scores
@@ -3046,7 +3096,7 @@ where
             let chunk_len = dflash2_next_prefill_chunk_len(
                 &request.prompt_ids,
                 position,
-                request.prefill_chunk_size,
+                prefill_chunk_size,
                 prefill_execution,
                 turn_boundary,
                 vl.as_ref().map(|vl| vl.image_token_id),
@@ -3086,7 +3136,7 @@ where
                 )?,
                 None => model.dflash2_forward_target_on(
                     &input,
-                    &build_position_ids(position, chunk_len)?,
+                    &model.dflash2_prefill_positions(position, chunk_len)?,
                     Some(&mut target_cache),
                     target_layer_ids,
                     DFlash2TargetForwardMode::Prefill,
@@ -3094,7 +3144,8 @@ where
                 )?,
             };
             let target = StreamOrDevice::default();
-            let chunk_last = slice_sequence_position(&output.hidden, chunk_len - 1, target)?;
+            let chunk_last =
+                slice_sequence_position(&output.hidden, output.hidden.shape_at(1) - 1, target)?;
             if draft.is_inkling_dspark() {
                 // Submit the same roots as the ordinary target before
                 // materializing captured draft taps or convolution tails.
@@ -3158,7 +3209,7 @@ where
                     prompt_len_i32,
                     position,
                     chunk_len,
-                    request.prefill_chunk_size,
+                    prefill_chunk_size,
                     prefill_execution,
                 ),
             };
@@ -3184,8 +3235,9 @@ where
                 if role == DFlash2PrefixRole::Boundary {
                     stored_position = stop as i32;
                 }
-                match cache.insert(save, &prefix_save_shortfall) {
-                    Ok(Some(id)) => {
+                match cache.insert_with_usage(save, &prefix_save_shortfall) {
+                    Ok((Some(id), _)) => {
+                        prefix_cache_saved_tokens = stop;
                         prefix_lineage = Some(id);
                         cached_position = stop as i32;
                         tracing::debug!(
@@ -3193,7 +3245,8 @@ where
                             "DFlash2 cross-request prefix artifact saved"
                         );
                     }
-                    Ok(None) => {}
+                    Ok((None, true)) => prefix_cache_saved_tokens = stop,
+                    Ok((None, false)) => {}
                     Err(error) => tracing::warn!(
                         cached_len = stop,
                         error = %error,
@@ -3222,7 +3275,9 @@ where
                         last_hidden: chunk_last_hidden,
                         parent: prefix_lineage,
                     };
-                    cache.store_on_disk(&save, None, &prefix_save_shortfall);
+                    if cache.store_on_disk(&save, None, &prefix_save_shortfall) {
+                        prefix_cache_saved_tokens = stop;
+                    }
                     stored_position = stop as i32;
                     PrefillPhaseDiagnostic::mark(&mut phases, "store", stop as i32);
                 }
@@ -3318,7 +3373,8 @@ where
             max_draft_tokens,
             policy_domain(model, draft),
         )
-        .with_sequential_calibration(model.dflash2_sequential_verify_cost());
+        .with_sequential_calibration(model.dflash2_sequential_verify_cost())
+        .with_verify_tile_width(model.dflash2_verify_tile_width());
         if draft.is_inkling_dspark() {
             draft_policy.start_inkling();
         }
@@ -3335,6 +3391,12 @@ where
             first_accept: None,
             pending_tree_commit: None,
             verify_capabilities,
+            chained: None,
+            sample_key: None,
+            path_policy: (model.dflash2_path_width_policy()
+                && p2_options.tree_max_nodes == 0
+                && !draft.is_inkling_dspark())
+            .then(PathWidthPolicy::default),
             dspark_policy: dspark_windows
                 .then(|| DSparkWindowPolicy::resume_for(dspark_sampled, constraint.is_some())),
             draft_policy,
@@ -3354,10 +3416,17 @@ where
             counters: DFlash2Counters::default(),
             constraint,
             prefix_cache_hit_tokens,
+            prefix_cache_saved_tokens,
             target_cache_cap: cap,
             p2_options,
             rope_delta,
         })
+    }
+
+    pub(crate) fn prefix_usage(&self) -> super::generation_types::CachedPromptTokens {
+        let usage = super::generation_types::CachedPromptTokens::new(self.prefix_cache_hit_tokens);
+        usage.record_save(self.prefix_cache_saved_tokens);
+        usage
     }
 
     pub(crate) fn prefix_cache_hit_tokens(&self) -> usize {
@@ -3405,6 +3474,8 @@ where
             adaptive_acceptance_ewma: self.draft_policy.acceptance_ewma(),
             budget_policy: if self.experimental_fixed_budget.is_some() {
                 "fixed"
+            } else if self.path_width_policy().is_some() {
+                "path-width"
             } else {
                 self.draft_policy.kind().name()
             },
@@ -3522,8 +3593,14 @@ where
         );
         let (draft_processed, draft_retained) = self.draft_cache.position_signature()?;
         if draft_len > 0 {
+            // A chained draft has already taken the pending context in.
+            let pending = if self.chained.is_some() {
+                0
+            } else {
+                context_dims[1]
+            };
             anyhow::ensure!(
-                draft_processed.checked_add(context_dims[1])
+                draft_processed.checked_add(pending)
                     == Some(i32::try_from(self.history.len() - 1)?),
                 "DFlash2 draft cache/context position mismatch: processed={draft_processed} retained={draft_retained} pending={} verify_start={} draft_len={draft_len}",
                 context_dims[1],
@@ -3751,6 +3828,9 @@ where
                 }
                 self.counters.tree_fallback_linear_windows += 1;
                 self.counters.tree_fallback_reason = Some(self.tree_ineligible_reason());
+            }
+            if self.row_tree_nodes() > 0 {
+                return self.fill_row_tree_window(current_token);
             }
             self.fill_window(current_token)
         }
@@ -5800,6 +5880,387 @@ where
         Ok(())
     }
 
+    /// Most proposals of one window tree this request verifies; 0 when it
+    /// runs chains. Constrained requests mask the target's logits along one
+    /// chain, and every row's token has to be picked on the device for the
+    /// next draft to follow it there.
+    fn row_tree_nodes(&self) -> usize {
+        let sampler = self.request.sampler;
+        let picked_on_device = sampler.is_greedy()
+            || sampler.temperature > 0.0
+                && chain::takes_top_k(sampler.top_k.unwrap_or(0))
+                && !sampler.uses_position_keyed_v1()
+                && !sampler.requires_sampling_history();
+        if self.path_width_policy().is_none() || self.constraint.is_some() || !picked_on_device {
+            return 0;
+        }
+        self.model
+            .dflash2_window_tree_rows()
+            .saturating_sub(1)
+            .min(self.block_size.saturating_sub(1))
+    }
+
+    /// One window over a proposal tree: the drafter grows it best first on
+    /// the device, the width policy keeps its leading proposals, the target
+    /// verifies them in one pass and the path its tokens take is committed.
+    /// The next tree is drafted behind the verify, on the context and anchor
+    /// the device resolves.
+    fn fill_row_tree_window(&mut self, current_token: u32) -> Result<()> {
+        let window_started = Instant::now();
+        let remaining = self
+            .request
+            .max_new_tokens
+            .saturating_sub(self.emitted_new_tokens);
+        if remaining == 0 {
+            return Ok(());
+        }
+        let mut stage_clock = StageClock::start()?;
+        let history_before = self.history.len();
+        let t = StreamOrDevice::default();
+        let (positions, nodes) = (self.block_size - 1, self.row_tree_nodes());
+        // Proposals for ordinary text need only the vocabulary's first ids.
+        const RECENT: usize = 64;
+        let common = self
+            .model
+            .dflash2_common_vocab()
+            .is_some_and(|(first, specials)| {
+                self.history
+                    .iter()
+                    .rev()
+                    .take(RECENT)
+                    .all(|&token| token < first || token >= specials)
+            });
+        let draft_started = Instant::now();
+        let current: Array = (&[current_token][..], &[1_i32, 1][..]).try_into()?;
+        let draft = match self.chained.take() {
+            Some(draft) => draft,
+            None => self
+                .draft
+                .propose_rows_on(
+                    self.model,
+                    &current,
+                    [positions, nodes],
+                    common,
+                    &self.pending_context_hidden,
+                    None,
+                    &mut self.draft_cache,
+                    t,
+                )?
+                .map(ChainedDraft::from_rows)
+                .ok_or_else(|| anyhow!("DFlash2 proposal tree kernels unavailable"))?,
+        };
+        let tree_parents = draft
+            .parents
+            .ok_or_else(|| anyhow!("DFlash2 chained draft is not a tree"))?;
+        self.counters.draft_build_us = self
+            .counters
+            .draft_build_us
+            .saturating_add(elapsed_us(draft_started));
+        // The verify's first layer runs over every proposal while the host
+        // waits for the probabilities and picks how many to verify.
+        let ids = mlx::ops::shape::concatenate_on(&[&current, &draft.tokens], 1, t)?;
+        let root: Array = (&[-1_i32][..], &[1_i32][..]).try_into()?;
+        let device_parents = mlx::ops::shape::concatenate_on(&[&root, &tree_parents], 0, t)?;
+        let started =
+            self.model
+                .dflash2_start_verify_on(&ids, &device_parents, &self.target_cache, t)?;
+        let host_sync_started = Instant::now();
+        let confidence = draft.confidence.to_vec::<f32>()?;
+        let mut parents = vec![-1_i32];
+        parents.extend(tree_parents.to_vec::<i32>()?);
+        self.counters.host_sync_us = self
+            .counters
+            .host_sync_us
+            .saturating_add(elapsed_us(host_sync_started));
+        let offered = confidence.len().min(remaining);
+        let width = self
+            .path_width_policy()
+            .map_or(offered, |policy| {
+                policy.tree_width(&confidence[..offered], &parents[1..=offered])
+            })
+            .clamp(1, offered.max(1));
+        let rows = width + 1;
+        let rows_i32 = i32::try_from(rows)?;
+        parents.truncate(rows);
+        let mut depths = vec![0_i32; rows];
+        for row in 1..rows {
+            depths[row] = depths[parents[row] as usize] + 1;
+        }
+        // One uniform for each output position, whichever window reaches it:
+        // the rows' logits do not depend on the windows either, so a seed
+        // gives the same text however the widths fall. Rows at the same depth
+        // are alternatives for one position.
+        let sampling_started = Instant::now();
+        let uniforms = if self.request.sampler.is_greedy() {
+            None
+        } else {
+            let key = match self.sample_key {
+                Some(key) => key,
+                None => {
+                    let state = self.prng_state.to_vec::<u32>()?;
+                    let key = state
+                        .iter()
+                        .fold(0, |key, &word| (key << 32) | u64::from(word));
+                    *self.sample_key.insert(key)
+                }
+            };
+            let drawn: Vec<f32> = depths
+                .iter()
+                .map(|&depth| position_uniform(key, history_before as u64 + depth as u64))
+                .collect();
+            Some((drawn.as_slice(), &[rows_i32][..]).try_into()?)
+        };
+        self.counters.sampling_us = self
+            .counters
+            .sampling_us
+            .saturating_add(elapsed_us(sampling_started));
+        StageClock::mark(&mut stage_clock, "draft", &[&ids])?;
+        let snapshots = self
+            .target_cache
+            .iter()
+            .map(LayerCache::dflash2_transaction_snapshot)
+            .collect::<Result<Vec<_>>>()?;
+        for layer in &mut self.target_cache {
+            layer.begin_speculative_prefix_capture()?;
+        }
+        let verify_started = Instant::now();
+        let ids = mlx::ops::indexing::slice_on(&ids, [0, 0], [1, rows_i32], t)?;
+        let verified = self.model.dflash2_forward_window_on(
+            started,
+            &ids,
+            &parents,
+            i32::try_from(history_before - 1)? + self.rope_delta,
+            &mut self.target_cache,
+            &self.draft.config().dflash_config.target_layer_ids,
+            t,
+        )?;
+        self.counters.verify_build_us = self
+            .counters
+            .verify_build_us
+            .saturating_add(elapsed_us(verify_started));
+        StageClock::mark(
+            &mut stage_clock,
+            "verify",
+            &[&verified.hidden, &verified.context_hidden],
+        )?;
+        let projection_started = Instant::now();
+        let logits = self.model.dflash2_project_hidden_on(&verified.hidden, t)?;
+        self.counters.projection_build_us = self
+            .counters
+            .projection_build_us
+            .saturating_add(elapsed_us(projection_started));
+        let sampling_started = Instant::now();
+        // The target's token after every row, and whether the device's pick
+        // is the sampler's.
+        let (picked, certain) = match &uniforms {
+            None => (argmax_last(&logits)?, None),
+            Some(uniforms) => {
+                let sampler = self.request.sampler;
+                let width = logits.shape_at(2);
+                let (tokens, certain) = chain::sample_window_on(
+                    &logits.reshape(&[rows_i32, width][..])?,
+                    uniforms,
+                    chain::WindowSampling {
+                        temperature: sampler.temperature,
+                        top_k: sampler.top_k.unwrap_or(0),
+                        top_p: sampler.top_p.unwrap_or(1.0),
+                        min_p: sampler.min_p.unwrap_or(0.0),
+                    },
+                    t,
+                )?
+                .ok_or_else(|| anyhow!("DFlash2 window sampling layout"))?;
+                (tokens, Some(certain))
+            }
+        };
+        let picked = picked.reshape(&[1, rows_i32][..])?;
+        self.counters.sampling_us = self
+            .counters
+            .sampling_us
+            .saturating_add(elapsed_us(sampling_started));
+        let schedule_started = Instant::now();
+        let mut outputs = vec![&picked, &verified.context_hidden];
+        outputs.extend(certain.as_ref());
+        mlx::transforms::async_eval(&outputs)?;
+        let proposals = mlx::ops::indexing::slice_on(&ids, [0, 1], [1, rows_i32], t)?;
+        // The path's context rows in order, filled up behind it.
+        let mut next = None;
+        if remaining > rows {
+            let parents: Array = (parents.as_slice(), &[rows_i32][..]).try_into()?;
+            let (kept, anchor, path) = chain::resolve_tree_on(&proposals, &parents, &picked, t)?;
+            let context = mlx::ops::indexing::take_on(&verified.context_hidden, &path, 1, t)?;
+            let draft = self.draft.propose_rows_on(
+                self.model,
+                &anchor,
+                [positions, nodes],
+                common,
+                &context,
+                Some(&kept),
+                &mut self.draft_cache,
+                t,
+            )?;
+            if let Some(draft) = draft {
+                mlx::transforms::async_eval(&draft.each_ref())?;
+                next = Some(ChainedDraft::from_rows(draft));
+            }
+        }
+        self.counters.verify_schedule_us = self
+            .counters
+            .verify_schedule_us
+            .saturating_add(elapsed_us(schedule_started));
+        let host_sync_started = Instant::now();
+        let proposals = proposals.to_vec::<u32>()?;
+        let mut picked = picked.to_vec::<u32>()?;
+        let certain = certain
+            .map(|rows| rows.to_vec::<u32>())
+            .transpose()?
+            .is_none_or(|rows| rows.iter().all(|&row| row == 1));
+        self.counters.host_sync_us = self
+            .counters
+            .host_sync_us
+            .saturating_add(elapsed_us(host_sync_started));
+        StageClock::mark(&mut stage_clock, "head", &[])?;
+        if let (false, Some(uniforms)) = (certain, &uniforms) {
+            // Ties at the top-k cutoff reach past the candidates read: sample
+            // the window in full and drop the chained draft.
+            let sampling_started = Instant::now();
+            picked = prepare_dflash2_exact_sampling(&logits, self.request.sampler, width, true)?
+                .expect("exact sampling requested")
+                .sample(&uniforms.to_vec()?)?;
+            self.counters.sampling_us = self
+                .counters
+                .sampling_us
+                .saturating_add(elapsed_us(sampling_started));
+        }
+        let mut path = vec![0_i32];
+        for row in 1..rows {
+            let last = path[path.len() - 1];
+            if parents[row] == last && proposals[row - 1] == picked[last as usize] {
+                path.push(i32::try_from(row)?);
+            }
+        }
+        let accepted = path.len() - 1;
+        let kept_i32 = i32::try_from(path.len())?;
+        let rollback_started = Instant::now();
+        self.model
+            .dflash2_commit_tree_on(&mut self.target_cache, &snapshots, &path, t)?;
+        self.pending_context_hidden =
+            if accepted == width && path == (0..rows_i32).collect::<Vec<_>>() {
+                verified.context_hidden
+            } else {
+                let path: Array = (path.as_slice(), &[kept_i32][..]).try_into()?;
+                mlx::ops::indexing::take_on(&verified.context_hidden, &path, 1, t)?
+            };
+        if let Some(next) = next {
+            let rejected = rows - path.len();
+            if certain {
+                self.draft_cache.trim_newest(rejected, t)?;
+                self.chained = Some(next);
+            } else {
+                // Leave the newest context row to the next draft, which needs
+                // at least one.
+                self.draft_cache.trim_newest(rejected + 1, t)?;
+                let width = self.pending_context_hidden.shape_at(2);
+                self.pending_context_hidden = mlx::ops::indexing::slice_on(
+                    &self.pending_context_hidden,
+                    [0, kept_i32 - 1, 0],
+                    [1, kept_i32, width],
+                    t,
+                )?;
+            }
+        }
+        self.counters.rollback_us = self
+            .counters
+            .rollback_us
+            .saturating_add(elapsed_us(rollback_started));
+        if stage_clock.is_some() {
+            let arrays = cache_barrier_arrays(&self.target_cache, &self.pending_context_hidden);
+            StageClock::mark(&mut stage_clock, "commit", &arrays)?;
+        }
+        let kept_proposals: Vec<u32> = path[1..]
+            .iter()
+            .map(|&row| proposals[row as usize - 1])
+            .collect();
+        if uniforms.is_some() {
+            let targets: Vec<u32> = path.iter().map(|&row| picked[row as usize]).collect();
+            let drawn = resolve_exact_deterministic_target_tokens(&kept_proposals, &targets)?
+                .exact_sampling();
+            let total = &mut self.counters.exact_sampling;
+            total.windows = total.windows.saturating_add(drawn.windows);
+            total.acceptance_draws = total
+                .acceptance_draws
+                .saturating_add(drawn.acceptance_draws);
+            total.residual_corrections = total
+                .residual_corrections
+                .saturating_add(drawn.residual_corrections);
+            total.bonus_samples = total.bonus_samples.saturating_add(drawn.bonus_samples);
+        }
+        self.counters.windows += 1;
+        self.counters.tree_windows += 1;
+        self.counters.tree_drafted_nodes += width;
+        self.counters.drafted_tokens += width;
+        self.counters.accepted_draft_tokens += accepted;
+        self.counters.rollback_count += usize::from(accepted < width);
+        self.note_first_accept(accepted > 0);
+        let mut append = kept_proposals;
+        append.push(picked[path[accepted] as usize]);
+        if let Some(stop) = append
+            .iter()
+            .position(|token| self.request.stop_token_ids.contains(token))
+        {
+            append.truncate(stop + 1);
+        }
+        append.truncate(remaining);
+        if holds_reserved_token(&append, self.draft.reserved_mask_token()) {
+            return Err(anyhow!(
+                "DFlash2 verification emitted the reserved mask token"
+            ));
+        }
+        let committed = append.len();
+        for token in append {
+            self.history.push(token);
+            self.pending_tokens.push_back(token);
+        }
+        StageClock::finish(
+            stage_clock,
+            "row-tree",
+            width,
+            accepted,
+            committed,
+            history_before,
+        );
+        let window_us = elapsed_us(window_started);
+        self.counters.window_us = self.counters.window_us.saturating_add(window_us);
+        window_trace(|| {
+            serde_json::json!({
+                "context": history_before,
+                "kind": "tree",
+                "anchor": current_token,
+                "draft": proposals,
+                "parents": parents,
+                "confidence": confidence,
+                "target": picked,
+                "path": path,
+                "accepted": accepted,
+                "committed": committed,
+                "window_us": window_us,
+            })
+        });
+        self.record_budget_window(width, window_us, DFlash2WindowRole::Exploit);
+        // The first window also drafts over the prompt's context.
+        let steady = self.counters.windows > 1;
+        if let Some(policy) = self.path_policy.as_mut() {
+            policy.observe_tree(
+                &confidence[..width],
+                &parents[1..],
+                width,
+                &path,
+                window_us,
+                steady,
+            );
+        }
+        Ok(())
+    }
+
     fn fill_window(&mut self, current_token: u32) -> Result<()> {
         let window_started = Instant::now();
         let counters_before = self.counters.clone();
@@ -5829,12 +6290,19 @@ where
                 .min(self.block_size - 1)
                 .min(widest)
                 .min(remaining)
+        } else if self.path_width_policy().is_some() {
+            self.verify_capabilities
+                .max_draft_tokens(1)
+                .unwrap_or(0)
+                .min(self.block_size - 1)
+                .min(remaining)
         } else {
             self.current_draft_budget().min(remaining)
         };
         DFlash2VerifyPlan::build(&self.verify_capabilities, 1, draft_len)?;
         let draft_started = Instant::now();
         let confidence_verify = self.confidence_verify_policy();
+        let by_path = !gated && self.path_width_policy().is_some();
         // Gated DSpark windows project the proposal block in stages and stop
         // once the remaining positions would not be verified. When the first
         // proposal agrees with the continuation of an earlier occurrence of
@@ -5927,8 +6395,23 @@ where
         let draft_len = staged
             .as_ref()
             .map_or(draft_len, |(tokens, _)| tokens.shape_at(1) as usize);
+        let chained = self.chained.take();
+        anyhow::ensure!(
+            chained.is_none() || by_path,
+            "DFlash2 chained draft outside the path-width windows"
+        );
         let (draft_tokens_arr, confidence) = if let Some((tokens, _)) = &staged {
             (tokens.clone(), None)
+        } else if let Some(ChainedDraft {
+            tokens, confidence, ..
+        }) = chained
+        {
+            let width = i32::try_from(draft_len)?;
+            let t = StreamOrDevice::default();
+            (
+                mlx::ops::indexing::slice_on(&tokens, [0, 0], [1, width], t)?,
+                Some(mlx::ops::indexing::slice_on(&confidence, [0], [width], t)?),
+            )
         } else {
             let mut block = Vec::with_capacity(draft_len + 1);
             block.push(current_token);
@@ -5940,7 +6423,7 @@ where
                 &self.pending_context_hidden,
                 &mut self.draft_cache,
                 StreamOrDevice::default(),
-                confidence_verify.is_some() || window_trace_enabled(),
+                confidence_verify.is_some() || by_path || window_trace_enabled(),
             )?
         };
         let trace_confidence = confidence.clone();
@@ -5958,17 +6441,46 @@ where
         // the verify (the rest could only be rejected or never reached).
         // Reading the confidence waits for the draft, which the verify needs
         // anyway; a window's draft width is then its verified prefix.
-        let gated_confidence = staged.map(|(_, confidence)| confidence);
+        let mut gated_confidence = staged.map(|(_, confidence)| confidence);
+        // The verify's first layer runs over every proposal while the host
+        // waits for the probabilities and picks how many to verify.
+        let head_start = if by_path && confidence.is_some() {
+            self.settle_target_cache()?;
+            let current: Array = (&[current_token][..], &[1_i32, 1][..]).try_into()?;
+            let ids = mlx::ops::shape::concatenate_on(
+                &[&current, &draft_tokens_arr],
+                1,
+                StreamOrDevice::default(),
+            )?;
+            let parents: Vec<i32> = (-1..i32::try_from(draft_len)?).collect();
+            self.model.dflash2_start_verify_on(
+                &ids,
+                &Array::try_from((parents.as_slice(), [parents.len() as i32]))?,
+                &self.target_cache,
+                StreamOrDevice::default(),
+            )?
+        } else {
+            None
+        };
         let (draft_tokens_arr, draft_len) = match (confidence_verify, confidence) {
-            (Some((threshold, _)), Some(confidence)) => {
+            (gate, Some(confidence)) if gate.is_some() || by_path => {
                 let host_sync_started = Instant::now();
                 let confidence = confidence.to_vec::<f32>()?;
                 self.counters.host_sync_us = self
                     .counters
                     .host_sync_us
                     .saturating_add(elapsed_us(host_sync_started));
-                let rows =
-                    confident_prefix_len(&confidence[..draft_len.min(confidence.len())], threshold);
+                let rows = match (gate, self.path_width_policy()) {
+                    (None, Some(policy)) => {
+                        let rows = policy.width(&confidence[..draft_len.min(confidence.len())]);
+                        gated_confidence = Some(confidence);
+                        rows
+                    }
+                    (gate, _) => confident_prefix_len(
+                        &confidence[..draft_len.min(confidence.len())],
+                        gate.map_or(0.0, |(threshold, _)| threshold),
+                    ),
+                };
                 if rows < draft_len {
                     DFlash2VerifyPlan::build(&self.verify_capabilities, 1, rows)?;
                     (
@@ -6020,7 +6532,9 @@ where
         )?;
         let verify_len = draft_len + 1;
         let verify_start = i32::try_from(self.history.len() - 1)? + self.rope_delta;
-        let verify_positions = build_position_ids(verify_start, verify_len as i32)?;
+        let verify_positions = self
+            .model
+            .dflash2_verify_positions(verify_start, i32::try_from(verify_len)?)?;
         let snapshots = self
             .target_cache
             .iter()
@@ -6030,14 +6544,28 @@ where
             layer.begin_speculative_prefix_capture()?;
         }
         let target_mode = dflash2_target_forward_mode(self.request.sampler);
-        let verified = self.model.dflash2_forward_target_on(
-            &verify_arr,
-            &verify_positions,
-            Some(&mut self.target_cache),
-            &self.draft.config().dflash_config.target_layer_ids,
-            target_mode,
-            StreamOrDevice::default(),
-        )?;
+        let captures = &self.draft.config().dflash_config.target_layer_ids;
+        let t = StreamOrDevice::default();
+        let cache = Some(&mut self.target_cache[..]);
+        let verified = match head_start {
+            Some(start) => self.model.dflash2_forward_started_on(
+                start,
+                &verify_arr,
+                &verify_positions,
+                cache,
+                captures,
+                target_mode,
+                t,
+            )?,
+            None => self.model.dflash2_forward_target_on(
+                &verify_arr,
+                &verify_positions,
+                cache,
+                captures,
+                target_mode,
+                t,
+            )?,
+        };
         self.counters.verify_build_us = self
             .counters
             .verify_build_us
@@ -6083,11 +6611,44 @@ where
             .projection_build_us
             .saturating_add(elapsed_us(projection_started));
         let sampling_prepare_started = Instant::now();
+        // A small top-k reads its candidates back instead of sorting the
+        // vocabulary for every row; ties at the cutoff take the full pipeline.
+        let chain_sampling = match &exact_sampling_uniforms {
+            Some(uniforms) if by_path && self.constraint.is_none() => {
+                let dims = verified_logits.shape().as_slice().to_vec();
+                let sampler = &self.request.sampler;
+                chain::sample_window_on(
+                    &verified_logits.reshape(&[dims[1], dims[2]][..])?,
+                    uniforms,
+                    chain::WindowSampling {
+                        temperature: sampler.temperature,
+                        top_k: sampler.top_k.unwrap_or(0),
+                        top_p: sampler.top_p.unwrap_or(1.0),
+                        min_p: sampler.min_p.unwrap_or(0.0),
+                    },
+                    StreamOrDevice::default(),
+                )?
+            }
+            _ => None,
+        };
+        let compact_sampling =
+            if by_path && exact_sampling_uniforms.is_some() && chain_sampling.is_none() {
+                let dims = verified_logits.shape().as_slice().to_vec();
+                CompactTopKRows::prepare(
+                    &vec![&self.request.sampler; draft_len + 1],
+                    &verified_logits.reshape(&[dims[1], dims[2]][..])?,
+                    &vec![&[][..]; draft_len + 1],
+                )?
+            } else {
+                None
+            };
         let prepared_sampling = prepare_dflash2_exact_sampling(
             &verified_logits,
             self.request.sampler,
             draft_len,
-            exact_sampling_uniforms.is_some(),
+            exact_sampling_uniforms.is_some()
+                && compact_sampling.is_none()
+                && chain_sampling.is_none(),
         )?;
         let device_sampled_tokens = match (&prepared_sampling, &exact_sampling_uniforms) {
             (Some(prepared), Some(uniforms)) => prepared.sample_on_device(uniforms)?,
@@ -6098,8 +6659,12 @@ where
             .sampling_us
             .saturating_add(elapsed_us(sampling_prepare_started));
         let verify_schedule_started = Instant::now();
-        if let Some(verified_tokens_arr) = verified_tokens_arr.as_ref() {
+        if let Some((tokens, certain)) = chain_sampling.as_ref() {
+            mlx::transforms::async_eval(&[tokens, certain, &verified.context_hidden])?;
+        } else if let Some(verified_tokens_arr) = verified_tokens_arr.as_ref() {
             mlx::transforms::async_eval(&[verified_tokens_arr, &verified.context_hidden])?;
+        } else if let (Some(rows), Some(uniforms)) = (&compact_sampling, &exact_sampling_uniforms) {
+            mlx::transforms::async_eval(&[rows.payload(), uniforms, &verified.context_hidden])?;
         } else if let Some(sampled) = device_sampled_tokens.as_ref() {
             mlx::transforms::async_eval(&[sampled, &verified.context_hidden])?;
         } else if let (Some(prepared_sampling), Some(exact_sampling_uniforms)) =
@@ -6129,6 +6694,51 @@ where
             .counters
             .verify_schedule_us
             .saturating_add(elapsed_us(verify_schedule_started));
+        // Draft the next window behind this verify: the device resolves which
+        // proposals stand, so it does not wait for the host in between.
+        let chain_tokens = chain_sampling
+            .as_ref()
+            .map(|(tokens, _)| tokens)
+            .or(verified_tokens_arr.as_ref());
+        let next_chain = match chain_tokens {
+            Some(target)
+                if by_path
+                    && self.constraint.is_none()
+                    && remaining > draft_len + 1
+                    && draft_len > 0 =>
+            {
+                let t = StreamOrDevice::default();
+                let width = i32::try_from(draft_len)?;
+                let (kept, anchor) = chain::resolve_on(
+                    &draft_tokens_arr.reshape(&[1, width][..])?,
+                    &target.reshape(&[1, width + 1][..])?,
+                    t,
+                )?;
+                let proposals = self
+                    .verify_capabilities
+                    .max_draft_tokens(1)
+                    .unwrap_or(0)
+                    .min(self.block_size - 1);
+                let next = self.draft.propose_chained_on(
+                    self.model,
+                    &anchor,
+                    proposals,
+                    &verified.context_hidden,
+                    &kept,
+                    &mut self.draft_cache,
+                    t,
+                )?;
+                if let Some((tokens, confidence)) = &next {
+                    mlx::transforms::async_eval(&[tokens, confidence])?;
+                }
+                next.map(|(tokens, confidence)| ChainedDraft {
+                    tokens,
+                    parents: None,
+                    confidence,
+                })
+            }
+            _ => None,
+        };
         let host_sync_started = Instant::now();
         let draft_tokens = match constrained_draft_tokens {
             Some(tokens) => tokens,
@@ -6149,7 +6759,41 @@ where
             ));
         }
         let sampling_started = Instant::now();
-        let resolution = if let Some(sampled) = device_sampled_tokens {
+        let mut chain_holds = true;
+        let resolution = if let (Some((tokens, certain)), Some(uniforms)) =
+            (&chain_sampling, &exact_sampling_uniforms)
+        {
+            let target_tokens = if certain.to_vec::<u32>()?.iter().all(|&row| row == 1) {
+                tokens.to_vec::<u32>()?
+            } else {
+                // Ties at the top-k cutoff reach past the candidates read:
+                // sample the window in full and drop the chained draft.
+                chain_holds = false;
+                prepare_dflash2_exact_sampling(
+                    &verified_logits,
+                    self.request.sampler,
+                    draft_len,
+                    true,
+                )?
+                .expect("exact sampling requested")
+                .sample(&uniforms.to_vec()?)?
+            };
+            resolve_exact_deterministic_target_tokens(&draft_tokens, &target_tokens)?
+        } else if let (Some(rows), Some(uniforms)) = (compact_sampling, &exact_sampling_uniforms) {
+            let uniforms = uniforms.to_vec()?;
+            let target_tokens = match rows.sample(&uniforms)? {
+                Some(tokens) => tokens,
+                None => prepare_dflash2_exact_sampling(
+                    &verified_logits,
+                    self.request.sampler,
+                    draft_len,
+                    true,
+                )?
+                .expect("exact sampling requested")
+                .sample(&uniforms)?,
+            };
+            resolve_exact_deterministic_target_tokens(&draft_tokens, &target_tokens)?
+        } else if let Some(sampled) = device_sampled_tokens {
             resolve_exact_deterministic_target_tokens(&draft_tokens, &sampled.to_vec::<u32>()?)?
         } else if let (Some(prepared_sampling), Some(exact_sampling_uniforms)) =
             (prepared_sampling, exact_sampling_uniforms)
@@ -6220,6 +6864,26 @@ where
             verified.context_hidden
         };
         self.pending_context_hidden = committed_context;
+        if let Some(next) = next_chain {
+            let t = StreamOrDevice::default();
+            let rejected = draft_len + 1 - accepted_len;
+            if chain_holds {
+                self.draft_cache.trim_newest(rejected, t)?;
+                self.chained = Some(next);
+            } else {
+                // Leave the newest context row to the next draft, which needs
+                // at least one.
+                self.draft_cache.trim_newest(rejected + 1, t)?;
+                let rows = i32::try_from(accepted_len)?;
+                let width = self.pending_context_hidden.shape_at(2);
+                self.pending_context_hidden = mlx::ops::indexing::slice_on(
+                    &self.pending_context_hidden,
+                    [0, rows - 1, 0],
+                    [1, rows, width],
+                    t,
+                )?;
+            }
+        }
         self.counters.rollback_us = self
             .counters
             .rollback_us
@@ -6293,6 +6957,17 @@ where
                     window_us,
                     steady,
                 );
+            }
+            return Ok(());
+        }
+        if by_path {
+            self.record_budget_window(draft_len, window_us, DFlash2WindowRole::Exploit);
+            // The first window also drafts over the prompt's context.
+            let steady = self.counters.windows > 1;
+            if let (Some(policy), Some(confidence)) =
+                (self.path_policy.as_mut(), gated_confidence.as_deref())
+            {
+                policy.observe(confidence, draft_len, accepted_draft_len, window_us, steady);
             }
             return Ok(());
         }
@@ -6401,6 +7076,16 @@ where
             DFlash2WindowRole::Calibrate => self.counters.budget_calibration_windows += 1,
             DFlash2WindowRole::Exploit => {}
         }
+    }
+
+    /// The path-probability width policy when it drives this request's
+    /// single-request linear windows.
+    fn path_width_policy(&self) -> Option<&PathWidthPolicy> {
+        self.path_policy.as_ref().filter(|_| {
+            self.fixed_draft_budget().is_none()
+                && self.confidence_verify_policy().is_none()
+                && self.dspark_policy.is_none()
+        })
     }
 
     /// The DSpark verify-width policy when it drives this request's windows.
@@ -6716,6 +7401,31 @@ fn materialize_dflash2_target_cache_prefix(
         "DFlash2 restored target offset {cached_len} != artifact offset {expected_cached_len}"
     );
     entry.eval()
+}
+
+/// The uniform in `[0, 1)` a request with `key` samples `position` with
+/// (SplitMix64 of the two).
+fn position_uniform(key: u64, position: u64) -> f32 {
+    let mix = |x: u64| {
+        let x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    (mix(mix(key) ^ position) >> 40) as f32 / (1_u32 << 24) as f32
+}
+
+/// Run a response's first pick once, sampled, so its kernels exist before
+/// the first request.
+pub fn prewarm_first_sample(vocab: i32) -> Result<()> {
+    let logits = Array::zeros([1, 1, vocab], mlx::Dtype::Bfloat16)?;
+    let sampler = ironmlx_core::sampler::Sampler::greedy()
+        .with_temperature(1.0)
+        .with_top_k(20)
+        .with_top_p(0.95);
+    let mut state = mlx::random::key(0)?;
+    sample_initial_token(&logits, sampler, &[0], &mut state, &mut None)?;
+    Ok(())
 }
 
 fn sample_initial_token(
@@ -9205,6 +9915,22 @@ mod tests {
         assert_eq!(cache.snapshot().bytes, own(8) + shared);
         assert_eq!(restored_test_positions(&cache, second), test_positions(8));
         assert_eq!(restored_test_context(&cache, second), test_context(8));
+    }
+
+    #[test]
+    fn position_uniforms_are_uniform_and_keyed() {
+        let mean = |key| {
+            let draws: Vec<f32> = (0..20_000).map(|p| position_uniform(key, p)).collect();
+            assert!(draws.iter().all(|u| (0.0..1.0).contains(u)));
+            let low = draws.iter().filter(|u| **u < 0.1).count() as f32 / 20_000.0;
+            assert!((low - 0.1).abs() < 0.01, "{low}");
+            draws.iter().sum::<f32>() / 20_000.0
+        };
+        for key in [0, 1, 7 << 32, u64::MAX] {
+            assert!((mean(key) - 0.5).abs() < 0.01);
+        }
+        assert_ne!(position_uniform(1, 5), position_uniform(2, 5));
+        assert_eq!(position_uniform(1, 5), position_uniform(1, 5));
     }
 
     #[test]

@@ -13,7 +13,10 @@ use crate::Result;
 /// Per-layer cache for [`crate::nn::GatedDeltaNet`].
 pub struct GatedDeltaCache {
     conv_state: Array,
+    /// Lazy while `pending` stands: nothing computes it unless it is read.
     recurrent_state: Array,
+    /// `recurrent_state` as the state before a window and the rows kept of it.
+    pending: Option<Box<(Array, RecurrentReplay)>>,
     offsets: Vec<i32>,
     cap: i32,
     speculative_base: Option<GatedDeltaCacheSnapshot>,
@@ -30,7 +33,20 @@ pub struct GatedDeltaCache {
 pub struct GatedDeltaCacheSnapshot {
     offsets: Vec<i32>,
     conv_state: Array,
+    /// The state before `replay`'s rows, when there are any.
     recurrent_state: Array,
+    replay: Option<RecurrentReplay>,
+}
+
+/// Verified tokens a snapshot's recurrent state has yet to take in. A
+/// verification window keeps one of its rows' states, so each row records how
+/// to reach it and only the kept one is computed.
+#[derive(Clone)]
+pub(crate) struct RecurrentReplay {
+    /// `[k, v, g, beta]` of the whole window, `[1, T, ..]`.
+    pub(crate) inputs: [Array; 4],
+    /// The window's rows from the state on, in order.
+    pub(crate) rows: Vec<i32>,
 }
 
 pub(crate) struct GatedDeltaReplayCapture {
@@ -54,6 +70,30 @@ pub(crate) struct GatedDeltaReplayCapture {
 impl GatedDeltaCacheSnapshot {
     pub fn offsets(&self) -> &[i32] {
         &self.offsets
+    }
+
+    fn pending(&self) -> Option<Box<(Array, RecurrentReplay)>> {
+        let replay = self.replay.clone()?;
+        Some(Box::new((self.recurrent_state.clone(), replay)))
+    }
+
+    /// The recurrent state, after the replay that is pending if any.
+    fn recurrent_on(&self, target: StreamOrDevice) -> Result<Array> {
+        let Some(RecurrentReplay {
+            inputs: [k, v, g, beta],
+            rows,
+        }) = &self.replay
+        else {
+            return Ok(self.recurrent_state.clone());
+        };
+        let count = i32::try_from(rows.len())?;
+        crate::nn::gated_delta_net::replay_rows_on(
+            [k, v, g, beta],
+            &self.recurrent_state,
+            &Array::try_from((rows.as_slice(), [count]))?,
+            count,
+            target,
+        )
     }
 
     pub(crate) fn prefix_state_for_row_on(
@@ -81,7 +121,7 @@ impl GatedDeltaCacheSnapshot {
             target,
         )?;
         let recurrent_state = slice_strided_on(
-            &self.recurrent_state,
+            &self.recurrent_on(target)?,
             [row as i32, 0, 0, 0],
             [row as i32 + 1, rec_dims[1], rec_dims[2], rec_dims[3]],
             [1_i32, 1, 1, 1],
@@ -101,7 +141,8 @@ impl GatedDeltaCache {
         );
         Ok(Self {
             conv_state: snapshot.conv_state.clone(),
-            recurrent_state: snapshot.recurrent_state.clone(),
+            recurrent_state: snapshot.recurrent_on(StreamOrDevice::default())?,
+            pending: snapshot.pending(),
             offsets: snapshot.offsets.clone(),
             cap,
             speculative_base: None,
@@ -139,6 +180,7 @@ impl GatedDeltaCache {
         Ok(Self {
             conv_state,
             recurrent_state,
+            pending: None,
             offsets: vec![0; b as usize],
             cap,
             speculative_base: None,
@@ -152,6 +194,14 @@ impl GatedDeltaCache {
 
     pub fn recurrent_state(&self) -> &Array {
         &self.recurrent_state
+    }
+
+    /// The state before the last window and the rows kept of it, while no
+    /// kernel has taken them in. A kernel that does returns the state itself.
+    pub(crate) fn pending_replay(&self) -> Option<(&Array, &RecurrentReplay)> {
+        self.pending
+            .as_deref()
+            .map(|(state, replay)| (state, replay))
     }
 
     /// Per-row offsets (length == B). Row `i` has consumed `offsets[i]` tokens.
@@ -194,6 +244,7 @@ impl GatedDeltaCache {
     /// kernel dispatch surfaces shape mismatches.
     pub fn update_recurrent(&mut self, new_state: Array) {
         self.recurrent_state = new_state;
+        self.pending = None;
     }
 
     /// Per-row offset bump. `per_row_n.len() == B`; each row `i` advances
@@ -396,6 +447,7 @@ impl GatedDeltaCache {
         let rec_dims = self.recurrent_state.shape();
         let rec_dims = rec_dims.as_slice();
         self.recurrent_state = Array::zeros(rec_dims, Dtype::Float32)?;
+        self.pending = None;
 
         self.offsets.fill(0);
         self.speculative_base = None;
@@ -409,7 +461,27 @@ impl GatedDeltaCache {
             offsets: self.offsets.clone(),
             conv_state: self.conv_state.clone(),
             recurrent_state: self.recurrent_state.clone(),
+            replay: None,
         }
+    }
+
+    /// A checkpoint `replay.rows.len()` tokens on, whose recurrent state is
+    /// `state`, this cache's, after those rows.
+    pub(crate) fn snapshot_after(
+        &self,
+        conv_state: Array,
+        state: Array,
+        replay: RecurrentReplay,
+    ) -> Result<GatedDeltaCacheSnapshot> {
+        let &[offset] = self.offsets.as_slice() else {
+            anyhow::bail!("a recurrent replay is one request's");
+        };
+        Ok(GatedDeltaCacheSnapshot {
+            offsets: vec![offset + i32::try_from(replay.rows.len())?],
+            conv_state,
+            recurrent_state: state,
+            replay: Some(replay),
+        })
     }
 
     /// Restore offsets and recurrent/conv states from a prior checkpoint.
@@ -470,7 +542,8 @@ impl GatedDeltaCache {
 
         self.offsets.clone_from_slice(&snapshot.offsets);
         self.conv_state = snapshot.conv_state.clone();
-        self.recurrent_state = snapshot.recurrent_state.clone();
+        self.recurrent_state = snapshot.recurrent_on(StreamOrDevice::default())?;
+        self.pending = snapshot.pending();
         Ok(())
     }
 
@@ -577,6 +650,7 @@ impl GatedDeltaCache {
             [1_i32, 1, 1],
             target,
         )?;
+        self.pending = None;
         self.recurrent_state = slice_update_on(
             &self.recurrent_state,
             recurrent_state,
@@ -693,6 +767,7 @@ impl GatedDeltaCache {
             [1_i32, 1, 1, 1],
             (),
         )?;
+        self.pending = None;
         self.recurrent_state = slice_update_on(
             &self.recurrent_state,
             &src_rec_slice,

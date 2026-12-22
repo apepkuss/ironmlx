@@ -5,6 +5,7 @@
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use super::generation_options::{validate_stop, IronMlxOptions, OutputConfig, Sampling};
 #[cfg(test)]
 use axum::{
     body::Body,
@@ -25,7 +26,6 @@ use crate::server::structured_output::StructuredOutputFormat;
 use ironmlx_core::sampler::Sampler;
 use ironmlx_lm::core::image_input::ImageInputError;
 use ironmlx_lm::core::model::Model;
-use ironmlx_lm::core::native_output::NativeOutputDecoderConfig;
 use ironmlx_lm::core::vision::DenseVlMethods;
 use ironmlx_lm::core::vision_input::VisionInputConfig;
 use ironmlx_runtime::core::generation_types::{GenerateRequest, RequestPriority};
@@ -153,6 +153,16 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<i32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub ironmlx: Option<IronMlxOptions>,
+    #[serde(default)]
+    pub stop: Option<super::generation_options::Stop>,
     #[serde(default)]
     pub frequency_penalty: Option<f32>,
     #[serde(default)]
@@ -290,43 +300,23 @@ impl ChatRequest {
                 anyhow::ensure!(value > 0, "{name} must be greater than zero");
             }
         }
-        for (name, value) in [
-            ("frequency_penalty", self.frequency_penalty),
-            ("presence_penalty", self.presence_penalty),
-        ] {
-            if let Some(value) = value {
-                anyhow::ensure!(
-                    value.is_finite() && (-2.0..=2.0).contains(&value),
-                    "{name} must be finite and between -2 and 2"
-                );
-            }
-        }
-        if let Some(tier) = self.service_tier.as_deref() {
-            anyhow::ensure!(
-                matches!(tier, "auto" | "default" | "flex"),
-                "service_tier must be `auto`, `default`, or `flex`"
-            );
-        }
-        if let Some(temperature) = self.temperature {
-            anyhow::ensure!(
-                temperature.is_finite() && (0.0..=2.0).contains(&temperature),
-                "temperature must be finite and between 0 and 2"
-            );
-        }
-        if let Some(top_p) = self.top_p {
-            anyhow::ensure!(
-                top_p.is_finite() && top_p > 0.0 && top_p <= 1.0,
-                "top_p must be finite and in (0, 1]"
-            );
-        }
-        Ok(())
+        Sampling::from(self).validate(2.0)?;
+        self.ironmlx
+            .unwrap_or_default()
+            .validate_tier(self.service_tier.as_deref())?;
+        validate_stop(
+            self.stop.as_ref().map_or(&[], |s| s.as_slice()),
+            !matches!(
+                &self.response_format,
+                None | Some(ChatResponseFormat::Text {})
+            ),
+        )
     }
 
     pub(crate) fn request_priority(&self) -> RequestPriority {
-        match self.service_tier.as_deref() {
-            Some("flex") => RequestPriority::Background,
-            _ => RequestPriority::Foreground,
-        }
+        self.ironmlx
+            .unwrap_or_default()
+            .priority(self.service_tier.as_deref())
     }
 
     pub(crate) fn structured_output_format(&self) -> anyhow::Result<StructuredOutputFormat> {
@@ -366,7 +356,7 @@ pub(crate) struct PreparedToolRequest {
 #[derive(Debug)]
 struct ChatOutputContext {
     output_format: StructuredOutputFormat,
-    native_output: Option<NativeOutputDecoderConfig>,
+    native_output: OutputConfig,
 }
 
 #[cfg(test)]
@@ -374,14 +364,14 @@ impl From<StructuredOutputFormat> for ChatOutputContext {
     fn from(output_format: StructuredOutputFormat) -> Self {
         Self {
             output_format,
-            native_output: None,
+            native_output: OutputConfig::default(),
         }
     }
 }
 
 #[derive(Debug)]
 struct ToolResponseContext {
-    native_output: Option<NativeOutputDecoderConfig>,
+    native_output: OutputConfig,
     dialect: ToolDialect,
     definitions: Vec<ToolDefinition>,
     constraint_options: ToolConstraintOptions,
@@ -396,7 +386,7 @@ impl ToolResponseContext {
         ToolOutputDecoderConfig,
         ToolConstraintOptions,
         StructuredOutputFormat,
-        Option<NativeOutputDecoderConfig>,
+        OutputConfig,
     ) {
         (
             ToolOutputDecoderConfig {
@@ -1110,36 +1100,7 @@ pub(crate) fn fresh_request_seed() -> u64 {
 }
 
 pub(crate) fn build_sampler(req: &ChatRequest, defaults: SamplingDefaults) -> Sampler {
-    let mut s = Sampler::greedy();
-    if let Some(t) = req.temperature.or(defaults.temperature) {
-        if t > 0.0 {
-            s = s.with_temperature(t);
-        }
-    }
-    if let Some(p) = req.top_p.or(defaults.top_p) {
-        if p > 0.0 && p <= 1.0 {
-            s = s.with_top_p(p);
-        }
-    }
-    if let Some(k) = defaults.top_k {
-        if k > 0 {
-            s = s.with_top_k(k);
-        }
-    }
-    if let Some(penalty) = defaults.repetition_penalty {
-        if penalty > 0.0 && penalty != 1.0 {
-            s = s.with_repetition_penalty(penalty);
-        }
-    }
-    s = s.with_seed(req.seed.unwrap_or_else(fresh_request_seed));
-    // Keep explicit zero equivalent to omission, including fast-path eligibility.
-    if let Some(penalty) = req.frequency_penalty.filter(|value| *value != 0.0) {
-        s = s.with_frequency_penalty(penalty);
-    }
-    if let Some(penalty) = req.presence_penalty.filter(|value| *value != 0.0) {
-        s = s.with_presence_penalty(penalty);
-    }
-    s
+    Sampling::from(req).build(defaults)
 }
 
 pub(crate) fn stop_token_ids_for_request(eos_token_ids: &[u32], ignore_eos: bool) -> Vec<u32> {
@@ -1308,6 +1269,7 @@ where
         }
     };
     let prompt_tokens = prompt_len as u32;
+    let native_output = OutputConfig::new(native_output, req.stop);
     let request = GenerateRequest {
         priority,
         prompt_ids,
@@ -1523,6 +1485,7 @@ pub(crate) async fn chat_completions_with_gemma4_drafter_state(
         }
     };
     let prompt_tokens = prompt_len as u32;
+    let native_output = OutputConfig::new(native_output, req.stop);
     let request = GenerateRequest {
         priority,
         prompt_ids,
@@ -2023,9 +1986,9 @@ where
         let mut decoder = match GeneratedOutputDecoder::new_with_native(
             &tokenizer,
             Some(decoder_config),
-            native_output,
+            native_output.native,
         ) {
-            Ok(decoder) => decoder,
+            Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
             Err(error) => {
                 let _ = tx.send(Ok(format_sse_error(&error))).await;
                 return;
@@ -2082,7 +2045,7 @@ where
                     return;
                 }
             }
-            if let Some(reason) = event.finish_reason {
+            if let Some(reason) = decoder.finish_reason(event.finish_reason) {
                 model_finish = Some(reason);
                 break;
             }
@@ -2221,9 +2184,9 @@ where
     let mut decoder = match GeneratedOutputDecoder::new_with_native(
         &state.tokenizer,
         Some(decoder_config),
-        native_output,
+        native_output.native,
     ) {
-        Ok(decoder) => decoder,
+        Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
         Err(error) => return bad_request_response("invalid_tool_parser", format!("{error:#}")),
     };
     let mut output = ParsedAssistantOutput {
@@ -2255,7 +2218,7 @@ where
                 return generation_err_to_response(error);
             }
         }
-        if let Some(reason) = event.finish_reason {
+        if let Some(reason) = decoder.finish_reason(event.finish_reason) {
             output.finish_reason = reason;
             finished = true;
             break;
@@ -2387,8 +2350,8 @@ where
         }
 
         let mut decoder =
-            match GeneratedOutputDecoder::new_with_native(&tokenizer, None, native_output) {
-                Ok(decoder) => decoder,
+            match GeneratedOutputDecoder::new_with_native(&tokenizer, None, native_output.native) {
+                Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
                 Err(error) => {
                     let _ = tx.send(Ok(format_sse_error(&error))).await;
                     return;
@@ -2421,7 +2384,7 @@ where
                     }
                 }
             };
-            if let Some(reason) = ev.finish_reason {
+            if let Some(reason) = decoder.finish_reason(ev.finish_reason) {
                 match decoder.finish(reason) {
                     Ok(tail) => events.extend(tail),
                     Err(error) => {
@@ -2451,7 +2414,7 @@ where
                 }
             }
             performance.record_output_tokens(1);
-            if ev.finish_reason.is_some() {
+            if decoder.finish_reason(ev.finish_reason).is_some() {
                 model_finished = true;
                 break;
             }
@@ -2549,8 +2512,9 @@ where
 
     // 2. Collect all committed tokens through the protocol-neutral decoder.
     let mut decoder =
-        match GeneratedOutputDecoder::new_with_native(&state.tokenizer, None, native_output) {
-            Ok(decoder) => decoder,
+        match GeneratedOutputDecoder::new_with_native(&state.tokenizer, None, native_output.native)
+        {
+            Ok(decoder) => decoder.with_stop_sequences(native_output.stop),
             Err(error) => return generation_err_to_response(error),
         };
     let mut output = ParsedAssistantOutput {
@@ -2576,7 +2540,7 @@ where
         {
             return generation_err_to_response(error);
         }
-        if let Some(reason) = ev.finish_reason {
+        if let Some(reason) = decoder.finish_reason(ev.finish_reason) {
             if let Err(error) = decoder
                 .finish(reason)
                 .and_then(|events| collect_generated_events(&mut output, events))
@@ -2864,7 +2828,7 @@ mod tests {
 
         fn tool_context() -> ToolResponseContext {
             ToolResponseContext {
-                native_output: None,
+                native_output: OutputConfig::default(),
                 dialect: ToolDialect::Qwen35,
                 definitions: vec![ToolDefinition {
                     name: "get_weather".into(),
@@ -3032,7 +2996,7 @@ mod tests {
             });
             let mut decoder = GeneratedOutputDecoder::from_decoded_with_native(
                 tool,
-                Some(NativeOutputDecoderConfig {
+                Some(ironmlx_lm::core::native_output::NativeOutputDecoderConfig {
                     dialect: NativeOutputDialect::Qwen38,
                     reasoning_enabled: true,
                 }),
@@ -4282,18 +4246,6 @@ mod tests {
                 serde_json::from_value::<ChatRequest>(body).is_ok(),
                 "unknown field must be ignored"
             );
-        }
-    }
-
-    #[test]
-    fn chat_request_ignores_nonstandard_sampling_fields() {
-        for field in ["top_k", "repetition_penalty"] {
-            let mut body = serde_json::json!({"messages": []});
-            body.as_object_mut()
-                .unwrap()
-                .insert(field.to_owned(), serde_json::json!(1));
-            let request = serde_json::from_value::<ChatRequest>(body).unwrap();
-            request.validate_sampling().unwrap();
         }
     }
 

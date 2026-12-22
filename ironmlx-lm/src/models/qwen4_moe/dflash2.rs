@@ -1,0 +1,796 @@
+//! Qwen4 uniform affine-4 target with next-layer HC captures.
+use super::{text_model::Qwen4TextModel, window_tree};
+use crate::{
+    core::{
+        cache::layer::{LayerCache, LayerCacheSnapshot},
+        Model,
+    },
+    models::dflash2::*,
+};
+use anyhow::{Context, Result};
+use mlx::{Array, StreamOrDevice};
+
+impl DFlash2Target for Qwen4TextModel {
+    fn dflash2_verify_positions(&self, start: i32, len: i32) -> Result<Array> {
+        if !self.layer_major_verify || !self.qwen4_m5.is_enabled() || self.dflash_instance.is_none()
+        {
+            return crate::core::model_input::build_position_ids(start, len);
+        }
+        // runtime_inputs_on checks the positions on the host. A lazy arange
+        // followed by that read would wait for the draft on the same stream.
+        anyhow::ensure!((1..=8).contains(&len), "invalid Qwen4 verify width");
+        anyhow::ensure!(
+            start.checked_add(len - 1).is_some(),
+            "Qwen4 position overflow"
+        );
+        let mut ids = [0i32; 3 * 8];
+        let ids = &mut ids[..3 * len as usize];
+        for stream in ids.chunks_exact_mut(len as usize) {
+            for (i, id) in stream.iter_mut().enumerate() {
+                *id = start + i as i32;
+            }
+        }
+        Ok(Array::try_from((&*ids, [3, 1, len]))?)
+    }
+
+    /// One verification window of every width on a context that attends
+    /// densely and on one that selects pages, so their kernels and traced
+    /// graphs exist before the first request.
+    fn dflash2_prewarm(&self) -> Result<()> {
+        if !self.qwen4_m5.window() || !self.layer_major_verify {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let t = StreamOrDevice::Default;
+        let captures = [19, 23, 27, 31, 35];
+        let mut cache = Vec::new();
+        let tokens = |n: i32| -> Result<Array> {
+            Ok(Array::try_from((
+                vec![1000u32; n as usize].as_slice(),
+                [1, n],
+            ))?)
+        };
+        for (context, width) in [16, 2064]
+            .into_iter()
+            .flat_map(|context| (1..=8).map(move |width| (context, width)))
+        {
+            if width == 1 {
+                cache = self.make_cache(1, 4096, mlx::Dtype::Bfloat16)?;
+                self.dflash2_forward_target_on(
+                    &tokens(context)?,
+                    &self.dflash2_prefill_positions(0, context)?,
+                    Some(&mut cache),
+                    &captures,
+                    DFlash2TargetForwardMode::Prefill,
+                    t,
+                )?;
+            }
+            let base = cache
+                .iter()
+                .map(LayerCache::dflash2_transaction_snapshot)
+                .collect::<Result<Vec<_>>>()?;
+            for layer in &mut cache {
+                layer.begin_speculative_prefix_capture()?;
+            }
+            // Two branches from the second row on.
+            let parents = &[-1, 0, 0, 1, 2, 3, 4, 5][..width as usize];
+            let out = if self.dflash2_window_tree_rows() > 0 {
+                self.dflash2_forward_window_on(
+                    None,
+                    &tokens(width)?,
+                    parents,
+                    context,
+                    &mut cache,
+                    &captures,
+                    t,
+                )?
+            } else {
+                self.dflash2_forward_target_on(
+                    &tokens(width)?,
+                    &self.dflash2_verify_positions(context, width)?,
+                    Some(&mut cache),
+                    &captures,
+                    DFlash2TargetForwardMode::GreedyVerify,
+                    t,
+                )?
+            };
+            let logits = self.dflash2_project_hidden_on(&out.hidden, t)?;
+            let uniforms = Array::try_from((vec![0.5f32; width as usize].as_slice(), [width]))?;
+            let sampled = chain::sample_window_on(
+                &logits.reshape([width, self.config.vocab_size as i32])?,
+                &uniforms,
+                chain::WindowSampling {
+                    temperature: 1.0,
+                    top_k: 20,
+                    top_p: 0.95,
+                    min_p: 0.0,
+                },
+                t,
+            )?
+            .context("Qwen4 window sampling layout")?;
+            mlx::transforms::eval(&[&logits, &out.context_hidden, &sampled.0])?;
+            if self.dflash2_window_tree_rows() > 0 {
+                // Keep the second branch, then go back.
+                let path = [0, 2, 4, 6];
+                let path = &path[..(width as usize).div_ceil(2)];
+                self.dflash2_commit_tree_on(&mut cache, &base, path, t)?;
+                let kept: Vec<&Array> = cache
+                    .iter()
+                    .flat_map(LayerCache::diagnostic_buffers)
+                    .collect();
+                mlx::transforms::eval(&kept)?;
+                for (layer, base) in cache.iter_mut().zip(&base) {
+                    layer.restore(base)?;
+                }
+            } else {
+                self.dflash2_restore_target_prefix_on(&mut cache, &base, 0, t)?;
+            }
+        }
+        // A short prompt's length picks among MLX's product and sort kernels.
+        for length in [12, 84, 200, 700] {
+            let mut cache = self.make_cache(1, 4096, mlx::Dtype::Bfloat16)?;
+            let out = self.dflash2_forward_target_on(
+                &tokens(length)?,
+                &self.dflash2_prefill_positions(0, length)?,
+                Some(&mut cache),
+                &captures,
+                DFlash2TargetForwardMode::Prefill,
+                t,
+            )?;
+            mlx::transforms::eval(&[&out.hidden, &out.context_hidden])?;
+        }
+        // Page selection specializes on the context's size class, and the
+        // acceptance on the window: build the rest here, not in a request.
+        let mut rest = Vec::new();
+        for blocks in [1024, 2048, 4096, 8192, 8200] {
+            for rows in [2, 16] {
+                let scores = Array::zeros([1, rows, blocks], mlx::Dtype::Float32)?;
+                let _window = (rows == 2).then(|| self.qwen4_m5.window_scope());
+                let (pages, flags) = crate::models::flash_core::index_scores::select_blocks_on(
+                    &scores,
+                    blocks * 4 - rows,
+                    rows,
+                    4,
+                    512,
+                    &Array::try_from((&[blocks * 4 - rows][..], [1]))?,
+                    t,
+                )?;
+                rest.push(pages);
+                rest.extend(flags);
+            }
+        }
+        let first = Array::try_from((&[4096i32][..], [1]))?;
+        let pages = Array::zeros([1, 2, 512], mlx::Dtype::Int32)?;
+        rest.push(super::qwen4_m5_sdpa::page_flags_on(
+            &pages, &first, 2, 128, 4, 4098, t,
+        )?);
+        // The windows above attend a short history; a long one has its own
+        // kernels.
+        let zeros = |shape: &[i32]| Array::zeros(shape, mlx::Dtype::Bfloat16);
+        let long = (zeros(&[1, 2, 8200, 256])?, zeros(&[1, 2, 8200, 256])?);
+        let own = zeros(&[1, 2, 2, 256])?;
+        rest.push(super::qwen4_m5_sdpa::window_on(
+            &zeros(&[1, 16, 2, 256])?,
+            &zeros(&[1, 2, 16, 256])?,
+            &long,
+            None,
+            (&own, &own),
+            &Array::zeros([2, 3, 32], mlx::Dtype::Uint32)?,
+            &window_tree::WindowTree::new(&[-1, 0])?,
+            8200,
+            t,
+        )?);
+        let far = Array::zeros([1, 2, 8200], mlx::Dtype::Float32)?;
+        let same = Array::zeros([2, 1], mlx::Dtype::Int32)?;
+        rest.push(crate::models::flash_core::index_scores::window_pages_on(
+            &far,
+            &[32_799, 32_800],
+            &same,
+            8200,
+            t,
+        )?);
+        rest.push(crate::models::flash_core::index_scores::window_scores_on(
+            &Array::zeros([1, 4, 2, 128], mlx::Dtype::Bfloat16)?,
+            &Array::zeros([1, 1, 64, 128], mlx::Dtype::Bfloat16)?,
+            None,
+            t,
+        )?);
+        let scores = Array::zeros([1, 2, 8], mlx::Dtype::Float32)?;
+        let map = Array::try_from((&[0, 1][..], [2, 1]))?;
+        rest.push(crate::models::flash_core::index_scores::remap_on(
+            &scores, &map, 6, t,
+        )?);
+        for width in 1..=7 {
+            let (kept, anchor) = chain::resolve_on(&tokens(width)?, &tokens(width + 1)?, t)?;
+            rest.extend([kept, anchor]);
+            let parents = Array::try_from((
+                &[-1, 0, 0, 1, 2, 3, 4, 5][..width as usize + 1],
+                [width + 1],
+            ))?;
+            let (kept, anchor, path) =
+                chain::resolve_tree_on(&tokens(width)?, &parents, &tokens(width + 1)?, t)?;
+            let context = Array::zeros(
+                [1, width + 1, 5 * self.config.hidden_size],
+                mlx::Dtype::Bfloat16,
+            )?;
+            rest.push(mlx::ops::indexing::take_on(&context, &path, 1, t)?);
+            rest.extend([kept, anchor]);
+        }
+        mlx::transforms::eval(&rest.iter().collect::<Vec<_>>())?;
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Qwen4 verification window prewarmed"
+        );
+        Ok(())
+    }
+
+    fn dflash2_draft_fast_paths(&self) -> bool {
+        self.qwen4_m5.window()
+    }
+
+    fn dflash2_draft_window_kernels(&self) -> bool {
+        self.qwen4_m5.window()
+    }
+
+    fn dflash2_prefill_chunk_tokens(&self, configured: usize, prompt_len: usize) -> usize {
+        // Twice the rows share each layer's fixed work. The QSA scores of a
+        // chunk grow with the context, so a long prompt keeps the size the
+        // load planned for its whole capacity.
+        match self.prefill_peak {
+            Some(peak)
+                if self.qwen4_m5.window()
+                    && configured == 2048
+                    && peak.transient_bytes(2 * configured, prompt_len)
+                        + 2 * configured * peak.kv_bytes_per_token
+                        <= self.prefill_room_bytes =>
+            {
+                2 * configured
+            }
+            _ => configured,
+        }
+    }
+
+    fn dflash2_prefill_positions(&self, start: i32, len: i32) -> Result<Array> {
+        if !self.qwen4_m5.window() {
+            return crate::core::model_input::build_position_ids(start, len);
+        }
+        // The forward checks positions on the host: hand it host values
+        // instead of waking the GPU for them before the prefill.
+        let end = start
+            .checked_add(len)
+            .filter(|_| len > 0)
+            .context("invalid Qwen4 prefill positions")?;
+        let ids: Vec<i32> = (0..3).flat_map(|_| start..end).collect();
+        Ok(Array::try_from((ids.as_slice(), [3, 1, len]))?)
+    }
+
+    fn dflash2_start_verify_on(
+        &self,
+        ids: &Array,
+        parents: &Array,
+        cache: &[LayerCache],
+        target: StreamOrDevice,
+    ) -> Result<Option<DFlash2VerifyStart>> {
+        if !self.layer_major_verify || !self.qwen4_m5.window() {
+            return Ok(None);
+        }
+        Ok(self
+            .start_window_on(ids, parents, cache, target)?
+            .map(DFlash2VerifyStart))
+    }
+
+    fn dflash2_forward_started_on(
+        &self,
+        start: DFlash2VerifyStart,
+        ids: &Array,
+        positions: &Array,
+        cache: Option<&mut [LayerCache]>,
+        captures: &[usize],
+        mode: DFlash2TargetForwardMode,
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        let _start = super::text_model::WindowStart::arm(start.0);
+        self.dflash2_forward_target_on(ids, positions, cache, captures, mode, target)
+    }
+
+    fn dflash2_window_tree_rows(&self) -> usize {
+        if self.layer_major_verify && self.qwen4_m5.window() && self.active_pages.is_none() {
+            window_tree::MAX_ROWS
+        } else {
+            0
+        }
+    }
+
+    fn dflash2_forward_window_on(
+        &self,
+        started: Option<DFlash2VerifyStart>,
+        ids: &Array,
+        parents: &[i32],
+        start: i32,
+        cache: &mut [LayerCache],
+        captures: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        anyhow::ensure!(
+            parents.len() <= self.dflash2_window_tree_rows(),
+            "Qwen4 window tree of {} rows",
+            parents.len()
+        );
+        let tree = window_tree::WindowTree::new(parents)?;
+        let positions: Vec<i32> = (0..3)
+            .flat_map(|_| tree.depths().iter().map(|depth| start + depth))
+            .collect();
+        let positions = Array::try_from((positions.as_slice(), [3, 1, parents.len() as i32]))?;
+        let _tree = window_tree::arm(tree);
+        let _start = started.map(|start| super::text_model::WindowStart::arm(start.0));
+        self.dflash2_forward_target_on(
+            ids,
+            &positions,
+            Some(cache),
+            captures,
+            DFlash2TargetForwardMode::GreedyVerify,
+            target,
+        )
+    }
+
+    fn dflash2_commit_tree_on(
+        &self,
+        cache: &mut [LayerCache],
+        snapshots: &[LayerCacheSnapshot],
+        rows: &[i32],
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        self.commit_tree_path_on(cache, snapshots, rows, target)
+    }
+
+    fn dflash2_path_width_policy(&self) -> bool {
+        self.layer_major_verify && self.qwen4_m5.window()
+    }
+
+    fn dflash2_sequential_verify_cost(&self) -> bool {
+        !self.qwen4_m5.is_enabled()
+    }
+
+    fn dflash2_verify_tile_width(&self) -> Option<usize> {
+        (self.layer_major_verify && self.qwen4_m5.is_enabled() && self.dflash_instance.is_some())
+            .then_some(if self.qwen4_m5.window() { 8 } else { 4 })
+    }
+
+    fn dflash2_window_cost_budget_policy(&self) -> bool {
+        true
+    }
+
+    fn dflash2_validate_draft_config(&self, draft: &DFlash2Config) -> Result<()> {
+        anyhow::ensure!(
+            self.dflash_instance.is_some() && !self.use_mtp_hidden() && draft.is_qwen4_draft(),
+            "DFlash2 requires the uniform Qwen4 4-bit target and matching causal draft"
+        );
+        draft.validate()?;
+        draft.ensure_target_compatible(&self.dflash2_target_spec())
+    }
+    fn dflash2_supports_images(&self) -> bool {
+        self.vision.available()
+    }
+    fn dflash2_load_vision(&self, on_loaded: &dyn Fn(&crate::core::Loader)) -> Result<bool> {
+        self.vision.load_deferred(on_loaded)
+    }
+    fn dflash2_vision_embeds_on(
+        &self,
+        pixels: &[Array],
+        grids: &[(i32, i32, i32)],
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        crate::core::vision::DenseVlMethods::compute_vision_embeds(self, pixels, grids, target)
+    }
+    fn dflash2_forward_target_vl_on(
+        &self,
+        ids: &Array,
+        embeds: &Array,
+        image_id: i32,
+        positions: &Array,
+        cache: Option<&mut [LayerCache]>,
+        captures: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        let embeddings = self.image_inputs_on(ids, Some(embeds), image_id, target)?;
+        self.runtime_inputs_on(
+            ids,
+            Some(positions),
+            Some(&embeddings),
+            None,
+            None,
+            cache,
+            captures,
+            DFlash2TargetForwardMode::Prefill,
+            target,
+        )
+    }
+    fn dflash2_target_spec(&self) -> DFlash2TargetSpec {
+        (&self.config).into()
+    }
+    fn dflash2_target_cache_cost(&self) -> DFlash2TargetCacheCost {
+        DFlash2TargetCacheCost {
+            bytes_per_token: self.active_cache_cost().0,
+            fixed_bytes_per_sequence: self.active_cache_cost().1,
+        }
+    }
+    fn dflash2_verify_capabilities(&self) -> DFlash2VerifyCapabilities {
+        DFlash2VerifyCapabilities {
+            profile: if self.layer_major_verify {
+                "qwen4-affine4-next-mix-layer-v1"
+            } else {
+                "qwen4-affine4-next-mix-chain-v1"
+            }
+            .into(),
+            row_bit_exact_qmm: true,
+            row_bit_exact_attention: true,
+            transactional_state_restore: true,
+            supported_shapes: (2..=8)
+                .map(|verify_width| DFlash2VerifyShape {
+                    batch_width: 1,
+                    verify_width,
+                })
+                .collect(),
+            lane_kernel_pack: None,
+            flat_tree_max_nodes: 0,
+            ragged_rows_only: true,
+        }
+    }
+    fn dflash2_supports_durable_prefix(&self) -> bool {
+        true
+    }
+
+    fn dflash2_execution_fingerprint(&self) -> String {
+        format!(
+            "qwen4-affine4-dflash2-next-mix-v1;{}",
+            self.execution_fingerprint()
+        )
+    }
+    fn dflash2_instance(&self) -> Option<&DFlash2Instance> {
+        self.dflash_instance.as_ref()
+    }
+    fn dflash2_embed_on(&self, ids: &Array, target: StreamOrDevice) -> Result<Array> {
+        self.embed_on(ids, target)
+    }
+    fn dflash2_forward_target_on(
+        &self,
+        ids: &Array,
+        positions: &Array,
+        cache: Option<&mut [LayerCache]>,
+        captures: &[usize],
+        mode: DFlash2TargetForwardMode,
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        self.runtime_inputs_on(
+            ids,
+            Some(positions),
+            None,
+            None,
+            None,
+            cache,
+            captures,
+            mode,
+            target,
+        )
+    }
+    fn dflash2_restore_target_prefix_on(
+        &self,
+        cache: &mut [LayerCache],
+        base: &[LayerCacheSnapshot],
+        accepted: usize,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        let rows = match cache.first() {
+            Some(LayerCache::Flash(layer)) => layer.offsets().len(),
+            _ => anyhow::bail!("expected Flash cache"),
+        };
+        self.dflash2_restore_target_prefix_rows_on(cache, base, &vec![accepted; rows], target)
+    }
+    fn dflash2_restore_target_prefix_rows_on(
+        &self,
+        cache: &mut [LayerCache],
+        base: &[LayerCacheSnapshot],
+        accepted: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        self.restore_prefix_rows_on(cache, base, accepted, target)
+    }
+    fn dflash2_common_vocab(&self) -> Option<(u32, u32)> {
+        // The tokenizer's base vocabulary; the ids from there up to the
+        // control tokens spell scripts outside Latin and Chinese text.
+        const FIRST: u32 = 151_936;
+        const SPECIALS: u32 = 248_044;
+        (self.qwen4_m5.window()
+            && self.config.vocab_size == 248_320
+            && self.head.window_tiles().is_some())
+        .then_some((FIRST, SPECIALS))
+    }
+    fn dflash2_project_common_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
+        if let (Some((first, _)), Some(tiles)) =
+            (self.dflash2_common_vocab(), self.head.window_tiles())
+        {
+            let first = i32::try_from(first)?;
+            if let Some(y) = crate::nn::m5_window::project_first_on(hidden, tiles, first, target)? {
+                return Ok(y);
+            }
+        }
+        self.dflash2_project_hidden_on(hidden, target)
+    }
+    fn dflash2_project_hidden_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
+        let _window = self.qwen4_m5.window_scope();
+        if self.qwen4_m5.is_enabled() && self.dflash_instance.is_some() {
+            if let Some(tiles) = self.head.window_tiles() {
+                if let Some(y) = crate::nn::m5_window::project_on(hidden, tiles, target)? {
+                    return Ok(y);
+                }
+            }
+            if let Some(p) = self.head.quantized_parts() {
+                if let Some(y) = super::qwen4_m5::tiled_q4_on(hidden, &p, target)? {
+                    return Ok(y);
+                }
+            }
+        }
+        let _stable = crate::nn::position_stable_qmm::scope();
+        self.project_hidden_on(hidden, target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::qwen4_moe::load_plan::{Qwen4LoadPlan, Qwen4LoadRequest};
+    use mlx::Dtype;
+    use DFlash2TargetForwardMode::*;
+
+    fn bits(a: &Array) -> Result<Vec<u32>> {
+        Ok(a.astype(Dtype::Float32)?
+            .to_vec::<f32>()?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect())
+    }
+
+    fn test_model() -> Result<crate::models::qwen4_moe::text_model::Qwen4TextModel> {
+        let path = std::path::PathBuf::from(std::env::var("IRONMLX_QWEN4_AFFINE4")?);
+        mlx::memory::set_cache_limit(512 << 20);
+        let req = Qwen4LoadRequest::new(92 << 30, 1, 4096, 2048, 1536 << 20).with_environment()?;
+        let plan = Qwen4LoadPlan::inspect(&path, &req)?;
+        let loader = plan.open_loader(&path)?;
+        plan.build_model(&loader, crate::core::residency::ResidentWeightsMode::Auto)
+    }
+
+    /// Every row of a window tree has the hidden state, draft features and
+    /// logits of decoding its path alone, and the window after a kept path
+    /// those of one after that text.
+    #[test]
+    #[ignore = "requires IRONMLX_QWEN4_AFFINE4 and an Apple GPU"]
+    fn qwen4_window_tree_matches_its_paths() -> Result<()> {
+        let model = test_model()?;
+        anyhow::ensure!(model.dflash2_window_tree_rows() == 8);
+        let t = StreamOrDevice::Default;
+        let captures = [19, 23, 27, 31, 35];
+        let run = |cache: &mut [LayerCache], start: i32, ids: &[u32], parents: &[i32], head| {
+            let base = cache
+                .iter()
+                .map(LayerCache::dflash2_transaction_snapshot)
+                .collect::<Result<Vec<_>>>()?;
+            for layer in cache.iter_mut() {
+                layer.begin_speculative_prefix_capture()?;
+            }
+            let ids = Array::try_from((ids, [1, ids.len() as i32]))?;
+            let started = if head {
+                let parents = Array::try_from((parents, [parents.len() as i32]))?;
+                model.dflash2_start_verify_on(&ids, &parents, cache, t)?
+            } else {
+                None
+            };
+            let out = model
+                .dflash2_forward_window_on(started, &ids, parents, start, cache, &captures, t)?;
+            let rows = parents.len();
+            let logits = bits(&model.dflash2_project_hidden_on(&out.hidden, t)?)?;
+            let (hidden, context) = (bits(&out.hidden)?, bits(&out.context_hidden)?);
+            let row =
+                |a: &[u32], r: usize| a[a.len() / rows * r..a.len() / rows * (r + 1)].to_vec();
+            let rows: Vec<_> = (0..rows)
+                .map(|r| [row(&hidden, r), row(&context, r), row(&logits, r)])
+                .collect();
+            anyhow::Ok((base, rows))
+        };
+        let ids = [10562u32, 1330, 10300, 10278, 11140, 13, 361, 26003];
+        // Blocks end at every fourth position: the contexts put the window
+        // on each side of one and of the dense limit, and past the radix
+        // selection's range.
+        for context in [5, 8, 2041, 2046, 2101, 2102, 2103, 33_001] {
+            let context_ids: Vec<u32> = (0..context as u32).map(|i| 1000 + i * 37 % 5000).collect();
+            let setup = || -> Result<_> {
+                let mut cache = model.make_cache(1, 34_816, Dtype::Bfloat16)?;
+                for (i, chunk) in context_ids.chunks(2048).enumerate() {
+                    let start = i as i32 * 2048;
+                    model.dflash2_forward_target_on(
+                        &Array::try_from((chunk, [1, chunk.len() as i32]))?,
+                        &model.dflash2_prefill_positions(start, chunk.len() as i32)?,
+                        Some(&mut cache),
+                        &captures,
+                        Prefill,
+                        t,
+                    )?;
+                }
+                Ok(cache)
+            };
+            let trees: &[&[i32]] = &[
+                &[-1, 0, 0, 1, 1, 2, 3, 5],
+                &[-1, 0, 1, 2, 3, 0, 5, 6],
+                &[-1, 0, 0, 0, 2, 4],
+                &[-1, 0, 1],
+            ];
+            for (which, parents) in trees.iter().enumerate() {
+                if context > 4096 && which > 1 {
+                    continue;
+                }
+                let tree = window_tree::WindowTree::new(parents)?;
+                let mut cache = setup()?;
+                let (base, rows) = run(
+                    &mut cache,
+                    context,
+                    &ids[..parents.len()],
+                    parents,
+                    which < 2,
+                )?;
+                let last = parents.len() - 1 - which % 2;
+                for row in
+                    std::collections::BTreeSet::from([last, parents.len() / 2, 1 + which % 2])
+                {
+                    let path = tree.path(row);
+                    let mut alone = setup()?;
+                    for (depth, &r) in path.iter().enumerate() {
+                        let (base, one) = run(
+                            &mut alone,
+                            context + depth as i32,
+                            &ids[r as usize..r as usize + 1],
+                            &[-1],
+                            false,
+                        )?;
+                        for (part, name) in
+                            ["hidden", "draft features", "logits"].iter().enumerate()
+                        {
+                            let differing = one[0][part]
+                                .iter()
+                                .zip(&rows[r as usize][part])
+                                .filter(|(a, b)| a != b)
+                                .count();
+                            anyhow::ensure!(
+                                differing == 0,
+                                "context {context} tree {which} row {r} {name}: {differing} differ"
+                            );
+                        }
+                        model.dflash2_commit_tree_on(&mut alone, &base, &[0], t)?;
+                    }
+                    if row != last {
+                        continue;
+                    }
+                    model.dflash2_commit_tree_on(&mut cache, &base, &path, t)?;
+                    let next = context + path.len() as i32;
+                    let tail: Vec<u32> = ids.iter().rev().copied().collect();
+                    let (_, kept) = run(&mut cache, next, &tail, trees[0], true)?;
+                    let (_, reference) = run(&mut alone, next, &tail, trees[0], false)?;
+                    anyhow::ensure!(
+                        kept == reference,
+                        "context {context} tree {which}: the window after path {path:?} differs"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare all five draft features and the target hidden state at every
+    /// position, including the first decode after a partially retained window.
+    #[test]
+    #[ignore = "requires IRONMLX_QWEN4_AFFINE4 and an Apple GPU"]
+    fn qwen4_dflash2_verify_and_rollback_match_single_steps() -> Result<()> {
+        let model = test_model()?;
+        anyhow::ensure!(model.dflash2_instance().is_some());
+        for width in 1..=8 {
+            let offset = 131_072 - width;
+            let pos = model.dflash2_verify_positions(offset, width)?;
+            assert_eq!(pos.shape().as_slice(), [3, 1, width]);
+            let expected = crate::core::model_input::build_position_ids(offset, width)?;
+            assert_eq!(pos.to_vec::<i32>()?, expected.to_vec::<i32>()?);
+        }
+        let step = |cache: &mut [LayerCache],
+                    offset: i32,
+                    ids: &[u32],
+                    mode|
+         -> Result<DFlash2TargetOutput> {
+            let n = ids.len() as i32;
+            let pos: Vec<_> = (offset..offset + n).cycle().take(3 * ids.len()).collect();
+            model.dflash2_forward_target_on(
+                &Array::try_from((ids, [1, n]))?,
+                &Array::try_from((pos.as_slice(), [3, 1, n]))?,
+                Some(cache),
+                &[19, 23, 27, 31, 35],
+                mode,
+                StreamOrDevice::Default,
+            )
+        };
+        // The first context attends densely, the others over selected pages,
+        // the last past the radix selection's window.
+        for context in [8, 2101, 33_001] {
+            let context_ids: Vec<u32> = [248045, 846, 198, 7734, 264, 12654, 709, 310]
+                .into_iter()
+                .chain((8..context as u32).map(|i| 1000 + i * 37 % 5000))
+                .collect();
+            let setup = || -> Result<_> {
+                let mut cache = model.make_cache(1, 34_816, Dtype::Bfloat16)?;
+                for (i, chunk) in context_ids.chunks(2048).enumerate() {
+                    step(&mut cache, i as i32 * 2048, chunk, Prefill)?;
+                }
+                Ok(cache)
+            };
+            let ids = [10562, 1330, 10300, 10278, 11140, 13, 361, 26003, 29];
+            let mut reference = setup()?;
+            let mut expected = Vec::new();
+            let mut features = Vec::new();
+            let mut logits = Vec::new();
+            for (i, id) in ids.iter().enumerate() {
+                let result = step(&mut reference, context + i as i32, &[*id], OrdinaryDecode)?;
+                expected.extend(bits(&result.hidden)?);
+                features.extend(bits(&result.context_hidden)?);
+                logits.extend(bits(&model.dflash2_project_hidden_on(
+                    &result.hidden,
+                    StreamOrDevice::Default,
+                )?)?);
+            }
+            for width in 2..=8 {
+                for retained in 0..=width {
+                    // A long prefill per case: keep the edges.
+                    if context > 4096 && !(matches!(width, 2 | 5 | 8) && retained % width == 1) {
+                        continue;
+                    }
+                    let mut cache = setup()?;
+                    let base = cache
+                        .iter()
+                        .map(LayerCache::dflash2_transaction_snapshot)
+                        .collect::<Result<Vec<_>>>()?;
+                    for layer in &mut cache {
+                        layer.begin_speculative_prefix_capture()?;
+                    }
+                    let out = step(&mut cache, context, &ids[..width], GreedyVerify)?;
+                    anyhow::ensure!(
+                        bits(&out.hidden)? == expected[..width * 2048],
+                        "context {context} Q{width} target mismatch"
+                    );
+                    anyhow::ensure!(
+                        bits(&out.context_hidden)? == features[..width * 10240],
+                        "context {context} Q{width} draft capture mismatch"
+                    );
+                    if retained == width || context > 4096 {
+                        let scores = model
+                            .dflash2_project_hidden_on(&out.hidden, StreamOrDevice::Default)?;
+                        anyhow::ensure!(
+                            bits(&scores)? == logits[..width * model.config.vocab_size as usize],
+                            "Q{width} target logits mismatch"
+                        );
+                    }
+                    model.dflash2_restore_target_prefix_on(
+                        &mut cache,
+                        &base,
+                        retained,
+                        StreamOrDevice::Default,
+                    )?;
+                    let next = step(
+                        &mut cache,
+                        context + retained as i32,
+                        &[ids[retained]],
+                        OrdinaryDecode,
+                    )?;
+                    anyhow::ensure!(
+                        bits(&next.hidden)? == expected[retained * 2048..(retained + 1) * 2048],
+                        "context {context} Q{width} retained {retained} mismatch"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}

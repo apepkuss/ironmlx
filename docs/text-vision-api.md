@@ -14,7 +14,7 @@ IronMLX provides compatible OpenAI Responses, Chat Completions and Anthropic Mes
 
 Chat Completions, Responses and Messages ignore undeclared fields at the request and nested wire-object levels. Ignored fields are not interpreted, converted or mapped to aliases: a top-level `enable_thinking` has no effect; use `chat_template_kwargs.enable_thinking` for Chat instead. Known fields still enforce their types, ranges, supported variants and capability contracts; malformed JSON, invalid sampling, unsupported tool/content types and invalid JSON Schemas still fail. This policy does not change audio, image or management APIs.
 
-Top-level and nested unknown protocol field paths are combined into one DEBUG diagnostic (`ignored unsupported request fields`) per request; values are never included. In the App, select **Settings → Log Level → DEBUG**, reproduce the request, then open **Logs → Runtime Logs → ironmlx-server** (or `~/.ironmlx/logs/backend.log`). The log-page level selector only filters existing records; it does not enable DEBUG recording. The default INFO level does not record these diagnostics. Paths use JSON Pointer syntax, for example `/messages/0/content/0/cache_control`; `~` and `/` within a field name are escaped as `~0` and `~1`. Values and keys inside declared open payloads (tool input, JSON Schema, metadata and template kwargs) are not reported as unknown protocol fields. For duplicate keys accepted by the request parser, diagnostics inspect the effective last value; existing duplicate-field rejection remains unchanged.
+Top-level and nested unknown protocol field paths are combined into one DEBUG diagnostic (`ignored unsupported request fields`) per request; values are never included. In the App, select **Settings → Log Level → DEBUG**, reproduce the request, then open **Logs → Runtime Logs → ironmlx-server** (or `~/.ironmlx/logs/backend.log`). The log-page level selector only filters existing records; it does not enable DEBUG recording. The default INFO level does not record these diagnostics. Paths use JSON Pointer syntax, for example `/messages/0/content/0/client_hint`; `~` and `/` within a field name are escaped as `~0` and `~1`. Values and keys inside declared open payloads (tool input, JSON Schema, metadata and template kwargs) are not reported as unknown protocol fields. For duplicate keys accepted by the request parser, diagnostics inspect the effective last value; existing duplicate-field rejection remains unchanged.
 
 Fixed CLI services select their model at startup. App and EnginePool resolve the request `model` or an unambiguous default. Support for vision, thinking and tools depends on the model and its native template; see [Supported models](supported-models.md). [DFlash2 configuration](dflash2-server-api.md) describes its serving and sampling constraints.
 
@@ -260,7 +260,7 @@ The JSON Schema contract is defined in [Common constraints](#json-schema).
 - Namespace dispatchers preserve each child Schema and reference scope. Malformed child schemas fail before generation; strict mode never downgrades.
 - Hosted Web/File Search, MCP, Code Interpreter and custom/freeform tools are unsupported.
 - No persisted reasoning, independent summary/refusal items, OpenAI file IDs, audio input/output, image output or image function results are provided.
-- Public sampling is finite `temperature` in `[0,2]` and `top_p` in `(0,1]`. `top_k`, `repetition_penalty` and other undeclared fields are ignored without changing sampler settings.
+- See Request generation controls below for sampling options and stop sequences.
 
 ## OpenAI Chat Completions
 
@@ -290,7 +290,7 @@ The JSON Schema contract is defined in [Common constraints](#json-schema).
 | `reasoning_effort` | string | No | Native template default; Inkling `medium` | Qwen3.8 low/medium/xhigh; Inkling none/minimal/low/medium/high/xhigh/max; requires matching template. |
 | `chat_template_kwargs` | object | No | — | IronMLX extension: supported template parameters such as enable_thinking. |
 
-When both budget fields are omitted or null, App and CLI multi-model serving use the selected model’s `default_max_output_tokens` (App **MAX OUTPUT TOKENS**), then fall back to 256. Fixed single-model CLI serving falls back to 256. Both supplied fields must be positive integers, even when the preferred field takes precedence. Input plus the effective output budget must fit the context capacity or the server returns 413. These budgets do not change **MAX CONTEXT TOKENS**. Penalties apply only to the current request and do not change model defaults; DiffusionGemma rejects nonzero penalties.
+When both budget fields are omitted or null, App and CLI multi-model serving use the selected model’s `default_max_output_tokens` (App **MAX OUTPUT TOKENS**), then fall back to 256. Fixed single-model CLI serving falls back to 256. Both supplied fields must be positive integers, even when the preferred field takes precedence. For causal inference the server caps the output budget at the space left after the prompt. It returns 413 if the prompt leaves no room for an output token. These budgets do not change **MAX CONTEXT TOKENS**. Penalties apply only to the current request and do not change model defaults; DiffusionGemma rejects nonzero penalties.
 
 ### Request example
 
@@ -436,7 +436,7 @@ Tool-call history requires the matching nonempty `tools` array. The client appen
 
 ### Limits
 
-Only function tools and supported native templates are accepted. Legacy functions/function_call are ignored; undeclared top_k and repetition_penalty are ignored. Qwen3.8 reasoning_effort accepts low/medium/xhigh (native default xhigh); chat_template_kwargs.enable_thinking:false disables thinking and preserve_thinking:false omits historical reasoning_content. Use Responses/Messages for independent reasoning items/blocks.
+Only function tools and supported native templates are accepted. Legacy functions/function_call are ignored. Qwen3.8 reasoning_effort accepts low/medium/xhigh (native default xhigh); chat_template_kwargs.enable_thinking:false disables thinking and preserve_thinking:false omits historical reasoning_content. Use Responses/Messages for independent reasoning items/blocks.
 
 ## Anthropic Messages
 
@@ -477,9 +477,9 @@ Success returns HTTP 200 JSON. Example IDs, timestamps and token counts are illu
 | `content` | array | Typed text, thinking or tool_use blocks; preserve their order. |
 | `content[].thinking / signature` | string, conditional | Local thinking text and integrity signature; replay both unchanged. |
 | `content[].id / name / input` | string / string / object, conditional | tool_use ID, tool name and parsed JSON arguments. |
-| `stop_reason` | string or null | end_turn, max_tokens or tool_use; null while streaming is unfinished. |
-| `stop_sequence` | null | No supported stop-sequence field. |
-| `usage` | object | input_tokens, output_tokens and optional output_tokens_details.thinking_tokens. |
+| `stop_reason` | string or null | end_turn, max_tokens, stop_sequence or tool_use; null while streaming is unfinished. |
+| `stop_sequence` | string or null | Matched stop sequence, if any. |
+| `usage` | object | input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens and optional output_tokens_details.thinking_tokens. |
 
 ```json
 {
@@ -497,6 +497,8 @@ Success returns HTTP 200 JSON. Example IDs, timestamps and token counts are illu
   "stop_sequence": null,
   "usage": {
     "input_tokens": 8,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
     "output_tokens": 2
   }
 }
@@ -508,7 +510,7 @@ Set `stream:true`. Native event order is message_start → content_block_start/d
 
 ```text
 event: message_start
-data: {"type":"message_start","message":{"id":"msg_example","type":"message","role":"assistant","content":[],"model":"your-model-id","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":8,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg_example","type":"message","role":"assistant","content":[],"model":"your-model-id","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":8,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
@@ -520,7 +522,7 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":8,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2}}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -659,11 +661,38 @@ Request-history fragment; retain the tool definitions in the complete request:
 
 ### Limits
 
-Legacy output_format and undeclared repetition_penalty are ignored. Hosted/server tools, MCP, computer use, Web Search and Code Execution are unsupported. Thinking history must use the locally generated signature; Claude-hosted signatures and redacted/omitted/interleaved thinking cannot be replayed.
+Legacy output_format is ignored. Hosted/server tools, MCP, computer use, Web Search and Code Execution are unsupported. Thinking history must use the locally generated signature; Claude-hosted signatures and redacted/omitted/interleaved thinking cannot be replayed.
 
 ## Common constraints
 
+### Request generation controls
+
+All three causal inference APIs accept these top-level controls. Omitted values use model defaults. A request leaves those defaults unchanged.
+
+| Field | Range and behavior |
+| --- | --- |
+| `temperature`, `top_p` | Temperature is in [0,1] for Messages and [0,2] for Chat and Responses. Top-p is in (0,1]. |
+| `top_k`, `min_p` | Positive integer top-k. Min-p is in [0,1], with 0 disabling the filter. |
+| `seed` | Unsigned 64-bit integer. Keep versions, weights, options and execution shape fixed for replay. |
+| `repetition_penalty` | Positive number. Use 1 to disable. |
+| `frequency_penalty`, `presence_penalty` | Each accepts [-2,2]. Use 0 to disable. |
+
+Chat and Responses accept a string or array of strings in `stop`. Messages accepts an array in `stop_sequences`. Supply up to 16 nonempty strings of at most 1024 UTF-8 bytes each. Streaming and unary responses omit the matched sequence. Only visible text participates in matching. Reasoning and tool arguments are excluded. Combining nonempty stop sequences with structured output returns 400. DiffusionGemma does not support these stop sequences, top_k, nonzero min_p, non-neutral penalties or the local priority extension.
+
+### Prefix cache usage
+
+Chat reports `usage.prompt_tokens_details.cached_tokens` and Responses reports `usage.input_tokens_details.cached_tokens` within the total input count. For Messages, add these three fields to obtain the total input count.
+
+- `cache_read_input_tokens` counts restored tokens.
+- `cache_creation_input_tokens` counts new prefix tokens retained in memory or accepted for writing. Multiple checkpoints and cache tiers count only once. Asynchronous SSD persistence can finish later.
+- `input_tokens` counts the remainder. SSE reports the input breakdown after prefill in `message_start` and again in the cumulative `message_delta`.
+
+Messages accepts `"cache_control":{"type":"ephemeral"}` as a compatibility hint on the request, tool definitions, system text and text, image, tool_use and tool_result blocks. Local automatic caching follows server settings. A hint cannot enable a disabled cache, force a block boundary or guarantee a hosted TTL. Supplying ttl returns 400.
+
 ### Request priority
+
+All three APIs accept `"ironmlx":{"priority":"background"}` or `foreground`. Conflicts with an explicit default or flex tier return 400. Messages accepts auto and standard_only for `service_tier`. Both leave local scheduling priority unchanged.
+
 
 Chat Completions and Responses accept `service_tier:auto/default` for foreground
 priority. `flex` runs at background priority and may be preempted by foreground
@@ -702,7 +731,7 @@ Tool arguments and structured final answers use object-oriented API contracts. S
 
 ### Output budgets
 
-Input (including templates and images) plus requested output must fit the effective context capacity; excess returns 413 request_token_capacity_exceeded. max_output_tokens/max_tokens include reasoning, answer text and tool calls.
+For causal inference, input includes templates and images. If the input leaves no room for even one output token, the server returns 413 `request_token_capacity_exceeded`. Otherwise, the server reduces an oversized output budget to fit the remaining context. A reply that reaches the reduced limit uses the same length termination as any other reply that exhausts its budget. max_output_tokens/max_tokens include reasoning, answer text and tool calls.
 
 For causal Qwen3.5/3.6/3.8 and Gemma4/Unified with exact supported reasoning templates, enabled reasoning reserves min(floor(total_output_budget/4),1024) tokens for the answer/tool call plus native framing space. Remaining tokens are available for reasoning. The same policy applies across the three protocols. It does not enlarge the total budget or retry a request. Disabled/unsupported reasoning, DiffusionGemma and budgets too small for the framing retain their existing behavior.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate Chat parameters through the pinned official SDK against a test server.
 
-The server must have a causal model loaded. This sends short generation requests;
+The server must have a causal model loaded. This includes an over-capacity prompt;
 use a dedicated validation server, not an interactive session.
 """
 
@@ -54,7 +54,6 @@ def main() -> None:
         for parameters, status in [
             ({"max_completion_tokens": 0, "max_tokens": 8}, 400),
             ({"frequency_penalty": 2.01}, 400),
-            ({"max_completion_tokens": 2**32, "max_tokens": 1}, 413),
         ]:
             try:
                 client.chat.completions.create(**shared, **parameters)
@@ -63,6 +62,23 @@ def main() -> None:
                 errors.append({"parameters": parameters, "status": status, "body": error.body})
             else:
                 raise AssertionError(f"request unexpectedly succeeded: {parameters}")
+        # The scheduler clips excessive output budgets to the remaining context.
+        # Exercise 413 with a prompt that leaves no room for even one token.
+        entry = next(m for m in client.models.list().data if m.id == args.model)
+        capacity = getattr(entry, "context_window", None)
+        assert isinstance(capacity, int) and capacity > 0, entry
+        try:
+            client.chat.completions.create(
+                model=args.model,
+                messages=[{"role": "user", "content": " x" * capacity}],
+                max_completion_tokens=1,
+            )
+        except openai.APIStatusError as error:
+            assert error.status_code == 413, error
+            assert error.code == "request_token_capacity_exceeded", error.body
+            errors.append({"context_window": capacity, "status": 413, "body": error.body})
+        else:
+            raise AssertionError("over-capacity prompt unexpectedly succeeded")
     print(json.dumps({"sdk": openai.__version__, "status": "passed", "valid_unary": results,
                       "stream_completion_tokens": 9, "errors": errors}, indent=2))
 

@@ -36,6 +36,8 @@ impl Qwen4M5Status {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Qwen4M5Profile {
     enabled: bool,
+    /// Verification windows run eight rows in one pass on tiled weights.
+    window: bool,
     mtp_tables: bool,
     status: Qwen4M5Status,
 }
@@ -44,6 +46,7 @@ impl Qwen4M5Profile {
     pub(super) fn for_model(resident_experts: bool) -> Result<Self> {
         let disabled = |status| Self {
             enabled: false,
+            window: false,
             mtp_tables: false,
             status,
         };
@@ -65,6 +68,7 @@ impl Qwen4M5Profile {
         } else {
             Self {
                 enabled: true,
+                window: false,
                 mtp_tables: true,
                 status: Qwen4M5Status::Enabled,
             }
@@ -95,9 +99,28 @@ impl Qwen4M5Profile {
     pub(super) fn disabled_for_memory() -> Self {
         Self {
             enabled: false,
+            window: false,
             mtp_tables: false,
             status: Qwen4M5Status::DisabledInsufficientMemory,
         }
+    }
+
+    /// The M5 path with the DFlash2 verification window's tiled weights.
+    pub(super) fn with_window(self) -> Self {
+        Self {
+            window: self.enabled,
+            ..self
+        }
+    }
+
+    pub(super) fn window(self) -> bool {
+        self.window
+    }
+
+    /// Arms the eight-row window kernels where the profile has them.
+    pub(super) fn window_scope(self) -> Option<crate::nn::product_stable_qmm::WindowScope> {
+        self.window
+            .then(crate::nn::product_stable_qmm::window_scope)
     }
 
     pub(super) fn is_enabled(self) -> bool {
@@ -227,8 +250,9 @@ impl<T: Send + 'static> Compiled<T> {
 pub(super) struct Experts(Compiled<SparseMoeBlock>);
 
 impl Experts {
-    pub(super) fn new(weights: SparseMoeBlock) -> Result<Self> {
-        Ok(Self(Compiled::new(weights, |moe, inputs| {
+    pub(super) fn new(weights: SparseMoeBlock, profile: Qwen4M5Profile) -> Result<Self> {
+        Ok(Self(Compiled::new(weights, move |moe, inputs| {
+            let _window = profile.window_scope();
             let _scope = moe_fast_path::scope();
             let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
             let _stable_router = crate::nn::position_stable_linear::scope();
@@ -258,8 +282,8 @@ impl Experts {
         layer: i32,
     ) -> Result<Array> {
         if matches!(target, StreamOrDevice::Default)
-            && matches!(branch.input.shape().as_slice(), [1, 1..=4, 2048])
-            && matches!(branch.residual.shape().as_slice(), [1, 1..=4, 8192])
+            && matches!(branch.input.shape().as_slice(), [1, s, 2048] if (1..=crate::nn::product_stable_qmm::stable_rows()).contains(s))
+            && matches!(branch.residual.shape().as_slice(), [1, s, 8192] if (1..=crate::nn::product_stable_qmm::stable_rows()).contains(s))
         {
             let [out] = self
                 .0
@@ -282,7 +306,7 @@ impl Experts {
         layer: i32,
     ) -> Result<Array> {
         if matches!(target, StreamOrDevice::Default)
-            && matches!(x.shape().as_slice(), [1, 1..=4, _])
+            && matches!(x.shape().as_slice(), [1, s, _] if (1..=crate::nn::product_stable_qmm::stable_rows()).contains(s))
         {
             let [output] = self
                 .0
@@ -328,7 +352,10 @@ impl Delta {
         let config = *gdn.config();
         let weights = if profile.is_enabled() {
             gdn.fuse_prefill_stages();
-            DeltaWeights::M5(Compiled::new(gdn, Self::trace)?)
+            DeltaWeights::M5(Compiled::new(gdn, move |gdn, inputs| {
+                let _window = profile.window_scope();
+                Self::trace(gdn, inputs)
+            })?)
         } else {
             DeltaWeights::Plain(Arc::new(Mutex::new(gdn)))
         };
@@ -361,6 +388,10 @@ impl Delta {
             StreamOrDevice::Default,
             0,
             (width > 1).then_some(&mut prefixes),
+            inputs.get(3).copied(),
+            inputs
+                .get(4..9)
+                .map(|kept| std::array::from_fn(|i| kept[i])),
         )?;
         let mut outputs = vec![y];
         if width == 1 {
@@ -402,6 +433,8 @@ impl Delta {
             StreamOrDevice::Default,
             0,
             None,
+            None,
+            None,
         )?;
         Ok([
             y,
@@ -423,6 +456,16 @@ impl Delta {
             }
             DeltaWeights::M5(compiled) => Ok(fused(&*compiled.weights()?)),
         }
+    }
+    /// Tile the projections of the verification window; `None` without them.
+    pub(super) fn prepare_window_tiles(&self) -> Result<Option<Vec<Array>>> {
+        let DeltaWeights::M5(compiled) = &self.weights else {
+            return Ok(None);
+        };
+        let gdn = compiled.weights()?;
+        Ok(gdn
+            .prepare_window_tiles(StreamOrDevice::Default)?
+            .then(|| gdn.window_arrays()))
     }
     pub(super) fn plain_weights(&self) -> Option<Arc<Mutex<GatedDeltaNet>>> {
         match &self.weights {
@@ -544,9 +587,16 @@ pub(crate) fn router_on(x: &Array, weight: &Array, target: StreamOrDevice) -> Re
     Ok(out.take_at(0)?)
 }
 
+enum SharedLayout {
+    Affine4,
+    Affine8 {
+        activation: Array,
+        probability: Array,
+    },
+}
+
 pub(crate) struct SharedStage {
-    activation: Array,
-    probability: Array,
+    layout: SharedLayout,
     down: [Array; 3],
     projections: [Array; 9],
     pub(crate) hyper: Option<[Array; 2]>,
@@ -564,7 +614,7 @@ pub(crate) fn shared_stage_on(
     let shape = x.shape();
     if x.dtype() != mlx::Dtype::Bfloat16
         || shape.as_slice().last() != Some(&2048)
-        || !(1..=4).contains(&(x.size() / 2048))
+        || !(1..=crate::nn::product_stable_qmm::stable_rows() as usize).contains(&(x.size() / 2048))
     {
         return Ok(None);
     }
@@ -574,34 +624,29 @@ pub(crate) fn shared_stage_on(
     let (Some(gb), Some(ub)) = (g.biases, u.biases) else {
         return Ok(None);
     };
-    if [&g, &u].iter().any(|p| {
-        p.bits != 8
-            || p.group_size != 128
-            || p.mode != crate::core::weights::QuantMode::Affine
-            || p.bias.is_some()
-            || p.weight.dtype() != mlx::Dtype::Uint32
-            || p.weight.shape().as_slice() != [512, 512]
-            || p.scales.shape().as_slice() != [512, 16]
-            || p.scales.dtype() != mlx::Dtype::Bfloat16
-    }) || [gb, ub]
-        .iter()
-        .any(|b| b.dtype() != mlx::Dtype::Bfloat16 || b.shape().as_slice() != [512, 16])
-    {
-        return Ok(None);
-    }
     let (Some(down), Some(route)) = (down.quantized_parts(), route.quantized_parts()) else {
         return Ok(None);
     };
     let (Some(db), Some(rb)) = (down.biases, route.biases) else {
         return Ok(None);
     };
-    for (p, b, n, k, g) in [(&down, db, 2048, 512, 128), (&route, rb, 1, 2048, 64)] {
-        if p.bits != 8
+    let bits = g.bits;
+    if !matches!(bits, 4 | 8) {
+        return Ok(None);
+    }
+    let group = if bits == 4 { 64 } else { 128 };
+    for (p, b, n, k, g) in [
+        (&g, gb, 512, 2048, group),
+        (&u, ub, 512, 2048, group),
+        (&down, db, 2048, 512, group),
+        (&route, rb, 1, 2048, 64),
+    ] {
+        if p.bits != bits
             || p.group_size != g
             || p.bias.is_some()
             || p.mode != crate::core::weights::QuantMode::Affine
             || p.weight.dtype() != mlx::Dtype::Uint32
-            || p.weight.shape().as_slice() != [n, k / 4]
+            || p.weight.shape().as_slice() != [n, k * bits / 32]
             || p.scales.dtype() != mlx::Dtype::Bfloat16
             || p.scales.shape().as_slice() != [n, k / g]
             || b.dtype() != mlx::Dtype::Bfloat16
@@ -610,49 +655,56 @@ pub(crate) fn shared_stage_on(
             return Ok(None);
         }
     }
-    static KERNEL: OnceLock<mlx::MetalKernel> = OnceLock::new();
-    if KERNEL.get().is_none() {
-        let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_m5_shared_swiglu")
+    // The affine4 layout is handled only by the joint routed kernel.
+    // On unsupported routed shapes the caller falls back to the original MLP.
+    let layout = if bits == 4 {
+        SharedLayout::Affine4
+    } else {
+        static KERNEL: OnceLock<mlx::MetalKernel> = OnceLock::new();
+        if KERNEL.get().is_none() {
+            let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_m5_shared_swiglu")
+                .inputs(&[
+                    "x", "gw", "gs", "gb", "uw", "us", "ub", "rw", "rs", "rb", "silu",
+                ])
+                .outputs(&["y", "prob"])
+                .source(include_str!("qwen4_m5_shared.metal"))
+                .build()?;
+            let _ = KERNEL.set(kernel);
+        }
+        let mut dims = shape.as_slice().to_vec();
+        *dims.last_mut().unwrap() = 512;
+        let rows = i32::try_from(x.size() / 2048)?;
+        let mut outputs = KERNEL
+            .get()
+            .unwrap()
+            .dispatch_builder()
             .inputs(&[
-                "x", "gw", "gs", "gb", "uw", "us", "ub", "rw", "rs", "rb", "silu",
+                x,
+                g.weight,
+                g.scales,
+                gb,
+                u.weight,
+                u.scales,
+                ub,
+                route.weight,
+                route.scales,
+                rb,
+                &activation_table(ActivationTable::Bf16Silu, target)?,
             ])
-            .outputs(&["y", "prob"])
-            .source(include_str!("qwen4_m5_shared.metal"))
-            .build()?;
-        let _ = KERNEL.set(kernel);
-    }
-    let mut dims = shape.as_slice().to_vec();
-    *dims.last_mut().unwrap() = 512;
-    let rows = i32::try_from(x.size() / 2048)?;
-    let mut outputs = KERNEL
-        .get()
-        .unwrap()
-        .dispatch_builder()
-        .inputs(&[
-            x,
-            g.weight,
-            g.scales,
-            gb,
-            u.weight,
-            u.scales,
-            ub,
-            route.weight,
-            route.scales,
-            rb,
-            &activation_table(ActivationTable::Bf16Silu, target)?,
-        ])
-        .output_shapes(&[mlx::Shape::from(dims.as_slice()), mlx::Shape::from([rows])])
-        .output_dtypes(&[x.dtype(), x.dtype()])
-        .template_int("M", rows)
-        .grid(513 * 32, 1, 1)
-        .threadgroup(128, 1, 1)
-        .stream(target)
-        .dispatch()?;
-    let act = outputs.take_at(0)?;
-    let prob = outputs.take_at(0)?;
+            .output_shapes(&[mlx::Shape::from(dims.as_slice()), mlx::Shape::from([rows])])
+            .output_dtypes(&[x.dtype(), x.dtype()])
+            .template_int("M", rows)
+            .grid(513 * 32, 1, 1)
+            .threadgroup(128, 1, 1)
+            .stream(target)
+            .dispatch()?;
+        SharedLayout::Affine8 {
+            activation: outputs.take_at(0)?,
+            probability: outputs.take_at(0)?,
+        }
+    };
     Ok(Some(SharedStage {
-        activation: act,
-        probability: prob,
+        layout,
         projections: [
             g.weight.clone(),
             g.scales.clone(),
@@ -688,11 +740,17 @@ pub(crate) fn shared_expert_on(
     let shape = x.shape();
     let rows = i32::try_from(x.size() / 2048)?;
     let SharedStage {
-        activation: act,
-        probability: prob,
+        layout:
+            SharedLayout::Affine8 {
+                activation: act,
+                probability: prob,
+            },
         down: [w, s, b],
         ..
-    } = stage;
+    } = stage
+    else {
+        return Ok(None);
+    };
     static COMBINE: OnceLock<mlx::MetalKernel> = OnceLock::new();
     if COMBINE.get().is_none() {
         let kernel = mlx::MetalKernel::builder("ironmlx_qwen4_m5_shared_down")
@@ -783,11 +841,86 @@ pub(crate) fn tiled_q8_on(
     Ok(Some(out.take_at(0)?))
 }
 
+/// Uniform affine4 Qwen4 target. The oQ4e attention projections are 8-bit
+/// and its output head is 6-bit, so neither qualifies for this kernel.
+pub(super) fn tiled_q4_on(
+    x: &Array,
+    p: &crate::nn::linear::QuantizedLinearParts<'_>,
+    t: StreamOrDevice,
+) -> Result<Option<Array>> {
+    use mlx::{Dtype, MetalKernel, Shape};
+    use std::sync::OnceLock;
+    let [1, m, k] = *x.shape().as_slice() else {
+        return Ok(None);
+    };
+    let [n, packed] = *p.weight.shape().as_slice() else {
+        return Ok(None);
+    };
+    let Some(b) = p.biases else {
+        return Ok(None);
+    };
+    if !matches!(
+        (n, k, m),
+        (12352 | 9856, 2048, 2..=4) | (2048, 4096, 2..=4) | (248320, 2048, 2..=8)
+    ) || p.bits != 4
+        || p.group_size != 64
+        || p.bias.is_some()
+        || p.mode != crate::core::weights::QuantMode::Affine
+        || packed != k / 8
+        || x.dtype() != Dtype::Bfloat16
+        || p.weight.dtype() != Dtype::Uint32
+        || p.scales.dtype() != Dtype::Bfloat16
+        || b.dtype() != Dtype::Bfloat16
+        || p.scales.shape().as_slice() != [n, k / 64]
+        || p.scales.shape() != b.shape()
+    {
+        return Ok(None);
+    }
+    static SLOT: OnceLock<MetalKernel> = OnceLock::new();
+    if SLOT.get().is_none() {
+        let f = MetalKernel::builder("ironmlx_qwen4_m5_q4_tiles")
+            .inputs(&["x", "w", "sc", "bias"])
+            .outputs(&["out"])
+            .source(include_str!("qwen4_m5_q4_tiles.metal"))
+            .build()?;
+        let _ = SLOT.set(f);
+    }
+    // Two-row windows have enough registers for four output rows.
+    // Wider windows use two except on the large vocabulary projection.
+    let (nr, sg) = match (n, m) {
+        (248320, 6..=8) => (4, 4),
+        (248320, _) => (2, 4),
+        (2048, 2) => (4, 2),
+        (_, 2) => (4, 4),
+        (2048, _) | (_, 4) => (2, 4),
+        _ => (2, 2),
+    };
+    let mut y = SLOT
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[x, p.weight, p.scales, b])
+        .output_shapes(&[Shape::from([1, m, n])])
+        .output_dtypes(&[x.dtype()])
+        .template_int("M", m)
+        .template_int("N", n)
+        .template_int("K", k)
+        .template_int("NR", nr)
+        .grid(n * 32 / nr, 1, 1)
+        .threadgroup(32 * sg, 1, 1)
+        .stream(t)
+        .dispatch()?;
+    Ok(Some(y.take_at(0)?))
+}
+
 pub(crate) fn wide_qmv_on(
     x: &Array,
     p: &crate::nn::linear::QuantizedLinearParts<'_>,
     target: StreamOrDevice,
 ) -> Result<Option<Array>> {
+    if p.bits == 4 {
+        return tiled_q4_on(x, p, target);
+    }
     use mlx::{Dtype, MetalKernel, Shape};
     use std::sync::OnceLock;
     static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
@@ -869,9 +1002,12 @@ pub(crate) fn routed_on(
     use std::sync::OnceLock;
     static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
     let shape = x.shape();
-    let &[batch @ 1..=4, k @ 2048] = shape.as_slice() else {
+    let &[batch, k @ 2048] = shape.as_slice() else {
         return Ok(None);
     };
+    if !(1..=crate::nn::product_stable_qmm::stable_rows()).contains(&batch) {
+        return Ok(None);
+    }
     let shape = indices.shape();
     let &[rows, topk @ 8] = shape.as_slice() else {
         return Ok(None);
@@ -904,8 +1040,11 @@ pub(crate) fn routed_on(
         return Ok(None);
     }
     static JOINT_GATE: OnceLock<MetalKernel> = OnceLock::new();
-    let combine = shared;
-    let slot = if combine.is_some() {
+    static JOINT_GATE_Q4: OnceLock<MetalKernel> = OnceLock::new();
+    let q4 = shared.is_some_and(|s| matches!(s.layout, SharedLayout::Affine4));
+    let slot = if q4 {
+        &JOINT_GATE_Q4
+    } else if shared.is_some() {
         &JOINT_GATE
     } else {
         &KERNEL
@@ -915,7 +1054,7 @@ pub(crate) fn routed_on(
     let mut shapes = vec![Shape::from([batch, topk, 1, n])];
     let mut dtypes = vec![x.dtype()];
     let (nr, sg) = (4, 2);
-    let routes = if let Some(shared) = combine {
+    let routes = if let Some(shared) = shared {
         args.extend(shared.projections.iter());
         shapes.extend([Shape::from([batch, n]), Shape::from([batch])]);
         dtypes.extend([x.dtype(); 2]);
@@ -927,15 +1066,21 @@ pub(crate) fn routed_on(
         let mut names = vec!["x", "indices", "gw", "gs", "gb", "uw", "us", "ub", "silu"];
         let mut outs = vec!["activation"];
         let mut source = String::new();
-        if combine.is_some() {
+        if shared.is_some() {
             names.extend([
                 "sgw", "sgs", "sgb", "suw", "sus", "sub", "srw", "srs", "srb",
             ]);
             outs.extend(["shared_act", "shared_prob"]);
-            source.push_str(include_str!("qwen4_m5_gateup_shared.metal"));
+            source.push_str(if q4 {
+                include_str!("qwen4_m5_gateup_shared_q4.metal")
+            } else {
+                include_str!("qwen4_m5_gateup_shared.metal")
+            });
         }
         source.push_str(include_str!("qwen4_m5_experts.metal"));
-        let name = if combine.is_some() {
+        let name = if q4 {
+            "ironmlx_qwen4_m5_joint_gate_up_q4"
+        } else if shared.is_some() {
             "ironmlx_qwen4_m5_joint_gate_up"
         } else {
             "ironmlx_qwen4_m5_expert_gate_up"
@@ -968,27 +1113,42 @@ pub(crate) fn routed_on(
     let act = outputs.take_at(0)?;
     if let Some(shared) = shared {
         static SLOT: OnceLock<MetalKernel> = OnceLock::new();
-        if SLOT.get().is_none() {
-            let kernel = MetalKernel::builder("ironmlx_qwen4_m5_joint_expert_down")
-                .inputs(&[
-                    "act", "ids", "scores", "w", "s", "bias", "shared", "prob", "sw", "ss", "sb",
-                    "residual", "gate",
-                ])
-                .outputs(&["y"])
-                .source(include_str!("qwen4_m5_joint_down.metal"))
-                .build()?;
-            let _ = SLOT.set(kernel);
+        static Q4: OnceLock<MetalKernel> = OnceLock::new();
+        let slot = if q4 { &Q4 } else { &SLOT };
+        if slot.get().is_none() {
+            let kernel = MetalKernel::builder(if q4 {
+                "ironmlx_qwen4_m5_joint_expert_down_q4"
+            } else {
+                "ironmlx_qwen4_m5_joint_expert_down"
+            })
+            .inputs(&[
+                "act", "ids", "scores", "w", "s", "bias", "shared", "prob", "sw", "ss", "sb",
+                "residual", "gate",
+            ])
+            .outputs(&["y"])
+            // Keep the oQ4e kernel source and template list byte-for-byte
+            // identical. Only the shared projection differs between layouts.
+            .source(
+                [
+                    include_str!("qwen4_m5_joint_down.metal"),
+                    if q4 {
+                        include_str!("qwen4_m5_joint_down_q4.metal")
+                    } else {
+                        include_str!("qwen4_m5_joint_down_q8.metal")
+                    },
+                    include_str!("qwen4_m5_joint_down_finish.metal"),
+                ]
+                .concat(),
+            )
+            .build()?;
+            let _ = slot.set(kernel);
         }
         let [sw, ss, sb] = &shared.down;
-        let (shared_act, shared_prob) = if combine.is_some() {
-            (outputs.take_at(0)?, outputs.take_at(0)?)
-        } else {
-            (shared.activation.clone(), shared.probability.clone())
-        };
+        let (shared_act, shared_prob) = (outputs.take_at(0)?, outputs.take_at(0)?);
         let hyper = shared.hyper.as_ref();
         let (residual, gate) = hyper.map(|[r, g]| (r, g)).unwrap_or((x, x));
         let streams = if hyper.is_some() { 4 } else { 1 };
-        let mut out = SLOT
+        let mut out = slot
             .get()
             .unwrap()
             .dispatch_builder()
@@ -1042,7 +1202,7 @@ pub(crate) fn routed_on(
 /// A resident linear-attention decoder block has no host dependencies once
 /// its recurrent and convolution states are inputs. Trace the entire residual
 /// branch so MLX can fuse the two hyper-connection boundaries.
-pub(super) struct LinearBlock(CompiledFn);
+pub(super) struct LinearBlock(CompiledFn, bool);
 
 impl LinearBlock {
     pub(super) fn new(
@@ -1050,6 +1210,7 @@ impl LinearBlock {
         delta: &Delta,
         mlp: &super::hyper::HyperConnection,
         experts: &Experts,
+        profile: Qwen4M5Profile,
     ) -> Result<Self> {
         let DeltaWeights::M5(delta) = &delta.weights else {
             bail!("expected Qwen4 M5 GDN")
@@ -1065,6 +1226,7 @@ impl LinearBlock {
                 let execute = || -> Result<Vec<Array>> {
                     let target = StreamOrDevice::Default;
                     let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+                    let _window = profile.window_scope();
                     let _linear = crate::nn::position_stable_linear::scope();
                     let _experts = moe_fast_path::scope();
                     let branch = attn
@@ -1073,7 +1235,7 @@ impl LinearBlock {
                         .branch_on(inputs[0], target)?;
                     let mut states = Delta::trace(
                         &*delta.lock().map_err(|_| anyhow::anyhow!("GDN poisoned"))?,
-                        &[&branch.input, inputs[1], inputs[2]],
+                        &[&[&branch.input], &inputs[1..]].concat(),
                     )?;
                     let branch = mlp
                         .lock()
@@ -1089,37 +1251,120 @@ impl LinearBlock {
             },
             ShapeMode::Fixed,
         )?;
-        Ok(Self(graph))
+        Ok(Self(graph, profile.window()))
     }
 
     pub(super) fn forward(
         &self,
         input: &Array,
         cache: &mut GatedDeltaCache,
-        mut capture: Option<&mut Vec<super::text_model::LayerSnapshot>>,
+        tree: &super::window_tree::WindowTree,
+        capture: Option<&mut Vec<super::text_model::LayerSnapshot>>,
     ) -> Result<Array> {
-        let count = input.shape().as_slice()[1] as usize;
-        let outputs =
-            self.0
-                .invoke_metal_block(&[input, cache.conv_state(), cache.recurrent_state()])?;
-        anyhow::ensure!(
-            outputs.len() == count * 2 + 1,
-            "invalid Qwen4 linear block graph outputs"
-        );
-        let mut outputs = outputs.into_iter();
-        let y = outputs.next().unwrap();
-        for _ in 0..count {
-            cache.advance(&[1])?;
-            cache.update_conv(outputs.next().unwrap());
-            cache.update_recurrent(outputs.next().unwrap());
-            if let Some(states) = &mut capture {
-                states.push(super::text_model::LayerSnapshot::Linear(
-                    cache.snapshot(),
-                    None,
-                ));
+        let outputs = self.run(input, cache, tree.array())?;
+        self.commit(&outputs, cache, tree, capture)?;
+        Ok(outputs.into_iter().next().expect("checked outputs"))
+    }
+
+    /// The streams after the layer, then the convolution state after each row
+    /// and what its recurrent state takes; `cache` is only read. `parents`
+    /// (`[rows]` i32) matters to the one-pass window alone, whose rows leave
+    /// the inputs of their replay and the state they start from, with the
+    /// cache's own pending replay taken in; other windows are chains that
+    /// leave each row's recurrent state beside its convolution.
+    pub(super) fn run(
+        &self,
+        input: &Array,
+        cache: &GatedDeltaCache,
+        parents: &Array,
+    ) -> Result<Vec<Array>> {
+        let rows = input.shape().as_slice()[1] as usize;
+        let replays = self.1 && rows > 1;
+        let kept;
+        let mut inputs = vec![input, cache.conv_state()];
+        match cache.pending_replay().filter(|_| replays) {
+            Some((state, replay)) => {
+                let mut list = vec![0; crate::nn::m5_window::ROWS as usize + 1];
+                anyhow::ensure!(
+                    replay.rows.len() < list.len(),
+                    "Qwen4 recurrent replay is longer than a window"
+                );
+                list[0] = replay.rows.len() as i32;
+                list[1..=replay.rows.len()].copy_from_slice(&replay.rows);
+                kept = Array::try_from((list.as_slice(), [list.len() as i32]))?;
+                inputs.extend([state, parents]);
+                inputs.extend(&replay.inputs);
+                inputs.push(&kept);
+            }
+            None => {
+                inputs.push(cache.recurrent_state());
+                if replays {
+                    inputs.push(parents);
+                }
             }
         }
-        Ok(y)
+        let took = usize::from(inputs.len() > 4);
+        let mut outputs = self.0.invoke_metal_block(&inputs)?;
+        anyhow::ensure!(
+            outputs.len()
+                == if replays {
+                    rows + 5 + took
+                } else {
+                    rows * 2 + 1
+                },
+            "invalid Qwen4 linear block graph outputs"
+        );
+        if replays && took == 0 {
+            outputs.push(cache.recurrent_state().clone());
+        }
+        Ok(outputs)
+    }
+
+    /// Leave `cache` after the last of `tree`'s rows, recording a snapshot
+    /// after each row's path. `outputs` are [`Self::run`]'s over those rows
+    /// and any number more.
+    pub(super) fn commit(
+        &self,
+        outputs: &[Array],
+        cache: &mut GatedDeltaCache,
+        tree: &super::window_tree::WindowTree,
+        mut capture: Option<&mut Vec<super::text_model::LayerSnapshot>>,
+    ) -> Result<()> {
+        let rows = tree.rows();
+        // One row alone has its state, which nothing needs to replay.
+        let replays = self.1 && outputs.len() > 3;
+        anyhow::ensure!(
+            outputs.len() > if replays { rows + 5 } else { rows * 2 },
+            "Qwen4 window states do not match its tree"
+        );
+        let base = cache.snapshot();
+        for (row, depth) in tree.depths().iter().enumerate() {
+            let last = row + 1 == rows;
+            let snapshot = if replays {
+                let tail = &outputs[outputs.len() - 5..];
+                cache.snapshot_after(
+                    outputs[1 + row].clone(),
+                    tail[4].clone(),
+                    crate::core::cache::gated_delta::RecurrentReplay {
+                        inputs: std::array::from_fn(|i| tail[i].clone()),
+                        rows: tree.path(row),
+                    },
+                )?
+            } else {
+                cache.restore(&base)?;
+                cache.advance(&[depth + 1])?;
+                cache.update_conv(outputs[1 + 2 * row].clone());
+                cache.update_recurrent(outputs[2 + 2 * row].clone());
+                cache.snapshot()
+            };
+            if last {
+                cache.restore(&snapshot)?;
+            }
+            if let Some(states) = &mut capture {
+                states.push(super::text_model::LayerSnapshot::Linear(snapshot, None));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1140,6 +1385,7 @@ impl BatchLinearBlock {
         delta: &Delta,
         mlp: &super::hyper::HyperConnection,
         experts: &Experts,
+        profile: Qwen4M5Profile,
     ) -> Result<Self> {
         let DeltaWeights::M5(delta) = &delta.weights else {
             bail!("expected Qwen4 M5 GDN")
@@ -1161,6 +1407,7 @@ impl BatchLinearBlock {
                     let execute = || -> Result<Vec<Array>> {
                         let target = StreamOrDevice::Default;
                         let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+                        let _window = profile.window_scope();
                         let _linear = crate::nn::position_stable_linear::scope();
                         let _experts = moe_fast_path::scope();
                         let branch = attn
@@ -1267,6 +1514,7 @@ impl WindowRowsLinearBlock {
         delta: &Delta,
         mlp: &super::hyper::HyperConnection,
         experts: &Experts,
+        profile: Qwen4M5Profile,
         rows: usize,
         seq: usize,
     ) -> Result<Self> {
@@ -1288,6 +1536,7 @@ impl WindowRowsLinearBlock {
                 let execute = || -> Result<Vec<Array>> {
                     let target = StreamOrDevice::Default;
                     let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+                    let _window = profile.window_scope();
                     let _linear = crate::nn::position_stable_linear::scope();
                     let _experts = moe_fast_path::scope();
                     let branch = attn
@@ -1382,23 +1631,45 @@ pub(super) fn hc_projection_on(
 ) -> Result<(Array, Array)> {
     use mlx::{Dtype, MetalKernel, Shape};
     use std::sync::OnceLock;
+    if let Some(tiles) = combined
+        .window_tiles()
+        .filter(|_| crate::nn::product_stable_qmm::window_armed())
+    {
+        if let Some(pair) = super::m5_window::hyper_down_on(x, tiles, target)? {
+            return Ok(pair);
+        }
+    }
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     let p = combined
         .quantized_parts()
         .context("expected quantized HC weights")?;
     let biases = p.biases.context("expected affine HC biases")?;
     anyhow::ensure!(x.dtype() == Dtype::Bfloat16, "expected BF16 HC activation");
-    if SLOT.get().is_none() {
-        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_hc_down")
+    static Q4: OnceLock<MetalKernel> = OnceLock::new();
+    let (slot, name, source) = if p.bits == 4 {
+        (
+            &Q4,
+            "ironmlx_qwen4_m5_hc_down_q4",
+            include_str!("qwen4_m5_hc_q4.metal"),
+        )
+    } else {
+        (
+            &SLOT,
+            "ironmlx_qwen4_m5_hc_down",
+            include_str!("qwen4_m5_hc.metal"),
+        )
+    };
+    if slot.get().is_none() {
+        let kernel = MetalKernel::builder(name)
             .inputs(&["x", "w", "sc", "bias"])
             .outputs(&["activated", "injection"])
-            .source(include_str!("qwen4_m5_hc.metal"))
+            .source(source)
             .build()?;
-        let _ = SLOT.set(kernel);
+        let _ = slot.set(kernel);
     }
     let seq = x.shape().as_slice()[1];
     let (nr, sg) = if seq == 3 { (2, 16) } else { (1, 4) };
-    let mut out = SLOT
+    let mut out = slot
         .get()
         .unwrap()
         .dispatch_builder()
@@ -1440,21 +1711,43 @@ pub(super) fn hc_mix_on(
 ) -> Result<Array> {
     use mlx::{MetalKernel, Shape};
     use std::sync::OnceLock;
+    if let Some(tiles) = up
+        .window_tiles()
+        .filter(|_| crate::nn::product_stable_qmm::window_armed())
+    {
+        if let Some(y) = super::m5_window::hyper_mix_on(x, tiles, normed, target)? {
+            return Ok(y);
+        }
+    }
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();
     let p = up
         .quantized_parts()
         .context("expected quantized HC up weights")?;
     let biases = p.biases.context("expected affine HC up biases")?;
-    if SLOT.get().is_none() {
-        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_hc_mix")
+    static Q4: OnceLock<MetalKernel> = OnceLock::new();
+    let (slot, name, source) = if p.bits == 4 {
+        (
+            &Q4,
+            "ironmlx_qwen4_m5_hc_mix_q4",
+            include_str!("qwen4_m5_hc_mix_q4.metal"),
+        )
+    } else {
+        (
+            &SLOT,
+            "ironmlx_qwen4_m5_hc_mix",
+            include_str!("qwen4_m5_hc_mix.metal"),
+        )
+    };
+    if slot.get().is_none() {
+        let kernel = MetalKernel::builder(name)
             .inputs(&["x", "w", "sc", "bias", "norm", "sig"])
             .outputs(&["y"])
-            .source(include_str!("qwen4_m5_hc_mix.metal"))
+            .source(source)
             .build()?;
-        let _ = SLOT.set(kernel);
+        let _ = slot.set(kernel);
     }
     let seq = x.shape().as_slice()[1];
-    let mut out = SLOT
+    let mut out = slot
         .get()
         .unwrap()
         .dispatch_builder()
@@ -1478,12 +1771,18 @@ pub(super) fn hc_mix_on(
     Ok(out.take_at(0)?)
 }
 
+/// Convolution inputs, normalized queries and keys, values and gates of up to
+/// eight positions of one request, or one position of up to four. With
+/// `parents` the positions form a tree: each reads its own path, and
+/// `conv_input` holds the convolution state after every row in turn instead of
+/// the state followed by the rows.
 pub(crate) fn gdn_prep_on(
     proj: &Array,
     state: &Array,
     weight: &Array,
     a_log: &Array,
     dt_bias: &Array,
+    parents: Option<&Array>,
     target: StreamOrDevice,
 ) -> Result<Option<crate::nn::gdn_prep::Prepared>> {
     use mlx::{Dtype, MetalKernel, Shape};
@@ -1491,7 +1790,9 @@ pub(crate) fn gdn_prep_on(
     let shape = proj.shape();
     // Up to four positions of one request, or one position of up to four.
     let (batch, seq) = match *shape.as_slice() {
-        [1, seq @ 1..=4, 12352] => (1, seq),
+        [1, seq, 12352] if (1..=crate::nn::product_stable_qmm::stable_rows()).contains(&seq) => {
+            (1, seq)
+        }
         [batch @ 2..=4, 1, 12352] => (batch, 1),
         _ => return Ok(None),
     };
@@ -1505,35 +1806,51 @@ pub(crate) fn gdn_prep_on(
     {
         return Ok(None);
     }
-    static SLOT: OnceLock<MetalKernel> = OnceLock::new();
-    if SLOT.get().is_none() {
-        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_gdn_prep")
-            .inputs(&["proj", "state", "w", "a_log", "dt_bias", "silu"])
+    static CHAIN: OnceLock<MetalKernel> = OnceLock::new();
+    static TREE: OnceLock<MetalKernel> = OnceLock::new();
+    let slot = if parents.is_some() { &TREE } else { &CHAIN };
+    if slot.get().is_none() {
+        let mut names = vec!["proj", "state", "w", "a_log", "dt_bias", "silu"];
+        let mut header = crate::nn::gdn_prep::HEADER.to_owned();
+        let name = if parents.is_some() {
+            names.push("parents");
+            header.insert_str(0, "#define IRON_WINDOW_TREE\n");
+            "ironmlx_qwen4_m5_gdn_tree_prep"
+        } else {
+            "ironmlx_qwen4_m5_gdn_prep"
+        };
+        let kernel = MetalKernel::builder(name)
+            .inputs(&names)
             .outputs(&["conv_input", "q", "k", "v", "g", "beta"])
-            .header(crate::nn::gdn_prep::HEADER)
+            .header(header)
             .source(include_str!("qwen4_m5_gdn.metal"))
             .build()?;
-        let _ = SLOT.set(kernel);
+        let _ = slot.set(kernel);
     }
-    let mut out = SLOT
+    let silu = activation_table(ActivationTable::Bf16Silu, target)?;
+    let mut inputs = vec![proj, state, weight, a_log, dt_bias, &silu];
+    inputs.extend(parents);
+    // One SIMD group per row and head where the rows are independent.
+    let split = if parents.is_some() { seq } else { 1 };
+    let conv_rows = if parents.is_some() { 3 * seq } else { 3 + seq };
+    // What the next window may replay keeps one shape whatever the width.
+    let held = if parents.is_some() {
+        crate::nn::m5_window::ROWS
+    } else {
+        seq
+    };
+    let mut out = slot
         .get()
         .unwrap()
         .dispatch_builder()
-        .inputs(&[
-            proj,
-            state,
-            weight,
-            a_log,
-            dt_bias,
-            &activation_table(ActivationTable::Bf16Silu, target)?,
-        ])
+        .inputs(&inputs)
         .output_shapes(&[
-            Shape::from([batch, 3 + seq, 8192]),
-            Shape::from([batch, seq, 16, 128]),
-            Shape::from([batch, seq, 16, 128]),
-            Shape::from([batch, seq, 32, 128]),
-            Shape::from([batch, seq, 32]),
-            Shape::from([batch, seq, 32]),
+            Shape::from([batch, conv_rows, 8192]),
+            Shape::from([batch, held, 16, 128]),
+            Shape::from([batch, held, 16, 128]),
+            Shape::from([batch, held, 32, 128]),
+            Shape::from([batch, held, 32]),
+            Shape::from([batch, held, 32]),
         ])
         .output_dtypes(&[
             Dtype::Bfloat16,
@@ -1552,8 +1869,9 @@ pub(crate) fn gdn_prep_on(
         .template_int("A_OFF", 12320)
         .template_int("S", seq)
         .template_int("HEADS", 2)
-        .grid(64, 32, batch)
-        .threadgroup(64, 1, 1)
+        .template_int("SPLIT", split)
+        .grid(64 * split, 32, batch)
+        .threadgroup(64 * split, 1, 1)
         .stream(target)
         .dispatch()?;
     let conv_input = out.take_at(0)?;
@@ -1682,6 +2000,85 @@ mod tests {
             .zip(&y)
             .filter(|(p, q)| p.to_bits() != q.to_bits())
             .count())
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn affine4_hyper_and_projection_match_single_rows() -> Result<()> {
+        use crate::models::flash_core::math as fm;
+        use crate::nn::Linear;
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        let target = StreamOrDevice::Default;
+        let linear = |n, k, seed| -> Result<Linear> {
+            let w = chunk_noise(&[n, k], seed, 0.04)?;
+            let parts = mlx::quantization::quantize(&w, Some(64), Some(4), "affine", None)?;
+            Ok(Linear::new_quant(
+                parts[0].clone(),
+                parts[1].clone(),
+                Some(parts[2].clone()),
+                None,
+                64,
+                4,
+            ))
+        };
+        let down = linear(260, 8192, 51)?;
+        let taps = down.split_quantized_outputs(&[256, 4], "HC test")?;
+        let up = linear(8192, 256, 52)?;
+        let out = linear(2048, 4096, 53)?;
+        let streams = fm::Scalar::new(4., Dtype::Bfloat16)?;
+        let two = fm::Scalar::new(2., Dtype::Bfloat16)?;
+        for m in [5, 37, 2048] {
+            let norm = chunk_noise(&[1, m, 8192], 42, 0.75)?;
+            let g = chunk_noise(&[1, m, 8192], 12, 2.5)?;
+            let projected = taps[1].forward_singleton_gather_on(&norm, target)?;
+            let expected_gate = fm::hc_injection_gate_on(&projected, &streams, &two, target)?;
+            let expected_mix = super::super::ordinary_hc::mix_projected(&g, &norm, target)?;
+            let (mixed, gate) = prefill_mix_injection_on(&g, &norm, &taps[1], target)?;
+            assert_eq!(differing(&expected_mix, &mixed)?, 0, "prefill mix M={m}");
+            assert_eq!(
+                differing(&expected_gate, &gate)?,
+                0,
+                "prefill injection M={m}"
+            );
+        }
+        for m in 1..=4 {
+            let x = chunk_noise(&[1, m, 8192], m as u64, 0.75)?;
+            let h = chunk_noise(&[1, m, 4096], m as u64 + 8, 0.25)?;
+            let (act, gate) = hc_projection_on(&x, &down, target)?;
+            let mixed = hc_mix_on(&act, &up, &x, target)?;
+            let tiled = tiled_q4_on(&h, &out.quantized_parts().unwrap(), target)?;
+            assert_eq!(tiled.is_some(), m > 1);
+            for j in 0..m {
+                let row =
+                    |a: &Array| a.slice(&[0, j, 0][..], &[1, j + 1, a.shape().as_slice()[2]][..]);
+                let v = row(&x)?;
+                let a = fm::hc_activate_on(&taps[0].forward_on(&v, target)?, &streams, target)?;
+                let g = fm::hc_injection_gate_on(
+                    &taps[1].forward_on(&v, target)?,
+                    &streams,
+                    &two,
+                    target,
+                )?;
+                let y = fm::hc_mix_on(&up.forward_on(&a, target)?, &v, 4, 2048, target)?;
+                assert_eq!(
+                    differing(&a, &row(&act)?)?,
+                    0,
+                    "HC activation M={m}, row={j}"
+                );
+                assert_eq!(differing(&g, &row(&gate)?)?, 0, "HC gate M={m}, row={j}");
+                assert_eq!(differing(&y, &row(&mixed)?)?, 0, "HC mix M={m}, row={j}");
+                if let Some(tiled) = &tiled {
+                    assert_eq!(
+                        differing(&out.forward_on(&row(&h)?, target)?, &row(tiled)?)?,
+                        0,
+                        "Q4 projection M={m}, row={j}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1865,10 +2262,18 @@ mod tests {
                 .map(|i| ((i * 13) % 53) as f32)
                 .collect::<Vec<_>>();
             let scores = Array::try_from((vals.as_slice(), [1, seq, blocks]))?;
-            let selected = select_blocks_on(&scores, offset, seq, 4, 512, StreamOrDevice::Default)?
-                .0
-                .reshape([-1])?
-                .to_vec::<i32>()?;
+            let selected = select_blocks_on(
+                &scores,
+                offset,
+                seq,
+                4,
+                512,
+                &Array::try_from((&[offset][..], [1]))?,
+                StreamOrDevice::Default,
+            )?
+            .0
+            .reshape([-1])?
+            .to_vec::<i32>()?;
             for pos in 0..seq {
                 // Past the radix limit, partitioned selection returns the
                 // same pages unordered; prefill rows keep logical order.
@@ -1897,8 +2302,15 @@ mod tests {
         let blocks = 16_384;
         let scores = mlx::ops::constructors::arange(0., f64::from(blocks), 1., Dtype::Float32)?
             .reshape([1, 1, blocks])?;
-        let (pages, bitmap) =
-            select_blocks_on(&scores, 65_535, 1, 4, 512, StreamOrDevice::Default)?;
+        let (pages, bitmap) = select_blocks_on(
+            &scores,
+            65_535,
+            1,
+            4,
+            512,
+            &Array::try_from((&[65_535][..], [1]))?,
+            StreamOrDevice::Default,
+        )?;
         assert!(bitmap.is_none());
         let mut actual = pages.reshape([-1])?.to_vec::<i32>()?;
         actual.sort_unstable();
@@ -1912,6 +2324,7 @@ mod tests {
             mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
         }
         let profile = Qwen4M5Profile {
+            window: false,
             enabled: true,
             mtp_tables: true,
             status: Qwen4M5Status::Enabled,
@@ -1962,6 +2375,39 @@ pub(super) fn prefill_mix_injection_on(
         .quantized_parts()
         .context("expected quantized HC injection")?;
     let bias = p.biases.context("expected affine HC injection")?;
+    if p.bits == 4 {
+        use mlx::{MetalKernel, Shape};
+        use std::sync::OnceLock;
+        static Q4: OnceLock<MetalKernel> = OnceLock::new();
+        if Q4.get().is_none() {
+            let kernel = MetalKernel::builder("ironmlx_qwen4_m5_prefill_mix_q4")
+                .inputs(&["gates", "norm", "w", "sc", "bias", "sig"])
+                .outputs(&["mixed", "injection"])
+                .source(include_str!("qwen4_m5_prefill_mix_q4.metal"))
+                .build()?;
+            let _ = Q4.set(kernel);
+        }
+        let seq = norm.shape().as_slice()[1];
+        let mut outputs = Q4
+            .get()
+            .unwrap()
+            .dispatch_builder()
+            .inputs(&[
+                gates,
+                norm,
+                p.weight,
+                p.scales,
+                bias,
+                &sigmoid_table(false, target)?,
+            ])
+            .output_shapes(&[Shape::from([1, seq, 2048]), Shape::from([1, seq, 4])])
+            .output_dtypes(&[norm.dtype(); 2])
+            .grid(256, seq, 1)
+            .threadgroup(256, 1, 1)
+            .stream(target)
+            .dispatch()?;
+        return Ok((outputs.take_at(0)?, outputs.take_at(0)?));
+    }
     prefill_mix_injection_arrays_on(gates, norm, p.weight, p.scales, bias, target)
 }
 

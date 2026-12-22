@@ -7,7 +7,9 @@ pub use super::flash_core::history;
 #[cfg(unix)]
 pub use super::flash_core::{cache, layer_state};
 pub mod hyper;
+mod layout;
 use super::flash_core::index_scores;
+pub(crate) use layout::{normalize_text, normalize_vision};
 pub mod math;
 #[cfg(unix)]
 mod model;
@@ -22,6 +24,8 @@ use super::flash_core::{paged_moe, paged_qsa};
 #[cfg(unix)]
 pub mod ple;
 pub use super::flash_core::ple_index;
+pub(crate) mod m5_rows;
+mod m5_window;
 #[cfg(unix)]
 pub mod ple_rows;
 pub(crate) mod qwen4_m5;
@@ -36,6 +40,7 @@ pub mod text_model;
 mod vision;
 #[cfg(unix)]
 mod weight_residency;
+mod window_tree;
 
 #[cfg(unix)]
 pub mod load_plan;
@@ -46,6 +51,8 @@ use super::flash_core::qsa_kernel;
 
 pub mod mtp;
 
+#[cfg(unix)]
+mod dflash2;
 mod draft_alignment;
 
 /// Most pixels a Qwen4 MoE input image keeps by default (8192 image tokens),

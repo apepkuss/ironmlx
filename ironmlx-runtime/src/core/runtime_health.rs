@@ -147,6 +147,7 @@ pub struct MtpHealthInfo {
 #[derive(Debug, Serialize)]
 pub struct DFlash2HealthInfo {
     pub enabled: bool,
+    pub supports_vision: bool,
     pub checkpoint_block_size: Option<usize>,
     pub block_size: Option<usize>,
     pub max_draft_tokens: usize,
@@ -449,6 +450,7 @@ impl DFlash2RaggedLinearCounters {
 #[derive(Clone)]
 pub struct DFlash2HealthConfig {
     enabled: bool,
+    supports_vision: bool,
     checkpoint_block_size: Option<usize>,
     block_size: Option<usize>,
     max_draft_tokens: usize,
@@ -511,6 +513,7 @@ impl DFlash2HealthConfig {
     pub fn disabled() -> Self {
         Self {
             enabled: false,
+            supports_vision: false,
             checkpoint_block_size: None,
             block_size: None,
             max_draft_tokens: 0,
@@ -570,6 +573,11 @@ impl DFlash2HealthConfig {
             prefix_cache_disk: DFlash2PrefixDiskCounters::default(),
             ragged_linear: DFlash2RaggedLinearCounters::default(),
         }
+    }
+
+    pub(crate) fn with_vision_support(mut self, supported: bool) -> Self {
+        self.supports_vision = supported;
+        self
     }
 
     pub fn with_prefix_cache_disk(mut self, prefix_cache_disk: DFlash2PrefixDiskCounters) -> Self {
@@ -641,6 +649,7 @@ impl DFlash2HealthConfig {
     ) -> Self {
         Self {
             enabled: true,
+            supports_vision: false,
             checkpoint_block_size: Some(checkpoint_block_size),
             block_size: Some(block_size),
             max_draft_tokens,
@@ -703,6 +712,7 @@ impl DFlash2HealthConfig {
     pub fn snapshot(&self) -> DFlash2HealthInfo {
         DFlash2HealthInfo {
             enabled: self.enabled,
+            supports_vision: self.supports_vision,
             checkpoint_block_size: self.checkpoint_block_size,
             block_size: self.block_size,
             max_draft_tokens: self.max_draft_tokens,
@@ -2084,6 +2094,7 @@ mod tests {
             prefix_cache_hit_tokens,
             runtime_usage,
         )
+        .with_vision_support(true)
         .with_ragged_linear(ragged_linear);
 
         // This test exercises the DFlash2 health projection only. Calling the
@@ -2110,6 +2121,8 @@ mod tests {
         assert_eq!(snapshot.draft_budget_changes, 3);
         assert_eq!(snapshot.current_draft_budget, 2);
         let json = serde_json::to_value(&snapshot).expect("DFlash2 health should serialize");
+        assert_eq!(json["supports_vision"], true);
+        assert!(!DFlash2HealthConfig::disabled().snapshot().supports_vision);
         assert_eq!(json["checkpoint_block_size"], 8);
         assert_eq!(json["block_size"], 4);
         assert_eq!(json["max_draft_tokens"], 3);

@@ -1216,6 +1216,27 @@ fn sample_rows_on_device(
     Ok(Some((tokens.to_vec::<u32>()?, keys)))
 }
 
+/// Resolve zero-temperature rows using the same penalty arithmetic and tie
+/// breaking as the ordinary scheduler, without advancing a random key.
+pub fn greedy_penalized_batch(
+    sampler: &Sampler,
+    logits: &Array,
+    histories: &[&[u32]],
+) -> Result<Vec<u32>> {
+    anyhow::ensure!(
+        sampler.temperature <= 0.0 && !sampler.is_pipelinable(),
+        "greedy_penalized_batch requires zero temperature and configured penalties"
+    );
+    let samplers = vec![sampler; histories.len()];
+    configured_distributions(&samplers, logits, histories)?
+        .into_iter()
+        .map(|row| match row.support.as_slice() {
+            [(token, _)] => Ok(*token),
+            _ => anyhow::bail!("expected a deterministic target token"),
+        })
+        .collect()
+}
+
 fn configured_distributions(
     samplers: &[&Sampler],
     logits: &Array,

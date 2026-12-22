@@ -15,6 +15,7 @@ pub struct Linear {
 #[derive(Default)]
 struct PreparedLayouts {
     m5_prepared: std::sync::OnceLock<super::m5_affine4::Prepared>,
+    window: std::sync::OnceLock<crate::nn::m5_window::WindowTiles>,
 }
 
 impl Linear {
@@ -112,6 +113,26 @@ impl Linear {
             output = mlx::ops::binary::add_on(&output, bias, target)?;
         }
         Ok(output)
+    }
+
+    /// Keep a tiled copy of this projection for a verification window's kernels.
+    /// Returns false when its layout has no window kernel.
+    pub(crate) fn prepare_window_tiles(&self, target: StreamOrDevice) -> Result<bool> {
+        let layouts = self.layouts.get_or_init(Default::default);
+        if layouts.window.get().is_none() {
+            let Some(parts) = self.quantized_parts() else {
+                return Ok(false);
+            };
+            let Some(tiles) = crate::nn::m5_window::WindowTiles::prepare(&parts, target)? else {
+                return Ok(false);
+            };
+            let _ = layouts.window.set(tiles);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn window_tiles(&self) -> Option<&crate::nn::m5_window::WindowTiles> {
+        self.layouts.get()?.window.get()
     }
 
     /// The arrays of the checkpoint layout this layer was built with
@@ -482,6 +503,13 @@ impl Linear {
     /// Stream-targeted forward pass.
     pub fn forward_on(&self, x: &Array, target: impl Into<StreamOrDevice>) -> Result<Array> {
         let target = target.into();
+        if super::product_stable_qmm::window_armed() {
+            if let Some(tiles) = self.window_tiles() {
+                if let Some(y) = crate::nn::m5_window::project_on(x, tiles, target)? {
+                    return Ok(y);
+                }
+            }
+        }
         if super::product_stable_qmm::q1_batch_armed() {
             if let Some(parts) = self.quantized_parts() {
                 if let Some(output) =
@@ -623,7 +651,7 @@ impl Linear {
         }
         if super::product_stable_qmm::q1_batch_armed()
             && batch == 1
-            && (2..=4).contains(&sequence)
+            && (2..=super::product_stable_qmm::stable_rows()).contains(&sequence)
             && self.out_features() == 256
             && self.in_features() == 2048
             && x.dtype() == mlx::Dtype::Bfloat16

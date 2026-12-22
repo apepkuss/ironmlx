@@ -10,6 +10,7 @@ use crate::core::generated_output::GeneratedOutputEvent;
 use crate::Result;
 
 const THINK_OPEN: &str = "<think>";
+const QWEN4_PREAMBLE: &str = "思考过程：\n";
 const THINK_CLOSE: &str = "</think>";
 const GEMMA_THOUGHT_OPEN: &str = "<|channel>thought\n";
 const GEMMA_CHANNEL_CLOSE: &str = "<channel|>";
@@ -271,7 +272,7 @@ impl NativeOutputDialect {
     /// Whether a response hides reasoning this dialect produced although the
     /// request disabled it (see [`Self::tool_grammar_keeps_reasoning`]).
     pub fn hides_disabled_reasoning(self) -> bool {
-        self.tool_grammar_keeps_reasoning()
+        matches!(self, Self::Inkling2 | Self::Qwen4)
     }
 
     /// Gemma, GLM, Inkling and Qwen4 use special reasoning delimiter
@@ -303,6 +304,7 @@ pub struct NativeOutputParser {
     trim_reasoning_prefix: bool,
     trim_text_prefix: bool,
     saw_reasoning: bool,
+    probe_qwen4_preamble: bool,
     inkling_header: bool,
     inkling_tool: bool,
 }
@@ -353,6 +355,8 @@ impl NativeOutputParser {
             trim_reasoning_prefix: false,
             trim_text_prefix: false,
             saw_reasoning: matches!(state, ChannelState::Reasoning),
+            probe_qwen4_preamble: config.dialect == NativeOutputDialect::Qwen4
+                && !config.reasoning_enabled,
             inkling_header: true,
             inkling_tool: false,
         }
@@ -364,10 +368,40 @@ impl NativeOutputParser {
             self.pending.len() <= MAX_PENDING_BYTES,
             "native output parser pending buffer exceeds {MAX_PENDING_BYTES} bytes"
         );
+        // Some disabled Qwen4 image replies omit <think>. A leading heading
+        // alone is ambiguous. Delay just these replies until a delimiter
+        // confirms the channel, or a clean end confirms ordinary text.
+        if self.probe_qwen4_preamble {
+            if QWEN4_PREAMBLE.starts_with(&self.pending) {
+                return Ok(Vec::new());
+            }
+            if self.pending.starts_with(QWEN4_PREAMBLE) {
+                let start = self
+                    .pending
+                    .len()
+                    .saturating_sub(delta.len() + THINK_CLOSE.len());
+                let tail = &self.pending[self.pending.ceil_char_boundary(start)..];
+                match (tail.find(THINK_OPEN), tail.find(THINK_CLOSE)) {
+                    (None, None) => return Ok(Vec::new()),
+                    (open, Some(close)) if open.is_none_or(|pos| close < pos) => {
+                        self.state = ChannelState::Reasoning;
+                        self.saw_reasoning = true;
+                    }
+                    _ => {}
+                }
+            }
+            self.probe_qwen4_preamble = false;
+        }
         self.advance(false)
     }
 
     pub fn finish(mut self, finish_reason: &'static str) -> Result<Vec<GeneratedOutputEvent>> {
+        if self.probe_qwen4_preamble
+            && self.pending.starts_with(QWEN4_PREAMBLE)
+            && finish_reason == "length"
+        {
+            return Ok(Vec::new());
+        }
         if self.dialect == NativeOutputDialect::Inkling2 && finish_reason == "length" {
             // A token budget may end inside a channel header or delimiter.
             // Emit only completed payload and keep partial control tokens private.
@@ -603,6 +637,7 @@ impl NativeOutputParser {
 
     pub fn is_reasoning(&self) -> bool {
         matches!(self.state, ChannelState::Reasoning)
+            || (self.probe_qwen4_preamble && self.pending.starts_with(QWEN4_PREAMBLE))
     }
 }
 
