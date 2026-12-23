@@ -1900,7 +1900,7 @@ fn confidence_verify(maximum: usize) -> Result<Option<(f32, usize)>> {
         per_mille <= 1000,
         "DFlash2 confidence verify threshold {per_mille} exceeds 1000 per mille"
     );
-    Ok((per_mille > 0 && maximum > 0).then(|| (per_mille as f32 / 1000.0, maximum)))
+    Ok((per_mille > 0 && maximum > 0).then_some((per_mille as f32 / 1000.0, maximum)))
 }
 
 /// Number of leading draft positions whose confidence (log-probability)
@@ -7656,7 +7656,7 @@ fn diagnostic_construction_cache(
         )
     });
     if remaining
-        .fetch_update(
+        .try_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |count| count.checked_sub(1),

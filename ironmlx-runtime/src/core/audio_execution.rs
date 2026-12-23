@@ -596,7 +596,7 @@ impl AudioRuntime {
                 self.inner
                     .counts
                     .queued
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                         (n < AUDIO_QUEUE_CAPACITY).then_some(n + 1)
                     })
                     .map_err(|_| AudioExecutionError::QueueFull)?;

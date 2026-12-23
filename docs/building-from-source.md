@@ -21,7 +21,7 @@ for the full statement.
 
 ## Build the App from source
 
-The build host needs full Xcode, CMake, Rust 1.94, `cargo-about 0.9.1`, and the
+The build host needs full Xcode, CMake, Rust 1.99, `cargo-about 0.9.1`, and the
 macOS 26.4 SDK/Metal toolchain. The following commands check out the pinned MLX
 commit and build a self-contained Release App:
 
@@ -178,8 +178,8 @@ opening a pull request:
 
 ```bash
 cargo fmt --all -- --check
-cargo +nightly fmt --all -- --check
-cargo +nightly clippy --locked --all-features --workspace -- -D warnings
+cargo +nightly-2026-12-23 fmt --all -- --check
+cargo +nightly-2026-12-23 clippy --locked --all-features --workspace -- -D warnings
 cargo build --locked --release
 cargo test --locked --all-features --workspace -- --test-threads=1
 swift test --package-path ironmlx-app --configuration release --no-parallel

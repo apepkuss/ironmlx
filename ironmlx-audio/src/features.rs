@@ -291,11 +291,13 @@ pub fn speaker_fbank(pcm: &PcmBuffer, control: &dyn SessionControl) -> Result<Fe
     for bin in 0..80 {
         let mean = result
             .values
-            .chunks_exact(80)
+            .as_chunks::<80>()
+            .0
+            .iter()
             .map(|row| row[bin])
             .sum::<f32>()
             / result.frames as f32;
-        for row in result.values.chunks_exact_mut(80) {
+        for row in result.values.as_chunks_mut::<80>().0.iter_mut() {
             row[bin] -= mean;
         }
     }
@@ -312,17 +314,21 @@ pub fn semantic_features(
     for bin in 0..80 {
         let mean = result
             .values
-            .chunks_exact(80)
+            .as_chunks::<80>()
+            .0
+            .iter()
             .map(|row| row[bin])
             .sum::<f32>()
             / result.frames as f32;
         let var = result
             .values
-            .chunks_exact(80)
+            .as_chunks::<80>()
+            .0
+            .iter()
             .map(|row| (row[bin] - mean).powi(2))
             .sum::<f32>()
             / (result.frames - 1) as f32;
-        for row in result.values.chunks_exact_mut(80) {
+        for row in result.values.as_chunks_mut::<80>().0.iter_mut() {
             row[bin] = (row[bin] - mean) / (var + 1e-7).sqrt();
         }
     }

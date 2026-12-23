@@ -69,7 +69,7 @@ jobs:
 
       - name: Install pinned build tools
         run: |
-          rustup toolchain install 1.94.0 --profile minimal
+          rustup toolchain install 1.99.0 --profile minimal
           cargo install --locked --features cli --version 0.9.1 cargo-about
 
       - name: Checkout immutable MLX source

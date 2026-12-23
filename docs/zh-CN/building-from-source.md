@@ -19,7 +19,7 @@ IronMLX 可以搜索和下载模型，但不拥有或重新授权模型权利。
 
 ## 从源码构建 App
 
-构建机需要完整 Xcode、CMake、Rust 1.94、`cargo-about 0.9.1`，以及可用的
+构建机需要完整 Xcode、CMake、Rust 1.99、`cargo-about 0.9.1`，以及可用的
 macOS 26.4 SDK/Metal 工具链。以下命令会检出项目锁定的 MLX commit，并生成
 自包含 Release App：
 
@@ -176,8 +176,8 @@ MODEL="$HOME/.ironmlx/models/<org>/<model>"
 
 ```bash
 cargo fmt --all -- --check
-cargo +nightly fmt --all -- --check
-cargo +nightly clippy --locked --all-features --workspace -- -D warnings
+cargo +nightly-2026-12-23 fmt --all -- --check
+cargo +nightly-2026-12-23 clippy --locked --all-features --workspace -- -D warnings
 cargo build --locked --release
 cargo test --locked --all-features --workspace -- --test-threads=1
 swift test --package-path ironmlx-app --configuration release --no-parallel

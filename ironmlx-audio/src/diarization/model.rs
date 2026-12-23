@@ -406,9 +406,9 @@ impl NemotronDiarization {
         let low = ops::mean(&high.reshape([1, (len / 8) as i32, 8, 8])?, 2, false)?;
         let output = slice(&high, (c + f) * 8, (c + f) * 8 + central)?
             .to_vec::<f32>()?
-            .chunks_exact(8)
-            .map(|v| v.try_into().unwrap())
-            .collect();
+            .as_chunks::<8>()
+            .0
+            .to_vec();
         let n = central.div_ceil(8);
         state.fifo = ops::concatenate(&[&state.fifo, &slice(&chunk, 0, n)?], 1)?;
         state.fifo_predictions = slice(&low, c, c + f + n)?;

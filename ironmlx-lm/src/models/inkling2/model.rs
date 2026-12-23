@@ -858,8 +858,10 @@ impl DFlash2Target for Inkling2Model {
                 );
                 let accepted = i32::try_from(accepted)?;
                 for (layers, (snapshots, input)) in cache
-                    .chunks_exact_mut(2)
-                    .zip(before.chunks_exact(2).zip(inputs))
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(before.as_chunks::<2>().0.iter().zip(inputs))
                 {
                     let [LayerCache::Full(kv), LayerCache::Linear(conv)] = layers else {
                         anyhow::bail!("Inkling verify cache must alternate KV and convolution");

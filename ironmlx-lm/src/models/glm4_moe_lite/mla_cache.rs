@@ -118,9 +118,7 @@ impl MlaLatentCache {
     pub fn reset(&mut self) -> Result<()> {
         self.c_kv = None;
         self.k_pe = None;
-        for o in &mut self.offsets {
-            *o = 0;
-        }
+        self.offsets.fill(0);
         Ok(())
     }
 

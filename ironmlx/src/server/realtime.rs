@@ -508,8 +508,10 @@ impl Turn {
         }
         self.audio.extend(
             bytes
-                .chunks_exact(2)
-                .map(|v| f32::from(i16::from_le_bytes([v[0], v[1]])) / 32768.),
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| f32::from(i16::from_le_bytes(*v)) / 32768.),
         );
         Ok(())
     }

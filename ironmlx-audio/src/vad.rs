@@ -76,16 +76,18 @@ impl VoiceDetector {
 
     pub fn push(&mut self, bytes: &[u8]) -> Vec<VadFrame> {
         let mut events = Vec::new();
-        for sample in bytes.chunks_exact(2) {
-            self.carry.push(i16::from_le_bytes([sample[0], sample[1]]));
+        for sample in bytes.as_chunks::<2>().0.iter() {
+            self.carry.push(i16::from_le_bytes(*sample));
             if self.carry.len() != FRAME {
                 continue;
             }
             let mut downsampled = [0i16; 256];
             for (input, output) in self
                 .carry
-                .chunks_exact(3)
-                .zip(downsampled.chunks_exact_mut(2))
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(downsampled.as_chunks_mut::<2>().0.iter_mut())
             {
                 output[0] = ((2 * i32::from(input[0]) + i32::from(input[1])) / 3) as i16;
                 output[1] = ((i32::from(input[1]) + 2 * i32::from(input[2])) / 3) as i16;

@@ -195,7 +195,7 @@ fn real_tokenizer_enforces_structured_output_and_auto_tool_union() {
         })
     });
     let mut events = Vec::new();
-    let mut push_text = |parser: &mut ToolCallParser, text: &str, events: &mut Vec<_>| {
+    let push_text = |parser: &mut ToolCallParser, text: &str, events: &mut Vec<_>| {
         events.extend(parser.push(text).expect("parse structured token"));
     };
     for token in framed_tokens {

@@ -29,7 +29,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUST_NIGHTLY_TOOLCHAIN: nightly-2026-05-18
+  RUST_NIGHTLY_TOOLCHAIN: nightly-2026-12-23
 
 jobs:
   changes:
@@ -220,7 +220,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.94.0 --profile minimal --component clippy,rustfmt
+          rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
           rustc --version --verbose
 
       - name: Verify product version and publication boundary
@@ -377,7 +377,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.94.0 --profile minimal --component clippy,rustfmt
+          rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
           rustup toolchain install "$RUST_NIGHTLY_TOOLCHAIN" --profile minimal --component clippy,rustfmt
           rustc --version --verbose
           rustc "+$RUST_NIGHTLY_TOOLCHAIN" --version --verbose
@@ -449,7 +449,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.94.0 --profile minimal --component clippy,rustfmt
+          rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
           rustc --version --verbose
 
       - name: Prepare pinned MLX
@@ -507,7 +507,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.94.0 --profile minimal --component clippy,rustfmt
+          rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
           rustc --version --verbose
 
       - name: Prepare pinned MLX

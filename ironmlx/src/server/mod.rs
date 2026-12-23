@@ -3,6 +3,9 @@
 //! `serve()` owns the model behind a Mutex; concurrent requests serialize
 //! waiting for the lock (P4 contract — multi-stream scheduler is P8b).
 
+// Handlers return the finished HTTP error response as their `Err` value.
+#![allow(clippy::result_large_err)]
+
 #[cfg(test)]
 use std::sync::Arc;
 

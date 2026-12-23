@@ -1453,7 +1453,7 @@ impl AsyncPrefixStoreQueue {
         // count against the limit here; nothing larger than it is taken
         // unless the queue holds no bytes at all.
         let oversize = self.0.counters.oversize_bytes.load(Ordering::Acquire);
-        let reserved = self.0.counters.pending_bytes.fetch_update(
+        let reserved = self.0.counters.pending_bytes.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |current| {

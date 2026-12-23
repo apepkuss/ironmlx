@@ -1474,12 +1474,8 @@ impl KVCache {
 
     /// Reset every row's offset to 0; retains allocated buffers for reuse.
     pub fn reset(&mut self) {
-        for o in &mut self.offsets {
-            *o = 0;
-        }
-        for base in &mut self.bases {
-            *base = 0;
-        }
+        self.offsets.fill(0);
+        self.bases.fill(0);
         self.clear_prefix_lineage();
         if let Some(tq) = &mut self.turboquant {
             tq.clear();
@@ -2225,10 +2221,7 @@ impl KVCache {
             .map(|(o, n)| o + n)
             .max()
             .unwrap_or(0);
-        if max_off_after > self.cap {
-            return false;
-        }
-        true
+        max_off_after <= self.cap
     }
 
     fn supports_paged_prefill_attention(

@@ -67,8 +67,10 @@ impl Resampler {
     fn push(&mut self, bytes: &[u8]) -> Result<Vec<f32>, String> {
         self.samples.extend(
             bytes
-                .chunks_exact(2)
-                .map(|v| f32::from(i16::from_le_bytes([v[0], v[1]])) / 32768.),
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| f32::from(i16::from_le_bytes(*v)) / 32768.),
         );
         self.received += bytes.len() / 2;
         let stable = self.received.saturating_sub(12) / 3 * 2;

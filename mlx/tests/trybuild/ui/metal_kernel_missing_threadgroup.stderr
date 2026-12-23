@@ -13,5 +13,4 @@ error[E0599]: no method named `dispatch` found for struct `DispatchBuilder<Set, 
    | |_________|
    |
    |
-   = note: the method was found for
-           - `DispatchBuilder<Set, Set, Set, Set, Set>`
+   = note: the method was found for `DispatchBuilder<Set, Set, Set, Set, Set>`

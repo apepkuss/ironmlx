@@ -69,7 +69,7 @@ fn diagnostic_first_token_failure() -> bool {
                     .unwrap_or(0),
             )
         })
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
             count.checked_sub(1)
         })
         .is_ok()

@@ -829,7 +829,7 @@ mod tests {
     fn the_kv_precision_choice_follows_the_architecture() {
         let root = std::env::temp_dir().join(format!("ironmlx-kv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let mut option = |model_type: &str| {
+        let option = |model_type: &str| {
             let config = serde_json::json!({ "model_type": model_type });
             std::fs::write(root.join("config.json"), config.to_string()).unwrap();
             kv_precision_option(&root).unwrap()

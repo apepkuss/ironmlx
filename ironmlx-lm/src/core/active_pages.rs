@@ -256,7 +256,7 @@ impl ActivePagesPool {
         }
         self.stats
             .disk_bytes
-            .fetch_update(Relaxed, Relaxed, |n| {
+            .try_update(Relaxed, Relaxed, |n| {
                 n.checked_add(bytes)
                     .filter(|n| *n <= self.config.disk_bytes)
             })

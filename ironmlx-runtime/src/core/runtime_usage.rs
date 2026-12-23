@@ -590,7 +590,7 @@ impl ModelRuntimeRequestTracker {
                 p.concurrency,
                 ttft.as_secs_f64() * 1000.,
                 (decode_tokens > 0)
-                    .then(|| decode_duration.as_secs_f64() * 1000. / decode_tokens as f64),
+                    .then_some(decode_duration.as_secs_f64() * 1000. / decode_tokens as f64),
                 overlapped,
                 self.counters
                     .prefix_cache_hit_tokens
@@ -657,7 +657,7 @@ fn prune_performance_samples(samples: &mut VecDeque<ModelRuntimePerformanceSampl
 }
 
 fn tokens_per_second(tokens: u64, duration: Duration) -> Option<f64> {
-    (tokens > 0 && !duration.is_zero()).then(|| tokens as f64 / duration.as_secs_f64())
+    (tokens > 0 && !duration.is_zero()).then_some(tokens as f64 / duration.as_secs_f64())
 }
 
 fn median(values: impl Iterator<Item = f64>) -> Option<f64> {

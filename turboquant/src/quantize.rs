@@ -205,8 +205,10 @@ fn l2_norm(x: &[f32]) -> f32 {
 
 fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(2)
-        .map(|chunk| bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32())
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| bf16::from_le_bytes(*chunk).to_f32())
         .collect()
 }
 

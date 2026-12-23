@@ -305,7 +305,7 @@ fn preprocess_impl(
     let resized = crate::core::image_resample::resize_rgb(img.as_raw(), orig_w, orig_h, w2, h2);
     let plane = (h2 * w2) as usize;
     let mut chw = vec![0.0_f32; 3 * plane];
-    for (i, p) in resized.chunks_exact(3).enumerate() {
+    for (i, p) in resized.as_chunks::<3>().0.iter().enumerate() {
         let n = if numpy_rescale {
             std::array::from_fn(|channel| {
                 (p[channel] as f32 * (1.0_f32 / 255.0) - IMAGE_MEAN[channel]) / IMAGE_STD[channel]

@@ -55,7 +55,9 @@ impl ResidentPle {
                             n * stride,
                         )?;
                         for (dst, src) in data[start * 72..]
-                            .chunks_exact_mut(72)
+                            .as_chunks_mut::<72>()
+                            .0
+                            .iter_mut()
                             .zip(column.chunks_exact(stride))
                         {
                             dst[offset..offset + stride].copy_from_slice(src);
@@ -83,7 +85,7 @@ impl ResidentPle {
         let shard_rows = usize::try_from(rows / 128)?;
         let slab_rows = shard_rows * 8;
         let mut slabs = Vec::with_capacity(SLABS);
-        for group in shards.chunks_exact(8) {
+        for group in shards.as_chunks::<8>().0.iter() {
             let mut packed = vec![
                 0u8;
                 slab_rows
@@ -110,7 +112,9 @@ impl ResidentPle {
                     let s = read("scales", PARAMS)?;
                     let b = read("biases", PARAMS)?;
                     for (i, row) in dst[start * ROW_BYTES..(start + n) * ROW_BYTES]
-                        .chunks_exact_mut(ROW_BYTES)
+                        .as_chunks_mut::<ROW_BYTES>()
+                        .0
+                        .iter_mut()
                         .enumerate()
                     {
                         row[..CODES].copy_from_slice(&w[i * CODES..(i + 1) * CODES]);

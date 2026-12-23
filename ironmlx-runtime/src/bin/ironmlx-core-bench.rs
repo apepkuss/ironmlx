@@ -493,7 +493,7 @@ impl From<MtpSpeculativeStats> for MtpRecordStats {
             draft_budget_reductions: stats.draft_budget_reductions,
             draft_budget_increases: stats.draft_budget_increases,
             acceptance_rate: (stats.drafted_tokens > 0)
-                .then(|| stats.accepted_draft_tokens as f64 / stats.drafted_tokens as f64),
+                .then_some(stats.accepted_draft_tokens as f64 / stats.drafted_tokens as f64),
             draft_forward_us: stats.draft_forward_us,
             verify_forward_us: stats.verify_forward_us,
             projection_us: stats.projection_us,

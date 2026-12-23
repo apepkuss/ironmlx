@@ -223,7 +223,8 @@ fn aggregate(t: u64, window_ms: u64, children: &[HistoryPoint]) -> HistoryPoint 
 }
 
 fn set_latency_fields(point: &mut HistoryPoint) {
-    point.ttft_ms = (point.first_tokens > 0).then(|| point.ttft_sum_ms / point.first_tokens as f64);
+    point.ttft_ms =
+        (point.first_tokens > 0).then_some(point.ttft_sum_ms / point.first_tokens as f64);
 }
 
 struct Inner {

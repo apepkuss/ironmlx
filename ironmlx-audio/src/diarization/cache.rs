@@ -11,7 +11,7 @@ pub(super) fn compress(
     let probabilities = probabilities.to_vec::<f32>()?;
     let mut scores = vec![[f32::NEG_INFINITY; 8]; n];
     let mut positive = [0usize; 8];
-    for (i, p) in probabilities.chunks_exact(8).enumerate() {
+    for (i, p) in probabilities.as_chunks::<8>().0.iter().enumerate() {
         let sum = p.iter().map(|v| (1. - v).max(0.25).ln()).sum::<f32>();
         for s in 0..8 {
             if p[s] > 0.5 {
