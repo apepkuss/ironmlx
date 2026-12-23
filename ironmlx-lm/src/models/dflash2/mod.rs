@@ -29,6 +29,15 @@ use crate::Result;
 
 const DFLASH2_DRAFT_QUANT_GROUP_SIZE: i32 = 64;
 
+/// Whether a target cache of `cap` tokens suits a model of `max_positions`.
+/// A context may fill every position, and its last verify window still writes
+/// a whole window past the committed tokens before the rejected rows are
+/// rolled back, so the capacity may exceed the positions by one window.
+pub fn cache_capacity_fits(cap: i32, max_positions: u32) -> bool {
+    let window = DFlash2DraftTree::MAX_NODES as i64 + 1;
+    cap > 0 && i64::from(cap) <= i64::from(max_positions) + window
+}
+
 /// tf-v1 tree proposal profile (M5 profile setting
 /// `IRONMLX_EXPERIMENTAL_DFLASH2_TREE_PROFILE=tf-v1`).
 pub fn experimental_tree_profile() -> bool {

@@ -9709,6 +9709,31 @@ mod tests {
         plan.start_session().expect("start constraint")
     }
 
+    /// A prompt whose output budget was cut to the room left fills the
+    /// model's context exactly; its cache still has to be accepted.
+    #[test]
+    fn a_full_context_leaves_room_for_the_last_verify_window() {
+        use ironmlx_lm::models::dflash2::cache_capacity_fits;
+        const POSITIONS: u32 = 1_048_576;
+        for (block_size, tree_max_nodes) in [(8, 0), (8, 15), (2, 0)] {
+            let cap = |prompt| {
+                i32::try_from(dflash2_target_cache_tokens(
+                    prompt,
+                    150,
+                    block_size,
+                    tree_max_nodes,
+                ))
+                .unwrap()
+            };
+            assert!(cache_capacity_fits(
+                cap(POSITIONS as usize - 150),
+                POSITIONS
+            ));
+            assert!(!cache_capacity_fits(cap(POSITIONS as usize), POSITIONS));
+        }
+        assert!(!cache_capacity_fits(0, POSITIONS));
+    }
+
     #[test]
     fn target_cache_holds_a_full_verify_window_at_the_output_tail() {
         // The fixed-256 preflight failure: code-1 (62 prompt tokens) with a

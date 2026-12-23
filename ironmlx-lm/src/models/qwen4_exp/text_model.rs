@@ -453,7 +453,7 @@ impl FlashTextModel {
     pub fn new_cache(&self, cap: i32) -> Result<FlashCache> {
         let cfg = &self.config;
         ensure!(
-            cap > 0 && cap as u32 <= cfg.max_position_embeddings,
+            crate::models::dflash2::cache_capacity_fits(cap, cfg.max_position_embeddings),
             "invalid Flash context capacity"
         );
         let mut layers = Vec::new();
