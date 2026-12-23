@@ -7,6 +7,7 @@ use ironmlx_lm::core::cache::prefix_payload::{
     PagedPrefixEntry, PagedPrefixKeySpec, PrefixTensorSpec,
 };
 use mlx::{Array, Dtype};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs::File, io::Write, path::Path, sync::Arc};
 
@@ -50,6 +51,40 @@ pub(crate) struct FrozenTensor {
     name: String,
     spec: PrefixTensorSpec,
     array: HeldArray,
+    /// `(axis, rows)` of a tensor that only gains rows as its prefix grows.
+    growing: Option<(usize, i32)>,
+}
+/// Rows `start..stop` of a growing tensor, as one file holds them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RowRange {
+    pub name: String,
+    pub start: i32,
+    pub stop: i32,
+}
+/// A growing tensor of an entry whose rows are in shared files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GrowingTensor {
+    pub name: String,
+    pub axis: usize,
+    /// The whole tensor's shape; what lies past the stored rows is zero.
+    pub shape: Vec<i32>,
+    pub rows: i32,
+    /// The safetensors name of its type.
+    pub dtype: String,
+}
+impl GrowingTensor {
+    pub fn dtype(&self) -> Result<Dtype> {
+        [
+            Dtype::Uint8,
+            Dtype::Int32,
+            Dtype::Bfloat16,
+            Dtype::Float16,
+            Dtype::Float32,
+        ]
+        .into_iter()
+        .find(|&dtype| dtype_name(dtype).is_ok_and(|name| name == self.dtype))
+        .with_context(|| format!("unknown prefix tensor type {}", self.dtype))
+    }
 }
 /// A complete prefix entry, frozen for a background write: its tensors are
 /// [`HeldArray`]s sharing the entry's buffers.
@@ -84,11 +119,13 @@ impl FrozenPrefix {
     ) -> Result<Arc<Self>> {
         control.check(0)?;
         let arrays = super::prefix_store::entry_tensors(entry);
+        let growing = super::prefix_store::growing_tensors(&spec, entry)?;
         let mut tensors = Vec::with_capacity(arrays.len());
         for (name, array) in sorted(arrays) {
             control.check(0)?;
             let array = HeldArray::new(&array)?;
             tensors.push(FrozenTensor {
+                growing: growing.get(&name).copied(),
                 name,
                 spec: PrefixTensorSpec::from_array(&array.0),
                 array,
@@ -120,13 +157,90 @@ impl FrozenPrefix {
         }
         super::prefix_store::entry_from_tensors(&self.spec, &mut arrays)
     }
+    /// The tensors whose rows [`Self::write_rows`] writes.
+    pub fn growing(&self) -> Vec<GrowingTensor> {
+        self.tensors
+            .iter()
+            .filter_map(|t| {
+                let (axis, rows) = t.growing?;
+                Some(GrowingTensor {
+                    name: t.name.clone(),
+                    axis,
+                    shape: t.spec.shape.clone(),
+                    rows,
+                    dtype: dtype_name(t.spec.dtype).ok()?.to_owned(),
+                })
+            })
+            .collect()
+    }
+    /// Write `ranges` of the growing tensors and return the file's digest.
+    /// The file depends on nothing but the rows, so equal rows give equal
+    /// digests whichever prefix they are taken from.
+    pub fn write_rows(
+        &self,
+        path: &Path,
+        ranges: &[RowRange],
+        control: &WriteControl<'_>,
+    ) -> Result<String> {
+        self.stream_rows(Some(path), ranges, control)
+    }
+    /// The digest [`Self::write_rows`] would return, writing nothing.
+    pub fn digest_rows(&self, ranges: &[RowRange], control: &WriteControl<'_>) -> Result<String> {
+        self.stream_rows(None, ranges, control)
+    }
+    fn stream_rows(
+        &self,
+        path: Option<&Path>,
+        ranges: &[RowRange],
+        control: &WriteControl<'_>,
+    ) -> Result<String> {
+        let mut specs = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let tensor = self
+                .tensors
+                .iter()
+                .find(|t| t.name == range.name)
+                .context("prefix rows of an unknown tensor")?;
+            let (axis, rows) = tensor.growing.context("prefix rows of a fixed tensor")?;
+            ensure!(
+                0 <= range.start && range.start < range.stop && range.stop <= rows,
+                "prefix rows {}..{} of {} exceed {rows}",
+                range.start,
+                range.stop,
+                range.name
+            );
+            let mut spec = tensor.spec.clone();
+            spec.shape[axis] = range.stop - range.start;
+            specs.push((tensor, axis, spec));
+        }
+        let views: Vec<_> = ranges
+            .iter()
+            .zip(&specs)
+            .map(|(range, (tensor, axis, spec))| {
+                (
+                    range.name.as_str(),
+                    spec,
+                    Source::Rows {
+                        held: &tensor.array,
+                        shape: &tensor.spec.shape,
+                        axis: *axis,
+                        start: range.start,
+                        stop: range.stop,
+                    },
+                )
+            })
+            .collect();
+        write_tensors(path, None, &views, control)
+    }
+    /// Write every tensor but the growing ones.
     pub fn write(&self, path: &Path, control: &WriteControl<'_>) -> Result<String> {
         let views: Vec<_> = self
             .tensors
             .iter()
+            .filter(|t| t.growing.is_none())
             .map(|t| (t.name.as_str(), &t.spec, Source::Held(&t.array)))
             .collect();
-        write_tensors(path, &self.spec, &views, control)
+        write_tensors(Some(path), Some(&self.spec), &views, control)
     }
 }
 fn sorted(arrays: HashMap<String, Array>) -> Vec<(String, Array)> {
@@ -137,6 +251,14 @@ fn sorted(arrays: HashMap<String, Array>) -> Vec<(String, Array)> {
 enum Source<'a> {
     Array(&'a Array),
     Held(&'a HeldArray),
+    /// Rows `start..stop` along `axis` of an array of `shape`.
+    Rows {
+        held: &'a HeldArray,
+        shape: &'a [i32],
+        axis: usize,
+        start: i32,
+        stop: i32,
+    },
 }
 pub(crate) fn write_entry(
     path: &Path,
@@ -154,7 +276,7 @@ pub(crate) fn write_entry(
         .zip(&specs)
         .map(|((n, a), s)| (n.as_str(), s, Source::Array(a)))
         .collect();
-    write_tensors(path, spec, &views, control)
+    write_tensors(Some(path), Some(spec), &views, control)
 }
 fn dtype_name(dtype: Dtype) -> Result<&'static str> {
     Ok(match dtype {
@@ -174,9 +296,11 @@ fn dtype_name(dtype: Dtype) -> Result<&'static str> {
         _ => anyhow::bail!("unsupported streamed prefix dtype {dtype}"),
     })
 }
+/// Stream `tensors` as safetensors to `path`, or nowhere, and return the
+/// digest of the bytes. `spec` names the entry in the file's metadata.
 fn write_tensors(
-    path: &Path,
-    spec: &PagedPrefixKeySpec,
+    path: Option<&Path>,
+    spec: Option<&PagedPrefixKeySpec>,
     tensors: &[(&str, &PrefixTensorSpec, Source<'_>)],
     control: &WriteControl<'_>,
 ) -> Result<String> {
@@ -186,7 +310,9 @@ fn write_tensors(
     );
     ensure!(control.chunk_bytes > 0, "empty prefix write buffer");
     let mut header = serde_json::Map::new();
-    header.insert("__metadata__".into(), serde_json::json!({"ironmlx.prefix_cache.key":super::prefix_store::PagedPrefixStore::key_for(spec),"ironmlx.prefix_cache.schema_version":super::prefix_store::SCHEMA_VERSION.to_string()}));
+    if let Some(spec) = spec {
+        header.insert("__metadata__".into(), serde_json::json!({"ironmlx.prefix_cache.key":super::prefix_store::PagedPrefixStore::key_for(spec),"ironmlx.prefix_cache.schema_version":super::prefix_store::SCHEMA_VERSION.to_string()}));
+    }
     let mut offset = 0usize;
     for (name, tensor, _) in tensors {
         let size = tensor
@@ -205,9 +331,9 @@ fn write_tensors(
         header.push(b' ');
     }
     control.check(0)?;
-    let mut file = File::create(path)?;
+    let mut file = path.map(File::create).transpose()?;
     #[cfg(target_os = "macos")]
-    {
+    if let Some(file) = &file {
         use std::os::fd::AsRawFd;
         ensure!(
             unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } != -1,
@@ -218,7 +344,9 @@ fn write_tensors(
     let mut hash = Sha256::new();
     let mut write = |bytes: &[u8]| -> Result<()> {
         control.check(bytes.len())?;
-        file.write_all(bytes)?;
+        if let Some(file) = &mut file {
+            file.write_all(bytes)?;
+        }
         hash.update(bytes);
         Ok(())
     };
@@ -226,17 +354,40 @@ fn write_tensors(
     write(&header)?;
     // One reusable IO buffer, never a full-record CPU serialization buffer.
     let mut scratch = vec![0u8; control.chunk_bytes.min(offset.max(1))];
-    let mut copy_out = |array: &Array, len: usize| -> Result<()> {
+    let mut copy_out = |array: &Array, from: usize, len: usize| -> Result<()> {
         for start in (0..len).step_by(scratch.len()) {
             let n = (len - start).min(scratch.len());
-            array.read_bytes_into(start, &mut scratch[..n])?;
+            array.read_bytes_into(from + start, &mut scratch[..n])?;
             write(&scratch[..n])?;
         }
         Ok(())
     };
     for (_, _, source) in tensors {
         match source {
-            Source::Held(held) => copy_out(&held.0, held.nbytes()?)?,
+            Source::Held(held) => copy_out(&held.0, 0, held.nbytes()?)?,
+            Source::Rows {
+                held,
+                shape,
+                axis,
+                start,
+                stop,
+            } => {
+                // `HeldArray` is row-contiguous: each index of the axes
+                // before `axis` holds one run of rows.
+                let dims = shape
+                    .iter()
+                    .map(|&d| usize::try_from(d))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let row = dims[axis + 1..].iter().product::<usize>() * held.0.dtype().byte_size();
+                let (start, stop) = (usize::try_from(*start)?, usize::try_from(*stop)?);
+                for outer in 0..dims[..*axis].iter().product() {
+                    copy_out(
+                        &held.0,
+                        (outer * dims[*axis] + start) * row,
+                        (stop - start) * row,
+                    )?;
+                }
+            }
             Source::Array(array) => {
                 control.check(0)?;
                 let compact = array.contiguous(false)?;
@@ -245,7 +396,7 @@ fn write_tensors(
                     .size()
                     .checked_mul(compact.dtype().byte_size())
                     .context("prefix tensor bytes overflow")?;
-                copy_out(&compact, len)?;
+                copy_out(&compact, 0, len)?;
             }
         }
     }

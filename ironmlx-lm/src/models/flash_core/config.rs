@@ -97,6 +97,18 @@ impl FlashTextConfig {
         }
     }
 
+    /// What keeping the layers' keys and values as packed 8-bit rows takes
+    /// off a stored token.
+    pub(crate) fn packed_kv_saved_bytes_per_token(&self) -> usize {
+        use super::kv_pack::{PACKED_ROW, ROW};
+        let sparse = self
+            .layer_types
+            .iter()
+            .filter(|t| t.as_str() != "linear_attention")
+            .count();
+        sparse * 2 * self.num_key_value_heads as usize * (2 * ROW - PACKED_ROW) as usize
+    }
+
     /// Parse a checkpoint `config.json` whose root and text `model_type` are
     /// the ones the calling model expects.
     pub fn parse(

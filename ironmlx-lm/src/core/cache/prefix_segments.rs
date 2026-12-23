@@ -134,14 +134,20 @@ pub fn prefix_segment_layout(spec: &PagedPrefixKeySpec) -> PrefixSegmentLayout {
     for layer in &spec.main_layers {
         // Paged tensors are [pages, H, block, D]; the page count is the
         // length dimension. Dense, TurboQuant and MLA tensors carry the
-        // token count on axis 2. Linear states have no length dimension.
+        // token count on axis 2. Linear states have no length dimension. A
+        // Flash layer's raw indexer keys (its fourth tensor when it has six)
+        // carry it on axis 1.
         let length_dim = match layer.kind {
             PrefixLayerKind::FullPaged => Some(0),
             PrefixLayerKind::Linear => None,
             _ => Some(2),
         };
         text.push_str(&format!("|{}", layer_kind_name(layer.kind)));
-        for tensor in &layer.tensors {
+        for (slot, tensor) in layer.tensors.iter().enumerate() {
+            let length_dim = match (layer.kind, layer.tensors.len(), slot) {
+                (PrefixLayerKind::Flash, 6, 3) => Some(1),
+                _ => length_dim,
+            };
             text.push(':');
             text.push_str(&tensor_geometry(tensor, length_dim));
         }

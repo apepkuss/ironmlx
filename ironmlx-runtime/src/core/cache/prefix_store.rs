@@ -2347,17 +2347,21 @@ impl PagedPrefixStore {
         self.validate_spec(spec)?;
         self.validate_entry(spec, entry)
     }
+    /// Write a captured prefix; returns its key and the payload bytes it put
+    /// on disk, which leave out what the store already held.
     pub(super) fn save_frozen(
         &self,
         frozen: &super::prefix_stream::FrozenPrefix,
         control: &super::prefix_stream::WriteControl<'_>,
-    ) -> Result<String> {
+    ) -> Result<(String, u64)> {
         if frozen.spec.entry_kind == PrefixEntryKind::WholePrefix {
             return self.save_frozen_wp8(frozen, control);
         }
         self.save_transaction(&frozen.spec, control, |path| {
-            frozen.write(path, control).map(Some)
+            super::prefix_stream::write_entry(path, &frozen.spec, &frozen.thaw()?, control)
+                .map(Some)
         })
+        .map(|key| (key, frozen.payload_bytes() as u64))
     }
     fn save_transaction(
         &self,
@@ -3458,6 +3462,32 @@ pub(super) fn entry_tensors(entry: &PagedPrefixEntry) -> HashMap<String, Array> 
     let mut tensors = HashMap::new();
     insert_entry_tensors(entry, &mut tensors);
     tensors
+}
+
+/// The tensors of `entry` that only gain rows as its prefix grows, by the
+/// names [`entry_tensors`] gives them: `(axis, rows)`.
+pub(super) fn growing_tensors(
+    spec: &PagedPrefixKeySpec,
+    entry: &PagedPrefixEntry,
+) -> Result<HashMap<String, (usize, i32)>> {
+    use ironmlx_lm::models::flash_core::prefix::{growing_layer_rows, growing_mtp_rows};
+    let mut growing = HashMap::new();
+    for (idx, layer) in entry.main_layers.iter().enumerate() {
+        if let PrefixLayerPayload::Flash { tensors } = layer {
+            for rows in growing_layer_rows(tensors)? {
+                growing.insert(
+                    format!("main_{idx:04}_flash_{}", rows.tensor),
+                    (rows.axis, rows.rows),
+                );
+            }
+        }
+    }
+    if let Some(format) = &spec.mtp_state {
+        for rows in growing_mtp_rows(format, &entry.mtp_state)? {
+            growing.insert(mtp_state_name(rows.tensor), (rows.axis, rows.rows));
+        }
+    }
+    Ok(growing)
 }
 
 fn insert_entry_tensors(entry: &PagedPrefixEntry, tensors: &mut HashMap<String, Array>) {
@@ -5621,6 +5651,306 @@ pub(super) mod flash_durable_tests {
         assert!(store.load(&foreign).unwrap().is_none());
         fs::remove_dir_all(root).unwrap();
     }
+    /// A prefix of `len` positions of one conversation: a linear layer, a
+    /// sparse layer and the QSA state of an MTP head one position behind.
+    /// Rows depend on their position only, so a longer prefix repeats a
+    /// shorter one's.
+    fn growing_fixture(len: i32) -> (PagedPrefixKeySpec, PagedPrefixEntry) {
+        const BLOCKS_FROM: i32 = 12;
+        let rows = |shape: &[i32], axis: usize, dtype: Dtype| {
+            let count: i32 = shape.iter().product();
+            let inner: i32 = shape[axis + 1..].iter().product();
+            let values: Vec<i32> = (0..count)
+                .map(|i| (i / inner % shape[axis]) * 7 % 101 + i % inner % 5)
+                .collect();
+            Array::try_from((values.as_slice(), shape))
+                .unwrap()
+                .astype(dtype)
+                .unwrap()
+        };
+        let qsa = |len: i32| {
+            let blocks = if len <= BLOCKS_FROM { 0 } else { len / 4 };
+            let held = (len / 4).max(1);
+            let block_keys = if blocks == 0 {
+                Array::zeros([1, 1, held, 8], Dtype::Bfloat16).unwrap()
+            } else {
+                rows(&[1, 1, held, 8], 2, Dtype::Bfloat16)
+            };
+            let tensors = vec![
+                rows(&[1, 2, len, 24], 2, Dtype::Uint8),
+                rows(&[1, 2, len, 24], 2, Dtype::Uint8),
+                rows(&[1, len, 8], 1, Dtype::Bfloat16),
+                rows(&[3, 1, len], 2, Dtype::Int32),
+                block_keys,
+            ];
+            (tensors, blocks)
+        };
+        let meta = |values: [i32; 6]| Array::try_from((values.as_slice(), [6])).unwrap();
+        let (_, _, linear) = fixture(Path::new("unused"));
+        let linear = linear.main_layers.into_iter().next().unwrap();
+        let (mut sparse, blocks) = qsa(len);
+        sparse.insert(0, meta([1, 1, 1, len, 0, blocks]));
+        let (mut mtp, blocks) = qsa(len - 1);
+        mtp.insert(0, meta([1, 1, len - 1, blocks, 0, 0]));
+        mtp.push(Array::zeros([1], Dtype::Uint32).unwrap());
+        let entry = PagedPrefixEntry {
+            main_layers: vec![linear, PrefixLayerPayload::Flash { tensors: sparse }],
+            mtp_state: mtp,
+            mtp_last_hidden: Some(Array::zeros([1, 1, 8], Dtype::Bfloat16).unwrap()),
+            ..Default::default()
+        };
+        let spec = PagedPrefixKeySpec {
+            entry_kind: PrefixEntryKind::WholePrefix,
+            model_id: "flash-test-artifact".into(),
+            token_ids: (1..=len).collect(),
+            cached_len: len,
+            fingerprint: Some("flash-text-v1".into()),
+            block_size: 128,
+            kv_cache_profile: Some("weights-v1;affine4g32".into()),
+            main_layers: entry.main_layer_specs(),
+            mtp_layers: vec![],
+            mtp_last_hidden: entry
+                .mtp_last_hidden
+                .as_ref()
+                .map(PrefixTensorSpec::from_array),
+            gemma4_drafter_last_hidden: None,
+            mtp_state: Some("qwen4-mtp-qsa-v1:m5".into()),
+        };
+        (spec, entry)
+    }
+    fn assert_same_entry(left: &PagedPrefixEntry, right: &PagedPrefixEntry) {
+        let (left, right) = (entry_tensors(left), entry_tensors(right));
+        assert_eq!(left.len(), right.len());
+        for (name, a) in &left {
+            let b = &right[name];
+            assert_eq!((a.dtype(), a.shape()), (b.dtype(), b.shape()), "{name}");
+            let bytes = |x: &Array| {
+                let x = x.contiguous(false).unwrap();
+                x.eval().unwrap();
+                let mut bytes = vec![0; x.size() * x.dtype().byte_size()];
+                x.read_bytes_into(0, &mut bytes).unwrap();
+                bytes
+            };
+            assert_eq!(bytes(a), bytes(b), "{name}");
+        }
+    }
+    fn row_files(store: &PagedPrefixStore, spec: &PagedPrefixKeySpec) -> Vec<(PathBuf, u64)> {
+        let layout = store.wp8_entry_dir(spec);
+        let dir = layout.parent().unwrap().parent().unwrap().join("segments");
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|item| item.unwrap())
+            .map(|item| (item.path(), item.metadata().unwrap().len()))
+            .collect();
+        files.sort_by_key(|(_, bytes)| *bytes);
+        files
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn flash_entries_write_only_rows_no_stored_prefix_holds() {
+        let root = std::env::temp_dir().join(format!("flash-rows-{}", uuid::Uuid::new_v4()));
+        let store = PagedPrefixStore::new(&root).with_max_bytes(64 << 20);
+        // Below, at and past the length where block keys start.
+        let lens = [9, 12, 16, 400, 403, 460];
+        for (saved, len) in lens.into_iter().enumerate() {
+            let (spec, entry) = growing_fixture(len);
+            store.save(&spec, &entry).unwrap();
+            assert_eq!(row_files(&store, &spec).len(), saved + 1);
+            for &len in &lens[..=saved] {
+                let (spec, entry) = growing_fixture(len);
+                assert_same_entry(&store.load(&spec).unwrap().unwrap(), &entry);
+            }
+        }
+        let (longest, _) = growing_fixture(460);
+        // All entries together hold each row once, at 256 bytes, and headers.
+        let files = row_files(&store, &longest);
+        let total: u64 = files.iter().map(|(_, bytes)| bytes).sum();
+        assert!(total < 460 * 256 + 6 * 1500, "{total} bytes of rows");
+        // Writing an entry again adds no file.
+        let (spec, entry) = growing_fixture(403);
+        store.save(&spec, &entry).unwrap();
+        assert_eq!(row_files(&store, &spec).len(), lens.len());
+
+        // Its shorter prefixes gone, an entry still has every row it needs.
+        for len in &lens[..5] {
+            fs::remove_dir_all(store.wp8_entry_dir(&growing_fixture(*len).0)).unwrap();
+        }
+        let store = PagedPrefixStore::new(&root).with_max_bytes(64 << 20);
+        let (spec, entry) = growing_fixture(460);
+        store.evict_to_disk_capacity("", 64 << 20).unwrap();
+        assert_same_entry(&store.load(&spec).unwrap().unwrap(), &entry);
+
+        // Another conversation shares nothing.
+        let (mut other, entry) = growing_fixture(460);
+        other.token_ids[0] = 900;
+        let before = row_files(&store, &other).len();
+        store.save(&other, &entry).unwrap();
+        assert_eq!(row_files(&store, &other).len(), before + 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn a_long_conversation_keeps_its_row_files_few() {
+        let root = std::env::temp_dir().join(format!("flash-turns-{}", uuid::Uuid::new_v4()));
+        let store = PagedPrefixStore::new(&root).with_max_bytes(64 << 20);
+        for turn in 0..70 {
+            let (spec, entry) = growing_fixture(20 + turn * 3);
+            store.save(&spec, &entry).unwrap();
+            let meta: serde_json::Value = serde_json::from_slice(
+                &fs::read(store.wp8_entry_dir(&spec).join(META_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert!(meta["segments"].as_array().unwrap().len() <= 32);
+            assert_same_entry(&store.load(&spec).unwrap().unwrap(), &entry);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn a_stored_prefix_with_other_rows_is_not_shared() {
+        let root = std::env::temp_dir().join(format!("flash-other-{}", uuid::Uuid::new_v4()));
+        let store = PagedPrefixStore::new(&root).with_max_bytes(64 << 20);
+        let (spec, mut entry) = growing_fixture(40);
+        let PrefixLayerPayload::Flash { tensors } = &mut entry.main_layers[1] else {
+            unreachable!()
+        };
+        // Same tokens, one layer computed differently.
+        tensors[1] = Array::zeros(tensors[1].shape().as_slice(), Dtype::Uint8).unwrap();
+        store.save(&spec, &entry).unwrap();
+        let (longer, whole) = growing_fixture(60);
+        store.save(&longer, &whole).unwrap();
+        assert_same_entry(&store.load(&longer).unwrap().unwrap(), &whole);
+        assert_same_entry(&store.load(&spec).unwrap().unwrap(), &entry);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn a_damaged_or_missing_row_file_is_a_miss_and_is_rebuilt() {
+        for damage in ["flip", "truncate", "remove"] {
+            let root = std::env::temp_dir().join(format!("flash-bad-{}", uuid::Uuid::new_v4()));
+            let store = PagedPrefixStore::new(&root).with_max_bytes(64 << 20);
+            let (short, short_entry) = growing_fixture(200);
+            let (long, long_entry) = growing_fixture(220);
+            store.save(&short, &short_entry).unwrap();
+            let (path, bytes) = row_files(&store, &short).pop().unwrap();
+            store.save(&long, &long_entry).unwrap();
+            match damage {
+                "flip" => {
+                    let mut raw = fs::read(&path).unwrap();
+                    *raw.last_mut().unwrap() ^= 1;
+                    fs::write(&path, raw).unwrap();
+                }
+                "truncate" => fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(bytes - 1)
+                    .unwrap(),
+                _ => fs::remove_file(&path).unwrap(),
+            }
+            assert_eq!(
+                store.load_observed(&long).unwrap().status,
+                PagedPrefixLoadStatus::PayloadInvalid,
+                "{damage}"
+            );
+            assert!(!store.contains_persisted(&long).unwrap());
+            // The next save does not build on the bad file.
+            store.save(&long, &long_entry).unwrap();
+            assert_same_entry(&store.load(&long).unwrap().unwrap(), &long_entry);
+            assert!(store.load(&short).unwrap().is_none(), "{damage}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn a_cancelled_or_oversized_flash_write_leaves_no_row_file() {
+        use super::super::prefix_stream::{FrozenPrefix, WriteControl};
+        let root = std::env::temp_dir().join(format!("flash-cancel-{}", uuid::Uuid::new_v4()));
+        let store = PagedPrefixStore::new(&root).with_max_bytes(64 << 20);
+        let (spec, entry) = growing_fixture(300);
+        let frozen = FrozenPrefix::capture(spec.clone(), &entry, &WriteControl::sync()).unwrap();
+        // Cancel at each checkpoint in turn until a write gets through.
+        let mut cancelled = 0;
+        for allowed in 0.. {
+            let passed = std::cell::Cell::new(0);
+            let checkpoint = |_: usize| -> Result<()> {
+                passed.set(passed.get() + 1);
+                anyhow::ensure!(passed.get() <= allowed, "cancelled");
+                Ok(())
+            };
+            let control = WriteControl {
+                chunk_bytes: 16 << 10,
+                checkpoint: &checkpoint,
+            };
+            if store.save_frozen(&frozen, &control).is_ok() {
+                break;
+            }
+            cancelled += 1;
+            assert!(store.load(&spec).unwrap().is_none());
+            let segments = store.wp8_entry_dir(&spec);
+            let segments = segments
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("segments");
+            let left = fs::read_dir(&segments).map_or(0, |dir| dir.count());
+            assert_eq!(left, 0, "after {allowed}");
+        }
+        assert!(cancelled > 5);
+        assert_same_entry(&store.load(&spec).unwrap().unwrap(), &entry);
+        fs::remove_dir_all(&root).unwrap();
+
+        let tiny = PagedPrefixStore::new(&root).with_max_bytes(spec.payload_bytes());
+        assert!(tiny.save(&spec, &entry).is_err());
+        assert!(row_files(&tiny, &spec).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn flash_eviction_counts_shared_rows_once_and_keeps_the_new_entry() {
+        let root = std::env::temp_dir().join(format!("flash-evict-{}", uuid::Uuid::new_v4()));
+        let store = PagedPrefixStore::new(&root).with_max_bytes(64 << 20);
+        for len in [300, 340, 380] {
+            let (spec, entry) = growing_fixture(len);
+            store.save(&spec, &entry).unwrap();
+        }
+        let (spec, entry) = growing_fixture(400);
+        // The new entry fits only if an older one goes; were shared rows
+        // counted for each entry, none could stay.
+        let limit = directory_tree_bytes(&root) as usize + (8 << 10);
+        let store = PagedPrefixStore::new(&root).with_max_bytes(limit);
+        store.save(&spec, &entry).unwrap();
+        assert!(directory_tree_bytes(&root) <= limit as u64);
+        assert_same_entry(&store.load(&spec).unwrap().unwrap(), &entry);
+        let kept = [300, 340, 380].map(|len| {
+            let (spec, entry) = growing_fixture(len);
+            let held = store.load(&spec).unwrap();
+            if let Some(held) = &held {
+                assert_same_entry(held, &entry);
+            }
+            held.is_some()
+        });
+        assert!(kept.contains(&true) && kept.contains(&false), "{kept:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+    fn directory_tree_bytes(path: &Path) -> u64 {
+        fs::read_dir(path)
+            .unwrap()
+            .map(|item| item.unwrap())
+            .map(|item| match item.file_type().unwrap().is_dir() {
+                true => directory_tree_bytes(&item.path()),
+                false => item.metadata().unwrap().len(),
+            })
+            .sum()
+    }
+
     #[test]
     #[serial_test::serial(mlx_metal)]
     fn flash_disk_lru_retains_reused_record_and_evicts_older_record() {

@@ -1218,6 +1218,8 @@ mod tests {
         let plain = cfg.prefix_disk_cost(false);
         assert!(draft.bytes_per_token > plain.bytes_per_token);
         assert!(draft.fixed_bytes_per_sequence > 0);
+        // Ten attention layers store four packed rows a token.
+        assert_eq!(cfg.packed_kv_saved_bytes_per_token(), 10 * 4 * 248);
         // A stored sequence excludes the in-flight verifier copies.
         assert!(
             draft.bytes_per_token < request_cache_cost(false, true, KvPrecision::Bf16).0 as usize

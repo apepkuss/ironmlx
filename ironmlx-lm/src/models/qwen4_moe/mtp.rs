@@ -10,7 +10,7 @@ use super::{
 };
 use crate::core::{cache::MtpCache, speculative_model::MtpSpeculativeModel, Loader, Model};
 use crate::models::flash_core::prefix::{
-    qsa_durable_tensors, qsa_from_durable, validate_qsa_durable,
+    qsa_durable_tensors, qsa_from_durable, validate_qsa_durable, MTP_QSA_STATE_FORMAT,
 };
 use crate::models::qwen3_5_moe::SparseMoeBlock;
 use crate::nn::{Linear, MtpStepOutput};
@@ -115,7 +115,7 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         } else {
             "ordinary"
         };
-        Some(format!("qwen4-mtp-qsa-v{MTP_PREFIX_STATE_VERSION}:{path}"))
+        Some(format!("qwen4-{MTP_QSA_STATE_FORMAT}:{path}"))
     }
 
     fn mtp_prefix_state_for_row(
@@ -187,7 +187,12 @@ impl MtpSpeculativeModel for Qwen4TextModel {
                 && (0..=16_384).contains(&vocabulary),
             "Qwen4 MTP prefix metadata mismatch"
         );
-        validate_qsa_durable(&state[1..6], mtp.attention.config(), len, blocks)?;
+        let packed = cache
+            .qsa_rows()?
+            .get(row)
+            .context("Qwen4 MTP cache row missing")?
+            .packed_kv();
+        validate_qsa_durable(&state[1..6], mtp.attention.config(), len, blocks, packed)?;
         ensure!(
             state[6].dtype() == Dtype::Uint32 && state[6].shape().as_slice() == [vocabulary.max(1)],
             "Qwen4 MTP prefix vocabulary layout mismatch"

@@ -29,6 +29,7 @@ use ironmlx_lm::core::cache::layer::{
 };
 use ironmlx_lm::core::cache::prefix_payload::{PagedPrefixEntry, PrefixLayerPayload};
 use ironmlx_lm::core::cache::TurboQuantPrefixLayer;
+use ironmlx_lm::models::flash_core::prefix::join_durable_runs;
 use mlx::{Array, StreamOrDevice};
 use serde::{Deserialize, Serialize};
 
@@ -232,8 +233,18 @@ pub(crate) enum DFlash2DiskLayer {
     /// A sliding-window layer; the K/V its window reaches is in the
     /// artifact's window range files.
     Window,
+    /// A hybrid model's sparse layer: this metadata, and everything that
+    /// grows with the context in the artifact's range files.
+    Flash(Array),
     /// Fixed-size per-artifact state.
     State(PrefixLayerPayload),
+}
+
+impl DFlash2DiskLayer {
+    /// Whether the artifact's K/V range files hold a part of this layer.
+    fn in_ranges(&self) -> bool {
+        matches!(self, Self::Dense | Self::Flash(_))
+    }
 }
 
 /// One attention layer's K/V over a run of positions, the token count on
@@ -244,16 +255,23 @@ pub(crate) enum DFlash2DiskLayer {
 pub(crate) enum DFlash2Kv {
     Dense(Array, Array),
     Int8(TurboQuantPrefixLayer),
+    /// A hybrid model's sparse layer, as `split_durable_prefix` lays a run
+    /// of positions out: four arrays with the token count on axis 2, then
+    /// the keys of the blocks the run completes, if any, and the first
+    /// one's index.
+    Flash(Vec<Array>),
 }
 
 impl DFlash2Kv {
     pub(crate) const DENSE_FORMAT: &'static str = "dense";
     pub(crate) const INT8_FORMAT: &'static str = "int8-affine-g64";
+    pub(crate) const FLASH_FORMAT: &'static str = "flash-rows";
 
     pub(crate) fn format(&self) -> &'static str {
         match self {
             Self::Dense(..) => Self::DENSE_FORMAT,
             Self::Int8(_) => Self::INT8_FORMAT,
+            Self::Flash(_) => Self::FLASH_FORMAT,
         }
     }
 
@@ -261,6 +279,7 @@ impl DFlash2Kv {
         match self {
             Self::Dense(k, v) => vec![k, v],
             Self::Int8(p) => vec![&p.k_packed, &p.k_norms, &p.v_packed, &p.v_norms],
+            Self::Flash(run) => run.iter().collect(),
         }
     }
 
@@ -270,15 +289,25 @@ impl DFlash2Kv {
 
     /// Tensor names in a range file, for dense layer `dense`.
     fn names(format: &str, dense: usize) -> Vec<String> {
-        let sides: &[&str] = if format == Self::INT8_FORMAT {
-            &["kw", "ksb", "vw", "vsb"]
-        } else {
-            &["k", "v"]
+        let sides: &[&str] = match format {
+            Self::INT8_FORMAT => &["kw", "ksb", "vw", "vsb"],
+            Self::FLASH_FORMAT => &["fk", "fv", "fi", "fp", "fb", "fo"],
+            _ => &["k", "v"],
         };
         sides
             .iter()
             .map(|side| format!("{side}{dense:04}"))
             .collect()
+    }
+
+    /// How many of [`Self::names`] hold one row per position. The others,
+    /// a Flash run's blocks, are absent when it completes none.
+    fn row_tensors(format: &str) -> usize {
+        if format == Self::DENSE_FORMAT {
+            2
+        } else {
+            4
+        }
     }
 
     fn from_arrays(format: &str, mut arrays: Vec<Array>) -> Result<Self> {
@@ -300,6 +329,7 @@ impl DFlash2Kv {
                 let k = arrays.pop().expect("two");
                 Self::Dense(k, v)
             }
+            (Self::FLASH_FORMAT, 4 | 6) => Self::Flash(arrays),
             _ => anyhow::bail!("stored K/V format {format} with {} arrays", arrays.len()),
         })
     }
@@ -313,11 +343,16 @@ impl DFlash2Kv {
                 v_packed: f(&p.v_packed)?,
                 v_norms: f(&p.v_norms)?,
             }),
+            Self::Flash(run) => Self::Flash(run.iter().map(f).collect::<Result<_>>()?),
         })
     }
 
     /// Positions `start..stop`, a view.
     pub(crate) fn slice(&self, start: i32, stop: i32) -> Result<Self> {
+        anyhow::ensure!(
+            !matches!(self, Self::Flash(_)),
+            "a Flash run is cut where its layer is split"
+        );
         self.map(|a| {
             let shape = a.shape();
             let dims = shape.as_slice();
@@ -343,6 +378,16 @@ impl DFlash2Kv {
         };
         if rest.is_empty() {
             return Ok(first.clone());
+        }
+        if matches!(first, Self::Flash(_)) {
+            let runs = parts
+                .iter()
+                .map(|part| match part {
+                    Self::Flash(run) => Ok(run.clone()),
+                    _ => Err(anyhow!("K/V parts of mixed formats")),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Self::Flash(join_durable_runs(&runs)?));
         }
         let columns = first.arrays().len();
         let mut joined = Vec::with_capacity(columns);
@@ -373,7 +418,7 @@ impl DFlash2Kv {
                 .iter()
                 .map(|part| match part {
                     Self::Dense(k, v) => (k, v),
-                    Self::Int8(_) => unreachable!("checked above"),
+                    Self::Int8(_) | Self::Flash(_) => unreachable!("checked above"),
                 })
                 .collect();
             return kv.restore_dense_prefix_segments_for_row_on(&pairs, 0, cached_len, ());
@@ -382,7 +427,7 @@ impl DFlash2Kv {
             .iter()
             .map(|part| match part {
                 Self::Int8(p) => Ok(p.clone()),
-                Self::Dense(..) => Err(anyhow!("K/V parts of mixed formats")),
+                Self::Dense(..) | Self::Flash(_) => Err(anyhow!("K/V parts of mixed formats")),
             })
             .collect::<Result<Vec<_>>>()?;
         kv.restore_turboquant_prefix_layer_parts_for_row_on(&packed, 0, cached_len, ())
@@ -443,10 +488,14 @@ impl DFlash2DiskSave {
             }
         }
         for layer in &self.layers {
-            if let DFlash2DiskLayer::State(payload) = layer {
-                if let Ok((_, arrays)) = state_arrays(payload) {
-                    bytes += arrays.iter().map(|array| array_bytes(array)).sum::<usize>();
+            match layer {
+                DFlash2DiskLayer::State(payload) => {
+                    if let Ok((_, arrays)) = state_arrays(payload) {
+                        bytes += arrays.iter().map(|array| array_bytes(array)).sum::<usize>();
+                    }
                 }
+                DFlash2DiskLayer::Flash(meta) => bytes += array_bytes(meta),
+                DFlash2DiskLayer::Dense | DFlash2DiskLayer::Window => {}
             }
         }
         bytes
@@ -546,10 +595,10 @@ struct ArtifactMeta {
     token_ids: Vec<u32>,
     fingerprint: String,
     cached_len: i32,
-    /// `dense`, or the kind of a state layer.
+    /// `dense`, `window`, [`DFlash2Kv::FLASH_FORMAT`], or the kind of a
+    /// state layer.
     layers: Vec<String>,
-    /// [`DFlash2Kv::DENSE_FORMAT`] or [`DFlash2Kv::INT8_FORMAT`]: how the
-    /// full-attention layers' K/V range files hold it.
+    /// [`DFlash2Kv::format`]: how the K/V range files hold their layers.
     kv_format: String,
     /// The dtype of dense K/V (the full-attention layers' in the dense
     /// format, the sliding-window layers' in both).
@@ -572,8 +621,12 @@ fn is_zero(value: &i32) -> bool {
 }
 
 impl ArtifactMeta {
+    /// Layers the K/V range files hold.
     fn dense_layers(&self) -> usize {
-        self.layers.iter().filter(|kind| *kind == "dense").count()
+        self.layers
+            .iter()
+            .filter(|kind| *kind == "dense" || *kind == DFlash2Kv::FLASH_FORMAT)
+            .count()
     }
 
     fn window_layers(&self) -> usize {
@@ -1225,6 +1278,7 @@ pub(crate) fn write_compaction(plan: &DFlash2RestorePlan) -> Result<DFlash2Writt
     }
     let kv_format = match meta.kv_format.as_str() {
         DFlash2Kv::INT8_FORMAT => DFlash2Kv::INT8_FORMAT,
+        DFlash2Kv::FLASH_FORMAT => DFlash2Kv::FLASH_FORMAT,
         _ => DFlash2Kv::DENSE_FORMAT,
     };
     let save = DFlash2DiskSave {
@@ -1262,7 +1316,7 @@ pub(crate) fn restore_planned(
     plan: &DFlash2RestorePlan,
     target_cache: &mut [LayerCache],
 ) -> Result<DFlash2DiskRestored> {
-    let loaded = load_artifact(plan)?;
+    let mut loaded = load_artifact(plan)?;
     anyhow::ensure!(
         target_cache.len() == loaded.layers.len(),
         "stored DFlash2 prefix artifact has {} layers, target cache has {}",
@@ -1292,6 +1346,25 @@ pub(crate) fn restore_planned(
                 let parts: Vec<DFlash2Kv> =
                     loaded.kv.iter().map(|range| range[dense].clone()).collect();
                 DFlash2Kv::restore(kv, &parts, loaded.cached_len)?;
+                dense += 1;
+            }
+            DFlash2DiskLayer::Flash(meta) => {
+                let LayerCache::Flash(flash) = cache else {
+                    anyhow::bail!("stored DFlash2 prefix layer {index} expects Flash state");
+                };
+                // Moved out, so a layer's parts are freed once joined.
+                let runs = loaded
+                    .kv
+                    .iter_mut()
+                    .map(|range| match &mut range[dense] {
+                        DFlash2Kv::Flash(run) => Ok(std::mem::take(run)),
+                        _ => Err(anyhow!("K/V parts of mixed formats")),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let tensors = flash.join_durable_prefix(meta, &runs)?;
+                drop(runs);
+                mlx::transforms::eval(&tensors.iter().collect::<Vec<_>>())?;
+                flash.restore_durable_prefix(&tensors, 0, loaded.cached_len)?;
                 dense += 1;
             }
             DFlash2DiskLayer::State(payload) => {
@@ -1425,7 +1498,15 @@ fn load_artifact(plan: &DFlash2RestorePlan) -> Result<DFlash2DiskLoaded> {
         let mut layers = Vec::with_capacity(dense_layers);
         for dense in 0..dense_layers {
             let mut arrays = Vec::new();
-            for name in DFlash2Kv::names(&meta.kv_format, dense) {
+            let rows = DFlash2Kv::row_tensors(&meta.kv_format);
+            for (slot, name) in DFlash2Kv::names(&meta.kv_format, dense)
+                .into_iter()
+                .enumerate()
+            {
+                if slot >= rows {
+                    arrays.extend(tensors.remove(&name));
+                    continue;
+                }
                 let array = take(&mut tensors, &name, &path)?;
                 let shape = array.shape();
                 let dims = shape.as_slice();
@@ -1599,6 +1680,8 @@ fn load_artifact(plan: &DFlash2RestorePlan) -> Result<DFlash2DiskLoaded> {
             DFlash2DiskLayer::Dense
         } else if kind == "window" {
             DFlash2DiskLayer::Window
+        } else if kind == DFlash2Kv::FLASH_FORMAT {
+            DFlash2DiskLayer::Flash(take(&mut tensors, &state_name(index, 0), &state_path)?)
         } else {
             let mut arrays = Vec::new();
             for slot in 0..state_slots(kind)? {
@@ -1653,8 +1736,9 @@ fn state_slots(kind: &str) -> Result<usize> {
     }
 }
 
-/// Flash keeps a layer's whole state: metadata, K/V and recurrent state, with
-/// an optional sixth tensor (see `qwen4_exp::prefix`).
+/// A Flash layer's whole state, five tensors for a recurrent layer and six
+/// for a sparse one (see `flash_core::prefix`). The store keeps a sparse
+/// layer as [`DFlash2DiskLayer::Flash`] instead.
 const FLASH_STATE_SHORT: &str = "flash5";
 const FLASH_STATE_LONG: &str = "flash6";
 const FLASH_STATE_SLOTS_SHORT: usize = 5;
@@ -1740,11 +1824,7 @@ fn write_save_files(
 ) -> Result<(ArtifactMeta, u64)> {
     let root = &plan.root;
     let cached_len = i32::try_from(save.token_ids.len())?;
-    let dense_layers = save
-        .layers
-        .iter()
-        .filter(|layer| matches!(layer, DFlash2DiskLayer::Dense))
-        .count();
+    let dense_layers = save.layers.iter().filter(|layer| layer.in_ranges()).count();
 
     let mut kv = plan.parent_kv.clone();
     let mut position = kv.last().map_or(0, |range| range.stop);
@@ -1905,6 +1985,12 @@ fn write_save_files(
         match layer {
             DFlash2DiskLayer::Dense => layers.push("dense".to_owned()),
             DFlash2DiskLayer::Window => layers.push("window".to_owned()),
+            DFlash2DiskLayer::Flash(meta) => {
+                layers.push(DFlash2Kv::FLASH_FORMAT.to_owned());
+                let name = state_name(index, 0);
+                state_tensors.push(TensorMeta::of(&name, meta));
+                tensors.insert(name, meta.clone());
+            }
             DFlash2DiskLayer::State(payload) => {
                 let (kind, arrays) = state_arrays(payload)?;
                 layers.push(kind.to_owned());
@@ -2264,6 +2350,110 @@ pub(crate) mod tests {
             }
         }
         assert!(state_arrays(&flash(4, 0.0)).is_err());
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// A sparse Flash layer's positions `start..stop`, one block per four
+    /// positions, with every value derived from its position.
+    fn flash_run(start: i32, stop: i32, blocks_from: i32) -> DFlash2Kv {
+        let rows = |width: i32| positions(start, stop, 1, width);
+        let mut run = vec![rows(8), rows(8), rows(4), rows(1)];
+        if stop / 4 > blocks_from {
+            run.push(positions(blocks_from, stop / 4, 1, 4));
+            run.push(
+                ([blocks_from].as_slice(), [1_i32])
+                    .try_into()
+                    .expect("first"),
+            );
+        }
+        DFlash2Kv::Flash(run)
+    }
+
+    fn save_flash(store: &mut DFlash2DiskStore, len: i32) -> String {
+        let tokens: Vec<u32> = (0..len as u32).collect();
+        let mut save = test_save(store, &tokens, true);
+        let meta: Array = ([len].as_slice(), [1_i32]).try_into().expect("meta");
+        save.layers = vec![
+            DFlash2DiskLayer::State(state_layer(len as f32)),
+            DFlash2DiskLayer::Flash(meta),
+        ];
+        save.kv_format = DFlash2Kv::FLASH_FORMAT;
+        for range in &mut save.kv {
+            // Up to eight positions hold no blocks; the next run brings them.
+            let first = if range.start <= 8 { 0 } else { range.start / 4 };
+            let mut run = flash_run(range.start, range.stop, first);
+            if let (true, DFlash2Kv::Flash(run)) = (range.stop <= 8, &mut run) {
+                run.truncate(4);
+            }
+            range.layers = vec![run];
+        }
+        assert!(store.save(&save).expect("save"));
+        artifact_key(&tokens, "runtime")
+    }
+
+    fn assert_flash_whole(loaded: &DFlash2DiskLoaded, len: i32) {
+        let parts: Vec<DFlash2Kv> = loaded.kv.iter().map(|range| range[0].clone()).collect();
+        let joined = DFlash2Kv::join(&parts).expect("join");
+        let want = flash_run(0, len, 0);
+        assert_eq!(joined.arrays().len(), 6);
+        for (got, want) in joined.arrays().into_iter().zip(want.arrays()).take(5) {
+            assert_eq!(got.shape(), want.shape());
+            assert_eq!(values(got), values(want));
+        }
+        let first = joined.arrays()[5].to_vec::<i32>().expect("first");
+        assert_eq!(first, [0]);
+        let DFlash2DiskLayer::Flash(meta) = &loaded.layers[1] else {
+            panic!("Flash layer");
+        };
+        assert_eq!(meta.to_vec::<i32>().expect("meta"), [len]);
+    }
+
+    /// Artifacts of one conversation write a sparse Flash layer's positions
+    /// once, and each still reads back whole after a restart, after shorter
+    /// ones are gone, and after its files are joined.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn disk_store_shares_flash_rows_between_artifacts() {
+        let dir = temp_root("dflash2-store-flash-rows");
+        let mut store = DFlash2DiskStore::open(&dir, &test_identity(), None).expect("open");
+        let lens = [8, 41, 50, 83];
+        let keys: Vec<String> = lens.map(|len| save_flash(&mut store, len)).to_vec();
+        let covered: Vec<(i32, i32)> = store
+            .entries
+            .iter()
+            .find(|entry| entry.key == keys[3])
+            .expect("stored")
+            .meta
+            .kv
+            .iter()
+            .map(|range| (range.start, range.stop))
+            .collect();
+        assert_eq!(covered, [(0, 8), (8, 41), (41, 50), (50, 83)]);
+        assert_eq!(file_names(&store.root.join(SEGMENTS_DIR)).len(), 4);
+        drop(store);
+
+        let mut store = DFlash2DiskStore::open(&dir, &test_identity(), None).expect("reopen");
+        assert_eq!(store.snapshot().invalid, 0);
+        for (key, len) in keys.iter().zip(lens).skip(1) {
+            assert_flash_whole(&load(&mut store, key), len);
+        }
+        for key in &keys[..3] {
+            store.remove(key);
+        }
+        assert_flash_whole(&load(&mut store, &keys[3]), 83);
+
+        let plan = store.begin_restore(&keys[3]).expect("stored");
+        let written = write_compaction(&plan).expect("compaction");
+        store
+            .finish_compaction(&keys[3], Some(written))
+            .expect("installed");
+        assert_eq!(file_names(&store.root.join(SEGMENTS_DIR)).len(), 1);
+        let loaded = load(&mut store, &keys[3]);
+        assert_eq!(loaded.kv.len(), 1);
+        assert_flash_whole(&loaded, 83);
+        // A later save extends the joined file.
+        let longer = save_flash(&mut store, 97);
+        assert_flash_whole(&load(&mut store, &longer), 97);
         fs::remove_dir_all(dir).expect("cleanup");
     }
 

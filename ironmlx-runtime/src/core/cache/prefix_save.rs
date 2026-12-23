@@ -155,6 +155,9 @@ struct State {
     prefill: HashMap<String, (f64, u32)>,
     last_volume: Option<u64>,
     rate_updated: Option<Instant>,
+    /// Snapshot bytes the writer gets through per second. Above the disk's
+    /// rate when most of a snapshot is already stored.
+    drain_rate: Option<f64>,
     jobs: VecDeque<Job>,
     captures: HashMap<(PathBuf, String), (String, Arc<AtomicBool>)>,
 }
@@ -187,6 +190,7 @@ fn controller() -> &'static Controller {
             prefill: HashMap::new(),
             last_volume: None,
             rate_updated: None,
+            drain_rate: None,
             jobs: VecDeque::new(),
             captures: HashMap::new(),
         }));
@@ -266,28 +270,28 @@ fn writer_loop(profile: PrefixSaveProfile, worker: Arc<Mutex<State>>, notify: Ar
         state.stats.last_model = job.frozen.spec.model_id.clone();
         state.stats.last_mode = "auto".into();
         match result {
-            Ok(_) => {
+            Ok((_, written)) => {
                 state.stats.committed_total += 1;
-                state.stats.committed_bytes =
-                    state.stats.committed_bytes.saturating_add(bytes as u64);
+                state.stats.committed_bytes = state.stats.committed_bytes.saturating_add(written);
                 state.stats.last_status = "committed".into();
                 state.stats.last_reason.clear();
                 if state.last_volume == Some(job.volume) {
-                    let rate = bytes as f64 / (elapsed.max(1) as f64 / 1e6);
+                    let seconds = elapsed.max(1) as f64 / 1e6;
+                    let smoothed = |old: Option<f64>, bytes: f64| {
+                        let rate = bytes / seconds;
+                        Some(old.map_or(rate, |old| 0.75 * old + 0.25 * rate))
+                    };
                     state.rate_updated = Some(Instant::now());
-                    state.stats.effective_write_bytes_per_second = Some(
-                        state
-                            .stats
-                            .effective_write_bytes_per_second
-                            .map_or(rate, |old| 0.75 * old + 0.25 * rate),
-                    );
+                    state.drain_rate = smoothed(state.drain_rate, bytes as f64);
+                    state.stats.effective_write_bytes_per_second =
+                        smoothed(state.stats.effective_write_bytes_per_second, written as f64);
                 }
                 remember(
                     &mut state,
                     job.store.root(),
                     Arc::new(job.frozen.spec.clone()),
                 );
-                tracing::info!(model=%job.frozen.spec.model_id, tokens=job.frozen.spec.cached_len, write_us=elapsed, bytes, "Flash prefix committed asynchronously");
+                tracing::info!(model=%job.frozen.spec.model_id, tokens=job.frozen.spec.cached_len, write_us=elapsed, bytes, written, "Flash prefix committed asynchronously");
             }
             Err(error) => {
                 if job.cancel.load(Ordering::Acquire) {
@@ -872,6 +876,7 @@ pub fn save(
             .is_some_and(|t| t.elapsed() > Duration::from_secs(30))
     {
         s.stats.effective_write_bytes_per_second = None;
+        s.drain_rate = None;
         s.rate_updated = None;
         s.last_volume = Some(volume);
     }
@@ -891,8 +896,7 @@ pub fn save(
     };
     // Seconds the writer needs for what it holds, at least the oldest wait.
     let drain = |s: &State, held: usize, age: f64| {
-        s.stats
-            .effective_write_bytes_per_second
+        s.drain_rate
             .map_or(0., |rate| held as f64 / rate.max(1.))
             .max(age)
     };

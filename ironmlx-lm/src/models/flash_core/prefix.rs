@@ -1,8 +1,8 @@
 //! Versioned, row-local durable Flash state. Unlike rollback snapshots this
 //! codec binds validated state to the destination model, never a saved Arc.
 use super::{
-    cache::FlashLayerCache, config::FlashTextConfig, history::History, layer_state::LayerState,
-    qsa_state::QsaState,
+    cache::FlashLayerCache, config::FlashTextConfig, history::History, kv_pack::PACKED_ROW,
+    layer_state::LayerState, qsa_state::QsaState,
 };
 use crate::core::cache::{
     prefix_payload::{PrefixLayerKind, PrefixLayerSpec, PrefixTensorSpec},
@@ -22,17 +22,22 @@ fn spec(dtype: Dtype, shape: impl Into<Vec<i32>>) -> PrefixTensorSpec {
 
 /// Tensor layout of one durable QSA row of `len` positions: keys, values,
 /// raw indexer keys, MRoPE positions and the completed block keys, padded to
-/// the most blocks `len` positions can complete.
-pub(crate) fn qsa_durable_specs(cfg: &FlashTextConfig, len: i32) -> Vec<PrefixTensorSpec> {
+/// the most blocks `len` positions can complete. The keys and values are the
+/// rows the state holds: 8-bit ones when `packed`, else BF16.
+pub(crate) fn qsa_durable_specs(
+    cfg: &FlashTextConfig,
+    len: i32,
+    packed: bool,
+) -> Vec<PrefixTensorSpec> {
+    let (dtype, width) = if packed {
+        (Dtype::Uint8, PACKED_ROW)
+    } else {
+        (Dtype::Bfloat16, cfg.head_dim)
+    };
+    let rows = spec(dtype, vec![1, cfg.num_key_value_heads, len, width]);
     vec![
-        spec(
-            Dtype::Bfloat16,
-            vec![1, cfg.num_key_value_heads, len, cfg.head_dim],
-        ),
-        spec(
-            Dtype::Bfloat16,
-            vec![1, cfg.num_key_value_heads, len, cfg.head_dim],
-        ),
+        rows.clone(),
+        rows,
         spec(Dtype::Bfloat16, vec![1, len, cfg.indexer_head_dim]),
         spec(Dtype::Int32, vec![3, 1, len]),
         spec(
@@ -53,16 +58,14 @@ pub(crate) fn qsa_durable_tensors(
     qsa: &QsaState,
     cfg: &FlashTextConfig,
 ) -> Result<(Vec<Array>, i32)> {
-    let expected = qsa_durable_specs(cfg, qsa.offset);
+    let expected = qsa_durable_specs(cfg, qsa.offset, qsa.packed_kv());
     let (keys, values) = if let Some(history) = &qsa.paged {
         history.materialize(().into())?
     } else {
-        // Packed 8-bit rows are saved as the BF16 values they read back
-        // as, which pack again into the same rows.
         let (keys, values) = qsa.resident_kv_on(().into())?;
         (
-            super::kv_pack::values_on(&keys, ().into())?.contiguous_on(false, ())?,
-            super::kv_pack::values_on(&values, ().into())?.contiguous_on(false, ())?,
+            keys.contiguous_on(false, ())?,
+            values.contiguous_on(false, ())?,
         )
     };
     let mut arrays = vec![
@@ -108,8 +111,9 @@ pub(crate) fn validate_qsa_durable(
     cfg: &FlashTextConfig,
     len: i32,
     blocks: i32,
+    packed: bool,
 ) -> Result<()> {
-    let expected = qsa_durable_specs(cfg, len);
+    let expected = qsa_durable_specs(cfg, len, packed);
     ensure!(
         tensors.len() == expected.len(),
         "QSA prefix tensor count mismatch"
@@ -143,16 +147,8 @@ pub(crate) fn qsa_from_durable(
     // Import a bounded durable prefix into a fresh logical history;
     // the next append may convert it to SSD under this model's policy.
     qsa.reset();
-    let stored = |tensor: &Array| {
-        if qsa.packed_kv() {
-            super::kv_pack::pack_on(tensor, ().into())
-        } else {
-            Ok(tensor.clone())
-        }
-    };
-    let (keys, values) = (stored(&tensors[0])?, stored(&tensors[1])?);
-    qsa.keys = Some(History::exact(keys, 2)?);
-    qsa.values = Some(History::exact(values, 2)?);
+    qsa.keys = Some(History::exact(tensors[0].clone(), 2)?);
+    qsa.values = Some(History::exact(tensors[1].clone(), 2)?);
     qsa.raw_index_keys = Some(History::exact(tensors[2].clone(), 1)?);
     qsa.positions = Some(tensors[3].clone());
     qsa.block_keys = if blocks > 0 {
@@ -224,7 +220,9 @@ impl FlashLayerCache {
                     },
                 ));
             }
-            LayerState::Sparse(_) => tensors.extend(qsa_durable_specs(cfg, len)),
+            LayerState::Sparse(qsa) => {
+                tensors.extend(qsa_durable_specs(cfg, len, qsa.packed_kv()));
+            }
         }
         Ok(PrefixLayerSpec {
             kind: PrefixLayerKind::Flash,
@@ -377,6 +375,258 @@ impl FlashLayerCache {
         self.prefixes.clear();
         self.refresh_offsets();
         Ok(())
+    }
+}
+
+/// A tensor of a durable payload that only gains rows as its prefix grows:
+/// the first `rows` along `axis` are final, whatever follows is padding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrowingRows {
+    /// Which tensor of the payload.
+    pub tensor: usize,
+    pub axis: usize,
+    pub rows: i32,
+}
+
+/// The growing tensors among `tensors`, which [`qsa_durable_specs`] lays out
+/// after one metadata tensor. `None` when they are something else.
+fn growing_qsa_rows(tensors: &[Array], len: i32, blocks: i32) -> Option<Vec<GrowingRows>> {
+    const AXES: [usize; 5] = [2, 2, 1, 2, 2];
+    if tensors.len() <= AXES.len() {
+        return None;
+    }
+    AXES.iter()
+        .enumerate()
+        .map(|(i, &axis)| {
+            let rows = if i + 1 == AXES.len() { blocks } else { len };
+            let held = *tensors[i + 1].shape().as_slice().get(axis)?;
+            let whole = i + 1 == AXES.len() || held == len;
+            (whole && (0..=held).contains(&rows)).then_some(GrowingRows {
+                tensor: i + 1,
+                axis,
+                rows,
+            })
+        })
+        .collect()
+}
+
+/// The growing tensors of a Flash layer's durable payload; none for a layer
+/// whose whole state has a fixed size.
+pub fn growing_layer_rows(tensors: &[Array]) -> Result<Vec<GrowingRows>> {
+    if tensors.len() != SPARSE_TENSORS {
+        return Ok(Vec::new());
+    }
+    let meta = tensors[META].to_vec::<i32>()?;
+    Ok(match meta[..] {
+        [_, _, 1, len, _, blocks] => growing_qsa_rows(tensors, len, blocks).unwrap_or_default(),
+        _ => Vec::new(),
+    })
+}
+
+/// Names an MTP prefix state that is `[_, _, positions, blocks, ..]`, then
+/// one QSA row in the shared durable layout, then fixed-size tensors.
+pub(crate) const MTP_QSA_STATE_FORMAT: &str = "mtp-qsa-v1";
+
+/// The growing tensors of an MTP prefix state saved as `format`; none when
+/// the format is not known to have any.
+pub fn growing_mtp_rows(format: &str, state: &[Array]) -> Result<Vec<GrowingRows>> {
+    if state.is_empty() || !format.contains(MTP_QSA_STATE_FORMAT) {
+        return Ok(Vec::new());
+    }
+    let meta = state[0].to_vec::<i32>()?;
+    Ok(match meta[..] {
+        [_, _, len, blocks, _, _] => growing_qsa_rows(state, len, blocks).unwrap_or_default(),
+        _ => Vec::new(),
+    })
+}
+
+/// Index of each tensor of a sparse row's durable payload.
+const META: usize = 0;
+const KEYS: usize = 1;
+const VALUES: usize = 2;
+const RAW_KEYS: usize = 3;
+const POSITIONS: usize = 4;
+const BLOCKS: usize = 5;
+const SPARSE_TENSORS: usize = 6;
+/// Where [`FlashLayerCache::split_durable_prefix`] puts the completed blocks.
+const RUN_ROWS: usize = 4;
+
+fn slice_axis(array: &Array, axis: usize, start: i32, stop: i32) -> Result<Array> {
+    let shape = array.shape();
+    let dims = shape.as_slice();
+    let mut begin = vec![0; dims.len()];
+    let mut end = dims.to_vec();
+    begin[axis] = start;
+    end[axis] = stop;
+    Ok(slice_strided(
+        array,
+        begin.as_slice(),
+        end.as_slice(),
+        vec![1; dims.len()].as_slice(),
+    )?)
+}
+
+/// Joins consecutive runs of [`FlashLayerCache::split_durable_prefix`] into
+/// the run they cover together.
+pub fn join_durable_runs(runs: &[Vec<Array>]) -> Result<Vec<Array>> {
+    ensure!(
+        !runs.is_empty()
+            && runs
+                .iter()
+                .all(|run| run.len() == RUN_ROWS || run.len() == RUN_ROWS + 2),
+        "Flash prefix run layout mismatch"
+    );
+    if let [only] = runs {
+        return Ok(only.clone());
+    }
+    let mut joined = Vec::with_capacity(RUN_ROWS + 2);
+    for slot in 0..RUN_ROWS {
+        joined.push(concatenate(
+            &runs.iter().map(|run| &run[slot]).collect::<Vec<_>>(),
+            2,
+        )?);
+    }
+    // Block keys continue each other from the first run that has any; a run
+    // may repeat blocks an earlier one holds.
+    let mut origin = 0;
+    let mut end = 0;
+    let mut parts: Vec<Array> = Vec::new();
+    for run in runs.iter().filter(|run| run.len() > RUN_ROWS) {
+        let blocks = &run[RUN_ROWS];
+        let first = run[RUN_ROWS + 1].to_vec::<i32>()?[0];
+        let count = blocks.shape().as_slice()[2];
+        if parts.is_empty() || first <= origin {
+            parts.clear();
+            origin = first;
+            end = first;
+        }
+        ensure!(
+            first <= end && first + count >= end,
+            "Flash prefix blocks are not consecutive at {end}"
+        );
+        if first + count > end {
+            parts.push(slice_axis(blocks, 2, end - first, count)?);
+            end = first + count;
+        }
+    }
+    if !parts.is_empty() {
+        joined.push(match parts.as_slice() {
+            [only] => only.clone(),
+            _ => concatenate(&parts.iter().collect::<Vec<_>>(), 2)?,
+        });
+        joined.push(Array::try_from(([origin].as_slice(), [1]))?);
+    }
+    Ok(joined)
+}
+
+impl FlashLayerCache {
+    /// Splits a sparse layer's durable payload into its fixed-size metadata
+    /// and the run of positions `[from, len)`, so payloads that extend each
+    /// other can share what comes before `from`. `None` for a layer whose
+    /// whole state has a fixed size.
+    ///
+    /// A run holds the keys, values, raw indexer keys and MRoPE positions as
+    /// 4-D arrays with the position on axis 2, then, when it completes any
+    /// blocks, their keys and the index of the first one.
+    pub fn split_durable_prefix(
+        &self,
+        tensors: &[Array],
+        from: i32,
+    ) -> Result<Option<(Array, Vec<Array>)>> {
+        if !matches!(self.rows.first(), Some(LayerState::Sparse(_))) {
+            return Ok(None);
+        }
+        ensure!(
+            tensors.len() == SPARSE_TENSORS,
+            "Flash prefix tensor count mismatch"
+        );
+        let cfg = self
+            .prefix_config
+            .as_ref()
+            .context("Flash durable layout unavailable")?;
+        let meta = tensors[META].to_vec::<i32>()?;
+        ensure!(meta.len() == 6, "Flash prefix metadata mismatch");
+        let (len, blocks) = (meta[3], meta[5]);
+        ensure!(
+            0 <= from && from < len,
+            "Flash prefix run {from}..{len} is empty"
+        );
+        let raw = &tensors[RAW_KEYS];
+        let mut run = vec![
+            slice_axis(&tensors[KEYS], 2, from, len)?,
+            slice_axis(&tensors[VALUES], 2, from, len)?,
+            slice_axis(raw, 1, from, len)?.reshape([1, 1, len - from, cfg.indexer_head_dim])?,
+            slice_axis(&tensors[POSITIONS], 2, from, len)?.reshape([3, 1, len - from, 1])?,
+        ];
+        // A prefix within the index budget attends to every block and has
+        // no block keys yet, so a run that starts there brings all of them.
+        let first = if from <= cfg.indexer_budget {
+            0
+        } else {
+            from / cfg.indexer_compress_ratio
+        };
+        if blocks > first {
+            run.push(slice_axis(&tensors[BLOCKS], 2, first, blocks)?);
+            run.push(Array::try_from(([first].as_slice(), [1]))?);
+        }
+        Ok(Some((tensors[META].clone(), run)))
+    }
+
+    /// The payload [`Self::split_durable_prefix`] took apart, from its
+    /// metadata and the consecutive runs that cover it from position 0.
+    pub fn join_durable_prefix(&self, meta: &Array, runs: &[Vec<Array>]) -> Result<Vec<Array>> {
+        let cfg = self
+            .prefix_config
+            .as_ref()
+            .context("Flash durable layout unavailable")?;
+        let fields = meta.to_vec::<i32>()?;
+        ensure!(fields.len() == 6, "Flash prefix metadata mismatch");
+        let (len, blocks) = (fields[3], fields[5]);
+        let mut run = join_durable_runs(runs)?;
+        for rows in &run[..RUN_ROWS] {
+            let shape = rows.shape();
+            ensure!(
+                shape.as_slice().len() == 4 && shape.as_slice()[2] == len,
+                "Flash prefix runs do not cover {len} positions"
+            );
+        }
+        let capacity = (len / cfg.indexer_compress_ratio).max(1);
+        let dim = cfg.indexer_head_dim;
+        let held = if run.len() > RUN_ROWS {
+            ensure!(
+                run[RUN_ROWS + 1].to_vec::<i32>()? == [0],
+                "Flash prefix lacks its first blocks"
+            );
+            run.truncate(RUN_ROWS + 1);
+            run.pop()
+        } else {
+            None
+        };
+        let count = held.as_ref().map_or(0, |keys| keys.shape().as_slice()[2]);
+        ensure!(
+            count == blocks && blocks <= capacity,
+            "Flash prefix holds {count} of {blocks} blocks"
+        );
+        let padding = |count: i32| Array::zeros([1, 1, count, dim], Dtype::Bfloat16);
+        let block_keys = match held {
+            Some(keys) if blocks < capacity => {
+                concatenate(&[&keys, &padding(capacity - blocks)?], 2)?
+            }
+            Some(keys) => keys,
+            None => padding(capacity)?,
+        };
+        let positions = run.pop().context("Flash prefix positions")?;
+        let raw = run.pop().context("Flash prefix raw keys")?;
+        let values = run.pop().context("Flash prefix values")?;
+        let keys = run.pop().context("Flash prefix keys")?;
+        Ok(vec![
+            meta.clone(),
+            keys,
+            values,
+            raw.reshape([1, len, dim])?,
+            positions.reshape([3, 1, len])?,
+            block_keys,
+        ])
     }
 }
 
@@ -535,5 +785,131 @@ mod tests {
                 .unwrap()[5],
             0
         );
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn packed_rows_are_stored_and_restored_byte_for_byte() {
+        let cfg = cfg();
+        let (len, cap) = (5, 16);
+        let sparse = |packed: bool| {
+            let state = QsaState::new(cap).unwrap().with_packed_kv(packed);
+            let mut cache =
+                FlashLayerCache::new(vec![LayerState::Sparse(state)], Arc::new(()), 3, cap)
+                    .unwrap();
+            cache.prefix_config = Some(Arc::new(cfg.clone()));
+            cache
+        };
+        let mut source = sparse(true);
+        let shape = [1, cfg.num_key_value_heads, len, cfg.head_dim];
+        let rows = |seed: i32| {
+            let n: i32 = shape.iter().product();
+            let x: Vec<f32> = (0..n)
+                .map(|i| ((i * 37 + seed * 11) % 509 - 254) as f32 * 0.013 * (1 + i / 256) as f32)
+                .collect();
+            let x = Array::try_from((x.as_slice(), shape))
+                .unwrap()
+                .astype(Dtype::Bfloat16)
+                .unwrap();
+            super::super::kv_pack::pack_on(&x, ().into()).unwrap()
+        };
+        let (keys, values) = (rows(1), rows(2));
+        let mut payload = source
+            .durable_prefix_spec(len)
+            .unwrap()
+            .tensors
+            .iter()
+            .map(|s| Array::zeros(s.shape.as_slice(), s.dtype).unwrap())
+            .collect::<Vec<_>>();
+        payload[0] = Array::try_from(([VERSION, 3, 1, len, 0, 0].as_slice(), [6])).unwrap();
+        payload[1] = keys.clone();
+        payload[2] = values.clone();
+        source.restore_durable_prefix(&payload, 0, len).unwrap();
+        let (stored, _) = source.durable_prefix_for_row(0).unwrap();
+        for (stored, held) in stored[1..3].iter().zip([&keys, &values]) {
+            assert_eq!(stored.dtype(), Dtype::Uint8);
+            assert_eq!(
+                stored.shape().as_slice(),
+                [1, cfg.num_key_value_heads, len, PACKED_ROW]
+            );
+            assert_eq!(stored.to_vec::<u8>().unwrap(), held.to_vec::<u8>().unwrap());
+        }
+        // A state of the other precision refuses the rows and stays empty.
+        let mut wide = sparse(false);
+        assert!(wide.restore_durable_prefix(&stored, 0, len).is_err());
+        assert_eq!(wide.offsets(), [0]);
+        let wide_spec = wide.durable_prefix_spec(len).unwrap();
+        assert_eq!(wide_spec.tensors[1].dtype, Dtype::Bfloat16);
+    }
+
+    /// Payloads of one conversation split at each other's ends and joined
+    /// again are the payloads byte for byte, whether or not the first ones
+    /// were short enough to have no block keys.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn sparse_payloads_split_into_runs_and_join_unchanged() {
+        let cfg = cfg();
+        let (ratio, budget) = (cfg.indexer_compress_ratio, cfg.indexer_budget);
+        let cap = budget * 3;
+        let mut cache = FlashLayerCache::new(
+            vec![LayerState::Sparse(QsaState::new(cap).unwrap())],
+            Arc::new(()),
+            3,
+            cap,
+        )
+        .unwrap();
+        cache.prefix_config = Some(Arc::new(cfg.clone()));
+        // Position-dependent rows; a longer payload repeats a shorter one's.
+        let rows = |spec: &PrefixTensorSpec, axis: usize| {
+            let count: i32 = spec.shape.iter().product();
+            let inner: i32 = spec.shape[axis + 1..].iter().product();
+            let values: Vec<i32> = (0..count)
+                .map(|i| (i / inner % spec.shape[axis]) * 7 % 251 + i % inner % 5)
+                .collect();
+            Array::try_from((values.as_slice(), spec.shape.as_slice()))
+                .unwrap()
+                .astype(spec.dtype)
+                .unwrap()
+        };
+        let payload = |cache: &FlashLayerCache, len: i32| {
+            let specs = cache.durable_prefix_spec(len).unwrap().tensors;
+            let blocks = if len <= budget { 0 } else { len / ratio };
+            let meta = [VERSION, 3, 1, len, 0, blocks];
+            let mut tensors = vec![Array::try_from((meta.as_slice(), [6])).unwrap()];
+            for (spec, axis) in specs[1..5].iter().zip([2, 2, 1, 2]) {
+                tensors.push(rows(spec, axis));
+            }
+            tensors.push(if blocks > 0 {
+                rows(&specs[5], 2)
+            } else {
+                Array::zeros(specs[5].shape.as_slice(), specs[5].dtype).unwrap()
+            });
+            tensors
+        };
+        let lens = [2, budget - 3, budget + 1, budget + 6, budget * 2 + 3];
+        let mut runs = Vec::new();
+        let mut from = 0;
+        for len in lens {
+            let whole = payload(&cache, len);
+            let (meta, run) = cache.split_durable_prefix(&whole, from).unwrap().unwrap();
+            assert_eq!(run[0].shape().as_slice()[2], len - from);
+            runs.push(run);
+            let joined = cache.join_durable_prefix(&meta, &runs).unwrap();
+            let bits = |a: &Array| a.astype(Dtype::Float32).unwrap().to_vec::<f32>().unwrap();
+            for (joined, whole) in joined.iter().zip(&whole) {
+                assert_eq!(joined.dtype(), whole.dtype());
+                assert_eq!(joined.shape(), whole.shape());
+                assert_eq!(bits(joined), bits(whole), "at {len}");
+            }
+            cache.restore_durable_prefix(&joined, 0, len).unwrap();
+            assert_eq!(cache.offsets(), [len]);
+            from = len;
+        }
+        // Fewer positions than the metadata says is an error, not a restore.
+        let (meta, _) = cache
+            .split_durable_prefix(&payload(&cache, cap - 1), 0)
+            .unwrap()
+            .unwrap();
+        assert!(cache.join_durable_prefix(&meta, &runs).is_err());
     }
 }

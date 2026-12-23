@@ -8,6 +8,12 @@
 //! <root>/wp8/<layout>/entries/<key>/tokens.bin
 //! ```
 //!
+//! An entry holding Flash state splits it differently: the tensors that only
+//! gain rows as a prefix grows go to row files, in `segments/` too, and an
+//! entry writes only the rows a stored shorter prefix of it does not hold.
+//! Its private part keeps the rest. Row files are shared when their digest
+//! says they hold the rows this entry would write.
+//!
 //! A segment file holds one segment's whole token range; entries reference
 //! it by id, possibly only its head. Writing an entry writes the segment
 //! files that are not on disk yet, then the entry directory (temporary
@@ -20,6 +26,7 @@
 
 use std::collections::HashSet;
 
+use super::super::prefix_stream::{FrozenPrefix, GrowingTensor, RowRange, WriteControl};
 use super::*;
 
 pub(super) const WP8_DIR: &str = "wp8";
@@ -34,6 +41,9 @@ const TMP_PREFIX: &str = ".tmp-";
 /// Touched when a Flash entry is read, so disk eviction keeps a reused entry.
 const ACCESS_FILE: &str = ".access";
 const SAFETENSORS_EXT: &str = ".safetensors";
+/// Row files an entry may span. One continuing an entry that is there shares
+/// the first half of its files and writes the rest again as one.
+const MAX_ROW_FILES: usize = 32;
 
 pub(super) fn wp8_layout_dir(root: &Path, layout: &PrefixSegmentLayout) -> PathBuf {
     root.join(WP8_DIR).join(&layout.0)
@@ -76,6 +86,12 @@ pub(super) struct Wp8SegmentMetadata {
     /// End of the segment (and its file).
     pub(super) segment_stop: i32,
     pub(super) bytes: u64,
+    /// Of a row file: its digest and the rows it holds of each growing
+    /// tensor. Absent for a K/V segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) rows: Vec<RowRange>,
 }
 
 impl Wp8SegmentMetadata {
@@ -100,6 +116,9 @@ pub(super) struct Wp8EntryMetadata {
     pub(super) window_refs: usize,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub(super) window_start: i32,
+    /// The tensors whose rows are in `segments`, which are row files then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) growing: Vec<GrowingTensor>,
 }
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -205,6 +224,17 @@ impl PagedPrefixStore {
             anyhow::bail!("PagedPrefixStore: segmented entries are whole prefixes");
         }
         self.validate_spec(spec)?;
+        if spec_holds_flash(spec) {
+            if !entry.segments.is_empty() {
+                anyhow::bail!("PagedPrefixStore: Flash entries have no K/V segments");
+            }
+            self.validate_entry(spec, &entry.private)?;
+            let control = WriteControl::sync();
+            let frozen = FrozenPrefix::capture(spec.clone(), &entry.private, &control)?;
+            return self
+                .save_frozen_wp8(&frozen, &control)
+                .map(|(key, _)| (key, 0));
+        }
         let layout = prefix_segment_layout(spec);
         if let Some(r) = entry.segments.iter().find(|r| r.segment.layout != layout) {
             anyhow::bail!(
@@ -266,6 +296,8 @@ impl PagedPrefixStore {
                 stop: r.stop,
                 segment_stop: segment.stop,
                 bytes: segment.payload_bytes() as u64,
+                sha256: None,
+                rows: Vec::new(),
             });
         }
 
@@ -276,6 +308,7 @@ impl PagedPrefixStore {
             segments,
             window_refs: entry.window_refs,
             window_start: entry.window_start,
+            growing: Vec::new(),
         };
         let final_dir = entries_dir.join(&key);
         let tmp_dir = entries_dir.join(format!(
@@ -307,22 +340,6 @@ impl PagedPrefixStore {
             let private_path = tmp_dir.join(PRIVATE_FILE).to_string_lossy().into_owned();
             mlx::io::save_safetensors(&private_path, &tensors, &file_meta)
                 .with_context(|| format!("save prefix cache private payload {private_path}"))?;
-            if spec_holds_flash(spec) {
-                fs::write(
-                    tmp_dir.join(CHECKSUM_FILE),
-                    payload_digest(Path::new(&private_path))?,
-                )?;
-                for name in [META_FILE, TOKENS_FILE, PRIVATE_FILE, CHECKSUM_FILE] {
-                    fs::File::open(tmp_dir.join(name))?.sync_all()?;
-                }
-                // The quota counts the whole entry, headers and metadata included.
-                if let Some(limit) = limit {
-                    anyhow::ensure!(
-                        directory_disk_bytes(&tmp_dir)? <= limit as u64,
-                        "Flash prefix entry including metadata exceeds disk quota"
-                    );
-                }
-            }
             Ok(())
         })();
         if let Err(err) = write_result {
@@ -340,10 +357,6 @@ impl PagedPrefixStore {
                 final_dir.display()
             )
         })?;
-        #[cfg(unix)]
-        if spec_holds_flash(spec) {
-            fs::File::open(&entries_dir)?.sync_all()?;
-        }
         if entry.window_refs > 0 {
             self.drop_superseded_window_checkpoints(spec, &key)?;
         }
@@ -447,14 +460,145 @@ impl PagedPrefixStore {
         bytes
     }
 
-    /// Write a captured Flash prefix as a `wp8` entry with no segments: its
-    /// private part is streamed from owned bytes in bounded chunks, checked
-    /// against `control` between them, and installed only when complete.
+    /// The leading row files of a stored shorter prefix of `frozen` that hold
+    /// exactly the rows `frozen` has: the longest such prefix's, as far as
+    /// their digests match.
+    fn shared_row_files(
+        &self,
+        layout_dir: &Path,
+        frozen: &FrozenPrefix,
+        growing: &[GrowingTensor],
+        control: &WriteControl<'_>,
+    ) -> Result<Vec<Wp8SegmentMetadata>> {
+        let spec = &frozen.spec;
+        let fingerprint_hash = spec
+            .fingerprint
+            .as_ref()
+            .map(|fingerprint| stable_hex_hash(fingerprint));
+        let segments_dir = layout_dir.join(WP8_SEGMENTS_DIR);
+        let mut stored = Vec::new();
+        for item in list_dir(&layout_dir.join(WP8_ENTRIES_DIR))? {
+            control.check(0)?;
+            if is_tmp(&item.file_name().to_string_lossy()) {
+                continue;
+            }
+            let path = item.path();
+            let Some(meta) = read_wp8_metadata(&path) else {
+                continue;
+            };
+            let grows_into = !meta.segments.is_empty()
+                && meta.growing.len() == growing.len()
+                && meta.growing.iter().zip(growing).all(|(held, now)| {
+                    held.name == now.name && held.axis == now.axis && held.rows <= now.rows
+                });
+            if grows_into
+                && meta.prefix.cached_len <= spec.cached_len
+                && meta.prefix.fingerprint_hash == fingerprint_hash
+                && meta.prefix.model_id == spec.model_id
+            {
+                stored.push((meta, path));
+            }
+        }
+        stored.sort_by_key(|(meta, _)| std::cmp::Reverse(meta.prefix.cached_len));
+        for (mut meta, path) in stored {
+            control.check(0)?;
+            if !read_wp8_tokens(&path).is_some_and(|tokens| spec.token_ids.starts_with(&tokens)) {
+                continue;
+            }
+            if meta.segments.len() >= MAX_ROW_FILES {
+                meta.segments.truncate(MAX_ROW_FILES / 2);
+            }
+            let mut shared = Vec::new();
+            for segment in meta.segments {
+                let on_disk = fs::metadata(segments_dir.join(segment.file_name()))
+                    .is_ok_and(|file| file.len() == segment.bytes);
+                if !on_disk
+                    || segment.sha256.is_none()
+                    || Some(frozen.digest_rows(&segment.rows, control)?) != segment.sha256
+                {
+                    break;
+                }
+                shared.push(segment);
+            }
+            if !shared.is_empty() {
+                return Ok(shared);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Write the rows of `growing` that `shared` does not hold as one more
+    /// row file. `None` when it holds them all.
+    fn write_row_file(
+        &self,
+        layout_dir: &Path,
+        frozen: &FrozenPrefix,
+        growing: &[GrowingTensor],
+        shared: &[Wp8SegmentMetadata],
+        control: &WriteControl<'_>,
+    ) -> Result<Option<Wp8SegmentMetadata>> {
+        let rows: Vec<RowRange> = growing
+            .iter()
+            .filter_map(|tensor| {
+                let start = shared
+                    .iter()
+                    .flat_map(|segment| &segment.rows)
+                    .filter(|range| range.name == tensor.name)
+                    .map(|range| range.stop)
+                    .max()
+                    .unwrap_or(0);
+                (start < tensor.rows).then(|| RowRange {
+                    name: tensor.name.clone(),
+                    start,
+                    stop: tensor.rows,
+                })
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let segments_dir = layout_dir.join(WP8_SEGMENTS_DIR);
+        fs::create_dir_all(&segments_dir)
+            .with_context(|| format!("create prefix cache dir {}", segments_dir.display()))?;
+        let start = shared.last().map_or(0, |segment| segment.segment_stop);
+        let mut segment = Wp8SegmentMetadata {
+            id: PrefixSegmentId::new().to_string(),
+            start,
+            stop: frozen.spec.cached_len,
+            segment_stop: frozen.spec.cached_len,
+            bytes: 0,
+            sha256: None,
+            rows,
+        };
+        let tmp_path = segments_dir.join(format!(
+            "{TMP_PREFIX}{}{SAFETENSORS_EXT}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let written = (|| -> Result<()> {
+            segment.sha256 = Some(frozen.write_rows(&tmp_path, &segment.rows, control)?);
+            let file = fs::File::open(&tmp_path)?;
+            file.sync_all()?;
+            segment.bytes = file.metadata()?.len();
+            fs::rename(&tmp_path, segments_dir.join(segment.file_name()))?;
+            fs::File::open(&segments_dir)?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = written {
+            remove_path(&tmp_path);
+            return Err(error.context("write prefix rows"));
+        }
+        Ok(Some(segment))
+    }
+
+    /// Write a captured Flash prefix as a `wp8` entry: the rows no stored
+    /// shorter prefix holds as one row file, the rest as its private part.
+    /// Both are streamed from owned bytes in bounded chunks, checked against
+    /// `control` between them, and installed only when complete.
     pub(super) fn save_frozen_wp8(
         &self,
-        frozen: &super::super::prefix_stream::FrozenPrefix,
-        control: &super::super::prefix_stream::WriteControl<'_>,
-    ) -> Result<String> {
+        frozen: &FrozenPrefix,
+        control: &WriteControl<'_>,
+    ) -> Result<(String, u64)> {
         let spec = &frozen.spec;
         if spec.entry_kind != PrefixEntryKind::WholePrefix {
             anyhow::bail!("PagedPrefixStore: segmented entries are whole prefixes");
@@ -477,13 +621,27 @@ impl PagedPrefixStore {
         let entries_dir = layout_dir.join(WP8_ENTRIES_DIR);
         fs::create_dir_all(&entries_dir)
             .with_context(|| format!("create prefix cache dir {}", entries_dir.display()))?;
+        let growing = frozen.growing();
+        let mut segments = if growing.is_empty() {
+            Vec::new()
+        } else {
+            self.shared_row_files(&layout_dir, frozen, &growing, control)?
+        };
+        let own_rows = self.write_row_file(&layout_dir, frozen, &growing, &segments, control)?;
+        let own_rows_path = own_rows
+            .as_ref()
+            .map(|segment| layout_dir.join(WP8_SEGMENTS_DIR).join(segment.file_name()));
+        let mut written = own_rows.as_ref().map_or(0, |segment| segment.bytes);
+        segments.extend(own_rows);
+        let row_bytes: u64 = segments.iter().map(|segment| segment.bytes).sum();
         let metadata = Wp8EntryMetadata {
             format: WP8_FORMAT.to_owned(),
             prefix: metadata_for(spec, &key)?,
             aligned_len: 0,
-            segments: Vec::new(),
+            segments,
             window_refs: 0,
             window_start: 0,
+            growing,
         };
         let final_dir = entries_dir.join(&key);
         let tmp_dir = entries_dir.join(format!(
@@ -493,8 +651,9 @@ impl PagedPrefixStore {
         fs::create_dir_all(&tmp_dir)
             .with_context(|| format!("create temporary prefix cache dir {}", tmp_dir.display()))?;
         let write_result = (|| -> Result<()> {
+            // Compact: every lookup reads it, and it lists each file's rows.
             let meta_bytes =
-                serde_json::to_vec_pretty(&metadata).context("serialize wp8 prefix metadata")?;
+                serde_json::to_vec(&metadata).context("serialize wp8 prefix metadata")?;
             fs::write(tmp_dir.join(META_FILE), meta_bytes)
                 .context("write prefix cache metadata")?;
             let tokens = spec
@@ -509,9 +668,11 @@ impl PagedPrefixStore {
                 control.check(0)?;
                 fs::File::open(tmp_dir.join(name))?.sync_all()?;
             }
+            let own_bytes = directory_disk_bytes(&tmp_dir)?;
+            written += own_bytes;
             if let Some(limit) = limit {
                 anyhow::ensure!(
-                    directory_disk_bytes(&tmp_dir)? <= limit as u64,
+                    own_bytes.saturating_add(row_bytes) <= limit as u64,
                     "Flash prefix entry including metadata exceeds disk quota"
                 );
             }
@@ -519,6 +680,9 @@ impl PagedPrefixStore {
         })();
         if let Err(err) = write_result {
             let _ = fs::remove_dir_all(&tmp_dir);
+            if let Some(path) = &own_rows_path {
+                remove_path(path);
+            }
             return Err(err);
         }
         if final_dir.exists() {
@@ -537,7 +701,7 @@ impl PagedPrefixStore {
         if let Some(max_bytes) = limit {
             self.evict_to_disk_capacity(&key, max_bytes)?;
         }
-        Ok(key)
+        Ok((key, written))
     }
 
     /// Whether a readable `wp8` entry for exactly `spec` is on disk (its
@@ -629,6 +793,18 @@ impl PagedPrefixStore {
                 PagedPrefixLoadStatus::PayloadReadFailed,
             ));
         };
+        let segments_dir = layout_dir.join(WP8_SEGMENTS_DIR);
+        if !metadata.growing.is_empty() {
+            if let Err(error) = join_row_files(&segments_dir, &metadata, &mut tensors) {
+                tracing::warn!(key, %error, "Flash prefix rows unusable; removing the entry");
+                super::super::prefix_save::invalidated(&self.root, spec);
+                remove_path(&entry_dir);
+                return Ok(PagedPrefixSegmentedLoadResult::miss(
+                    key,
+                    PagedPrefixLoadStatus::PayloadInvalid,
+                ));
+            }
+        }
         let private = match entry_from_tensors(spec, &mut tensors) {
             Ok(private) if tensors.is_empty() => private,
             _ => {
@@ -639,10 +815,14 @@ impl PagedPrefixStore {
             }
         };
 
-        let segments_dir = layout_dir.join(WP8_SEGMENTS_DIR);
+        let kv_segments = if metadata.growing.is_empty() {
+            metadata.segments.as_slice()
+        } else {
+            &[]
+        };
         let mut loaded = HashMap::<PrefixSegmentId, Arc<PrefixKvSegment>>::new();
-        let mut segments = Vec::with_capacity(metadata.segments.len());
-        for meta in &metadata.segments {
+        let mut segments = Vec::with_capacity(kv_segments.len());
+        for meta in kv_segments {
             let segment = u128::from_str_radix(&meta.id, 16)
                 .ok()
                 .map(PrefixSegmentId)
@@ -1007,7 +1187,83 @@ impl AsyncPrefixStorePermit {
     }
 }
 
-fn spec_holds_flash(spec: &PagedPrefixKeySpec) -> bool {
+/// Read the row files of `metadata` and add each growing tensor, whole, to
+/// `tensors`. A file that is not what was written is removed, so no later
+/// entry shares it.
+fn join_row_files(
+    segments_dir: &Path,
+    metadata: &Wp8EntryMetadata,
+    tensors: &mut HashMap<String, Array>,
+) -> Result<()> {
+    let mut files = Vec::with_capacity(metadata.segments.len());
+    for segment in &metadata.segments {
+        let path = segments_dir.join(segment.file_name());
+        let digest = payload_digest(&path)?;
+        if segment.sha256.as_ref() != Some(&digest) {
+            remove_path(&path);
+            anyhow::bail!("row file {} does not match its digest", path.display());
+        }
+        let (rows, _) =
+            mlx::io::load_safetensors(&path.to_string_lossy()).map_err(anyhow::Error::from)?;
+        files.push(rows);
+    }
+    for tensor in &metadata.growing {
+        let axis = tensor.axis;
+        let mut parts = Vec::with_capacity(files.len() + 1);
+        let mut position = 0;
+        for (segment, file) in metadata.segments.iter().zip(&mut files) {
+            let Some(range) = segment.rows.iter().find(|range| range.name == tensor.name) else {
+                continue;
+            };
+            let rows = take_tensor(file, tensor.name.clone())?;
+            anyhow::ensure!(
+                range.start == position
+                    && rows.shape().as_slice().get(axis) == Some(&(range.stop - range.start)),
+                "rows of {} do not continue at {position}",
+                tensor.name
+            );
+            position = range.stop;
+            parts.push(rows);
+        }
+        let whole = *tensor
+            .shape
+            .get(axis)
+            .context("growing prefix tensor has no such axis")?;
+        anyhow::ensure!(
+            position == tensor.rows && position <= whole,
+            "rows of {} cover {position} of {}",
+            tensor.name,
+            tensor.rows
+        );
+        if position < whole {
+            let mut shape = tensor.shape.clone();
+            shape[axis] = whole - position;
+            let dtype = match parts.first() {
+                Some(rows) => rows.dtype(),
+                None => tensor.dtype()?,
+            };
+            parts.push(Array::zeros(shape.as_slice(), dtype)?);
+        }
+        let joined = match parts.as_slice() {
+            [only] => only.clone(),
+            _ => mlx::ops::shape::concatenate(
+                &parts.iter().collect::<Vec<_>>(),
+                i32::try_from(axis)?,
+            )?,
+        };
+        // Evaluated one tensor at a time, so its parts are freed before the
+        // next one's are read.
+        joined.eval()?;
+        tensors.insert(tensor.name.clone(), joined);
+    }
+    anyhow::ensure!(
+        files.iter().all(HashMap::is_empty),
+        "row files hold unexpected tensors"
+    );
+    Ok(())
+}
+
+pub(super) fn spec_holds_flash(spec: &PagedPrefixKeySpec) -> bool {
     spec.main_layers
         .iter()
         .any(|layer| layer.kind == PrefixLayerKind::Flash)

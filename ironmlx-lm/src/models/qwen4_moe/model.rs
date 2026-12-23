@@ -885,9 +885,10 @@ impl Qwen4TextModel {
                 pool.config.cache_bytes, pool.config.pack_bytes
             )
         });
-        // Prefixes of 8-bit keys and values hold other values than BF16 ones.
+        // Prefixes of 8-bit keys and values hold other values than BF16 ones,
+        // and are stored as those rows.
         let active = if self.packs_kv() {
-            format!("{active};kv=int8")
+            format!("{active};kv=int8-rows")
         } else {
             active
         };
@@ -930,7 +931,13 @@ impl Model for Qwen4TextModel {
         _meta: &crate::core::model::ModelMeta,
         mtp: bool,
     ) -> crate::core::model::CacheCost {
-        self.config.prefix_disk_cost(mtp)
+        let mut cost = self.config.prefix_disk_cost(mtp);
+        if self.packs_kv() {
+            // The target's attention layers store their packed rows; the
+            // draft head's stay BF16.
+            cost.bytes_per_token -= self.config.packed_kv_saved_bytes_per_token();
+        }
+        cost
     }
 
     fn scheduler_resident_cache_cost(&self) -> Option<(usize, usize)> {

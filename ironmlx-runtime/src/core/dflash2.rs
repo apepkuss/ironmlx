@@ -496,6 +496,7 @@ impl DFlash2PrefixArtifact {
                             v_packed: p.v_packed,
                             v_norms: p.v_norms,
                         },
+                        DFlash2Kv::Flash(_) => anyhow::bail!("Flash state is cached whole"),
                     });
                     dense_index += 1;
                 }
@@ -909,6 +910,8 @@ impl DFlash2PrefixCache {
         let mut written = Vec::new();
         let mut layers = Vec::with_capacity(entry.main_layers.len());
         let mut dense_views = Vec::new();
+        // Flash sparse layers, from the parent's length on.
+        let mut flash_runs = Vec::new();
         // A sliding-window layer exports what it still holds, which ends at
         // `cached_len`; the store keeps the last `window_len` of it.
         let mut window_views = Vec::new();
@@ -961,7 +964,16 @@ impl DFlash2PrefixCache {
                     }));
                 }
                 PrefixLayerPayload::Flash { tensors } => {
-                    // Flash keeps its whole per-layer state, K/V included.
+                    // What grows with the context goes to the range files.
+                    if let LayerCache::Flash(flash) = cache {
+                        if let Some((meta, run)) =
+                            flash.split_durable_prefix(&tensors, lineage.parent_len)?
+                        {
+                            layers.push(DFlash2DiskLayer::Flash(meta));
+                            flash_runs.push(DFlash2Kv::Flash(run));
+                            continue;
+                        }
+                    }
                     let tensors = tensors
                         .iter()
                         .map(|tensor| tensor.contiguous(false))
@@ -999,12 +1011,18 @@ impl DFlash2PrefixCache {
         }
         drop(window_views);
 
+        anyhow::ensure!(
+            dense_views.is_empty() || flash_runs.is_empty(),
+            "DFlash2 prefix store cannot hold Flash and dense K/V together"
+        );
         let kv_format = dense_views
             .first()
+            .or(flash_runs.first())
             .map_or(DFlash2Kv::DENSE_FORMAT, DFlash2Kv::format);
         // The cached artifact's own segments when they are exactly the
         // missing positions (a cold prompt's whole K/V); a copy otherwise.
         let shared = saved
+            .filter(|_| flash_runs.is_empty())
             .and_then(|id| self.entries.iter().find(|entry| entry.id == id))
             .and_then(|artifact| whole_kv_ranges(artifact, lineage.parent_len));
         let kv = match shared {
@@ -1013,6 +1031,12 @@ impl DFlash2PrefixCache {
                 let mut range_layers = Vec::with_capacity(dense_views.len());
                 for view in &dense_views {
                     let layer = view.slice(lineage.parent_len, cached_len)?.contiguous()?;
+                    copied_bytes = copied_bytes.saturating_add(layer.bytes());
+                    written.extend(layer.arrays().into_iter().cloned());
+                    range_layers.push(layer);
+                }
+                for run in flash_runs {
+                    let layer = run.contiguous()?;
                     copied_bytes = copied_bytes.saturating_add(layer.bytes());
                     written.extend(layer.arrays().into_iter().cloned());
                     range_layers.push(layer);
