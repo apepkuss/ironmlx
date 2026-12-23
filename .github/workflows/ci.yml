@@ -34,7 +34,7 @@ env:
 jobs:
   changes:
     name: Classify changes
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'push' && github.actor == github.repository_owner && vars.MACOS_RUNNER || 'macos-26' }}
     permissions:
       contents: read
       actions: read
@@ -103,7 +103,7 @@ jobs:
     name: Documentation quality
     needs: changes
     if: needs.changes.outputs.docs_changed == 'true'
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'push' && github.actor == github.repository_owner && vars.MACOS_RUNNER || 'macos-26' }}
     steps:
       - name: Checkout immutable IronMLX commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -195,7 +195,7 @@ jobs:
     name: App Bundle and supply chain
     needs: changes
     if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.verified_run_id == ''
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'push' && github.actor == github.repository_owner && vars.MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 90
 
     steps:
@@ -356,7 +356,7 @@ jobs:
     name: Rust lint, release builds, and Swift tests
     needs: changes
     if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.verified_run_id == ''
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'push' && github.actor == github.repository_owner && vars.MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 90
 
     steps:
@@ -428,7 +428,7 @@ jobs:
     name: Rust package tests
     needs: changes
     if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.verified_run_id == ''
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'push' && github.actor == github.repository_owner && vars.MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 90
 
     steps:
@@ -486,7 +486,7 @@ jobs:
     name: Rust workspace and API contract tests
     needs: changes
     if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.verified_run_id == ''
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'push' && github.actor == github.repository_owner && vars.MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 90
 
     steps:

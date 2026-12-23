@@ -26,7 +26,7 @@ concurrency:
 jobs:
   package-stable:
     name: Build and validate stable candidate
-    runs-on: macos-26
+    runs-on: ${{ github.actor == github.repository_owner && vars.MACOS_RELEASE_RUNNER || 'macos-26' }}
     timeout-minutes: 180
 
     steps:
@@ -122,7 +122,7 @@ jobs:
   publish:
     needs: package-stable
     if: github.event_name == 'workflow_dispatch' && inputs.publish
-    runs-on: macos-26
+    runs-on: ${{ github.actor == github.repository_owner && vars.MACOS_RELEASE_RUNNER || 'macos-26' }}
     timeout-minutes: 180
     environment: stable-release
     permissions:
