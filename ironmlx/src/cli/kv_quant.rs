@@ -11,8 +11,10 @@ pub(crate) enum KvQuantArg {
     Turbo4,
     #[value(name = "k3v4")]
     K3V4,
-    /// Qwen4 MoE's attention keys and values as 8-bit rows.
+    /// Qwen4 MoE's attention keys and values as 8-bit rows, its default.
     Int8,
+    /// Qwen4 MoE's attention keys and values at 16 bits instead.
+    Bf16,
 }
 
 impl KvQuantArg {
@@ -23,6 +25,7 @@ impl KvQuantArg {
             KvQuantArg::Turbo4 => "turbo4",
             KvQuantArg::K3V4 => "k3v4",
             KvQuantArg::Int8 => "int8",
+            KvQuantArg::Bf16 => "bf16",
         }
     }
 
@@ -33,13 +36,13 @@ impl KvQuantArg {
             KvQuantArg::Turbo4 => SchedulerKvQuantization::Turbo4,
             KvQuantArg::K3V4 => SchedulerKvQuantization::K3V4,
             // Not a TurboQuant format: profiles keep the BF16 KV context.
-            KvQuantArg::Int8 => SchedulerKvQuantization::None,
+            KvQuantArg::Int8 | KvQuantArg::Bf16 => SchedulerKvQuantization::None,
         }
     }
 
     pub(crate) fn turboquant_bits(self) -> Option<TurboQuantKVBits> {
         match self {
-            KvQuantArg::None | KvQuantArg::Int8 => None,
+            KvQuantArg::None | KvQuantArg::Int8 | KvQuantArg::Bf16 => None,
             KvQuantArg::Turbo3 => Some(TurboQuantKVBits::K3V3),
             KvQuantArg::Turbo4 => Some(TurboQuantKVBits::K4V4),
             KvQuantArg::K3V4 => Some(TurboQuantKVBits::K3V4),
@@ -49,10 +52,14 @@ impl KvQuantArg {
     /// The K/V precision this value asks of a model that offers a choice;
     /// `None` leaves it to the load.
     pub(crate) fn kv_precision(self) -> Option<KvPrecision> {
-        self.packed_int8().then_some(KvPrecision::Int8)
+        match self {
+            KvQuantArg::Int8 => Some(KvPrecision::Int8),
+            KvQuantArg::Bf16 => Some(KvPrecision::Bf16),
+            _ => None,
+        }
     }
 
-    /// Whether Qwen4 MoE keeps its attention keys and values as 8-bit rows.
+    /// Whether the start asks for 8-bit rows, which only Qwen4 MoE has.
     pub(crate) fn packed_int8(self) -> bool {
         self == KvQuantArg::Int8
     }

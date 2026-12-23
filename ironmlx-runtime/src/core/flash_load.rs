@@ -837,7 +837,7 @@ mod tests {
         let qwen4 = option("qwen4_moe").unwrap();
         assert_eq!(
             serde_json::to_value(qwen4).unwrap(),
-            serde_json::json!({"options": ["bf16", "int8"], "default": "bf16"})
+            serde_json::json!({"options": ["bf16", "int8"], "default": "int8"})
         );
         assert!(option("qwen3_5").is_none());
         std::fs::remove_dir_all(&root).unwrap();

@@ -3894,9 +3894,9 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             mtpModelDir: mtpRuntime?.modelDir,
             mtpDraftTokens: mtpRuntime?.draftTokens,
             // Tuned as the model is served; paged keys and values stay 16-bit.
-            kvQuant: !launchOptions.activeKvOffload
-                && parameterStore.parameters(for: model)?.kvPrecisionValue == "int8"
-                ? "int8" : launchOptions.kvQuant ?? "none",
+            kvQuant: (launchOptions.activeKvOffload
+                ? nil : parameterStore.parameters(for: model)?.kvPrecisionValue)
+                ?? launchOptions.kvQuant ?? "none",
             pagedPrefixCacheDir: launchOptions.pagedPrefixCacheDir,
             prefixLruCacheMaxBytes: launchOptions.prefixLruCacheMaxBytes,
             ssdPrefixCacheMaxGB: launchOptions.ssdPrefixCacheMaxGB,

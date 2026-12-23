@@ -187,9 +187,10 @@ pub struct Qwen4TextModel {
     pub(super) kv_precision: KvPrecision,
 }
 
-static DEFAULT_PACKED_KV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DEFAULT_PACKED_KV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// The K/V precision of loads that do not choose one (`--kv-quant int8`).
+/// The K/V precision of loads that do not choose one: 8-bit rows unless the
+/// start asked otherwise (`--kv-quant bf16`).
 /// Set it before planning a load: a model keeps the precision of its plan.
 pub fn set_default_kv_precision(kv: KvPrecision) {
     DEFAULT_PACKED_KV.store(
@@ -198,12 +199,12 @@ pub fn set_default_kv_precision(kv: KvPrecision) {
     );
 }
 
-/// See [`set_default_kv_precision`]; `IRONMLX_QWEN4_KV_INT8=1` turns 8-bit
-/// rows on for tests.
+/// See [`set_default_kv_precision`]; `IRONMLX_QWEN4_KV_INT8=0` keeps 16-bit
+/// rows for tests.
 pub fn default_kv_precision() -> KvPrecision {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if DEFAULT_PACKED_KV.load(std::sync::atomic::Ordering::Relaxed)
-        || *ENV.get_or_init(|| std::env::var("IRONMLX_QWEN4_KV_INT8").is_ok_and(|v| v == "1"))
+        && *ENV.get_or_init(|| std::env::var("IRONMLX_QWEN4_KV_INT8").map_or(true, |v| v != "0"))
     {
         KvPrecision::Int8
     } else {

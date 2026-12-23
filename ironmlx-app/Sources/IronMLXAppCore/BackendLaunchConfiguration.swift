@@ -326,10 +326,10 @@ public struct BackendLaunchConfiguration: Equatable {
                 arguments += ["--default-repetition-penalty", String(penalty)]
             }
             appendIntegerFlag("--default-max-output-tokens", defaults.defaultMaxOutputTokens, to: &arguments)
-            // DFlash2 takes no TurboQuant; 8-bit keys and values are the
-            // target's own parameter.
-            if dflash2Runtime.kvPrecision == "int8" {
-                arguments += ["--kv-quant", "int8"]
+            // DFlash2 takes no TurboQuant; the precision of keys and values is
+            // the target's own parameter.
+            if let kvPrecision = dflash2Runtime.kvPrecision {
+                arguments += ["--kv-quant", kvPrecision]
             }
             appendIntegerFlag("--prefix-lru-cache-max-bytes", options.prefixLruCacheMaxBytes, to: &arguments)
             // With DFlash2 the directory only adds a disk store behind the

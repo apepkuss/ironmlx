@@ -159,7 +159,7 @@ private var defaultDataPathArguments: [String] {
     }
 
     #expect(argumentValue("--kv-quant", in: arguments(kvQuant: "k3v4", kvPrecision: "int8")) == "int8")
-    #expect(!arguments(kvQuant: "k3v4", kvPrecision: "bf16").contains("--kv-quant"))
+    #expect(argumentValue("--kv-quant", in: arguments(kvQuant: "k3v4", kvPrecision: "bf16")) == "bf16")
     #expect(!arguments(kvQuant: "k3v4", kvPrecision: nil).contains("--kv-quant"))
     // The global compression setting no longer offers it.
     #expect(BackendLaunchOptions.normalizedKVQuant("int8") == nil)

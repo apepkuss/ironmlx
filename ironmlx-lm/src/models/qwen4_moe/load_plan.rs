@@ -1128,6 +1128,8 @@ mod tests {
 
         let mut request = Qwen4LoadRequest::new(32 * GIB, 2, 4096, 512, 0);
         request.expert_residency = ExpertResidency::Ssd;
+        let unset = Qwen4LoadPlan::inspect(&root, &request)?;
+        request.kv_precision = Some(KvPrecision::Bf16);
         let plain = Qwen4LoadPlan::inspect(&root, &request)?;
         // Each load carries its own K/V precision.
         request.kv_precision = Some(KvPrecision::Int8);
@@ -1138,7 +1140,7 @@ mod tests {
         ));
         let paged = Qwen4LoadPlan::inspect(&root, &request)?;
         request.active_pages = None;
-        request.kv_precision = None;
+        request.kv_precision = Some(KvPrecision::Bf16);
         request.draft_bytes = 256 * MIB;
         let drafted = Qwen4LoadPlan::inspect(&root, &request)?;
         request.execution.verify_order = FlashVerifyOrder::Token;
@@ -1154,6 +1156,11 @@ mod tests {
             request_cache_cost(false, false, KvPrecision::Bf16)
         );
         let report = |requested, mode| KvPrecisionReport { requested, mode };
+        // A load that does not choose keeps 8-bit rows.
+        assert_eq!(
+            unset.kv_precision,
+            report(KvPrecision::Int8, KvPrecision::Int8)
+        );
         assert_eq!(
             plain.kv_precision,
             report(KvPrecision::Bf16, KvPrecision::Bf16)

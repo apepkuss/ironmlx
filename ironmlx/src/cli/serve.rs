@@ -1448,10 +1448,6 @@ fn flash_load_plan(
             || architecture == ironmlx_lm::models::ModelArchitecture::Qwen4Moe,
         "--kv-quant int8 stores Qwen4 MoE's attention keys and values; this model does not take it"
     );
-    anyhow::ensure!(
-        !(args.kv_quant.packed_int8() && args.active_kv_offload),
-        "--kv-quant int8 does not page keys and values to the SSD yet; drop --active-kv-offload"
-    );
     if !architecture.uses_flash_graph() {
         return Ok(None);
     }

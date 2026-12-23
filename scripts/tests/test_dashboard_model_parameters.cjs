@@ -396,20 +396,20 @@ test('the K/V precision choice shows for models whose backend offers it', () => 
   assert.equal(section.style.display, 'none');
   assert.equal(page.kvPrecisionParam('m'), '');
 
-  const options = { resident_components: [], kv_precision: { options: ['bf16', 'int8'], default: 'bf16' } };
+  const options = { resident_components: [], kv_precision: { options: ['bf16', 'int8'], default: 'int8' } };
   page.onModelOptionsResult({ success: true, model: 'm', options });
   assert.equal(section.style.display, '');
   assert.deepEqual([...select.items].map(item => item.textContent), ['16 位', '8 位']);
-  assert.equal(select.value, 'bf16');
-  assert.equal(page.window.__PARAMS_MODAL_OPENED_STATE__, 'bf16', 'filling the field is not an edit');
+  assert.equal(select.value, 'int8');
+  assert.equal(page.window.__PARAMS_MODAL_OPENED_STATE__, 'int8', 'filling the field is not an edit');
   assert.equal(page.kvPrecisionParam('m'), '', 'the default is not stored');
   assert.equal(line.hidden, true, 'nothing is loaded');
-  select.value = 'int8';
-  assert.equal(page.kvPrecisionParam('m'), 'int8');
+  select.value = 'bf16';
+  assert.equal(page.kvPrecisionParam('m'), 'bf16');
 
-  page.window.__MODEL_PARAMS__ = { m: { kv_precision: 'int8' } };
+  page.window.__MODEL_PARAMS__ = { m: { kv_precision: 'bf16' } };
   page.onModelOptionsResult({ success: true, model: 'm', options });
-  assert.equal(select.value, 'int8');
+  assert.equal(select.value, 'bf16');
   const shown = report => {
     page.window.__RUNTIME_MODELS__ = report.runtime ? [{ id: 'm', kv_precision: report.runtime }] : [];
     page.dshModelCapacities = new Map([['m', { kvPrecision: report.dflash2 }]]);
