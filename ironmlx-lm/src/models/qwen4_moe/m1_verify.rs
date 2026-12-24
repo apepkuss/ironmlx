@@ -15,7 +15,7 @@ const TARGET: (&str, &str) = (
     "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
 );
 const DRAFT: (&str, &str) = (
-    "incoai/Qwen4-35B-A3B-dflash2",
+    "incoai/Qwen4-35B-A3B-DFlash2",
     "c5a9152602aa9af9165e518f1df3aa09688217fe",
 );
 
@@ -60,9 +60,16 @@ fn qualified_device(name: &str, arch: &str, bytes: Option<usize>) -> bool {
     M1Device::detect(name, arch) == Some(M1Device::Pro) && bytes == Some(32 << 30)
 }
 
+fn names_release(meta: &serde_json::Value, (repo, rev): (&str, &str)) -> bool {
+    meta["provider"] == "huggingface"
+        // Hugging Face takes a repository name in any case.
+        && meta["repo_id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(repo))
+        && meta["commit_sha"] == rev
+}
+
 // Use the library's verified identity and the loader's own file identity.
 // Moving, replacing or modifying the artifacts invalidates a prior binding.
-fn verified(dir: &Path, (repo, rev): (&str, &str), identity: &str) -> bool {
+fn verified(dir: &Path, release: (&str, &str), identity: &str) -> bool {
     let read = |file: &str| -> Option<serde_json::Value> {
         serde_json::from_slice(&std::fs::read(dir.join(file)).ok()?).ok()
     };
@@ -73,11 +80,9 @@ fn verified(dir: &Path, (repo, rev): (&str, &str), identity: &str) -> bool {
         return false;
     };
     integrity["state"] == "verified"
-        && [&snapshot, &integrity].iter().all(|meta| {
-            meta["provider"] == "huggingface"
-                && meta["repo_id"] == repo
-                && meta["commit_sha"] == rev
-        })
+        && [&snapshot, &integrity]
+            .iter()
+            .all(|meta| names_release(meta, release))
         && crate::core::artifact_identity::artifact_identity(dir).is_ok_and(|id| id == identity)
 }
 
@@ -183,5 +188,27 @@ mod tests {
         ] {
             assert!(!qualified_device(name, arch, Some(gib << 30)));
         }
+    }
+
+    /// The names are the ones a download from the model catalogue records.
+    #[test]
+    fn a_downloaded_pair_is_the_qualified_release() {
+        let meta = |repo: &str, rev: &str| {
+            serde_json::json!({
+                "provider": "huggingface",
+                "repo_id": repo,
+                "commit_sha": rev,
+            })
+        };
+        let target = "mlx-community/Qwen4-35B-A3B-4bit";
+        let draft = "incoai/Qwen4-35B-A3B-DFlash2";
+        assert!(names_release(&meta(target, TARGET.1), TARGET));
+        assert!(names_release(&meta(draft, DRAFT.1), DRAFT));
+        assert!(names_release(&meta(&draft.to_lowercase(), DRAFT.1), DRAFT));
+        assert!(!names_release(&meta(target, DRAFT.1), DRAFT));
+        assert!(!names_release(&meta(draft, TARGET.1), DRAFT));
+        let mut other = meta(draft, DRAFT.1);
+        other["provider"] = "modelscope".into();
+        assert!(!names_release(&other, DRAFT));
     }
 }
