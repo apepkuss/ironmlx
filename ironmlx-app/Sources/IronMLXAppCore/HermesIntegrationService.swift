@@ -106,12 +106,12 @@ struct HermesIntegrationService {
         return installation
     }
 
-    func configure(modelID: String, contextWindow: Int, port: UInt16) async -> Result {
+    func configure(modelID: String, contextWindow: Int, maxTokens: Int, supportsVision: Bool, port: UInt16) async -> Result {
         var result = await inspect()
         guard result.success else { return result }
         result.success = false
         guard !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              modelID != "MODEL_ID", port > 0, contextWindow > 0 else {
+              modelID != "MODEL_ID", port > 0, contextWindow > 0, maxTokens > 0 else {
             result.code = "model_unavailable"
             return result
         }
@@ -137,7 +137,8 @@ struct HermesIntegrationService {
         }
         do {
             let old = fm.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
-            let data = try mergedConfiguration(old, modelID: modelID, contextWindow: contextWindow, port: port)
+            let data = try mergedConfiguration(old, modelID: modelID, contextWindow: contextWindow, maxTokens: maxTokens,
+                                               supportsVision: supportsVision, port: port)
             if old != data {
                 if let old {
                     let backup = url.appendingPathExtension("ironmlx-backup-\(UUID().uuidString)")
@@ -174,7 +175,8 @@ struct HermesIntegrationService {
 
     private enum ConfigurationError: Error { case invalidDocument }
 
-    private func mergedConfiguration(_ data: Data?, modelID: String, contextWindow: Int, port: UInt16) throws -> Data {
+    private func mergedConfiguration(_ data: Data?, modelID: String, contextWindow: Int, maxTokens: Int,
+                                     supportsVision: Bool, port: UInt16) throws -> Data {
         let loaded: Any?
         if let data {
             guard let text = String(data: data, encoding: .utf8) else { throw ConfigurationError.invalidDocument }
@@ -189,11 +191,18 @@ struct HermesIntegrationService {
         var model = try mapping(document["model"])
         var providers = try mapping(document["providers"])
         var provider = try mapping(providers["ironmlx-responses"])
+        var body = try mapping(provider["extra_body"])
         let endpoint = "http://127.0.0.1:\(port)/v1"
         model.merge(["default": modelID, "provider": "custom:ironmlx-responses", "context_length": contextWindow,
-                     "base_url": endpoint, "api_mode": "codex_responses"]) { _, new in new }
+                     "base_url": endpoint, "api_mode": "codex_responses",
+                     // Without this Hermes answers from a short text description of an attached image.
+                     "supports_vision": supportsVision]) { _, new in new }
+        // Hermes sends no output limit for custom providers, so the Responses default would cut
+        // replies short. It ignores model.max_tokens since 1.x but forwards extra_body as is.
+        body["max_output_tokens"] = min(AgentOutputBudget.defaultMaxTokens, maxTokens)
         provider.merge(["api": endpoint, "base_url": endpoint, "transport": "codex_responses",
-                        "api_mode": "codex_responses", "discover_models": false, "enabled": true]) { _, new in new }
+                        "api_mode": "codex_responses", "discover_models": false, "enabled": true,
+                        "extra_body": body]) { _, new in new }
         document["model"] = model
         providers["ironmlx-responses"] = provider
         document["providers"] = providers

@@ -580,7 +580,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             }
             do {
                 let client = BackendAPIClient(host: config.host, port: config.port)
-                guard try await loadedAgentModel(modelID, client: client, config: config) != nil else {
+                guard let selected = try await loadedAgentModel(modelID, client: client, config: config) else {
                     sendFetchResult(path: path, jsonString: #"{"success":false,"code":"model_unavailable"}"#)
                     return
                 }
@@ -588,11 +588,14 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                 let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
                 let models = response?["data"] as? [[String: Any]] ?? []
                 guard let model = models.first(where: { $0["id"] as? String == modelID }),
-                      let context = model["context_window"] as? Int else {
+                      let context = model["context_window"] as? Int,
+                      let output = model["max_output_tokens"] as? Int else {
                     sendFetchResult(path: path, jsonString: #"{"success":false,"code":"model_unavailable"}"#)
                     return
                 }
-                let result = await service.configure(modelID: modelID, contextWindow: context, port: config.port)
+                let result = await service.configure(modelID: modelID, contextWindow: context, maxTokens: min(output, context),
+                                                     supportsVision: selected.capabilities.supportsVision,
+                                                     port: config.port)
                 sendFetchResult(path: path, jsonString: try Self.jsonString(result))
             } catch {
                 sendFetchResult(path: path, jsonString: #"{"success":false,"code":"backend_unavailable"}"#)

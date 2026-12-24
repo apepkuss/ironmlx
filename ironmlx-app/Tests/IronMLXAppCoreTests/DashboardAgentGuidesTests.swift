@@ -135,7 +135,7 @@ import Testing
     #expect(html.contains("hermes --profile ironmlx"))
     #expect(!html.contains("hermes --profile default"))
     #expect(html.contains("hermes --profile ironmlx --tui"))
-    #expect(html.contains("Desktop：在侧边栏底部点击 I 按钮"))
+    #expect(html.contains("在“智能体”下选择 ironmlx"))
     #expect(!html.contains("agent_full_guide"))
     #expect(!html.contains("agent-guide-doc-link"))
     #expect(!html.contains(#"docs/hermes-agent.md"#))
@@ -180,7 +180,7 @@ import Testing
     #expect(guide.contains("hermes profile create ironmlx"))
     #expect(guide.contains("~/.hermes/profiles/ironmlx/config.yaml"))
     #expect(guide.contains("hermes --profile ironmlx --tui"))
-    #expect(guide.contains("Desktop：在左侧边栏底部点击 **I** 按钮"))
+    #expect(guide.contains("在 **智能体** 下选择 `ironmlx`"))
     #expect(guide.contains("~/.hermes/config.yaml"))
     #expect(guide.contains("## 高级用法：使用默认 Profile"))
 }
