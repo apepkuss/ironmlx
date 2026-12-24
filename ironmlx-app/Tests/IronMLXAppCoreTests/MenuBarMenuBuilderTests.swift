@@ -19,8 +19,9 @@ import Testing
         "Server: Stopped",
         "—",
         "-",
-        "Chat",
         "Dashboard",
+        "Chat",
+        "-",
         "Show Floating HUD",
         "Show Speed in Menu Bar",
         "-",
@@ -55,8 +56,9 @@ import Testing
         "Server: Running",
         "Qwen3-0.6B-4bit",
         "-",
-        "Chat",
         "Dashboard",
+        "Chat",
+        "-",
         "Show Floating HUD",
         "Show Speed in Menu Bar",
         "-",
@@ -110,8 +112,9 @@ import Testing
         "服务器运行中",
         "Qwen3-0.6B-4bit",
         "-",
-        "对话",
         "仪表盘",
+        "对话",
+        "-",
         "显示悬浮 HUD",
         "在菜单栏显示速度",
         "-",
@@ -140,8 +143,9 @@ import Testing
         "サーバー: 停止中",
         "—",
         "-",
-        "チャット",
         "ダッシュボード",
+        "チャット",
+        "-",
         "フローティング HUD を表示",
         "メニューバーに速度を表示",
         "-",
@@ -235,17 +239,19 @@ import Testing
 }
 
 @MainActor
-@Test func chatItemIsFirstActionItem() {
+@Test func chatItemFollowsTheDashboardItem() throws {
     let titles = ["en": "Chat", "zh-Hans": "对话", "zh-Hant": "對話", "ja": "チャット", "ko": "채팅"]
     for (language, title) in titles {
         let menu = MenuBarMenuBuilder.makeMenu(
             snapshot: MenuBarMenuSnapshot(state: .running, modelNames: [], updatesEnabled: false, language: language),
             target: nil
         )
-        let first = menu.items.first { $0.action != nil }
-        #expect(first?.title == title)
-        #expect(first?.action == #selector(MenuBarController.openChat(_:)))
-        #expect(first?.isEnabled == true)
+        let actions = menu.items.filter { $0.action != nil }
+        try #require(actions.count > 1)
+        #expect(actions[0].action == #selector(MenuBarController.openDashboard(_:)))
+        #expect(actions[1].title == title)
+        #expect(actions[1].action == #selector(MenuBarController.openChat(_:)))
+        #expect(actions[1].isEnabled == true)
     }
 }
 
@@ -266,7 +272,7 @@ import Testing
     #expect(row != nil)
     #expect(row?.isEnabled == false)
     #expect(row?.action == nil)
-    #expect(menuTitles(menu).prefix(6) == ["服务器运行中", "—", "-", "对话", "正在下载 Qwen3.5 4B · 42%", "仪表盘"])
+    #expect(menuTitles(menu).prefix(7) == ["服务器运行中", "—", "-", "仪表盘", "对话", "正在下载 Qwen3.5 4B · 42%", "-"])
 
     for (language, title) in [
         "en": "Downloading Qwen3.5 4B · 42%", "zh-Hant": "正在下載 Qwen3.5 4B · 42%",

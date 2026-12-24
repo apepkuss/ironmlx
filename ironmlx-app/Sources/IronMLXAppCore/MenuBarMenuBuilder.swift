@@ -125,6 +125,15 @@ public enum MenuBarMenuBuilder {
 
         menu.addItem(
             item(
+                localized(.dashboard, language: snapshot.language),
+                #selector(MenuBarController.openDashboard(_:)),
+                "d",
+                target: target,
+                symbol: "square.grid.2x2"
+            )
+        )
+        menu.addItem(
+            item(
                 localized(.chat, language: snapshot.language),
                 #selector(MenuBarController.openChat(_:)),
                 "",
@@ -133,15 +142,8 @@ public enum MenuBarMenuBuilder {
             )
         )
         addStarterRow(snapshot, target: target, to: menu)
-        menu.addItem(
-            item(
-                localized(.dashboard, language: snapshot.language),
-                #selector(MenuBarController.openDashboard(_:)),
-                "d",
-                target: target,
-                symbol: "square.grid.2x2"
-            )
-        )
+        menu.addItem(.separator())
+
         addGlanceToggles(snapshot, target: target, to: menu)
         menu.addItem(.separator())
 
