@@ -134,7 +134,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     BackendInstanceConflictPresentation.presentAlert(
                         language: configStore.load().language
                     )
-                    NSApp.terminate(nil)
+                    AppTermination.request()
                     return
                 }
                 // Preserve the existing diagnostics path for launch failures that

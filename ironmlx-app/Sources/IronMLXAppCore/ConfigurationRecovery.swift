@@ -258,7 +258,7 @@ public final class ConfigurationRecoveryManager: ConfigurationRecoveryManaging {
             case .alertFirstButtonReturn:
                 showFiles(for: currentIssues)
             case .alertThirdButtonReturn:
-                NSApp.terminate(nil)
+                AppTermination.request()
             default:
                 break
             }
