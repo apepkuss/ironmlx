@@ -5230,37 +5230,7 @@
     <div class="agent-guide-scroll page-body-scroll">
       <div class="agent-guide-shell">
         <nav class="agent-guide-nav" aria-label="Supported agents" data-i18n-aria-label="agent_supported_label">
-          <button class="agent-guide-nav-item active" type="button" data-agent-guide="omp" aria-selected="true" aria-controls="agent-guide-omp" onclick="selectAgentGuide('omp')">
-            <span class="agent-guide-mark agent-guide-mark-omp" aria-hidden="true">
-              <img class="agent-guide-logo" data-agent-logo="omp" src="oh-my-pi-logo.svg" alt="">
-            </span>
-            <span class="agent-guide-nav-copy">
-              <span class="agent-guide-nav-name">oh-my-pi</span>
-              <span class="agent-guide-nav-meta" data-i18n="agent_client_terminal">Terminal app</span>
-            </span>
-            <span class="agent-guide-nav-arrow" aria-hidden="true">›</span>
-          </button>
-          <button class="agent-guide-nav-item" type="button" data-agent-guide="hermes" aria-selected="false" aria-controls="agent-guide-hermes" onclick="selectAgentGuide('hermes')">
-            <span class="agent-guide-mark" aria-hidden="true">
-              <img class="agent-guide-logo" data-agent-logo="hermes" src="hermes-agent-logo.svg" alt="">
-            </span>
-            <span class="agent-guide-nav-copy">
-              <span class="agent-guide-nav-name">Hermes Agent</span>
-              <span class="agent-guide-nav-meta" data-i18n="agent_client_terminal_desktop">Terminal · Desktop</span>
-            </span>
-            <span class="agent-guide-nav-arrow" aria-hidden="true">›</span>
-          </button>
-          <button class="agent-guide-nav-item" type="button" data-agent-guide="dsh-desktop" aria-selected="false" aria-controls="agent-guide-dsh-desktop" onclick="selectAgentGuide('dsh-desktop')">
-            <span class="agent-guide-mark" aria-hidden="true">
-              <img class="agent-guide-logo" data-agent-logo="dsh-desktop" src="dsh-desktop-logo.png" alt="">
-            </span>
-            <span class="agent-guide-nav-copy">
-              <span class="agent-guide-nav-name">DSH Desktop</span>
-              <span class="agent-guide-nav-meta" data-i18n="agent_client_community_desktop">Community desktop</span>
-            </span>
-            <span class="agent-guide-nav-arrow" aria-hidden="true">›</span>
-          </button>
-          <button class="agent-guide-nav-item" type="button" data-agent-guide="dsh" aria-selected="false" aria-controls="agent-guide-dsh" onclick="selectAgentGuide('dsh')">
+          <button class="agent-guide-nav-item active" type="button" data-agent-guide="dsh" aria-selected="true" aria-controls="agent-guide-dsh" onclick="selectAgentGuide('dsh')">
             <span class="agent-guide-mark agent-guide-mark-dsh" aria-hidden="true">
               <picture>
                 <source media="(prefers-color-scheme: dark)" srcset="deepseek-harness-logo-dark.svg">
@@ -5276,6 +5246,36 @@
           <button class="agent-guide-nav-item" type="button" data-agent-guide="opencode" aria-selected="false" aria-controls="agent-guide-opencode" onclick="selectAgentGuide('opencode')">
             <span class="agent-guide-mark" aria-hidden="true"><img class="agent-guide-logo" data-agent-logo="opencode" src="opencode-logo.svg" alt=""></span>
             <span class="agent-guide-nav-copy"><span class="agent-guide-nav-name">OpenCode</span><span class="agent-guide-nav-meta" data-i18n="agent_client_terminal_desktop">Terminal · Desktop</span></span>
+            <span class="agent-guide-nav-arrow" aria-hidden="true">›</span>
+          </button>
+          <button class="agent-guide-nav-item" type="button" data-agent-guide="hermes" aria-selected="false" aria-controls="agent-guide-hermes" onclick="selectAgentGuide('hermes')">
+            <span class="agent-guide-mark" aria-hidden="true">
+              <img class="agent-guide-logo" data-agent-logo="hermes" src="hermes-agent-logo.svg" alt="">
+            </span>
+            <span class="agent-guide-nav-copy">
+              <span class="agent-guide-nav-name">Hermes Agent</span>
+              <span class="agent-guide-nav-meta" data-i18n="agent_client_terminal_desktop">Terminal · Desktop</span>
+            </span>
+            <span class="agent-guide-nav-arrow" aria-hidden="true">›</span>
+          </button>
+          <button class="agent-guide-nav-item" type="button" data-agent-guide="omp" aria-selected="false" aria-controls="agent-guide-omp" onclick="selectAgentGuide('omp')">
+            <span class="agent-guide-mark agent-guide-mark-omp" aria-hidden="true">
+              <img class="agent-guide-logo" data-agent-logo="omp" src="oh-my-pi-logo.svg" alt="">
+            </span>
+            <span class="agent-guide-nav-copy">
+              <span class="agent-guide-nav-name">oh-my-pi</span>
+              <span class="agent-guide-nav-meta" data-i18n="agent_client_terminal">Terminal app</span>
+            </span>
+            <span class="agent-guide-nav-arrow" aria-hidden="true">›</span>
+          </button>
+          <button class="agent-guide-nav-item" type="button" data-agent-guide="dsh-desktop" aria-selected="false" aria-controls="agent-guide-dsh-desktop" onclick="selectAgentGuide('dsh-desktop')">
+            <span class="agent-guide-mark" aria-hidden="true">
+              <img class="agent-guide-logo" data-agent-logo="dsh-desktop" src="dsh-desktop-logo.png" alt="">
+            </span>
+            <span class="agent-guide-nav-copy">
+              <span class="agent-guide-nav-name">DSH Desktop</span>
+              <span class="agent-guide-nav-meta" data-i18n="agent_client_community_desktop">Community desktop</span>
+            </span>
             <span class="agent-guide-nav-arrow" aria-hidden="true">›</span>
           </button>
         </nav>
@@ -5405,7 +5405,7 @@
             </section>
           </article>
 
-          <article id="agent-guide-omp" role="tabpanel" aria-label="oh-my-pi">
+          <article id="agent-guide-omp" role="tabpanel" aria-label="oh-my-pi" hidden>
             <header class="agent-guide-hero">
               <div>
                 <div class="agent-guide-title-row">
@@ -5607,7 +5607,7 @@
               </div>
             </section>
           </article>
-          <article id="agent-guide-dsh" role="tabpanel" aria-label="DeepSeek Harness" hidden>
+          <article id="agent-guide-dsh" role="tabpanel" aria-label="DeepSeek Harness">
             <header class="agent-guide-hero">
               <div>
                 <div class="agent-guide-title-row">

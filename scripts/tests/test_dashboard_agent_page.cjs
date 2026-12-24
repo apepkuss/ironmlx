@@ -216,3 +216,12 @@ test('agent_nav_icon_is_a_with_sparkle', () => {
   assert.equal((icon[1].match(/<path /g) || []).length, 2, 'only the letter and one sparkle');
   assert.doesNotMatch(icon[1], /<rect|<circle/);
 });
+
+test('agents_are_listed_in_order_and_the_first_one_is_open', () => {
+  const buttons = [...agentPage.matchAll(/<button class="agent-guide-nav-item( active)?"[^>]*data-agent-guide="([^"]+)" aria-selected="(true|false)"/g)];
+  assert.deepEqual(buttons.map((match) => match[2]), ['dsh', 'opencode', 'hermes', 'omp', 'dsh-desktop']);
+  assert.deepEqual(buttons.filter((match) => match[1]).map((match) => match[2]), ['dsh']);
+  assert.deepEqual(buttons.filter((match) => match[3] === 'true').map((match) => match[2]), ['dsh']);
+  const open = [...agentPage.matchAll(/<article id="agent-guide-([^"]+)"[^>]*>/g)].filter((match) => !match[0].includes(' hidden'));
+  assert.deepEqual(open.map((match) => match[1]), ['dsh']);
+});
