@@ -71,6 +71,15 @@ actor DownloadOnlySnapshotPromoter {
         self.preflight = preflight
     }
 
+    /// Promotes the models `config` restores at launch. The backend launches
+    /// from their paths, which a file-only model does not have, so this comes
+    /// before it starts; the scans of the App's windows come too late.
+    /// Returns whether any was promoted, so the caller looks them up again.
+    func promoteRestoredModels(of config: AppConfig, in models: [LocalModel], scanner: LocalModelScanner) async -> Bool {
+        let restored = Set(config.restoredModelReferences)
+        return await promote(models.filter { restored.contains($0.id) }, scanner: scanner)
+    }
+
     /// Returns whether any snapshot of `models` was promoted, so the caller
     /// scans again.
     func promote(_ models: [LocalModel], scanner: LocalModelScanner) async -> Bool {

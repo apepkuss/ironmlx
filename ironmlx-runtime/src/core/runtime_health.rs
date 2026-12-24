@@ -1515,6 +1515,10 @@ pub struct HealthSnapshot {
     pub degraded_reasons: Vec<HealthDegradedReason>,
     pub uptime_secs: u64,
     pub model: ModelInfo,
+    /// The model's files changed on disk; it answers again once it is loaded
+    /// again. The App restarts a server that cannot do that itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub model_files_changed: bool,
     pub scheduler: SchedulerInfo,
     pub memory: MemoryInfo,
     pub mtp: MtpHealthInfo,
@@ -1528,6 +1532,8 @@ pub struct HealthSnapshot {
 pub struct SchedulerHealthCollector {
     pub m1_plan: Option<Arc<ironmlx_core::m1_profile::M1ExecutionPlan>>,
     pub paging: Option<Arc<ironmlx_lm::core::paging_stats::PagingTelemetry>>,
+    /// Checkpoint files the model reads while it runs.
+    pub checkpoint_files: Option<Arc<ironmlx_lm::core::tensor_file::ModelTensorFiles>>,
     pub start_time: Instant,
     pub b_max: usize,
     pub queue_max: usize,
@@ -1619,6 +1625,10 @@ impl SchedulerHealthCollector {
                 name: self.model_name.clone(),
                 max_position_embeddings: self.max_position_embeddings,
             },
+            model_files_changed: self
+                .checkpoint_files
+                .as_ref()
+                .is_some_and(|files| files.sources_changed()),
             scheduler: SchedulerInfo {
                 b_max: self.b_max,
                 b_active,
@@ -1912,6 +1922,7 @@ mod tests {
         SchedulerHealthCollector {
             m1_plan: None,
             paging: None,
+            checkpoint_files: None,
             start_time: Instant::now(),
             b_max: 1,
             queue_max: 8,
@@ -2598,6 +2609,7 @@ mod tests {
                 name: "test-model".to_string(),
                 max_position_embeddings: 4096,
             },
+            model_files_changed: true,
             scheduler: SchedulerInfo {
                 b_max: 8,
                 b_active: 1,
@@ -2673,6 +2685,7 @@ mod tests {
         };
 
         let value = serde_json::to_value(snapshot).expect("serialize health snapshot");
+        assert_eq!(value["model_files_changed"], true);
         assert_eq!(value["memory"]["mlx_total_bytes"], 55);
         assert_eq!(value["memory"]["available_ram_bytes"], 48);
         assert_eq!(value["mtp"]["multi_token_windows"], 0);

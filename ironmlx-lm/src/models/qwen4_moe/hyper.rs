@@ -159,6 +159,27 @@ impl HyperWeights {
         output: &Array,
         t: StreamOrDevice,
     ) -> Result<HyperBranch> {
+        self.after_branch_with(previous, output, false, t)
+    }
+
+    /// [`Self::after_branch_on`] for the bound M1 pair, as
+    /// [`Self::m1_branch_on`].
+    pub(super) fn m1_after_branch_on(
+        &self,
+        previous: &HyperBranch,
+        output: &Array,
+        t: StreamOrDevice,
+    ) -> Result<HyperBranch> {
+        self.after_branch_with(previous, output, true, t)
+    }
+
+    fn after_branch_with(
+        &self,
+        previous: &HyperBranch,
+        output: &Array,
+        affine4: bool,
+        t: StreamOrDevice,
+    ) -> Result<HyperBranch> {
         if self.ordinary
             && self.hidden == 2048
             && self.streams == 4
@@ -177,7 +198,7 @@ impl HyperWeights {
             )?;
             if let Some(inject) = &self.inject {
                 if let Some((input, injection)) =
-                    super::ordinary_hc::mix(&norm, &self.down, &self.up, inject, t)?
+                    super::ordinary_hc::mix(&norm, &self.down, &self.up, inject, affine4, t)?
                 {
                     return Ok(HyperBranch {
                         input,
@@ -255,6 +276,25 @@ impl HyperWeights {
     }
 
     pub fn branch_on(&self, hyper: &Array, target: StreamOrDevice) -> Result<HyperBranch> {
+        self.branch_with(hyper, false, target)
+    }
+
+    /// [`Self::branch_on`] for the bound M1 pair, whose 4-bit weights may use
+    /// the fused single-token mix.
+    pub(super) fn m1_branch_on(
+        &self,
+        hyper: &Array,
+        target: StreamOrDevice,
+    ) -> Result<HyperBranch> {
+        self.branch_with(hyper, true, target)
+    }
+
+    fn branch_with(
+        &self,
+        hyper: &Array,
+        affine4: bool,
+        target: StreamOrDevice,
+    ) -> Result<HyperBranch> {
         let inject = self
             .inject
             .as_ref()
@@ -265,7 +305,7 @@ impl HyperWeights {
         {
             let norm = math::vector_grouped_rms_on(hyper, &self.norm, target)?;
             if let Some((input, injection)) =
-                super::ordinary_hc::mix(&norm, &self.down, &self.up, inject, target)?
+                super::ordinary_hc::mix(&norm, &self.down, &self.up, inject, affine4, target)?
             {
                 return Ok(HyperBranch {
                     input,

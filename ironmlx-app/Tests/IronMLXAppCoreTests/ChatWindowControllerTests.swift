@@ -232,6 +232,14 @@ struct ChatWindowControllerTests {
         #expect(lost["kind"] as? String == "noModel")
         #expect(lost["previousModelID"] as? String == "a")
         #expect(ChatWindowController.errorPayload(.connection(message: "x"), name: name)["kind"] as? String == "connection")
+        let files = ChatWindowController.errorPayload(.server(code: "model_files_unusable", message: "x"), name: name)
+        #expect(files["kind"] as? String == "modelFiles")
+        for (restart, kind) in [(false, "modelFilesChanged"), (true, "modelFilesRestart")] {
+            let changed = ChatWindowController.errorPayload(.modelFilesChanged(restarting: restart), name: name)
+            #expect(changed["kind"] as? String == kind)
+        }
+        let server = ChatWindowController.errorPayload(.server(code: "engine_unavailable", message: "x"), name: name)
+        #expect(server["kind"] as? String == "server")
         let pinned = ChatWindowController.errorPayload(
             .switchBlockedByPinnedModel(modelID: "b", pinnedModelID: "a", message: "oom"), name: name
         )

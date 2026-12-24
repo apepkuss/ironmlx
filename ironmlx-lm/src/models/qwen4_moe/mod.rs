@@ -6,6 +6,8 @@ pub mod config;
 pub use super::flash_core::history;
 #[cfg(unix)]
 pub use super::flash_core::{cache, layer_state};
+#[cfg(unix)]
+mod expert_loan;
 pub mod hyper;
 mod layout;
 use super::flash_core::index_scores;
@@ -55,6 +57,8 @@ pub mod mtp;
 #[cfg(unix)]
 mod dflash2;
 mod draft_alignment;
+#[cfg(unix)]
+mod m1_verify;
 
 /// Most pixels a Qwen4 MoE input image keeps by default (8192 image tokens),
 /// unless `--max-image-pixels` sets another limit within the checkpoint's own

@@ -86,12 +86,59 @@ impl PagedMoe {
         target: StreamOrDevice,
         layer: i32,
     ) -> Result<Vec<Array>> {
+        self.forward_grouped_on::<false, false>(inputs, owners, target, layer)
+    }
+
+    /// Consecutive positions of ONE sequence. Keep each Q1 projection and
+    /// gather class, but wait once for all routes before leasing experts.
+    pub(crate) fn forward_verify_positions_on(
+        &self,
+        inputs: &[Array],
+        target: StreamOrDevice,
+        layer: i32,
+    ) -> Result<Vec<Array>> {
+        ensure!(
+            (2..=4).contains(&inputs.len()),
+            "invalid paged verify width"
+        );
+        self.forward_grouped_on::<true, false>(inputs, &[0; 4][..inputs.len()], target, layer)
+    }
+
+    /// A single, fully qualified M1 prompt chunk. Keep the B1 router
+    /// arithmetic and expert IDs, advising only known missing rows.
+    pub(crate) fn forward_m1_chunk_on(
+        &self,
+        input: &Array,
+        target: StreamOrDevice,
+        layer: i32,
+    ) -> Result<Array> {
+        ensure!(
+            matches!(input.shape().as_slice(), [1, n, h] if *n > 1 && *h == self.cfg.hidden_size),
+            "invalid M1 prompt chunk"
+        );
+        let mut rows = self.forward_grouped_on::<false, true>(
+            std::slice::from_ref(input),
+            &[0],
+            target,
+            layer,
+        )?;
+        rows.pop().context("missing M1 prompt output")
+    }
+
+    fn forward_grouped_on<const MERGE: bool, const ADVISE: bool>(
+        &self,
+        inputs: &[Array],
+        owners: &[usize],
+        target: StreamOrDevice,
+        layer: i32,
+    ) -> Result<Vec<Array>> {
         ensure!(
             !inputs.is_empty() && owners.len() == inputs.len(),
             "invalid MoE request group"
         );
         let mut scores = Vec::new();
         let mut indices = Vec::new();
+        let mut routes = Vec::new();
         let mut lengths = Vec::new();
         let k = self.cfg.num_experts_per_tok;
         for input in inputs {
@@ -115,8 +162,19 @@ impl PagedMoe {
             } else {
                 score
             };
-            indices.extend(selected.astype_on(Dtype::Uint32, target)?.to_vec::<u32>()?);
+            let selected = selected.astype_on(Dtype::Uint32, target)?;
+            if MERGE {
+                ensure!(seq == 1, "expected a single verification position");
+                routes.push(selected.reshape_on([seq, k], target)?);
+            } else {
+                indices.extend(selected.to_vec::<u32>()?);
+            }
             scores.push(score.reshape_on([seq, k], target)?);
+        }
+        if MERGE {
+            indices =
+                mlx::ops::shape::concatenate_on(&routes.iter().collect::<Vec<_>>(), 0, target)?
+                    .to_vec::<u32>()?;
         }
         // Reading the routes waited on every earlier forward, so batches the
         // previous layer deferred are no longer read.
@@ -190,7 +248,12 @@ impl PagedMoe {
                     .fetch_add(1, Relaxed);
             }
             let chosen: Vec<_> = group.experts.iter().copied().collect();
-            let batch = PagedExperts::pack_shared(&self.store, self.table, &chosen, target)?;
+            let batch = PagedExperts::pack_shared_inner::<ADVISE>(
+                &self.store,
+                self.table,
+                &chosen,
+                target,
+            )?;
             if let Some(next) = groups.get(group_index + 1) {
                 let waiting = Instant::now();
                 let mut store = self

@@ -107,6 +107,15 @@ impl DenseVlMethods for Qwen4TextModel {
             },
         )
     }
+    fn vision_embeds_are_evaluated(&self) -> bool {
+        true
+    }
+    fn lend_weights_for_vision(&self, bytes: usize) -> Result<usize> {
+        self.lend_experts(bytes)
+    }
+    fn restore_lent_weights(&self) -> Result<()> {
+        self.restore_experts()
+    }
     fn compute_vision_embeds(
         &self,
         pixels: &[Array],

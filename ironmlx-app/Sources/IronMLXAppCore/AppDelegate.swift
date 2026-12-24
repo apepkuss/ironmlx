@@ -114,6 +114,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         Task {
             // Restore an unfinished starter download before any window shows it.
             await chatEntry.start()
+            if await DownloadOnlySnapshotPromoter.shared.promoteRestoredModels(
+                of: config, in: localModels, scanner: scanner
+            ) {
+                // The backend captured these models before they had a path.
+                backend.refreshConfirmedSnapshot()
+            }
             do {
                 try await backend.ensureRunning { [weak self] in
                     self?.showFirstSurface(launchPlan.firstSurface)

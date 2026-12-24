@@ -56,7 +56,7 @@ struct ResponsesStreamParserTests {
         var parser = ResponsesStreamParser()
         let failed = frame("response.failed", #"{"response":{"id":"r","object":"response","created_at":1,"status":"failed","error":{"code":"generation_error","message":"native allocation failure"}}}"#)
         let incomplete = frame("response.incomplete", #"{"response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":5}}}"#)
-        #expect(parser.feed(Data(failed.utf8)) == [.failed(message: "native allocation failure")])
+        #expect(parser.feed(Data(failed.utf8)) == [.failed(code: "generation_error", message: "native allocation failure")])
         #expect(parser.feed(Data(incomplete.utf8)) == [.incomplete(reason: "max_output_tokens", outputTokens: 5)])
     }
 

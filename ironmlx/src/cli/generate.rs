@@ -141,6 +141,10 @@ pub struct GenerateArgs {
     #[arg(long = "m1-profile", default_value = "off", value_parser = parse_m1_profile_mode)]
     pub m1_profile: ironmlx_core::m1_profile::M1ProfileMode,
 
+    /// Opt in to B1 paged verification on qualified M1 Pro Qwen4 + DFlash2 pairs.
+    #[arg(long = "qwen4-m1-dflash2", default_value = "off", value_parser = parse_m1_profile_mode)]
+    pub qwen4_m1_dflash2: ironmlx_core::m1_profile::M1ProfileMode,
+
     /// Shared Neural Engine acceleration: auto or off, for ordinary and draft decoding.
     #[arg(long, default_value = "auto")]
     pub ane: ironmlx_core::m5_profile::AneMode,
@@ -406,6 +410,14 @@ where
     family.ensure_tree_supported(model, args.dflash2_tree_max_nodes.unwrap_or(0))?;
     let block_size_resolution =
         family.resolve_block_size(model, args.dflash2_block_size, checkpoint_block_size)?;
+    if args.qwen4_m1_dflash2 == ironmlx_core::m1_profile::M1ProfileMode::Auto
+        && family == DFlash2TargetFamily::Qwen4Affine4
+        && block_size_resolution.block_size == 8
+    {
+        if let Some(verifier) = model.dflash2_m1_paged() {
+            verifier.bind(loader.model_dir(), draft_dir, &draft)?;
+        }
+    }
     drop(draft_loader);
     mlx::clear_cache();
     eprintln!(

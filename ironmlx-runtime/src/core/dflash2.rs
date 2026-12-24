@@ -1710,6 +1710,8 @@ pub enum DFlash2RequestError {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DFlash2Metrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qwen4_m1: Option<super::qwen4_m1_budget::M1Windows>,
     pub block_size: usize,
     pub tree_max_nodes: usize,
     pub experimental_tree_profile: bool,
@@ -1986,6 +1988,8 @@ where
         Vec<i32>,
     )>,
     verify_capabilities: DFlash2VerifyCapabilities,
+    // Keep request-local calibration storage out of ordinary streams.
+    m1: Option<Box<super::qwen4_m1_budget::Budget>>,
     draft_policy: DFlash2DraftBudgetPolicy,
     /// Verify-width policy of single-request greedy DSpark text windows.
     dspark_policy: Option<DSparkWindowPolicy>,
@@ -2925,6 +2929,7 @@ where
                 first_accept: None,
                 pending_tree_commit: None,
                 verify_capabilities,
+                m1: None,
                 draft_policy: DFlash2DraftBudgetPolicy::with_memory(
                     DFlash2BudgetPolicyKind::resolve(
                         model.dflash2_window_cost_budget_policy(),
@@ -3007,6 +3012,69 @@ where
         };
 
         let prompt_len = request.prompt_ids.len();
+        // Resolve before prefill only for a bound M1 pair. Other lanes keep
+        // the previous order of input, prefill and policy validation.
+        let m1_eligible = block_size == 8
+            && p2_options.tree_max_nodes == 0
+            && request.sampler.is_greedy()
+            && !request.sampler.uses_position_keyed_v1()
+            && request.pixel_values.is_none()
+            && request.image_grid_thw.is_none()
+            && request.constraint.is_none()
+            && model
+                .dflash2_m1_paged()
+                .is_some_and(|pair| pair.bound_to(draft));
+        let resolve_settings = || -> Result<_> {
+            let verify_capabilities =
+                qualification_verify_capabilities(model.dflash2_verify_capabilities())?;
+            let max_draft_tokens = verify_capabilities
+                .max_draft_tokens(1)
+                .unwrap_or(0)
+                .min(block_size - 1);
+            anyhow::ensure!(
+                max_draft_tokens > 0,
+                "DFlash2 verify profile {} has no certified B1 speculative width",
+                verify_capabilities.profile
+            );
+            let fixed = experimental_fixed_budget(max_draft_tokens)?;
+            let confidence = confidence_verify(max_draft_tokens)?;
+            let ragged = ragged_group_budget(max_draft_tokens)?;
+            let solo = ragged_solo_budget(max_draft_tokens)?;
+            Ok((
+                verify_capabilities,
+                max_draft_tokens,
+                fixed,
+                confidence,
+                ragged,
+                solo,
+            ))
+        };
+        let early = m1_eligible.then(resolve_settings).transpose()?;
+        let mut m1 =
+            early
+                .as_ref()
+                .and_then(|(_, max_draft_tokens, fixed, confidence, ragged, solo)| {
+                    (confidence.is_none()
+                        && ragged.is_none()
+                        && solo.is_none()
+                        && std::env::var_os(super::dflash2_budget::BUDGET_POLICY_SETTING).is_none()
+                        && fixed.is_none_or(|width| (1..=3).contains(&width)))
+                    .then(|| {
+                        super::qwen4_m1_budget::Budget::new(
+                            prompt_len,
+                            request.max_new_tokens,
+                            *max_draft_tokens,
+                            *fixed,
+                        )
+                    })
+                });
+        let m1_forward = m1.as_ref().and_then(|_| model.dflash2_m1_paged());
+        // A saved prompt needs all taps, even for a short completion: a
+        // future turn can resume with a larger budget or with sampling.
+        let omit_taps = prefix_cache.is_none() && m1.as_ref().is_some_and(|b| b.stats.stopped);
+        if let Some(b) = &mut m1 {
+            b.stats.prefill_without_taps = omit_taps;
+        }
         // A chat prompt's next turn shares it only up to its generation
         // suffix: the prefill ends a chunk there and saves that boundary.
         let turn_boundary = prefix_cache
@@ -3028,7 +3096,11 @@ where
         {
             target_cache = diagnostic_construction_cache(target_cache, 1)?;
         }
-        let target_layer_ids = &draft.config().dflash_config.target_layer_ids;
+        let target_layer_ids: &[usize] = if omit_taps {
+            &[]
+        } else {
+            &draft.config().dflash_config.target_layer_ids
+        };
         let context_limit = draft.config().sliding_window - 1;
         let prefill_started = Instant::now();
         memory_phase_diagnostic("prefill_start", 0, prompt_len);
@@ -3247,8 +3319,15 @@ where
             let active_before_chunk = mlx::memory::snapshot().active_bytes;
             let input: Array =
                 (&request.prompt_ids[start..stop], &[1_i32, chunk_len][..]).try_into()?;
-            let output = match vl.as_mut() {
-                Some(vl) => vl.forward_chunk(
+            let output = match (m1_forward, vl.as_mut()) {
+                (Some(pair), None) => pair.forward_m1(
+                    DFlash2TargetForwardMode::Prefill,
+                    &input,
+                    &model.dflash2_prefill_positions(position, chunk_len)?,
+                    &mut target_cache,
+                    target_layer_ids,
+                )?,
+                (_, Some(vl)) => vl.forward_chunk(
                     model,
                     &request.prompt_ids[start..stop],
                     &input,
@@ -3256,7 +3335,7 @@ where
                     &mut target_cache,
                     target_layer_ids,
                 )?,
-                None => model.dflash2_forward_target_on(
+                (None, None) => model.dflash2_forward_target_on(
                     &input,
                     &model.dflash2_prefill_positions(position, chunk_len)?,
                     Some(&mut target_cache),
@@ -3279,12 +3358,16 @@ where
                     mlx::transforms::eval(&[&output.hidden])?;
                 }
             }
-            context_hidden = Some(retain_context_tail(
-                context_hidden.as_ref(),
-                &output.context_hidden,
-                context_limit,
-                StreamOrDevice::default(),
-            )?);
+            context_hidden = Some(if omit_taps {
+                output.context_hidden
+            } else {
+                retain_context_tail(
+                    context_hidden.as_ref(),
+                    &output.context_hidden,
+                    context_limit,
+                    StreamOrDevice::default(),
+                )?
+            });
             last_hidden = Some(chunk_last);
             let retained = context_hidden
                 .as_ref()
@@ -3476,24 +3559,21 @@ where
         let mut pending_tokens = VecDeque::new();
         pending_tokens.push_back(first_token);
 
-        let verify_capabilities =
-            qualification_verify_capabilities(model.dflash2_verify_capabilities())?;
-        let max_draft_tokens = verify_capabilities
-            .max_draft_tokens(1)
-            .unwrap_or(0)
-            .min(block_size - 1);
-        anyhow::ensure!(
-            max_draft_tokens > 0,
-            "DFlash2 verify profile {} has no certified B1 speculative width",
-            verify_capabilities.profile
-        );
+        let (verify_capabilities, max_draft_tokens, fixed, confidence, ragged, solo) = match early {
+            Some(settings) => settings,
+            None => resolve_settings()?,
+        };
         let mut draft_policy = DFlash2DraftBudgetPolicy::with_memory(
             DFlash2BudgetPolicyKind::resolve(
                 model.dflash2_window_cost_budget_policy(),
                 p2_options.tree_max_nodes > 0,
             )?,
             max_draft_tokens,
-            policy_domain(model, draft),
+            if m1.is_some() {
+                None
+            } else {
+                policy_domain(model, draft)
+            },
         )
         .with_sequential_calibration(model.dflash2_sequential_verify_cost())
         .with_verify_tile_width(model.dflash2_verify_tile_width());
@@ -3522,10 +3602,11 @@ where
             dspark_policy: dspark_windows
                 .then(|| DSparkWindowPolicy::resume_for(dspark_sampled, constraint.is_some())),
             draft_policy,
-            experimental_fixed_budget: experimental_fixed_budget(max_draft_tokens)?,
-            confidence_verify: confidence_verify(max_draft_tokens)?,
-            ragged_budget: ragged_group_budget(max_draft_tokens)?,
-            ragged_solo_budget: ragged_solo_budget(max_draft_tokens)?,
+            m1: m1.map(Box::new),
+            experimental_fixed_budget: fixed,
+            confidence_verify: confidence,
+            ragged_budget: ragged,
+            ragged_solo_budget: solo,
             adaptive_group_cost: super::dflash2_group_cost::enabled(
                 model.dflash2_group_cost_policy(),
             )?,
@@ -3564,6 +3645,7 @@ where
             self.counters.accepted_draft_tokens as f64 / self.counters.drafted_tokens as f64
         };
         DFlash2Metrics {
+            qwen4_m1: self.m1.as_ref().map(|m| m.stats),
             block_size: self.block_size,
             tree_max_nodes: self.p2_options.tree_max_nodes,
             experimental_tree_profile: ironmlx_lm::models::dflash2::experimental_tree_profile(),
@@ -3596,6 +3678,8 @@ where
             adaptive_acceptance_ewma: self.draft_policy.acceptance_ewma(),
             budget_policy: if self.experimental_fixed_budget.is_some() {
                 "fixed"
+            } else if self.m1.is_some() {
+                "qwen4-m1-paged"
             } else if self.path_width_policy().is_some() {
                 "path-width"
             } else {
@@ -6847,6 +6931,23 @@ where
         let t = StreamOrDevice::default();
         let cache = Some(&mut self.target_cache[..]);
         let verified = match head_start {
+            None if self.m1.is_some() && (1..=3).contains(&draft_len) => {
+                let verifier = self
+                    .model
+                    .dflash2_m1_paged()
+                    .context("missing M1 verifier")?;
+                let output = verifier.forward_m1(
+                    DFlash2TargetForwardMode::GreedyVerify,
+                    &verify_arr,
+                    &verify_positions,
+                    &mut self.target_cache,
+                    captures,
+                )?;
+                if let Some(m1) = &mut self.m1 {
+                    m1.stats.merged += 1;
+                }
+                output
+            }
             Some(start) => self.model.dflash2_forward_started_on(
                 start,
                 &verify_arr,
@@ -7334,16 +7435,18 @@ where
     }
 
     fn current_draft_budget(&self) -> usize {
-        self.fixed_draft_budget().unwrap_or_else(|| {
-            self.confidence_verify_policy()
-                .map(|(_, width)| width)
-                .unwrap_or_else(|| self.draft_policy.current_budget())
-        })
+        self.fixed_draft_budget()
+            .or_else(|| self.m1.as_ref().map(|m| m.width()))
+            .unwrap_or_else(|| {
+                self.confidence_verify_policy()
+                    .map(|(_, width)| width)
+                    .unwrap_or_else(|| self.draft_policy.current_budget())
+            })
     }
 
     fn observe_adaptive_window(&mut self, window: MtpDraftPolicyWindow) {
         let fixed = self.fixed_draft_budget().is_some();
-        let role = if fixed {
+        let role = if fixed || self.m1.is_some() {
             DFlash2WindowRole::Exploit
         } else {
             self.draft_policy.window_role()
@@ -7354,6 +7457,20 @@ where
             role,
         );
         if fixed {
+            return;
+        }
+        if let Some(m1) = &mut self.m1 {
+            let old = m1.width();
+            m1.observe(
+                window.measured_window_us(),
+                window.committed_tokens,
+                window.accepted_draft_tokens,
+                window.context_tokens,
+                self.request
+                    .max_new_tokens
+                    .saturating_sub(self.history.len() - self.request.prompt_ids.len()),
+            );
+            self.counters.draft_budget_changes += usize::from(old != m1.width());
             return;
         }
         let change = self.draft_policy.observe(window);
@@ -7420,14 +7537,31 @@ where
         let positions =
             build_position_ids(i32::try_from(self.history.len() - 1)? + self.rope_delta, 1)?;
         let verify_started = Instant::now();
-        let output = self.model.dflash2_forward_target_on(
-            &input,
-            &positions,
-            Some(&mut self.target_cache),
-            &self.draft.config().dflash_config.target_layer_ids,
-            DFlash2TargetForwardMode::OrdinaryDecode,
-            StreamOrDevice::default(),
-        )?;
+        // Only a terminal decision can discard draft taps. A paused pair
+        // must still be able to consume the consecutive context on resume.
+        let terminal = self.m1.as_ref().is_some_and(|m| m.stats.stopped);
+        let taps = &self.draft.config().dflash_config.target_layer_ids;
+        let output = if self.m1.is_some() {
+            self.model
+                .dflash2_m1_paged()
+                .context("missing M1 verifier")?
+                .forward_m1(
+                    DFlash2TargetForwardMode::OrdinaryDecode,
+                    &input,
+                    &positions,
+                    &mut self.target_cache,
+                    if terminal { &[] } else { taps },
+                )?
+        } else {
+            self.model.dflash2_forward_target_on(
+                &input,
+                &positions,
+                Some(&mut self.target_cache),
+                taps,
+                DFlash2TargetForwardMode::OrdinaryDecode,
+                StreamOrDevice::default(),
+            )?
+        };
         let verify_build_us = elapsed_us(verify_started);
         self.counters.verify_build_us = self
             .counters
@@ -7469,24 +7603,30 @@ where
                 .sampler
                 .sample(&row, &self.history, &mut self.prng_state)?
         };
-        mlx::transforms::eval(&[&output.context_hidden])?;
+        if !terminal {
+            mlx::transforms::eval(&[&output.context_hidden])?;
+        }
         let sampling_us = elapsed_us(sampling_started);
         self.counters.sampling_us = self.counters.sampling_us.saturating_add(sampling_us);
 
         let ordinary_context_hidden = output.context_hidden;
-        self.pending_context_hidden = retain_context_tail(
-            drafted.is_none().then_some(&self.pending_context_hidden),
-            &ordinary_context_hidden,
-            // A d=0 probe is bounded to a handful of windows. Keep every raw
-            // target context produced during the probe so its original
-            // positions remain contiguous with the paused draft cache; the
-            // draft cache performs its own sliding eviction when resumed.
-            // The window-cost policy never settles on budget 0 (it probes a
-            // drafting window within a bounded interval), so this context stays
-            // bounded and is consumed by the next drafting window.
-            i32::MAX,
-            StreamOrDevice::default(),
-        )?;
+        self.pending_context_hidden = if terminal {
+            ordinary_context_hidden.clone()
+        } else {
+            retain_context_tail(
+                drafted.is_none().then_some(&self.pending_context_hidden),
+                &ordinary_context_hidden,
+                // A d=0 probe is bounded to a handful of windows. Keep every raw
+                // target context produced during the probe so its original
+                // positions remain contiguous with the paused draft cache; the
+                // draft cache performs its own sliding eviction when resumed.
+                // The window-cost policy never settles on budget 0 (it probes a
+                // drafting window within a bounded interval), so this context stays
+                // bounded and is consumed by the next drafting window.
+                i32::MAX,
+                StreamOrDevice::default(),
+            )?
+        };
         commit_constraint_token(&mut self.constraint, next_token)?;
         self.history.push(next_token);
         self.pending_tokens.push_back(next_token);
@@ -7531,7 +7671,7 @@ where
             0,
             0,
         ));
-        if self.draft_policy.uses_ordinary_decode() {
+        if self.m1.is_none() && self.draft_policy.uses_ordinary_decode() {
             // A completed d=0 probe never re-enters the speculative path. Drop
             // the accumulated raw target context; the target cache is already
             // authoritative for continued ordinary decoding.

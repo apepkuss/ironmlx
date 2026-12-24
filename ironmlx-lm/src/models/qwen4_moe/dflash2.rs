@@ -11,6 +11,10 @@ use anyhow::{Context, Result};
 use mlx::{Array, StreamOrDevice};
 
 impl DFlash2Target for Qwen4TextModel {
+    fn dflash2_m1_paged(&self) -> Option<&dyn M1PagedVerify> {
+        Some(self)
+    }
+
     fn dflash2_verify_positions(&self, start: i32, len: i32) -> Result<Array> {
         if !self.layer_major_verify || !self.qwen4_m5.is_enabled() || self.dflash_instance.is_none()
         {
@@ -614,7 +618,12 @@ impl DFlash2Target for Qwen4TextModel {
 
     fn dflash2_execution_fingerprint(&self) -> String {
         format!(
-            "qwen4-affine4-dflash2-next-mix-v1;{}",
+            "qwen4-affine4-dflash2-next-mix-v1;{}{}",
+            if self.m1_draft.get().is_some() {
+                "m1-paged-v2;"
+            } else {
+                ""
+            },
             self.execution_fingerprint()
         )
     }
@@ -720,6 +729,159 @@ mod tests {
             .into_iter()
             .map(f32::to_bits)
             .collect())
+    }
+
+    #[test]
+    #[ignore = "requires the qualified M1 Pro, IRONMLX_QWEN4_AFFINE4 and IRONMLX_QWEN4_DRAFT"]
+    fn m1_paged_windows_and_retained_prefixes() -> Result<()> {
+        use crate::core::residency::{ExpertResidency, KvPrecision, ResidentWeightsMode};
+        let root = std::path::PathBuf::from(std::env::var("IRONMLX_QWEN4_AFFINE4")?);
+        let draft_dir = std::path::PathBuf::from(std::env::var("IRONMLX_QWEN4_DRAFT")?);
+        let taps = [19, 23, 27, 31, 35];
+        let t = StreamOrDevice::Default;
+        mlx::memory::set_cache_limit(512 << 20);
+        for kv in [KvPrecision::Bf16, KvPrecision::Int8] {
+            let mut req = Qwen4LoadRequest::new(18 << 30, 1, 32768, 2048, 1536 << 20);
+            req.expert_residency = ExpertResidency::Ssd;
+            req.physical_ram_bytes = 32 << 30;
+            req.kv_precision = Some(kv);
+            let plan = Qwen4LoadPlan::inspect(&root, &req)?;
+            let model = plan.build_model(&plan.open_loader(&root)?, ResidentWeightsMode::Auto)?;
+            let draft = DFlash2DraftModel::from_loader_for_target(
+                &crate::core::Loader::open_dflash2(&draft_dir)?,
+                &model,
+                Some(4),
+            )?;
+            let before = model.dflash2_execution_fingerprint();
+            assert!(!model.bound_to(&draft));
+            model.bind(&root, &draft_dir, &draft)?;
+            assert!(model.bound_to(&draft));
+            assert_ne!(before, model.dflash2_execution_fingerprint());
+            let step = |cache: &mut [LayerCache], start: i32, tokens: &[u32], mode| {
+                let n = tokens.len() as i32;
+                model.dflash2_forward_target_on(
+                    &Array::try_from((tokens, [1, n]))?,
+                    &model.dflash2_verify_positions(start, n)?,
+                    Some(cache),
+                    &taps,
+                    mode,
+                    t,
+                )
+            };
+            let mut cache = model.make_cache(1, 32768, Dtype::Bfloat16)?;
+            let mut offset = 0;
+            {
+                let mut reference = model.make_cache(1, 32768, Dtype::Bfloat16)?;
+                for n in [31_i32, 1, 8] {
+                    let ids: Vec<u32> = (0..n).map(|i| ((i + offset) * 113 + 20) as u32).collect();
+                    let old = step(&mut reference, offset, &ids, Prefill)?;
+                    let fast = model.forward_m1(
+                        Prefill,
+                        &Array::try_from((ids.as_slice(), [1, n]))?,
+                        &model.dflash2_prefill_positions(offset, n)?,
+                        &mut cache,
+                        &taps,
+                    )?;
+                    anyhow::ensure!(
+                        bits(&old.hidden)? == bits(&fast.hidden)?
+                            && bits(&old.context_hidden)? == bits(&fast.context_hidden)?,
+                        "M1 prefill mismatch {kv:?} at {offset} length {n}"
+                    );
+                    eprintln!("M1 exact prefill {kv:?} length={n}");
+                    offset += n;
+                }
+                // A paused draft still needs its taps. Once stopped, the
+                // same single-position path must work without collecting them.
+                for capture in [true, false] {
+                    crate::models::qwen4_moe::m1_verify::RECURRENT_STEPS.set(0);
+                    crate::models::qwen4_moe::ordinary_hc::AFFINE4_MIXES.set(0);
+                    let id = [offset as u32 * 113 + 20];
+                    let old = step(&mut reference, offset, &id, OrdinaryDecode)?;
+                    let fast = model.forward_m1(
+                        OrdinaryDecode,
+                        &Array::try_from((&id[..], [1, 1]))?,
+                        &model.dflash2_verify_positions(offset, 1)?,
+                        &mut cache,
+                        if capture { &taps } else { &[] },
+                    )?;
+                    anyhow::ensure!(
+                        bits(&old.hidden)? == bits(&fast.hidden)?
+                            && (!capture
+                                || bits(&old.context_hidden)? == bits(&fast.context_hidden)?),
+                        "M1 single-step mismatch {kv:?} at {offset} capture={capture}"
+                    );
+                    let steps = crate::models::qwen4_moe::m1_verify::RECURRENT_STEPS.get();
+                    anyhow::ensure!(steps > 0, "M1 recurrence was not exercised");
+                    // One attention and one MLP mixer in each of the 40 layers.
+                    let mixes = crate::models::qwen4_moe::ordinary_hc::AFFINE4_MIXES.get();
+                    anyhow::ensure!(mixes == 80, "{mixes} of 80 M1 mixers were fused");
+                    eprintln!(
+                        "M1 exact step {kv:?} capture={capture} fused_layers={steps} mixes={mixes}"
+                    );
+                    offset += 1;
+                }
+            }
+            for width in 2..=4 {
+                for keep in 0..=width {
+                    let ids: Vec<u32> = (0..=width)
+                        .map(|i| (offset as u32 * 113 + i as u32 * 37) % 20000)
+                        .collect();
+                    let base = cache
+                        .iter()
+                        .map(LayerCache::dflash2_transaction_snapshot)
+                        .collect::<Result<Vec<_>>>()?;
+                    for layer in &mut cache {
+                        layer.begin_speculative_prefix_capture()?;
+                    }
+                    let old = step(&mut cache, offset, &ids[..width], GreedyVerify)?;
+                    let original = bits(&old.hidden)?;
+                    let features = bits(&old.context_hidden)?;
+                    let logits = bits(&model.dflash2_project_hidden_on(&old.hidden, t)?)?;
+                    model.dflash2_restore_target_prefix_on(&mut cache, &base, 0, t)?;
+                    for layer in &mut cache {
+                        layer.begin_speculative_prefix_capture()?;
+                    }
+                    let n = width as i32;
+                    let merged = model.forward_m1(
+                        GreedyVerify,
+                        &Array::try_from((&ids[..width], [1, n]))?,
+                        &model.dflash2_verify_positions(offset, n)?,
+                        &mut cache,
+                        &taps,
+                    )?;
+                    anyhow::ensure!(
+                        bits(&merged.hidden)? == original
+                            && bits(&merged.context_hidden)? == features
+                            && bits(&model.dflash2_project_hidden_on(&merged.hidden, t)?)?
+                                == logits,
+                        "M1 verify differs at {offset} width {width}"
+                    );
+                    model.dflash2_restore_target_prefix_on(&mut cache, &base, keep, t)?;
+                    let after = model.forward_m1(
+                        OrdinaryDecode,
+                        &Array::try_from((&ids[keep..=keep], [1, 1]))?,
+                        &model.dflash2_verify_positions(offset + keep as i32, 1)?,
+                        &mut cache,
+                        &[],
+                    )?;
+                    let actual = bits(&after.hidden)?;
+                    model.dflash2_restore_target_prefix_on(&mut cache, &base, 0, t)?;
+                    for (i, id) in ids.iter().take(keep + 1).enumerate() {
+                        let reference =
+                            step(&mut cache, offset + i as i32, &[*id], OrdinaryDecode)?;
+                        if i == keep {
+                            anyhow::ensure!(
+                                bits(&reference.hidden)? == actual,
+                                "M1 rollback mismatch at {offset} width {width} keep {keep}"
+                            );
+                        }
+                    }
+                    offset += keep as i32 + 1;
+                    eprintln!("M1 exact {kv:?} width={width} retained={keep}");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn test_model() -> Result<crate::models::qwen4_moe::text_model::Qwen4TextModel> {

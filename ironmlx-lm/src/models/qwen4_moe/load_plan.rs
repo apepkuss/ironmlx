@@ -7,8 +7,8 @@ use super::{
 };
 use crate::core::{
     residency::{
-        ExpertResidency, KvPrecision, KvPrecisionOption, KvPrecisionReport, NgramTableMode,
-        NgramTableReport, ResidencyPlan, ResidencyRequest, ResidentComponentOption,
+        ExpertResidency, InsufficientMemory, KvPrecision, KvPrecisionOption, KvPrecisionReport,
+        NgramTableMode, NgramTableReport, ResidencyPlan, ResidencyRequest, ResidentComponentOption,
     },
     tensor_file::ModelTensorFiles,
     Loader,
@@ -17,6 +17,19 @@ use anyhow::{ensure, Context, Result};
 use std::{path::Path, sync::Arc};
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+
+/// Prefill chunks tried, largest first, when the requested one leaves no room
+/// for resident experts. On a 32 GB M1 Pro resident experts decode 2.2 to 2.8
+/// times as fast as paged ones, while the smallest chunk costs a 26K prompt
+/// 5 to 8% of its time to first token.
+const RESIDENT_PREFILL_CHUNKS: [usize; 3] = [1024, 512, 256];
+/// What `auto` leaves unplanned for an image request before it lowers the
+/// chunk of a load that cannot lend experts to the encode
+/// ([`Qwen4LoadPlan::lendable_layers`]). Paged experts make this room by
+/// shrinking their cache; resident ones cannot, and with 0.5 GB left a
+/// 1024x1024 image was refused. Encoding a 1792x1792 image reserves 2.2 GB
+/// on top of the plan.
+const IMAGE_ROOM_BYTES: u64 = 3 * GIB;
 
 #[derive(Clone, Debug)]
 pub struct Qwen4LoadRequest {
@@ -142,10 +155,25 @@ pub struct Qwen4LoadPlan {
     pub request_cache_cost: (u64, u64),
     /// What the plan holds for one prefill chunk or layer-major window.
     pub prefill_temporary_bytes: u64,
+    /// The prefill chunk that keeps the experts resident, when the requested
+    /// one did not; the model never runs a larger one.
+    pub resident_prefill_chunk: Option<usize>,
+    /// Layers whose resident experts make room for an image encode the plan
+    /// left none for. Only the plain path does so: a draft, the M5 path and
+    /// request K/V on the SSD hold experts or forwards of their own.
+    pub lendable_layers: usize,
     pub paging: Option<ExpertPagingOptions>,
     #[serde(skip)]
     pub execution: Qwen4ExecutionOptions,
 }
+/// Whether every routed expert has the checkpoint's base quantization, as
+/// `expert_loan` rebuilds them.
+fn uniform_experts(root: &serde_json::Value) -> bool {
+    root["quantization"]
+        .as_object()
+        .is_some_and(|quant| !quant.keys().any(|key| key.contains(".switch_mlp.")))
+}
+
 /// Whether this checkpoint's n-gram table has the layout the resident
 /// lookup kernels read.
 fn ngram_table_resident_capable(cfg: &FlashTextConfig, table_bytes: u64) -> Result<bool> {
@@ -253,7 +281,60 @@ pub(crate) fn validate_checkpoint(root: &serde_json::Value, cfg: &FlashTextConfi
 }
 
 impl Qwen4LoadPlan {
+    /// Plans the load. Where the requested prefill chunk would page the
+    /// experts, or refuse the load, a smaller one that keeps them resident is
+    /// taken instead. If the checkpoint reads images, `auto` does so only
+    /// where experts can be lent to their encode, or with
+    /// [`IMAGE_ROOM_BYTES`] to spare; `full` puts text speed first. Loads
+    /// with a draft or with request K/V on the SSD keep
+    /// the requested chunk: their paths are not qualified with a lowered one.
     pub fn inspect(path: &Path, request: &Qwen4LoadRequest) -> Result<Self> {
+        let requested = Self::inspect_chunk(path, request);
+        let short = match &requested {
+            Ok(plan) => plan.residency.mode == ExpertResidency::Ssd,
+            Err(error) => error.downcast_ref::<InsufficientMemory>().is_some(),
+        };
+        if !short
+            || request.expert_residency == ExpertResidency::Ssd
+            || request.prefill_chunk_size == 0
+            || request.draft_bytes != 0
+            || request.active_pages.is_some()
+        {
+            return requested;
+        }
+        let chunk = request.prefill_chunk_size.min(request.max_cache_cap);
+        for smaller in RESIDENT_PREFILL_CHUNKS {
+            if smaller >= chunk {
+                continue;
+            }
+            let resident = Self::inspect_chunk(
+                path,
+                &Qwen4LoadRequest {
+                    prefill_chunk_size: smaller,
+                    expert_residency: ExpertResidency::Full,
+                    ..request.clone()
+                },
+            );
+            if let Ok(mut plan) = resident {
+                // Memory pressure releases a resident n-gram table.
+                let room = (plan.residency.usable_bytes - plan.residency.peak_bytes)
+                    .saturating_add(plan.resident_ple_bytes);
+                if request.expert_residency == ExpertResidency::Auto
+                    && plan.vision_weight_bytes > 0
+                    && plan.lendable_layers == 0
+                    && room < IMAGE_ROOM_BYTES
+                {
+                    continue;
+                }
+                plan.resident_prefill_chunk = Some(smaller);
+                return Ok(plan);
+            }
+        }
+        requested
+    }
+
+    /// [`Self::inspect`] with exactly the requested prefill chunk.
+    fn inspect_chunk(path: &Path, request: &Qwen4LoadRequest) -> Result<Self> {
         let root: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
         let cfg = super::config::from_root(&root)?;
@@ -593,6 +674,12 @@ impl Qwen4LoadPlan {
             pack_bytes: 2 * GIB as usize,
             prefill_rows: layer_major_rows,
         });
+        let lends = residency.mode == ExpertResidency::Full
+            && vision > 0
+            && draft_bytes == 0
+            && !tiered
+            && !m5.is_enabled()
+            && uniform_experts(&root);
         Ok(Self {
             active_pages: request.active_pages.clone(),
             residency,
@@ -611,6 +698,12 @@ impl Qwen4LoadPlan {
             prefill_peak: prefill_peak(layer_major_rows, kv_per_token as usize),
             request_cache_cost: (per_token, fixed_per_sequence),
             prefill_temporary_bytes: budget.temporary_bytes,
+            resident_prefill_chunk: None,
+            lendable_layers: if lends {
+                super::expert_loan::LENDABLE_LAYERS
+            } else {
+                0
+            },
             paging,
             execution: request.execution,
         })
@@ -623,6 +716,7 @@ impl Qwen4LoadPlan {
             sequences: self.residency.sequences,
             resident_ple_bytes: self.resident_ple_bytes,
             m5_projection_bytes: self.m5_projection_bytes,
+            resident_prefill_chunk: self.resident_prefill_chunk,
             pages_request_kv: self.active_pages.is_some(),
         }
     }
@@ -718,6 +812,7 @@ impl Qwen4LoadPlan {
             self.execution,
             self.m5,
             resident_weights,
+            self.lendable_layers,
         )?;
         if self.resident_ple_bytes > 0 {
             model.load_resident_ple(self.resident_ple_bytes, loader.cancelled())?;
@@ -733,6 +828,7 @@ impl Qwen4LoadPlan {
             .context("Flash runtime reservation overflow")?;
         model.kv_precision = self.kv_precision.mode;
         model.prefill_peak = Some(self.prefill_peak);
+        model.prefill_chunk_limit = self.resident_prefill_chunk;
         model.prefill_room_bytes = usize::try_from(
             self.prefill_temporary_bytes.saturating_add(
                 self.residency
@@ -746,6 +842,12 @@ impl Qwen4LoadPlan {
         );
         tracing::info!(mode=?self.residency.mode,expert_cache_bytes=self.residency.resident_expert_bytes,peak_bytes=self.residency.peak_bytes,weight_bytes=self.residency.weight_bytes,usable_bytes=self.residency.usable_bytes,max_sequences=self.residency.sequences,"Flash memory plan admitted");
         self.residency.warn_sequence_limit();
+        if let Some(chunk) = self.resident_prefill_chunk {
+            tracing::info!(
+                prefill_chunk_size = chunk,
+                "Qwen4 prefill chunk lowered so the experts stay in memory instead of on SSD"
+            );
+        }
         self.report_execution_profile();
         Ok(model)
     }
@@ -951,6 +1053,7 @@ struct PlanLayout {
     sequences: usize,
     resident_ple_bytes: u64,
     m5_projection_bytes: u64,
+    resident_prefill_chunk: Option<usize>,
     pages_request_kv: bool,
 }
 
@@ -1102,30 +1205,188 @@ mod tests {
         validate_checkpoint(root, &cfg).is_ok()
     }
 
-    #[test]
-    fn ordinary_load_accounts_for_draft_weights_and_request_state() -> Result<()> {
-        use super::super::text_model::FlashVerifyOrder;
+    /// A checkpoint of only the tensor inventory planning needs, with sparse
+    /// weights.
+    fn planned_checkpoint(expert_bytes: u64, vision_bytes: u64) -> Result<std::path::PathBuf> {
         use std::fs;
         use std::io::Write;
 
-        // Only the tensor inventory is needed for planning. Force SSD experts
-        // so this exercises the ordinary path even on an M5 host.
         let root = std::env::temp_dir().join(format!("ironmlx-plan-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
         fs::write(root.join("config.json"), serde_json::to_vec(&qwen4_root())?)?;
-        let mut header = serde_json::to_vec(&serde_json::json!({
+        let end = 8 + expert_bytes;
+        let mut tensors = serde_json::json!({
             "model.embed_tokens.weight": {"dtype":"U8","shape":[8],"data_offsets":[0,8]},
             "model.layers.0.mlp.switch_mlp.gate_proj.weight": {
-                "dtype":"U8","shape":[65536],"data_offsets":[8,65544]
+                "dtype":"U8","shape":[expert_bytes],"data_offsets":[8,end]
             }
-        }))?;
+        });
+        if vision_bytes > 0 {
+            tensors["vision_tower.patch_embed.proj.weight"] = serde_json::json!({
+                "dtype":"U8","shape":[vision_bytes],"data_offsets":[end,end + vision_bytes]
+            });
+        }
+        let mut header = serde_json::to_vec(&tensors)?;
         header.resize(header.len().next_multiple_of(8), b' ');
         let mut file = fs::File::create(root.join("model.safetensors"))?;
         file.write_all(&(header.len() as u64).to_le_bytes())?;
         file.write_all(&header)?;
-        file.set_len(8 + header.len() as u64 + 65544)?;
-        drop(file);
+        file.set_len(8 + header.len() as u64 + end + vision_bytes)?;
+        Ok(root)
+    }
 
+    #[test]
+    fn a_smaller_prefill_chunk_keeps_experts_resident() -> Result<()> {
+        let root = planned_checkpoint(18 * GIB, 0)?;
+        let request =
+            |usable: u64, chunk: usize| Qwen4LoadRequest::new(usable, 1, 16_384, chunk, 0);
+        // What a resident load needs with each chunk.
+        let peak = |chunk: usize| -> Result<u64> {
+            let plan = Qwen4LoadPlan::inspect(&root, &request(64 * GIB, chunk))?;
+            assert_eq!(plan.residency.mode, ExpertResidency::Full);
+            assert_eq!(plan.resident_prefill_chunk, None);
+            Ok(plan.residency.peak_bytes)
+        };
+        let outcome = |request: &Qwen4LoadRequest| -> Result<(ExpertResidency, Option<usize>)> {
+            let plan = Qwen4LoadPlan::inspect(&root, request)?;
+            assert!(plan.residency.peak_bytes <= request.usable_bytes);
+            Ok((plan.residency.mode, plan.resident_prefill_chunk))
+        };
+        use ExpertResidency::{Full, Ssd};
+
+        // A machine that already keeps them runs the requested chunk.
+        assert_eq!(outcome(&request(peak(2048)?, 2048))?, (Full, None));
+        // Otherwise the largest chunk that fits is taken, down to 256.
+        assert_eq!(
+            outcome(&request(peak(2048)? - 1, 2048))?,
+            (Full, Some(1024))
+        );
+        assert_eq!(outcome(&request(peak(512)?, 2048))?, (Full, Some(512)));
+        assert_eq!(outcome(&request(peak(256)?, 2048))?, (Full, Some(256)));
+        assert_eq!(outcome(&request(peak(256)? - 1, 2048))?, (Ssd, None));
+        // Never a larger chunk than the requested one.
+        assert_eq!(outcome(&request(peak(512)? - 1, 512))?, (Full, Some(256)));
+        assert_eq!(outcome(&request(peak(256)? - 1, 256))?, (Ssd, None));
+
+        // Paged experts, a draft, request K/V on the SSD and a prompt kept
+        // whole all leave the request as it is.
+        let tight = request(peak(512)?, 2048);
+        let mut paged = tight.clone();
+        paged.expert_residency = Ssd;
+        assert_eq!(outcome(&paged)?, (Ssd, None));
+        let mut drafted = tight.clone();
+        drafted.draft_bytes = 1;
+        assert_eq!(outcome(&drafted)?, (Ssd, None));
+        let mut tiered = tight.clone();
+        tiered.active_pages = Some(crate::core::active_pages::ActivePagesConfig::for_memory(
+            root.join("pages"),
+            128 * GIB,
+        ));
+        assert_eq!(
+            Qwen4LoadPlan::inspect(&root, &tiered)?.resident_prefill_chunk,
+            None
+        );
+        assert_eq!(outcome(&request(peak(512)?, 0))?, (Ssd, None));
+
+        // `full` takes the smaller chunk too, and still refuses past it.
+        let mut full = tight.clone();
+        full.expert_residency = Full;
+        assert_eq!(outcome(&full)?, (Full, Some(512)));
+        full.usable_bytes = peak(256)? - 1;
+        assert!(Qwen4LoadPlan::inspect(&root, &full).is_err());
+
+        // The model runs no chunk past the planned one, a whole prompt least.
+        use super::super::text_model::limited_chunk;
+        for (configured, ran) in [(2048, 512), (512, 512), (128, 128), (0, 512)] {
+            assert_eq!(limited_chunk(configured, Some(512)), ran);
+            assert_eq!(limited_chunk(configured, None), configured);
+        }
+
+        // A default context never grows at the price of a smaller chunk.
+        let kept = Qwen4LoadPlan::inspect(&root, &request(peak(2048)?, 2048))?;
+        let lowered = Qwen4LoadPlan::inspect(&root, &tight)?;
+        assert!(kept.layout() != lowered.layout());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn auto_residency_lends_experts_to_images_or_leaves_them_room() -> Result<()> {
+        use ExpertResidency::{Auto, Full, Ssd};
+        let root = planned_checkpoint(18 * GIB, GIB)?;
+        // A long context, whose scores a smaller chunk shrinks by gigabytes.
+        let plan = |usable: u64, chunk: usize, mode: ExpertResidency| {
+            let mut request = Qwen4LoadRequest::new(usable, 1, 262_144, chunk, 0);
+            request.expert_residency = mode;
+            Qwen4LoadPlan::inspect(&root, &request)
+        };
+        let full = |chunk| plan(128 * GIB, chunk, Full);
+        let peak = |chunk| -> Result<u64> { Ok(full(chunk)?.residency.peak_bytes) };
+        let outcome = |usable, mode| -> Result<(ExpertResidency, Option<usize>)> {
+            let plan = plan(usable, 2048, mode)?;
+            Ok((plan.residency.mode, plan.resident_prefill_chunk))
+        };
+        // A load that fits as requested stays as it was, room or not.
+        assert_eq!(outcome(peak(2048)?, Auto)?, (Full, None));
+        // `full` puts text speed first.
+        assert_eq!(outcome(peak(1024)?, Full)?, (Full, Some(1024)));
+        assert_eq!(outcome(peak(256)?, Full)?, (Full, Some(256)));
+        if full(2048)?.lendable_layers > 0 {
+            // The encode borrows its room: the largest chunk that fits.
+            assert_eq!(outcome(peak(1024)?, Auto)?, (Full, Some(1024)));
+            assert_eq!(outcome(peak(256)?, Auto)?, (Full, Some(256)));
+            assert_eq!(outcome(peak(256)? - 1, Auto)?, (Ssd, None));
+        } else {
+            // An M5 test host: the largest chunk that leaves the room.
+            let roomy = peak(256)? + IMAGE_ROOM_BYTES;
+            assert!(roomy < peak(2048)?);
+            assert_eq!(outcome(roomy, Auto)?, (Full, Some(256)));
+            assert_eq!(outcome(roomy - 1, Auto)?, (Ssd, None));
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_plain_resident_load_that_reads_images_lends_experts() -> Result<()> {
+        let with_vision = planned_checkpoint(18 * GIB, GIB)?;
+        let text_only = planned_checkpoint(18 * GIB, 0)?;
+        let mut request = Qwen4LoadRequest::new(64 * GIB, 1, 16_384, 1024, 0);
+        let lends = |root: &Path, request: &Qwen4LoadRequest| -> Result<usize> {
+            Ok(Qwen4LoadPlan::inspect(root, request)?.lendable_layers)
+        };
+        let plain = Qwen4LoadPlan::inspect(&with_vision, &request)?;
+        let expected = if plain.m5.is_enabled() {
+            0
+        } else {
+            super::super::expert_loan::LENDABLE_LAYERS
+        };
+        assert_eq!(plain.lendable_layers, expected);
+        assert_eq!(lends(&text_only, &request)?, 0);
+        request.draft_bytes = GIB;
+        assert_eq!(lends(&with_vision, &request)?, 0);
+        request.draft_bytes = 0;
+        request.active_pages = Some(crate::core::active_pages::ActivePagesConfig::for_memory(
+            with_vision.join("pages"),
+            128 * GIB,
+        ));
+        assert_eq!(lends(&with_vision, &request)?, 0);
+        request.active_pages = None;
+        request.expert_residency = ExpertResidency::Ssd;
+        assert_eq!(lends(&with_vision, &request)?, 0);
+        std::fs::remove_dir_all(with_vision)?;
+        std::fs::remove_dir_all(text_only)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_load_accounts_for_draft_weights_and_request_state() -> Result<()> {
+        use super::super::text_model::FlashVerifyOrder;
+        use std::fs;
+
+        // Force SSD experts so this exercises the ordinary path even on an M5
+        // host.
+        let root = planned_checkpoint(65536, 0)?;
         let mut request = Qwen4LoadRequest::new(32 * GIB, 2, 4096, 512, 0);
         request.expert_residency = ExpertResidency::Ssd;
         let unset = Qwen4LoadPlan::inspect(&root, &request)?;
@@ -1257,6 +1518,16 @@ mod tests {
         let mut wide = cfg.clone();
         wide.num_attention_heads = 32;
         assert!(validate_active_config(&active, &wide).is_err());
+    }
+
+    #[test]
+    fn mixed_expert_quantization_is_not_lent() {
+        let mut root = qwen4_root();
+        let bits = serde_json::json!({"group_size": 64, "bits": 6});
+        root["quantization"]["model.layers.3.mlp.gate"] = bits.clone();
+        assert!(uniform_experts(&root));
+        root["quantization"]["model.layers.3.mlp.switch_mlp.up_proj"] = bits;
+        assert!(!uniform_experts(&root));
     }
 
     #[test]

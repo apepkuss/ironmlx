@@ -112,6 +112,8 @@ pub struct FlashTextModel {
     pub config: FlashTextConfig,
     pub(crate) active_pages: Option<Arc<crate::core::active_pages::ActivePagesPool>>,
     pub(crate) paging_telemetry: Arc<crate::core::paging_stats::PagingTelemetry>,
+    /// Checkpoint files read while the model runs.
+    pub(super) files: Arc<ModelTensorFiles>,
     pub(crate) instance: Arc<()>,
     pub(crate) artifact_identity: String,
     pub(crate) dflash_instance: crate::models::dflash2::DFlash2Instance,
@@ -362,6 +364,7 @@ impl FlashTextModel {
             experts,
             active_pages: None,
             paging_telemetry: telemetry,
+            files,
             layer_major_verify,
             native_paged_batching,
             native_batch_unqualified,

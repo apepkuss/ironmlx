@@ -128,6 +128,9 @@ struct BackendDFlash2ModelList: Decodable {
 struct ConfiguredChatDFlash2Policy: ChatDFlash2Policy {
     let configStore: AppConfigStore
     let parameterStore: ModelParameterStore
+    let recover: @MainActor () async throws -> Void
+
+    func recoverChangedModelFiles() async throws { try await recover() }
 
     func configuredTarget() async -> String? {
         let config = configStore.load()
@@ -180,7 +183,10 @@ extension ChatSessionController {
                 configStore: configStore, scanner: scanner, parameterStore: parameterStore,
                 loadActivity: loadActivity
             ),
-            dflash2: ConfiguredChatDFlash2Policy(configStore: configStore, parameterStore: parameterStore),
+            dflash2: ConfiguredChatDFlash2Policy(
+                configStore: configStore, parameterStore: parameterStore,
+                recover: { [weak backend] in try await backend?.recoverChangedModelFiles() }
+            ),
             // Joins a launch in progress, which returns after model restore.
             waitForBackend: { [weak backend] in try await backend?.ensureRunning() },
             configuredMaxOutputTokens: { parameterStore.parameters(for: $0)?.defaultMaxOutputTokens },

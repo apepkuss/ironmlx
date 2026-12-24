@@ -586,6 +586,70 @@ impl RoutedExperts {
         Ok(())
     }
 
+    /// gate, up and down, each as weight, scales and biases, where that and
+    /// one affine quantization is all these experts are:
+    /// [`Self::from_split_affine`] then rebuilds them from the same tensors.
+    pub(crate) fn split_affine(&self) -> Option<([Array; 9], QuantMeta)> {
+        let GateUpPath::Split { gate, up } = &self.gate_up else {
+            return None;
+        };
+        let meta = self.down_meta;
+        let plain = meta.mode == crate::core::weights::QuantMode::Affine
+            && gate.meta == meta
+            && up.meta == meta
+            && self.dispatch_experts.is_none()
+            && self.paged_reference_rows.is_none();
+        let arrays = [
+            &gate.weight,
+            &gate.scales,
+            gate.biases.as_ref()?,
+            &up.weight,
+            &up.scales,
+            up.biases.as_ref()?,
+            &self.down_weight,
+            &self.down_scales,
+            self.down_biases.as_ref()?,
+        ];
+        plain.then(|| (arrays.map(Array::clone), meta))
+    }
+
+    /// Experts of the tensors [`Self::split_affine`] returned.
+    pub(crate) fn from_split_affine(arrays: [Array; 9], meta: QuantMeta) -> Result<Self> {
+        let [gw, gs, gb, uw, us, ub, down_weight, down_scales, down_biases] = arrays;
+        let projection = |weight, scales, biases| ExpertQuantProjection {
+            weight,
+            scales,
+            biases: Some(biases),
+            meta,
+        };
+        let (gate, up) = (projection(gw, gs, gb), projection(uw, us, ub));
+        for (name, p) in [("experts.gate", &gate), ("experts.up", &up)] {
+            meta.validate_storage(name, &p.weight, &p.scales, p.biases.as_ref())?;
+        }
+        meta.validate_storage(
+            "experts.down",
+            &down_weight,
+            &down_scales,
+            Some(&down_biases),
+        )?;
+        let shape = gate.weight.shape();
+        Ok(Self {
+            num_experts: shape.as_slice()[0],
+            moe_intermediate: shape.as_slice()[1],
+            gate_up: GateUpPath::Split { gate, up },
+            down_weight,
+            down_scales,
+            down_biases: Some(down_biases),
+            down_meta: meta,
+            group_size: meta.group_size,
+            bits: meta.bits,
+            dispatch_experts: None,
+            paged_reference_rows: None,
+            swiglu: OnceLock::new(),
+            geglu: OnceLock::new(),
+        })
+    }
+
     pub(crate) fn from_compact_affine(weights: CompactExpertWeights) -> Result<Self> {
         let [weight, scales, biases] = weights.gate_up;
         let [down_weight, down_scales, down_biases] = weights.down;
@@ -1558,6 +1622,11 @@ impl SparseMoeBlock {
             Some(shared) => shared.share_weight_layout(),
             None => Ok(0),
         }
+    }
+
+    /// Takes the routed experts out, or puts them back.
+    pub(crate) fn set_routed(&mut self, routed: Option<RoutedExperts>) {
+        self.routed = routed;
     }
 
     /// Routed experts of this block (diagnostics and benchmarks).

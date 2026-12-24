@@ -5,7 +5,7 @@ enum ResponsesStreamEvent: Equatable, Sendable {
     case reasoningDelta(String)
     case textDelta(String)
     case completed(outputTokens: Int?, reasoningTokens: Int?, inputTokens: Int? = nil)
-    case failed(message: String)
+    case failed(code: String?, message: String)
     case incomplete(reason: String?, outputTokens: Int?, inputTokens: Int? = nil)
 
     var isTerminal: Bool {
@@ -82,7 +82,7 @@ struct ResponsesStreamParser {
             )
         case "response.failed":
             let error = response?["error"] as? [String: Any]
-            return .failed(message: error?["message"] as? String ?? "")
+            return .failed(code: error?["code"] as? String, message: error?["message"] as? String ?? "")
         case "response.incomplete":
             let details = response?["incomplete_details"] as? [String: Any]
             let usage = response?["usage"] as? [String: Any]

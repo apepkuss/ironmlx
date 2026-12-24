@@ -1135,6 +1135,10 @@
       var fresh = button('retry', t('newChat'));
       on(fresh, 'click', function () { post({ type: 'newConversation' }); });
       box.appendChild(fresh);
+    } else if (kind === 'modelFiles') {
+      var models = button('retry', t('openDashboard'));
+      on(models, 'click', function () { post({ type: 'openDashboardModels' }); });
+      box.appendChild(models);
     } else {
       var retry = button('retry', t('retry'));
       on(retry, 'click', function () {
@@ -1154,7 +1158,8 @@
 
   var REPLY_ERRORS = {
     connection: 'errConnection', server: 'errServer', contextOverflow: 'errContext',
-    busy: 'errBusy', rejected: 'errRejected',
+    modelFiles: 'errModelFiles', modelFilesChanged: 'errModelFilesChanged',
+    modelFilesRestart: 'errModelFilesRestart', busy: 'errBusy', rejected: 'errRejected',
     modelNotReady: 'errModelNotReady', imagesNotSupported: 'errImages', attachment: 'errAttachment'
   };
 

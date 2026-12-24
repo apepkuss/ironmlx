@@ -517,9 +517,12 @@ final class ChatWindowController: NSObject, ChatWindowPresenting, NSWindowDelega
         case .imagesNotSupported: payload["kind"] = "imagesNotSupported"
         case .attachmentUnreadable: payload["kind"] = "attachment"
         case .contextOverflow: payload["kind"] = "contextOverflow"
-        case let .server(_, message):
-            payload["kind"] = "server"
+        case let .server(code, message):
+            // The files changed and did not load again: only the Models page helps.
+            payload["kind"] = code == "model_files_unusable" ? "modelFiles" : "server"
             payload["message"] = message
+        case let .modelFilesChanged(restarting):
+            payload["kind"] = restarting ? "modelFilesRestart" : "modelFilesChanged"
         case let .connection(message):
             payload["kind"] = "connection"
             payload["message"] = message

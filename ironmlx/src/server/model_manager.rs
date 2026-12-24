@@ -1688,6 +1688,7 @@ fn aggregate_health(start_time: Instant, snapshots: Vec<HealthSnapshot>) -> Heal
             name: names.join(","),
             max_position_embeddings,
         },
+        model_files_changed: false,
         scheduler: SchedulerInfo {
             b_max,
             b_active,
@@ -2784,6 +2785,7 @@ mod tests {
                 name: "gemma4".to_string(),
                 max_position_embeddings: 262_144,
             },
+            model_files_changed: false,
             scheduler: SchedulerInfo {
                 b_max: 1,
                 b_active: 0,
@@ -3302,6 +3304,7 @@ mod tests {
             dflash2_tree_max_nodes: None,
             m5_dflash2_profile: ironmlx_core::m5_profile::M5ProfileMode::Auto,
             m1_profile: ironmlx_core::m1_profile::M1ProfileMode::Off,
+            qwen4_m1_dflash2: ironmlx_core::m1_profile::M1ProfileMode::Off,
             ane: ironmlx_core::m5_profile::AneMode::Auto,
             dflash2_position_keyed_sampling: false,
             prompt_lookup: false,

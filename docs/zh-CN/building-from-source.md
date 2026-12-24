@@ -158,6 +158,17 @@ MODEL="$HOME/.ironmlx/models/<org>/<model>"
   --max-cache-cap 32768
 ```
 
+对 Qwen4 35B A3B，`--prefill-chunk-size` 是上限。如果按该分块加载时内存不足以让
+专家全部驻留，IronMLX 会依次尝试 1024、512 和 256 token。默认只有在缩小分块后
+仍能为图片请求留出 3 GiB 时才这样做，否则从 SSD 读取专家。加载日志会显示实际
+选择的分块。使用草稿模型、启用 KV 落盘，或设置 `--prefill-chunk-size 0` 时，
+保持所设的值。
+
+在 32 GB 的 Mac 上只处理文字时，可用 `IRONMLX_FLASH_EXPERT_RESIDENCY=full` 和
+`--max-sequences 1` 启动服务。此时专家常驻内存，不再为图片预留空间：文字解码
+速度提高一倍以上，但约 1024x1024 及更大的图片会被拒绝；可用内存不足时加载会
+失败，不会改用 SSD。设为 `ssd` 则始终从 SSD 读取专家。
+
 ### 后端单实例约束
 
 同一 macOS 用户只能运行一个 `ironmlx serve` 后端，不同 App、CLI 参数或监听端口

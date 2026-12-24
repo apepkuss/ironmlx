@@ -31,6 +31,9 @@ pub const TOTAL_MEMORY_LIMIT_EXCEEDED_MESSAGE: &str =
 pub const KV_MEMORY_BUDGET_EXCEEDED_CODE: &str = "kv_memory_budget_exceeded";
 pub const KV_MEMORY_BUDGET_EXCEEDED_MESSAGE: &str =
     "KV cache memory budget exceeded. Enable Active KV offload with paged prefix cache for long context, or lower MAX CONTEXT TOKENS or Max Sequences in the Dashboard, then try again.";
+pub const MODEL_FILES_UNUSABLE_CODE: &str = "model_files_unusable";
+pub const MODEL_FILES_UNUSABLE_MESSAGE: &str =
+    "The model's files changed after it was loaded, and it could not be loaded again. Load the model again, or delete it and download it again.";
 pub const MTP_MODEL_DIR_REQUIRED_CODE: &str = "mtp_model_dir_required";
 pub const MTP_MODEL_DIR_REQUIRED_MESSAGE: &str = "MTP draft tokens require an MTP model directory.";
 pub const MTP_INCOMPATIBLE_MESSAGE: &str =
@@ -117,13 +120,23 @@ pub struct RequestLoadFailed {
     pub slot_failed: bool,
 }
 
+/// Context on a failed load the pool started because the files of the loaded
+/// model had changed. An error with a known reason keeps that reason.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("loading the model again after its files changed")]
+pub struct ChangedFilesUnusable;
+
 /// Every code [`classify_load_error`] produces.
 fn known_code(code: &str) -> Option<&'static str> {
     MTP_CODES
         .into_iter()
         .chain(RESOURCE_CODES)
         .chain(MODEL_CAPABILITY_CODES)
-        .chain([LOAD_IN_PROGRESS_CODE, LOAD_CANCELLED_CODE])
+        .chain([
+            LOAD_IN_PROGRESS_CODE,
+            LOAD_CANCELLED_CODE,
+            MODEL_FILES_UNUSABLE_CODE,
+        ])
         .find(|known| *known == code)
 }
 
@@ -201,6 +214,9 @@ pub fn classify_load_error(error: &anyhow::Error) -> ClassifiedLoadError {
     }
     if error.downcast_ref::<LoadCancelled>().is_some() {
         return classified(LOAD_CANCELLED_CODE, LOAD_CANCELLED_MESSAGE);
+    }
+    if error.is::<ChangedFilesUnusable>() {
+        return classified(MODEL_FILES_UNUSABLE_CODE, MODEL_FILES_UNUSABLE_MESSAGE);
     }
     if let Some(error) = error.downcast_ref::<ModelCapabilityError>() {
         return ClassifiedLoadError {

@@ -15,6 +15,12 @@ use serde::Deserialize;
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 
+/// A checkpoint file is no longer the one the model was loaded from. Reading
+/// it again cannot help; loading the model again can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("tensor source changed after inspection")]
+pub struct SourceChanged;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
     device: u64,
@@ -73,7 +79,7 @@ impl TensorFile {
     pub fn validate_source(&self) -> Result<()> {
         ensure!(
             FileStamp::from(self.file.metadata()?) == self.stamp,
-            "tensor source changed after inspection"
+            SourceChanged
         );
         Ok(())
     }
@@ -304,7 +310,7 @@ impl TensorFile {
         );
         ensure!(
             FileStamp::from(self.file.metadata()?) == self.stamp,
-            "tensor source changed after inspection"
+            SourceChanged
         );
         let mut data = Vec::new();
         data.try_reserve_exact(bytes)?;
@@ -317,7 +323,7 @@ impl TensorFile {
         )?;
         ensure!(
             FileStamp::from(self.file.metadata()?) == self.stamp,
-            "tensor source changed during read"
+            SourceChanged
         );
         Ok(data)
     }
@@ -337,6 +343,12 @@ impl ModelTensorFiles {
             file.validate_source()?;
         }
         Ok(())
+    }
+    /// Whether a shard is known to have changed since it was opened. One
+    /// `fstat` per shard; a failing one is left for the read to report.
+    pub fn sources_changed(&self) -> bool {
+        self.validate_sources()
+            .is_err_and(|error| error.is::<SourceChanged>())
     }
     pub fn open(directory: &Path) -> Result<Self> {
         let root = directory.canonicalize()?;
@@ -800,6 +812,23 @@ pub struct RawRows {
     pub data: Vec<u8>,
 }
 impl RawRows {
+    /// All the rows read, as one evaluated array.
+    pub fn whole_array(&self) -> Result<mlx::Array> {
+        let shape = self
+            .info
+            .shape
+            .iter()
+            .map(|&dim| i32::try_from(dim).context("tensor dimension overflow"))
+            .collect::<Result<Vec<_>>>()?;
+        let dtype = match self.info.dtype.as_str() {
+            "U32" => mlx::Dtype::Uint32,
+            "F16" => mlx::Dtype::Float16,
+            "BF16" => mlx::Dtype::Bfloat16,
+            other => anyhow::bail!("unsupported tensor dtype {other}"),
+        };
+        Ok(mlx::Array::from_byte_pair(&self.data, &[], &shape, dtype)?)
+    }
+
     /// Row `index` as an evaluated MLX array copied once from the read
     /// buffer, followed along axis 1 by the same row of `joined` when given
     /// (a byte concatenation, since a single row leads both). The copy needs

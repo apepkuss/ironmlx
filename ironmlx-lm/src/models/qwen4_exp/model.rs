@@ -641,6 +641,10 @@ impl Model for FlashTextModel {
     fn paging_telemetry(&self) -> Option<Arc<crate::core::paging_stats::PagingTelemetry>> {
         Some(Arc::clone(&self.paging_telemetry))
     }
+    #[cfg(unix)]
+    fn checkpoint_files(&self) -> Option<Arc<crate::core::tensor_file::ModelTensorFiles>> {
+        Some(Arc::clone(&self.files))
+    }
     fn requires_split_batched_prefill_for_token_parity(&self) -> bool {
         !self.native_paged_batching_enabled()
     }

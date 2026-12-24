@@ -166,6 +166,20 @@ To start the local server:
   --max-cache-cap 32768
 ```
 
+`--prefill-chunk-size` is an upper limit for Qwen4 35B A3B. When memory is too
+small to keep the experts resident with that chunk, IronMLX tries 1024, 512 and
+256 tokens. By default it takes a smaller chunk only if 3 GiB stay free for
+image requests, and otherwise serves the experts from SSD. The load log reports
+the chunk it chose. Loads with a draft model, with KV offload in use, or with
+`--prefill-chunk-size 0` keep the requested value.
+
+For text-only use on a 32 GB Mac, start the server with
+`IRONMLX_FLASH_EXPERT_RESIDENCY=full` and `--max-sequences 1`. The experts then
+stay in memory without that room: text decodes more than twice as fast, but
+images of about 1024x1024 and larger are refused, and the load fails instead of
+using the SSD when too little memory is free. `ssd` always serves the experts
+from SSD.
+
 ### Single backend instance
 
 One `ironmlx serve` backend is allowed per macOS user, regardless of arguments or port. Before MLX, metallib or model initialization, the process takes an exclusive nonblocking lock on `~/.ironmlx/run/backend.lock` until exit. Normal exit, crashes and SIGKILL release the lock; the file itself can remain and is not a liveness indicator.

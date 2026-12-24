@@ -748,7 +748,7 @@ fn reserve_vision_prefill<M: DenseVlMethods>(
     match governor.try_reserve_prefill(estimated_bytes, "vision_prefill") {
         Ok(reservation) => Ok(Some(reservation)),
         Err(first_error) => {
-            make_room_for_reservation(
+            let snapshot = make_room_for_reservation(
                 governor,
                 None,
                 None,
@@ -756,10 +756,22 @@ fn reserve_vision_prefill<M: DenseVlMethods>(
                 estimated_bytes,
                 crate::core::process_memory::ReservationNeed::Prefill,
             );
+            // Weights the encode does not read are the last to make room.
+            let need = crate::core::process_memory::ReservationNeed::Prefill;
+            let mut short = governor.reservation_shortfall(&snapshot, estimated_bytes, need);
+            while short > 0 && model.lend_weights_for_vision(short)? > 0 {
+                let snapshot = governor.refresh_after_release(&mut |snapshot| {
+                    governor.reservation_shortfall(snapshot, estimated_bytes, need) == 0
+                });
+                short = governor.reservation_shortfall(&snapshot, estimated_bytes, need);
+            }
             governor
                 .try_reserve_prefill(estimated_bytes, "vision_prefill")
                 .map(Some)
                 .map_err(|retry_error| {
+                    if let Err(error) = model.restore_lent_weights() {
+                        tracing::warn!(%error, "weights lent to a refused image encode not read back");
+                    }
                     let snapshot = governor.snapshot();
                     tracing::warn!(
                         first_error = %first_error,
@@ -984,6 +996,8 @@ pub enum Phase {
 #[error("{message}")]
 pub struct GenerationError {
     pub scheduler_error: Option<SchedulerError>,
+    /// The model's files changed while it was loaded; it has to load again.
+    pub files_changed: bool,
     pub message: std::sync::Arc<str>,
 }
 
@@ -995,9 +1009,23 @@ impl GenerationError {
                     .downcast_ref::<Self>()
                     .and_then(|error| error.scheduler_error)
             }),
+            files_changed: files_changed(error)
+                || error
+                    .downcast_ref::<Self>()
+                    .is_some_and(|error| error.files_changed),
             message: format!("{error:#}").into(),
         }
     }
+}
+
+#[cfg(unix)]
+fn files_changed(error: &anyhow::Error) -> bool {
+    error.is::<ironmlx_lm::core::tensor_file::SourceChanged>()
+}
+
+#[cfg(not(unix))]
+fn files_changed(_: &anyhow::Error) -> bool {
+    false
 }
 
 impl From<SchedulerError> for GenerationError {
@@ -6822,6 +6850,9 @@ pub struct Scheduler<M: Model> {
     /// The outer synchronous prefill owns these cold-component permits.
     /// Chunked/mid-admission helpers must borrow that scope, not wait on it.
     cold_materialization_scope: Option<crate::core::process_memory::MaterializationComponents>,
+    /// The permits themselves while [`Self::prefill_admitted`] runs, for the
+    /// chunked prefill to settle the vision tower as soon as it is loaded.
+    cold_materialization_held: Option<crate::core::process_memory::ColdMaterializationGuard>,
     runtime_usage: Arc<crate::core::runtime_usage::ModelRuntimeUsageCounters>,
     /// Where prefill progress is reported when not to `runtime_usage`: a
     /// temporary scheduler prefills a row of its parent under the same
@@ -6983,6 +7014,7 @@ impl<M: Model> Scheduler<M> {
             steps_since_decode_release: u32::MAX,
             cold_materialization_tracker: Arc::new(OnceLock::new()),
             cold_materialization_scope: None,
+            cold_materialization_held: None,
             runtime_usage: Arc::new(
                 crate::core::runtime_usage::ModelRuntimeUsageCounters::default(),
             ),
@@ -17461,10 +17493,11 @@ impl<M: Model> Scheduler<M> {
         );
         self.ensure_not_poisoned()?;
         let components = self.active_materialization_components(false);
-        let cold_materialization = self.begin_cold_materialization(components)?;
+        self.cold_materialization_held = self.begin_cold_materialization(components)?;
         let previous_scope = self.cold_materialization_scope.replace(components);
         let result = self.prefill_admitted_inner(model);
         self.cold_materialization_scope = previous_scope;
+        let cold_materialization = self.cold_materialization_held.take();
         match result {
             Ok(events) => {
                 self.commit_all_governor_admissions();
@@ -17531,8 +17564,10 @@ impl<M: Model> Scheduler<M> {
                             target_bytes: 0,
                         }));
                     }
-                    let row_events = temp.prefill_admitted_inner(model)?;
-                    Ok((temp, row_events))
+                    temp.cold_materialization_held = self.cold_materialization_held.take();
+                    let row_events = temp.prefill_admitted_inner(model);
+                    self.cold_materialization_held = temp.cold_materialization_held.take();
+                    Ok((temp, row_events?))
                 });
             let (mut temp, row_events) = match prefilled {
                 Ok(prefilled) => prefilled,
@@ -19644,7 +19679,7 @@ impl<M: Model> Scheduler<M> {
         // For VL: pre-compute vision embeddings once (`[N_image_pad_total,
         // hidden]`). Each chunk slices the rows it consumes; tracking the
         // running offset via `image_pad_consumed`.
-        let cold_materialization_guard = if is_vl && vision_warm_up == VisionWarmUp::Begin {
+        let mut cold_materialization_guard = if is_vl && vision_warm_up == VisionWarmUp::Begin {
             self.begin_cold_materialization(
                 crate::core::process_memory::MaterializationComponents {
                     text: false,
@@ -19656,7 +19691,7 @@ impl<M: Model> Scheduler<M> {
         } else {
             None
         };
-        let vision_reservation = if is_vl {
+        let mut vision_reservation = if is_vl {
             reserve_vision_prefill(
                 self.process_memory_governor.as_ref(),
                 model,
@@ -19673,7 +19708,7 @@ impl<M: Model> Scheduler<M> {
             let grids = image_grid_thw
                 .as_deref()
                 .expect("is_vl implies image_grid_thw is Some");
-            vision_embeds_after_prefix(
+            let embeds = vision_embeds_after_prefix(
                 model,
                 pv,
                 grids,
@@ -19681,7 +19716,27 @@ impl<M: Model> Scheduler<M> {
                 &prompt_ids,
                 prefix_restored_start as usize,
                 image_token_id,
-            )?
+            )?;
+            if model.vision_embeds_are_evaluated() {
+                // The encode is over. Held until the text prefill ends, its
+                // reservation, or that of the tower the first one loaded,
+                // refused prefill chunks of images that fit.
+                drop(vision_reservation.take());
+                if let Some(guard) = cold_materialization_guard.take() {
+                    guard.commit();
+                }
+                if let (Some(_), Some(guard)) = (&embeds.0, self.cold_materialization_held.as_mut())
+                {
+                    // Not when every image was cached: nothing loaded it.
+                    guard.commit_vision();
+                }
+                mlx::transforms::clear_cache();
+                model.restore_lent_weights()?;
+                if let Some(governor) = self.process_memory_governor.as_ref() {
+                    governor.refresh_process();
+                }
+            }
+            embeds
         } else {
             (None, 0)
         };
@@ -19850,7 +19905,11 @@ impl<M: Model> Scheduler<M> {
             .chunk_start
             .saturating_add(selected_tokens as i32)
             .min(handle.prompt_len);
-        let mut chunk_end = if handle.is_vl {
+        // An image is cut across chunks where its tokens attend causally and
+        // its embeddings are evaluated: no chunk then pays for the encode.
+        let whole_images =
+            model.image_blocks_need_one_forward() || !model.vision_embeds_are_evaluated();
+        let mut chunk_end = if handle.is_vl && whole_images {
             extend_vl_chunk_end_for_image_pad(
                 &handle.prompt_ids,
                 handle.image_token_id,
@@ -24720,6 +24779,7 @@ mod tests {
                 free_bytes: 8 * gib,
                 active_bytes: 4 * gib,
                 inactive_bytes: gib,
+                active_file_bytes: 0,
                 wired_bytes: 3 * gib,
             }),
             mlx_active_bytes: Some(2 * gib),
@@ -24822,6 +24882,7 @@ mod tests {
                     free_bytes: 8 * GIB,
                     inactive_bytes: 2 * GIB,
                     active_bytes: 8 * GIB,
+                    active_file_bytes: 0,
                     wired_bytes: 8 * GIB,
                 }),
                 mlx_active_bytes: Some(usage),
@@ -25111,6 +25172,7 @@ mod tests {
                 free_bytes: 8 * gib,
                 inactive_bytes: 2 * gib,
                 active_bytes: 8 * gib,
+                active_file_bytes: 0,
                 wired_bytes: 8 * gib,
             }),
             mlx_active_bytes: Some(usage),
@@ -25167,6 +25229,7 @@ mod tests {
                 free_bytes: 8 * gib,
                 inactive_bytes: 2 * gib,
                 active_bytes: 8 * gib,
+                active_file_bytes: 0,
                 wired_bytes: 8 * gib,
             }),
             mlx_active_bytes: Some(4 * gib),
@@ -25215,6 +25278,7 @@ mod tests {
                 free_bytes: 8 * gib,
                 inactive_bytes: 2 * gib,
                 active_bytes: 8 * gib,
+                active_file_bytes: 0,
                 wired_bytes: 8 * gib,
             }),
             mlx_active_bytes: Some(4 * gib),
@@ -25363,6 +25427,7 @@ mod tests {
                 free_bytes: 8 * gib,
                 inactive_bytes: 2 * gib,
                 active_bytes: 8 * gib,
+                active_file_bytes: 0,
                 wired_bytes: 8 * gib,
             }),
             mlx_active_bytes: Some(4 * gib),
@@ -25429,6 +25494,7 @@ mod tests {
                     free_bytes: 8 * gib,
                     inactive_bytes: 2 * gib,
                     active_bytes: 8 * gib,
+                    active_file_bytes: 0,
                     wired_bytes: 8 * gib,
                 }),
                 mlx_active_bytes: Some(4 * gib),
@@ -25512,6 +25578,7 @@ mod tests {
                 free_bytes: 8 * gib,
                 inactive_bytes: 2 * gib,
                 active_bytes: 8 * gib,
+                active_file_bytes: 0,
                 wired_bytes: 8 * gib,
             }),
             mlx_active_bytes: Some(4 * gib),
@@ -25581,6 +25648,7 @@ mod tests {
                 free_bytes: 8 * gib,
                 inactive_bytes: 2 * gib,
                 active_bytes: 8 * gib,
+                active_file_bytes: 0,
                 wired_bytes: 8 * gib,
             }),
             mlx_active_bytes: Some(usage),
@@ -26082,6 +26150,14 @@ mod tests {
         batched_prefill_batches: std::sync::Mutex<Vec<i32>>,
         batched_prefill_lens: std::sync::Mutex<Vec<Vec<i32>>>,
         vision_grid_lens: std::sync::Mutex<Vec<usize>>,
+        evaluated_embeds: bool,
+        /// Weights the model can lend to an encode, what is lent now, and
+        /// what was at each encode.
+        lendable_bytes: usize,
+        lent_bytes: Arc<std::sync::atomic::AtomicUsize>,
+        lent_at_encode: std::sync::Mutex<Vec<usize>>,
+        /// Set by the first encode, which loads a deferred vision tower.
+        vision_loaded: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl StepDecodeMaskModel {
@@ -26278,6 +26354,24 @@ mod tests {
             self.whole_image_blocks
         }
 
+        fn vision_embeds_are_evaluated(&self) -> bool {
+            self.evaluated_embeds
+        }
+
+        fn lend_weights_for_vision(&self, bytes: usize) -> crate::Result<usize> {
+            let already = self.lent_bytes.load(std::sync::atomic::Ordering::SeqCst);
+            let lent = bytes.min(self.lendable_bytes - already);
+            self.lent_bytes
+                .fetch_add(lent, std::sync::atomic::Ordering::SeqCst);
+            Ok(lent)
+        }
+
+        fn restore_lent_weights(&self) -> crate::Result<()> {
+            self.lent_bytes
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
         fn batched_prefill_vl(
             &self,
             input_ids: &mlx::Array,
@@ -26323,7 +26417,17 @@ mod tests {
             _target: mlx::StreamOrDevice,
         ) -> crate::Result<mlx::Array> {
             self.vision_grid_lens.lock().unwrap().push(grid_thw.len());
-            let rows = grid_thw.len().max(1) as i32;
+            self.vision_loaded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.lent_at_encode
+                .lock()
+                .unwrap()
+                .push(self.lent_bytes.load(std::sync::atomic::Ordering::SeqCst));
+            let rows = grid_thw
+                .iter()
+                .map(|(t, h, w)| t * h * w / 4)
+                .sum::<i32>()
+                .max(1);
             mlx::Array::zeros((rows, 1_i32), mlx::Dtype::Float32)
                 .map_err(|e| anyhow::anyhow!("fake vision embeds failed: {e:?}"))
         }
@@ -28406,6 +28510,7 @@ mod tests {
                 free_bytes: 8 * gib,
                 inactive_bytes: 2 * gib,
                 active_bytes: 8 * gib,
+                active_file_bytes: 0,
                 wired_bytes: 8 * gib,
             }),
             mlx_active_bytes: Some(usage),
@@ -31815,6 +31920,7 @@ mod tests {
                     free_bytes: 8 * GIB,
                     inactive_bytes: 2 * GIB,
                     active_bytes: 8 * GIB,
+                    active_file_bytes: 0,
                     wired_bytes: 8 * GIB,
                 }),
                 mlx_active_bytes: Some(usage),
@@ -31925,6 +32031,7 @@ mod tests {
                     free_bytes: 8 * GIB,
                     inactive_bytes: 2 * GIB,
                     active_bytes: 8 * GIB,
+                    active_file_bytes: 0,
                     wired_bytes: 8 * GIB,
                 }),
                 mlx_active_bytes: Some(usage),
@@ -33697,6 +33804,7 @@ mod tests {
                 free_bytes: 8 * gib,
                 inactive_bytes: 2 * gib,
                 active_bytes: 8 * gib,
+                active_file_bytes: 0,
                 wired_bytes: 8 * gib,
             }),
             mlx_active_bytes: Some(usage),
@@ -35098,6 +35206,216 @@ mod tests {
             assert_eq!(image_block_end(&prompt, IMG as i32, end), end);
         }
         assert_eq!(image_block_end(&prompt, -1, 2), 2);
+    }
+
+    /// A mid-admission of `[1, IMG x 4, 2]` in chunks of two, beside
+    /// `usage_bytes` of a 21.6 GiB reservation target.
+    fn admit_mid_image(
+        model: &StepDecodeMaskModel,
+        usage_bytes: usize,
+    ) -> (Scheduler<StepDecodeMaskModel>, Result<AdmitMidHandle>) {
+        use crate::core::process_memory::{
+            HostVmStatistics, MemoryGovernorConfig, MemoryTelemetry, ProcessMemoryGovernor,
+        };
+        const GIB: usize = 1 << 30;
+        const IMG: u32 = 9;
+        let mut scheduler = Scheduler::<StepDecodeMaskModel>::new(
+            2,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .expect("scheduler startup");
+        scheduler
+            .admit(mk_req(vec![1, 2, 3]))
+            .expect("admit active");
+        scheduler.prefill_admitted(model).expect("prefill active");
+        model.forward_seq_lens.lock().unwrap().clear();
+        model.hidden_seq_lens.lock().unwrap().clear();
+
+        let governor = Arc::new(
+            ProcessMemoryGovernor::new(MemoryGovernorConfig {
+                static_reserve_bytes: 4 * GIB,
+                ..MemoryGovernorConfig::default()
+            })
+            .expect("governor"),
+        );
+        let lent = Arc::clone(&model.lent_bytes);
+        governor.set_test_telemetry(move || {
+            let usage = usage_bytes - lent.load(std::sync::atomic::Ordering::SeqCst);
+            MemoryTelemetry {
+                total_ram_bytes: 32 * GIB,
+                phys_footprint_bytes: Some(usage),
+                vm: Some(HostVmStatistics {
+                    free_bytes: 32 * GIB,
+                    ..HostVmStatistics::default()
+                }),
+                mlx_active_bytes: Some(usage),
+                mlx_cache_bytes: Some(0),
+                metal_limit_bytes: Some(24 * GIB),
+            }
+        });
+        governor.refresh_process();
+        scheduler.process_memory_governor = Some(governor);
+
+        let pixels: Array = (&[0.0_f32; 4][..], &[1_i32, 4][..])
+            .try_into()
+            .expect("pixels");
+        let mut request = mk_req(vec![1, IMG, IMG, IMG, IMG, 2]);
+        request.pixel_values = Some(vec![pixels]);
+        request.image_grid_thw = Some(vec![(1, 4, 4)]);
+        request.image_token_id = IMG as i32;
+        request.prefill_chunk_size = 2;
+        let handle = scheduler.admit_mid_begin(request, model);
+        (scheduler, handle)
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn an_evaluated_image_gives_its_memory_back_and_prefills_in_chunks() {
+        let model = StepDecodeMaskModel {
+            evaluated_embeds: true,
+            ..StepDecodeMaskModel::default()
+        };
+        let (mut scheduler, handle) = admit_mid_image(&model, 4 << 30);
+        let mut handle = handle.expect("admit_mid_begin");
+        assert!(handle.vision_reservation.is_none());
+        while !scheduler
+            .admit_mid_chunk(&mut handle, &model)
+            .expect("chunk")
+        {}
+        assert_eq!(*model.forward_seq_lens.lock().unwrap(), [2]);
+        assert_eq!(*model.hidden_seq_lens.lock().unwrap(), [2, 2]);
+
+        // A lazy encode runs with the first chunk that slices it, which
+        // takes the whole image, and here the tail after it, and
+        // keeps the reservation.
+        let model = StepDecodeMaskModel::default();
+        let (mut scheduler, handle) = admit_mid_image(&model, 4 << 30);
+        let mut handle = handle.expect("admit_mid_begin");
+        assert!(handle.vision_reservation.is_some());
+        scheduler
+            .admit_mid_chunk(&mut handle, &model)
+            .expect("chunk");
+        assert_eq!(handle.chunk_start, 6);
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn an_image_without_room_borrows_weights_only_for_its_encode() {
+        const GIB: usize = 1 << 30;
+        // 21 of 21.6 GiB in use; the encode reserves 1.125.
+        let usage = 21 * GIB;
+        let model = StepDecodeMaskModel {
+            evaluated_embeds: true,
+            lendable_bytes: GIB,
+            ..StepDecodeMaskModel::default()
+        };
+        let (_scheduler, handle) = admit_mid_image(&model, usage);
+        handle.expect("the encode borrows its room");
+        let lent = model.lent_at_encode.lock().unwrap().clone();
+        assert_eq!(lent.len(), 1);
+        assert!((GIB / 2..GIB).contains(&lent[0]), "{lent:?}");
+        let now = || model.lent_bytes.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(now(), 0);
+
+        // Too little to lend: refused, and what was lent is back.
+        let model = StepDecodeMaskModel {
+            evaluated_embeds: true,
+            lendable_bytes: GIB / 4,
+            ..StepDecodeMaskModel::default()
+        };
+        let (_scheduler, handle) = admit_mid_image(&model, usage);
+        let error = handle.err().expect("refused");
+        assert!(matches!(
+            error.downcast_ref::<SchedulerError>(),
+            Some(SchedulerError::VisionPrefillPeakUnsafe { .. })
+        ));
+        assert!(model.lent_at_encode.lock().unwrap().is_empty());
+        assert_eq!(
+            model.lent_bytes.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    /// The first encode loads the vision tower. From then on the footprint
+    /// shows it, and its reservation must not take the same room again from
+    /// the text prefill that follows.
+    #[test]
+    #[serial(mlx_metal)]
+    fn the_first_images_text_prefill_does_not_pay_for_the_vision_tower_twice() {
+        use crate::core::process_memory::{
+            ColdMaterializationTracker, ComponentMaterializationState, HostVmStatistics,
+            MaterializationComponent, MemoryGovernorConfig, MemoryTelemetry, ProcessMemoryGovernor,
+            StaticMemoryEstimate,
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+        const GIB: usize = 1 << 30;
+        const IMG: u32 = 9;
+        let model = StepDecodeMaskModel {
+            evaluated_embeds: true,
+            lendable_bytes: 2 * GIB,
+            ..StepDecodeMaskModel::default()
+        };
+        let governor = Arc::new(
+            ProcessMemoryGovernor::new(MemoryGovernorConfig {
+                static_reserve_bytes: 4 * GIB,
+                ..MemoryGovernorConfig::default()
+            })
+            .expect("governor"),
+        );
+        // 20 of a 21.6 GiB target in use, and 21 with the tower: one GiB
+        // more would leave the text prefill nothing.
+        let (lent, loaded) = (
+            Arc::clone(&model.lent_bytes),
+            Arc::clone(&model.vision_loaded),
+        );
+        governor.set_test_telemetry(move || {
+            let tower = if loaded.load(SeqCst) { GIB } else { 0 };
+            let usage = 20 * GIB + tower - lent.load(SeqCst);
+            MemoryTelemetry {
+                total_ram_bytes: 32 * GIB,
+                phys_footprint_bytes: Some(usage),
+                vm: Some(HostVmStatistics {
+                    free_bytes: 32 * GIB,
+                    ..HostVmStatistics::default()
+                }),
+                mlx_active_bytes: Some(usage),
+                mlx_cache_bytes: Some(0),
+                metal_limit_bytes: Some(24 * GIB),
+            }
+        });
+        governor.refresh_process();
+        let mut estimate = StaticMemoryEstimate::from_allocated_weights(20 * GIB, GIB);
+        estimate.allocated.vision = false;
+        let tracker = ColdMaterializationTracker::new(estimate);
+        let slot = Arc::new(OnceLock::new());
+        slot.set(Arc::clone(&tracker)).expect("install tracker");
+        let mut scheduler = Scheduler::<StepDecodeMaskModel>::new(
+            1,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .expect("scheduler");
+        scheduler.process_memory_governor = Some(Arc::clone(&governor));
+        scheduler.share_cold_materialization_tracker(slot);
+
+        let pixels: Array = (&[0.0_f32; 4][..], &[1_i32, 4][..])
+            .try_into()
+            .expect("pixels");
+        let mut request = mk_req(vec![1, IMG, IMG, IMG, IMG, 2]);
+        request.pixel_values = Some(vec![pixels]);
+        request.image_grid_thw = Some(vec![(1, 4, 4)]);
+        request.image_token_id = IMG as i32;
+        request.prefill_chunk_size = 2;
+        scheduler.admit(request).expect("admit");
+        scheduler
+            .prefill_admitted(&model)
+            .expect("the text prefill has the room the tower left");
+        assert_eq!(
+            tracker.state(MaterializationComponent::Vision),
+            ComponentMaterializationState::Warm
+        );
+        assert_eq!(governor.snapshot().reserved_bytes, 0);
     }
 
     #[test]

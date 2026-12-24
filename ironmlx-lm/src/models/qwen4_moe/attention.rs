@@ -601,6 +601,17 @@ impl QsaAttention {
         verify: bool,
         target: StreamOrDevice,
     ) -> Result<Array> {
+        self.forward_rows_inner::<false>(input, cache, position_ids, verify, target)
+    }
+
+    pub(super) fn forward_rows_inner<const M1: bool>(
+        &self,
+        input: &Array,
+        cache: &mut QsaState,
+        position_ids: Option<&Array>,
+        verify: bool,
+        target: StreamOrDevice,
+    ) -> Result<Array> {
         let shape = input.shape();
         let dims = shape.as_slice();
         ensure!(
@@ -608,7 +619,7 @@ impl QsaAttention {
             "initial text QSA qualification path requires B1 [1,S,hidden]"
         );
         let projected = self.project_on(input, target)?;
-        let gated = self.attend_on(projected, cache, position_ids, verify, target)?;
+        let gated = self.attend_on::<M1>(projected, cache, position_ids, verify, target)?;
         self.out.forward_on(&gated, target)
     }
 
@@ -643,7 +654,7 @@ impl QsaAttention {
                 .collect::<std::result::Result<Vec<_>, _>>()?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("Qwen4 QSA projection arity"))?;
-            gated.push(self.attend_on(
+            gated.push(self.attend_on::<false>(
                 row,
                 cache,
                 position_ids[r as usize].as_ref(),
@@ -690,7 +701,7 @@ impl QsaAttention {
 
     /// Attention of one window from its projections; returns the gated
     /// output before the output projection and commits the window to `cache`.
-    fn attend_on(
+    fn attend_on<const M1: bool>(
         &self,
         [query, key, value, index]: [Array; 4],
         cache: &mut QsaState,
@@ -793,7 +804,12 @@ impl QsaAttention {
         };
         let v = value.reshape_on([1, seq, kv, hd], target)?;
         let v = transpose_axes_on(&v, [0, 2, 1, 3], target)?;
-        let (k, v) = if state.packed_kv() {
+        // Keep the same byte layout and Q1 attention. Both projections have
+        // contiguous head lanes, even when sequence and head axes are swapped.
+        let paired = M1 && state.packed_kv();
+        let (k, v) = if paired {
+            kv_pack::pack_pair_on(&k, &v, false, target)?.packed
+        } else if state.packed_kv() {
             (kv_pack::pack_on(&k, target)?, kv_pack::pack_on(&v, target)?)
         } else {
             (k, v)
@@ -932,13 +948,24 @@ impl QsaAttention {
                 return Ok(gated);
             }
             // The remaining readers take packed rows unpacked.
+            let read_pair = |k: &Array, v: &Array| -> Result<(Array, Array)> {
+                if paired {
+                    kv_pack::unpack_pair_on(k, v, target)
+                } else {
+                    Ok((read(k)?, read(v)?))
+                }
+            };
             let (k, v) = if state.resident_prefix.is_some() && !ordinary_indexed {
                 let (k, v) = state.resident_kv_on(target)?;
-                (read(&k)?, read(&v)?)
+                read_pair(&k, &v)?
             } else {
-                (read(&k)?, read(&v)?)
+                read_pair(&k, &v)?
             };
             let attended = if ordinary_indexed {
+                let tail = read_pair(
+                    state.keys.as_ref().unwrap().buffer(),
+                    state.values.as_ref().unwrap().buffer(),
+                )?;
                 super::ordinary_sdpa::decode(
                     &q,
                     &gate,
@@ -947,12 +974,9 @@ impl QsaAttention {
                             .resident_prefix
                             .as_ref()
                             .context("missing resident QSA prefix")?;
-                        (read(&prefix.0)?, read(&prefix.1)?)
+                        read_pair(&prefix.0, &prefix.1)?
                     },
-                    (
-                        &read(state.keys.as_ref().unwrap().buffer())?,
-                        &read(state.values.as_ref().unwrap().buffer())?,
-                    ),
+                    (&tail.0, &tail.1),
                     selected.as_ref().unwrap(),
                     flags.as_ref(),
                     state.offset + 1,

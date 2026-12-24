@@ -949,6 +949,7 @@ where
         .text_cold_bytes
         .saturating_add(model.auxiliary_memory_bytes());
     let paging_telemetry = model.paging_telemetry();
+    let checkpoint_files = model.checkpoint_files();
     let kv_cache_turboquant_bits =
         supported_turboquant_bits(&model, &model_id, kv_cache_turboquant_bits);
     let model = Arc::new(Mutex::new(model));
@@ -1096,9 +1097,9 @@ where
         prompt_lookup_health,
         m1_plan,
     );
-    Arc::get_mut(&mut health_collector)
-        .expect("new health collector")
-        .paging = paging_telemetry;
+    let collector = Arc::get_mut(&mut health_collector).expect("new health collector");
+    collector.paging = paging_telemetry;
+    collector.checkpoint_files = checkpoint_files;
     let runtime_usage = scheduler_handle.runtime_usage.clone();
 
     Ok(CausalEngine {
@@ -1147,6 +1148,7 @@ pub(crate) fn build_health_collector(
     Arc::new(health::SchedulerHealthCollector {
         m1_plan,
         paging: None,
+        checkpoint_files: None,
         start_time: std::time::Instant::now(),
         b_max,
         queue_max: admission_queue_max,
@@ -1258,6 +1260,7 @@ where
         .text_cold_bytes
         .saturating_add(model.auxiliary_memory_bytes());
     let paging_telemetry = model.paging_telemetry();
+    let checkpoint_files = model.checkpoint_files();
     let model = Arc::new(Mutex::new(model));
     let (
         mut meta,
@@ -1403,6 +1406,7 @@ where
     let health_collector = Arc::new(health::SchedulerHealthCollector {
         m1_plan,
         paging: paging_telemetry,
+        checkpoint_files,
         start_time: std::time::Instant::now(),
         b_max,
         queue_max: admission_queue_max,

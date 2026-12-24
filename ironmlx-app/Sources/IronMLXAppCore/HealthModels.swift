@@ -6,6 +6,8 @@ public struct HealthzSnapshot: Codable, Equatable, Sendable {
     public var models: [BackendLoadedModelInfo] = []
     public var uptimeSecs: UInt64
     public var model: ModelInfo
+    /// The model's files changed on disk, and every request fails until it loads again.
+    public var modelFilesChanged: Bool? = nil
     public var scheduler: SchedulerInfo
     public var memory: MemoryInfo
     public var dflash2: DFlash2Info?
@@ -22,6 +24,7 @@ public struct HealthzSnapshot: Codable, Equatable, Sendable {
         case models
         case uptimeSecs = "uptime_secs"
         case model
+        case modelFilesChanged = "model_files_changed"
         case scheduler
         case memory
         case dflash2

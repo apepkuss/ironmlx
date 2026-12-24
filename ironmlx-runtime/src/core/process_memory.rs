@@ -319,6 +319,36 @@ impl ColdMaterializationGuard {
             .map_or(0, MemoryReservation::bytes)
     }
 
+    /// Settle the vision component alone, once its weights are loaded: the
+    /// footprint shows them from then on, and what is left of the execution
+    /// step must not find their room taken twice. They stay loaded if that
+    /// rest fails, so the component stays warm.
+    pub fn commit_vision(&mut self) {
+        if !self.owned.vision {
+            return;
+        }
+        if self.refresh_telemetry {
+            self.governor.refresh_process();
+        }
+        let vision = MaterializationComponents {
+            vision: true,
+            ..MaterializationComponents::default()
+        };
+        self.owned.vision = false;
+        if self.owned == MaterializationComponents::default() {
+            self.reservation.take();
+        } else if let Some(reservation) = &mut self.reservation {
+            reservation.shrink_to(self.owned.requested_bytes(self.tracker.estimate));
+        }
+        let mut states = self
+            .tracker
+            .states
+            .lock()
+            .expect("cold materialization state poisoned");
+        vision.mark(&mut states, ComponentMaterializationState::Warm);
+        self.tracker.state_changed.notify_all();
+    }
+
     pub fn commit(mut self) {
         if self.refresh_telemetry {
             self.governor.refresh_process();
@@ -490,6 +520,10 @@ pub enum MemoryGovernorConfigError {
 pub struct HostVmStatistics {
     pub free_bytes: usize,
     pub active_bytes: usize,
+    /// The part of `active_bytes` known to be file cache: the file-backed
+    /// pages that the free (speculative) and inactive ones cannot account
+    /// for. The kernel drops them without writing anything to swap.
+    pub active_file_bytes: usize,
     pub inactive_bytes: usize,
     pub wired_bytes: usize,
 }
@@ -520,8 +554,8 @@ pub struct MemoryGovernorSnapshot {
     pub pressure_level: PressureLevel,
     pub current_usage_bytes: usize,
     /// Host memory that the governor considers reclaimable without exceeding
-    /// its dynamic process ceiling: free + inactive + the configured fraction
-    /// of active pages. `None` means host VM telemetry is unavailable.
+    /// its dynamic process ceiling: free + inactive + active file cache + the
+    /// configured fraction of the other active pages. `None` means host VM telemetry is unavailable.
     pub available_ram_bytes: Option<usize>,
     pub reserved_bytes: usize,
     /// Pending model-load capacity, excluded from observed pressure to avoid
@@ -748,7 +782,9 @@ impl ProcessMemoryGovernor {
     /// sample. The footprint the system reports keeps falling for a few
     /// hundred milliseconds after a release: a decision taken on the first
     /// sample charges the caller for memory that is already on its way out.
-    /// The wait ends early once the footprint has stopped falling.
+    /// The wait ends early once the footprint has stopped falling and the host
+    /// has stopped gaining memory: released pages leave the footprint first,
+    /// and until they are free again the host-limited target is too low.
     pub fn refresh_after_release(
         &self,
         settled: &mut dyn FnMut(&MemoryGovernorSnapshot) -> bool,
@@ -756,13 +792,18 @@ impl ProcessMemoryGovernor {
         const INTERVAL: Duration = Duration::from_millis(20);
         const MAX_WAIT: Duration = Duration::from_millis(500);
         const FLAT_SAMPLES: u32 = 8;
+        const HOST_GAIN: usize = 16 << 20;
         let started = Instant::now();
         let mut snapshot = self.refresh_process();
         let mut flat = 0;
         while !settled(&snapshot) && flat < FLAT_SAMPLES && started.elapsed() < MAX_WAIT {
             std::thread::sleep(INTERVAL);
             let next = self.refresh_process();
-            flat = if next.current_usage_bytes < snapshot.current_usage_bytes {
+            let host_gained = next
+                .available_ram_bytes
+                .zip(snapshot.available_ram_bytes)
+                .is_some_and(|(now, before)| now >= before.saturating_add(HOST_GAIN));
+            flat = if next.current_usage_bytes < snapshot.current_usage_bytes || host_gained {
                 0
             } else {
                 flat + 1
@@ -819,10 +860,13 @@ impl ProcessMemoryGovernor {
             .saturating_sub(self.config.static_reserve_bytes)
             .max(1);
         let available_ram_bytes = telemetry.vm.map(|vm| {
+            let active_file = vm.active_file_bytes.min(vm.active_bytes);
             vm.free_bytes
                 .saturating_add(vm.inactive_bytes)
+                .saturating_add(active_file)
                 .saturating_add(
-                    ((vm.active_bytes as f64) * self.config.active_reclaim_ratio) as usize,
+                    (((vm.active_bytes - active_file) as f64) * self.config.active_reclaim_ratio)
+                        as usize,
                 )
                 .max(1)
         });
@@ -1591,17 +1635,21 @@ impl MemoryReservation {
         self.committed = true;
     }
 
-    /// Keep only `bytes` of a general reservation and release the rest: the
-    /// part its holder has since allocated, which the process footprint now
-    /// shows. A reservation never grows this way, and only general
-    /// reservations (admission K/V) shrink: the others are accounted as a
-    /// whole.
+    /// Keep only `bytes` of a general or cold-materialization reservation and
+    /// release the rest: the part its holder has since allocated, which the
+    /// process footprint now shows. A reservation never grows this way, and
+    /// the other kinds do not shrink: they are accounted as a whole.
     pub fn shrink_to(&mut self, bytes: usize) {
-        if self.kind != ReservationKind::General || bytes >= self.bytes {
+        if !matches!(
+            self.kind,
+            ReservationKind::General | ReservationKind::ColdMaterialization
+        ) || bytes >= self.bytes
+        {
             return;
         }
+        // Released as general bytes: the reservation itself is still held.
         self.governor
-            .release_reservation(self.bytes - bytes, 0, self.kind);
+            .release_reservation(self.bytes - bytes, 0, ReservationKind::General);
         self.bytes = bytes;
     }
 }
@@ -1734,17 +1782,28 @@ fn macos_host_vm_statistics() -> Option<HostVmStatistics> {
             }
             let mut words = [0_i32; 64];
             let mut count = words.len() as u32;
-            // HOST_VM_INFO64 = 4. The leading free/active/inactive/wire counters
-            // are stable natural_t fields; a max-sized buffer avoids depending on
-            // the SDK-specific tail of vm_statistics64_data_t.
+            // HOST_VM_INFO64 = 4. The buffer is larger than any revision of
+            // vm_statistics64_data_t, whose fields only ever grow at the end;
+            // `count` says how many words this kernel filled.
             let rc = unsafe { host_statistics64(host, 4, words.as_mut_ptr(), &mut count) };
             if rc != 0 || count < 4 {
                 return None;
             }
             let bytes = |pages: i32| (pages as u32 as usize).saturating_mul(page_size as usize);
+            // speculative_count and external_page_count, absent on a kernel
+            // that returns the shorter structure.
+            let active_file_bytes = if count > 34 {
+                bytes(words[34])
+                    .saturating_sub(bytes(words[23]))
+                    .saturating_sub(bytes(words[2]))
+                    .min(bytes(words[1]))
+            } else {
+                0
+            };
             Some(HostVmStatistics {
                 free_bytes: bytes(words[0]),
                 active_bytes: bytes(words[1]),
+                active_file_bytes,
                 inactive_bytes: bytes(words[2]),
                 wired_bytes: bytes(words[3]),
             })
@@ -1826,6 +1885,7 @@ mod tests {
                 free_bytes: gib(8),
                 inactive_bytes: gib(2),
                 active_bytes: gib(8),
+                active_file_bytes: 0,
                 wired_bytes: gib(8),
             }),
             mlx_active_bytes: Some(usage.saturating_sub(1)),
@@ -1931,6 +1991,46 @@ mod tests {
     }
 
     #[test]
+    fn active_file_cache_counts_as_available_in_full() {
+        let governor = ProcessMemoryGovernor::new(config()).unwrap();
+        let mut sample = telemetry(gib(4));
+        let vm = sample.vm.as_mut().unwrap();
+        let before = vm.free_bytes + vm.inactive_bytes + vm.active_bytes / 2;
+        vm.active_file_bytes = gib(2);
+        let snapshot = governor.update(sample);
+        assert_eq!(snapshot.available_ram_bytes, Some(before + gib(1)));
+        // Never more than all the active pages.
+        let vm = sample.vm.as_mut().unwrap();
+        vm.active_file_bytes = gib(99);
+        let all = vm.free_bytes + vm.inactive_bytes + vm.active_bytes;
+        let snapshot = governor.update(sample);
+        assert_eq!(snapshot.available_ram_bytes, Some(all));
+    }
+
+    #[test]
+    fn a_release_is_judged_once_the_host_has_the_pages_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // The footprint is down at once; the pages turn free 1 GiB at a
+        // time, beginning after the footprint has been flat for a while.
+        let governor = ProcessMemoryGovernor::new(config()).unwrap();
+        let samples = AtomicUsize::new(0);
+        governor.set_test_telemetry(move || {
+            let freed = samples
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_sub(5)
+                .min(6);
+            let mut sample = telemetry(gib(4));
+            sample.vm = Some(HostVmStatistics {
+                free_bytes: gib(2 + freed),
+                ..HostVmStatistics::default()
+            });
+            sample
+        });
+        let snapshot = governor.refresh_after_release(&mut |_| false);
+        assert_eq!(snapshot.available_ram_bytes, Some(gib(8)));
+    }
+
+    #[test]
     fn mlx_cache_budget_is_bounded_and_pressure_driven() {
         let mut cfg = config();
         cfg.promotion_samples = 1;
@@ -1947,6 +2047,7 @@ mod tests {
             free_bytes: gib(2),
             inactive_bytes: 0,
             active_bytes: gib(2),
+            active_file_bytes: 0,
             wired_bytes: gib(8),
         });
         let soft = governor.update(soft_sample);
@@ -2423,6 +2524,56 @@ mod tests {
             .unwrap();
         assert_eq!(vision.reserved_bytes(), 2_048);
         vision.commit();
+        assert_eq!(governor.snapshot().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn a_loaded_vision_tower_settles_before_the_rest_of_its_step() {
+        let governor = Arc::new(ProcessMemoryGovernor::new(config()).unwrap());
+        governor.update(telemetry(gib(4)));
+        let tracker = ColdMaterializationTracker::new(StaticMemoryEstimate {
+            text_cold_bytes: 1_024,
+            vision_cold_bytes: 2_048,
+            ..StaticMemoryEstimate::default()
+        });
+        let begin = || {
+            tracker
+                .begin_inner(
+                    MaterializationComponents::for_request(true, false),
+                    &governor,
+                    false,
+                )
+                .unwrap()
+        };
+
+        let mut guard = begin();
+        assert_eq!(governor.snapshot().reserved_bytes, 3_072);
+        guard.commit_vision();
+        assert_eq!(guard.reserved_bytes(), 1_024);
+        let snapshot = governor.snapshot();
+        assert_eq!(snapshot.reserved_bytes, 1_024);
+        assert_eq!(snapshot.cold_materialization_reservations, 1);
+        assert_eq!(
+            tracker.state(MaterializationComponent::Text),
+            ComponentMaterializationState::Warming
+        );
+        // The step fails later: only what it had not settled is cold again.
+        drop(guard);
+        let snapshot = governor.snapshot();
+        assert_eq!(snapshot.reserved_bytes, 0);
+        assert_eq!(snapshot.cold_materialization_reservations, 0);
+        assert_eq!(
+            tracker.state(MaterializationComponent::Text),
+            ComponentMaterializationState::Cold
+        );
+        assert_eq!(
+            tracker.state(MaterializationComponent::Vision),
+            ComponentMaterializationState::Warm
+        );
+
+        let guard = begin();
+        assert_eq!(guard.reserved_bytes(), 1_024);
+        guard.commit();
         assert_eq!(governor.snapshot().reserved_bytes, 0);
     }
 

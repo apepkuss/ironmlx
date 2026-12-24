@@ -79,6 +79,25 @@ private func fileOnlySnapshot(root: URL, tokenizer: Bool = true) throws -> URL {
     #expect(preflight.calls == 1)
 }
 
+/// The backend launches from the path of a model the App restores.
+@Test(arguments: [true, false])
+func onlyRestoredFileOnlyModelsArePromotedBeforeLaunch(restored: Bool) async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    _ = try fileOnlySnapshot(root: root)
+    let scanner = LocalModelScanner(rootURL: root)
+    #expect(scanner.resolveModelPath(for: repoID) == nil)
+    let preflight = CountingPreflight(accepts: true)
+    let config = AppConfig(defaultModel: restored ? repoID : nil, loadedModels: restored ? [repoID] : [])
+
+    let promoted = await DownloadOnlySnapshotPromoter(preflight: preflight)
+        .promoteRestoredModels(of: config, in: scanner.scan(loadedModels: []), scanner: scanner)
+    #expect(promoted == restored)
+
+    #expect((scanner.resolveModelPath(for: repoID) != nil) == restored)
+    #expect(preflight.calls == (restored ? 1 : 0))
+}
+
 @Test func fileOnlySnapshotStaysFileOnlyWhileTheBackendRejectsIt() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

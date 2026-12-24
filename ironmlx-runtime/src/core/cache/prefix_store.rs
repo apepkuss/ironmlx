@@ -2617,10 +2617,10 @@ impl PagedPrefixStore {
             .main_layers
             .iter()
             .any(|layer| layer.kind == PrefixLayerKind::Flash)
-            && !fs::read_to_string(entry_dir.join(CHECKSUM_FILE))
+            && fs::read_to_string(entry_dir.join(CHECKSUM_FILE))
                 .ok()
                 .zip(payload_digest(&payload_path).ok())
-                .is_some_and(|(expected, actual)| expected == actual)
+                .is_none_or(|(expected, actual)| expected != actual)
         {
             super::prefix_save::invalidated(&self.root, spec);
             return Ok(PagedPrefixLoadResult {

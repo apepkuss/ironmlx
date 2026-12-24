@@ -52,6 +52,14 @@ pub struct ExpertPagingOptions {
 /// Chunks of [`ExpertPagingOptions::prefill_rows`] the scheduler sends in
 /// one layer-major window.
 pub(super) const LAYER_MAJOR_CHUNKS: usize = 8;
+
+/// `configured` within `limit`; a configured 0 is a whole prompt.
+pub(super) fn limited_chunk(configured: usize, limit: Option<usize>) -> usize {
+    match limit {
+        Some(limit) if configured == 0 || configured > limit => limit,
+        _ => configured,
+    }
+}
 /// Kept per window token across a layer-major window: the hyper-connection
 /// streams before and after a layer, and the window's output.
 pub(super) const LAYER_MAJOR_BYTES_PER_TOKEN: usize = 64 << 10;
@@ -103,8 +111,9 @@ impl Qwen4ExecutionOptions {
     }
 }
 struct Layer {
-    decode: Option<mlx::compile::CompiledFn>,
-    sparse_decode: Option<super::ordinary_decode::SparseBlock>,
+    /// Dropped and compiled again with the experts it holds (`expert_loan`).
+    decode: Mutex<Option<mlx::compile::CompiledFn>>,
+    sparse_decode: Mutex<Option<super::ordinary_decode::SparseBlock>>,
     linear_block: Option<super::qwen4_m5::LinearBlock>,
     batch_linear_block: Option<super::qwen4_m5::BatchLinearBlock>,
     window_rows_block: Option<super::qwen4_m5::WindowRowsLinearBlock>,
@@ -115,6 +124,85 @@ struct Layer {
     mlp: Moe,
 }
 impl Layer {
+    /// The single-token graphs. They hold the weights they were traced with.
+    fn compile_decode(&self, index: i32) -> Result<()> {
+        let Moe::Resident(experts) = &self.mlp else {
+            return Ok(());
+        };
+        let attn = self
+            .attn_hc
+            .plain_weights()
+            .context("missing attention mixer")?;
+        let mlp = self.mlp_hc.plain_weights().context("missing MLP mixer")?;
+        let poisoned = || anyhow::anyhow!("decode graph poisoned");
+        match &self.attention {
+            Attention::Linear(delta) => {
+                *self.decode.lock().map_err(|_| poisoned())? =
+                    Some(super::ordinary_decode::compile_layer(
+                        attn,
+                        delta.plain_weights().context("missing GDN")?,
+                        mlp,
+                        experts.clone(),
+                        index,
+                    )?);
+            }
+            Attention::Sparse(_) => {
+                *self.sparse_decode.lock().map_err(|_| poisoned())? = Some(
+                    super::ordinary_decode::compile_sparse(attn, mlp, experts.clone(), index)?,
+                );
+            }
+        }
+        Ok(())
+    }
+    /// The routed experts' tensors, if the loan can rebuild them.
+    fn split_experts(
+        &self,
+    ) -> Result<
+        Option<(
+            super::expert_loan::LayerExperts,
+            crate::core::weights::QuantMeta,
+        )>,
+    > {
+        let Moe::Resident(experts) = &self.mlp else {
+            return Ok(None);
+        };
+        let experts = experts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("experts poisoned"))?;
+        Ok(experts.routed().and_then(|routed| routed.split_affine()))
+    }
+    /// Runs the single-token graphs' first trace.
+    fn trace_decode(&self, cfg: &FlashTextConfig) -> Result<()> {
+        if cfg.hidden_size != 2048
+            || cfg.hc_count != 4
+            || cfg.linear_num_key_heads != 16
+            || cfg.linear_num_value_heads != 32
+            || cfg.linear_key_head_dim != 128
+            || cfg.linear_value_head_dim != 128
+            || cfg.linear_conv_kernel_dim != 4
+        {
+            return Ok(());
+        }
+        let zeros = |shape: &[i32], dtype| {
+            Array::zeros(shape, dtype)?.contiguous_on(false, StreamOrDevice::Default)
+        };
+        let poisoned = || anyhow::anyhow!("decode graph poisoned");
+        let hidden = zeros(&[1, 1, 8192], Dtype::Bfloat16)?;
+        if let Some(graph) = &*self.decode.lock().map_err(|_| poisoned())? {
+            let conv = zeros(&[1, 3, 8192], Dtype::Bfloat16)?;
+            let state = zeros(&[1, 32, 128, 128], Dtype::Float32)?;
+            graph.invoke_metal_block(&[&hidden, &conv, &state])?;
+        }
+        if let Some(block) = &*self.sparse_decode.lock().map_err(|_| poisoned())? {
+            let gate = zeros(&[1, 1, 4], Dtype::Bfloat16)?;
+            let branch = zeros(&[1, 1, 2048], Dtype::Bfloat16)?;
+            block.before_attention.invoke_metal_block(&[&hidden])?;
+            block
+                .after_attention
+                .invoke_metal_block(&[&hidden, &gate, &branch])?;
+        }
+        Ok(())
+    }
     /// Whether the layer reads the streams themselves before its first
     /// mixer (the n-gram embedding does).
     fn reads_streams(&self, state: &LayerState) -> bool {
@@ -144,6 +232,7 @@ pub struct FlashHiddenOutput {
 pub(crate) type GroupPrefixes = Vec<Vec<Vec<LayerSnapshot>>>;
 type GroupOutput = (Vec<FlashHiddenOutput>, GroupPrefixes);
 pub struct Qwen4TextModel {
+    pub(super) m1_draft: std::sync::OnceLock<std::sync::Weak<()>>,
     pub(super) dflash_instance: Option<crate::models::dflash2::DFlash2Instance>,
     embedding: Embedding,
     layers: Vec<Layer>,
@@ -152,11 +241,15 @@ pub struct Qwen4TextModel {
     pub config: FlashTextConfig,
     pub(crate) active_pages: Option<Arc<crate::core::active_pages::ActivePagesPool>>,
     pub(crate) paging_telemetry: Arc<crate::core::paging_stats::PagingTelemetry>,
+    /// Checkpoint files read while the model runs.
+    pub(super) files: Arc<ModelTensorFiles>,
     pub(crate) instance: Arc<()>,
     pub(crate) artifact_identity: String,
     pub(crate) resident_bytes: usize,
     pub(crate) quant: Option<crate::core::weights::QuantMeta>,
-    experts: Option<Arc<Mutex<PagedExperts>>>,
+    pub(super) experts: Option<Arc<Mutex<PagedExperts>>>,
+    /// The last layers' experts, where the plan lends them to image encodes.
+    pub(super) expert_loan: Option<Mutex<super::expert_loan::ExpertLoan>>,
     pub(super) qwen4_m5: Qwen4M5Profile,
     /// Bytes of the resident n-gram table; 0 while its rows are streamed.
     resident_ple_bytes: std::sync::atomic::AtomicU64,
@@ -180,6 +273,9 @@ pub struct Qwen4TextModel {
     pub(super) prefill_peak: Option<crate::core::model::PrefillPeak>,
     /// What the load plan leaves for one prefill chunk's working memory.
     pub(super) prefill_room_bytes: usize,
+    /// The largest prefill chunk the load plan has memory for, when it is
+    /// smaller than the configured one.
+    pub(super) prefill_chunk_limit: Option<usize>,
     /// Per-token and per-sequence request reservation of an untiered load,
     /// as its plan made it.
     pub(super) request_cache_cost: (usize, usize),
@@ -213,6 +309,39 @@ pub fn default_kv_precision() -> KvPrecision {
 }
 
 impl Qwen4TextModel {
+    pub(super) fn compile_layer_decode(&self, index: usize) -> Result<()> {
+        self.layers[index].compile_decode(index as i32)
+    }
+    pub(super) fn drop_layer_experts(&self, index: usize) -> Result<()> {
+        let layer = &self.layers[index];
+        let poisoned = || anyhow::anyhow!("lent layer poisoned");
+        *layer.decode.lock().map_err(|_| poisoned())? = None;
+        *layer.sparse_decode.lock().map_err(|_| poisoned())? = None;
+        if let Moe::Resident(experts) = &layer.mlp {
+            experts.lock().map_err(|_| poisoned())?.set_routed(None);
+        }
+        Ok(())
+    }
+    pub(super) fn install_layer_experts(
+        &self,
+        index: usize,
+        arrays: [Array; 9],
+        quant: crate::core::weights::QuantMeta,
+    ) -> Result<()> {
+        let layer = &self.layers[index];
+        let Moe::Resident(experts) = &layer.mlp else {
+            anyhow::bail!("layer {index} has no resident experts");
+        };
+        let routed = crate::models::qwen3_5_moe::sparse_moe::RoutedExperts::from_split_affine(
+            arrays, quant,
+        )?;
+        experts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("experts poisoned"))?
+            .set_routed(Some(routed));
+        layer.compile_decode(index as i32)
+    }
+
     /// Whether this model's caches keep their keys and values as packed
     /// 8-bit rows: where its load asked for them and the history stays in
     /// memory. A history paged to the SSD keeps BF16 pages.
@@ -288,6 +417,13 @@ impl Qwen4TextModel {
         self.weight_residency_report
     }
     pub(crate) fn bind_weight_residency(&self, target: StreamOrDevice) {
+        if let Some(loan) = &self.expert_loan {
+            if let Ok(loan) = loan.lock() {
+                for lease in loan.leases() {
+                    let _ = lease.bind_on(target);
+                }
+            }
+        }
         if let Some(lease) = &self._weight_residency {
             let result = lease.bind_on(target);
             let status = match &result {
@@ -352,6 +488,7 @@ impl Qwen4TextModel {
             execution,
             profile,
             resident_weights,
+            0,
         )
     }
 
@@ -366,6 +503,7 @@ impl Qwen4TextModel {
         execution: Qwen4ExecutionOptions,
         qwen4_m5: Qwen4M5Profile,
         resident_weights: crate::core::residency::ResidentWeightsMode,
+        lendable_layers: usize,
     ) -> Result<Self> {
         let mut cfg = super::config::from_root(loader.config_raw_value())?;
         cfg.folded_norms = super::config::uniform_affine4(loader.config_raw_value());
@@ -480,8 +618,8 @@ impl Qwen4TextModel {
                 })
                 .transpose()?;
             let mut layer = Layer {
-                decode: None,
-                sparse_decode: None,
+                decode: Mutex::new(None),
+                sparse_decode: Mutex::new(None),
                 linear_block: None,
                 batch_linear_block: None,
                 window_rows_block: None,
@@ -550,63 +688,31 @@ impl Qwen4TextModel {
                     Self::VERIFY_WINDOW_ROWS.1,
                 )?);
             }
-            if let (Attention::Linear(delta), Moe::Resident(experts)) =
-                (&layer.attention, &layer.mlp)
-            {
-                layer.decode = Some(super::ordinary_decode::compile_layer(
-                    layer
-                        .attn_hc
-                        .plain_weights()
-                        .context("missing attention mixer")?,
-                    delta.plain_weights().context("missing GDN")?,
-                    layer.mlp_hc.plain_weights().context("missing MLP mixer")?,
-                    experts.clone(),
-                    index as i32,
-                )?);
-            }
-            if let (Attention::Sparse(_), Moe::Resident(experts)) = (&layer.attention, &layer.mlp) {
-                layer.sparse_decode = Some(super::ordinary_decode::compile_sparse(
-                    layer
-                        .attn_hc
-                        .plain_weights()
-                        .context("missing attention mixer")?,
-                    layer.mlp_hc.plain_weights().context("missing mixer")?,
-                    experts.clone(),
-                    index as i32,
-                )?);
+            // The thread that runs a lendable layer compiles it (`expert_loan`).
+            if index + lendable_layers < cfg.num_hidden_layers {
+                layer.compile_decode(index as i32)?;
             }
             layers.push(layer);
         }
+        // Every lendable layer has to be one the loan can rebuild.
+        let first_lendable = layers.len() - lendable_layers;
+        let lendable = layers[first_lendable..]
+            .iter()
+            .map(Layer::split_experts)
+            .collect::<Result<Option<Vec<_>>>>()?
+            .filter(|experts| experts.windows(2).all(|pair| pair[0].1 == pair[1].1));
+        let first_lendable = if lendable.is_some() {
+            first_lendable
+        } else {
+            for (index, layer) in layers.iter().enumerate().skip(first_lendable) {
+                layer.compile_decode(index as i32)?;
+            }
+            layers.len()
+        };
         // Build the fixed B1 plans before the first request. Tracing records
         // operations and layouts without inferring a token or modifying a request cache.
-        if layers.iter().any(|layer| layer.decode.is_some())
-            && cfg.hidden_size == 2048
-            && cfg.hc_count == 4
-            && cfg.linear_num_key_heads == 16
-            && cfg.linear_num_value_heads == 32
-            && cfg.linear_key_head_dim == 128
-            && cfg.linear_value_head_dim == 128
-            && cfg.linear_conv_kernel_dim == 4
-        {
-            let zeros = |shape: &[i32], dtype| {
-                Array::zeros(shape, dtype)?.contiguous_on(false, StreamOrDevice::Default)
-            };
-            let hidden = zeros(&[1, 1, 8192], Dtype::Bfloat16)?;
-            let conv = zeros(&[1, 3, 8192], Dtype::Bfloat16)?;
-            let state = zeros(&[1, 32, 128, 128], Dtype::Float32)?;
-            let gate = zeros(&[1, 1, 4], Dtype::Bfloat16)?;
-            let branch = zeros(&[1, 1, 2048], Dtype::Bfloat16)?;
-            for layer in &layers {
-                if let Some(graph) = &layer.decode {
-                    graph.invoke_metal_block(&[&hidden, &conv, &state])?;
-                }
-                if let Some(block) = &layer.sparse_decode {
-                    block.before_attention.invoke_metal_block(&[&hidden])?;
-                    block
-                        .after_attention
-                        .invoke_metal_block(&[&hidden, &gate, &branch])?;
-                }
-            }
+        for layer in &layers {
+            layer.trace_decode(&cfg)?;
         }
         let vision_config: Option<crate::models::qwen3_5::VisionConfig> = loader
             .config_raw_value()
@@ -648,8 +754,28 @@ impl Qwen4TextModel {
         }
         // Wiring the weights takes most of a second and cannot be stopped.
         loader.cancelled().check()?;
-        let (weight_residency, weight_residency_report) =
-            super::weight_residency::prepare(loader, &fused, paging.is_none(), resident_weights)?;
+        let (weight_residency, mut weight_residency_report) = super::weight_residency::prepare(
+            loader,
+            &fused,
+            paging.is_none(),
+            resident_weights,
+            first_lendable,
+        )?;
+        let expert_loan = lendable.and_then(|experts| {
+            let quant = experts.first()?.1;
+            let experts: Vec<_> = experts.into_iter().map(|(arrays, _)| arrays).collect();
+            Some(super::expert_loan::ExpertLoan::new(
+                Arc::clone(&files),
+                root,
+                first_lendable,
+                &experts,
+                quant,
+                weight_residency.is_some(),
+            ))
+        });
+        if let (Some(loan), Some(report)) = (&expert_loan, &mut weight_residency_report) {
+            report.resident_bytes += loan.leased_bytes();
+        }
         drop(fused);
         let mixer = HyperConnection::from_weights(
             loader,
@@ -696,6 +822,7 @@ impl Qwen4TextModel {
         Ok(Self {
             vision,
             vision_config,
+            m1_draft: Default::default(),
             dflash_instance: cfg
                 .folded_norms
                 .then(crate::models::dflash2::DFlash2Instance::new),
@@ -719,10 +846,12 @@ impl Qwen4TextModel {
                 .and_then(|n| n.checked_add(paging.map_or(0, |options| options.cache_bytes)))
                 .context("Flash model residency overflow")?,
             experts,
+            expert_loan: expert_loan.map(Mutex::new),
             qwen4_m5,
             resident_ple_bytes: std::sync::atomic::AtomicU64::new(0),
             active_pages: None,
             paging_telemetry: telemetry,
+            files,
             layer_major_verify,
             native_paged_batching,
             native_batch_unqualified,
@@ -740,6 +869,7 @@ impl Qwen4TextModel {
                 .unwrap_or(-1),
             prefill_peak: None,
             prefill_room_bytes: 0,
+            prefill_chunk_limit: None,
             request_cache_cost: {
                 let (token, fixed) =
                     super::load_plan::request_cache_cost(false, true, default_kv_precision());
@@ -759,7 +889,7 @@ impl Qwen4TextModel {
     pub(crate) fn layer_major_chunk_tokens(&self, configured: usize) -> usize {
         match self.layer_major_rows() {
             Some(rows) if configured == rows => rows * LAYER_MAJOR_CHUNKS,
-            _ => configured,
+            _ => limited_chunk(configured, self.prefill_chunk_limit),
         }
     }
 
@@ -913,10 +1043,10 @@ impl Qwen4TextModel {
         } else {
             crate::core::paging_stats::PagingPhase::Prefill
         });
-        self.forward_inputs_on(tokens, cache, capture_layers, None, None, target)
+        self.forward_inputs_on::<false>(tokens, cache, capture_layers, None, None, target)
     }
 
-    pub(crate) fn forward_inputs_on(
+    pub(crate) fn forward_inputs_on<const M1: bool>(
         &self,
         tokens: &[u32],
         cache: &mut FlashCache,
@@ -946,7 +1076,7 @@ impl Qwen4TextModel {
             .flatten();
         let base = cache.rollback_point_for(super::attention::forward_appends_only(tokens.len()));
         let result =
-            self.forward_inner(tokens, cache, capture_layers, positions, embeddings, target);
+            self.forward_inner::<M1>(tokens, cache, capture_layers, positions, embeddings, target);
         if result.is_err() {
             cache
                 .roll_back(&base)
@@ -1001,6 +1131,28 @@ impl Qwen4TextModel {
     /// the currently hot expert table. Prefix snapshots include PLE history.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_verify_hidden_tokens_on(
+        &self,
+        tokens: &[u32],
+        device_ids: Option<&Array>,
+        cache: &mut FlashCache,
+        capture_layers: &[usize],
+        positions: Option<&Array>,
+        embeddings: Option<&Array>,
+        target: StreamOrDevice,
+    ) -> Result<(FlashHiddenOutput, Vec<Vec<LayerSnapshot>>)> {
+        self.verify_positions_on::<false>(
+            tokens,
+            device_ids,
+            cache,
+            capture_layers,
+            positions,
+            embeddings,
+            target,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_positions_on<const MERGE_POSITIONS: bool>(
         &self,
         tokens: &[u32],
         device_ids: Option<&Array>,
@@ -1179,6 +1331,49 @@ impl Qwen4TextModel {
                             moe.forward_branch_on(&mlp, target, index as i32)
                         })?
                     }
+                    (_, Moe::Paged(moe), _, _) if MERGE_POSITIONS => {
+                        // Attention and recurrence advance token by token;
+                        // the window's routes are then read once and its
+                        // experts loaded as one batch.
+                        let mut branches = Vec::with_capacity(seq as usize);
+                        for token in 0..seq {
+                            let input = hyper.slice(
+                                &[0, token, 0][..],
+                                &[1, token + 1, self.config.hc_count * self.config.hidden_size][..],
+                            )?;
+                            branches.push(
+                                self.forward_attention_branch_on::<true>(
+                                    index,
+                                    &tokens[token as usize..token as usize + 1],
+                                    state,
+                                    base.position + token,
+                                    &input,
+                                    None,
+                                    None,
+                                    positions
+                                        .map(|p| {
+                                            p.slice(&[0, 0, token][..], &[3, 1, token + 1][..])
+                                        })
+                                        .transpose()?
+                                        .as_ref(),
+                                    target,
+                                )?,
+                            );
+                            if matches!(state, LayerState::Linear { .. }) {
+                                prefixes[index].push(state.snapshot());
+                            }
+                        }
+                        let inputs: Vec<_> = branches.iter().map(|b| b.input.clone()).collect();
+                        let experts =
+                            moe.forward_verify_positions_on(&inputs, target, index as i32)?;
+                        let outputs = branches
+                            .iter()
+                            .zip(&experts)
+                            .map(|(branch, y)| branch.combine_on(y, target))
+                            .collect::<Result<Vec<_>>>()?;
+                        let refs: Vec<&Array> = outputs.iter().collect();
+                        mlx::ops::shape::concatenate_on(&refs, 1, target)?
+                    }
                     _ => {
                         let mut outputs = Vec::new();
 
@@ -1217,7 +1412,11 @@ impl Qwen4TextModel {
                 }
                 // The device is at most one layer behind when the host picks a
                 // window's width, so the first layers go out one by one.
-                if index % 4 == 3 || (device_ids.is_some() && index <= 1) {
+                // Every merged layer reads routes back to the CPU. That
+                // already waits for the preceding layer's experts, whose
+                // leases remain pinned through that readback. The final
+                // outputs below drain the last layer.
+                if !MERGE_POSITIONS && (index % 4 == 3 || (device_ids.is_some() && index <= 1)) {
                     if self.qwen4_m5.is_enabled() {
                         // All five Qwen4 draft taps end a four-layer group.
                         // Submit each mix with its producer instead of waiting
@@ -1288,7 +1487,13 @@ impl Qwen4TextModel {
                     ple.history = history;
                 }
             }
-            if device_ids.is_none() || (!captures.is_empty() && self.dflash_instance.is_none()) {
+            if MERGE_POSITIONS {
+                let mut outputs = vec![&hidden];
+                outputs.extend(&captures);
+                mlx::transforms::eval(&outputs)?;
+            } else if device_ids.is_none()
+                || (!captures.is_empty() && self.dflash_instance.is_none())
+            {
                 hidden.eval()?;
                 for capture in &captures {
                     capture.eval()?;
@@ -1567,7 +1772,7 @@ impl Qwen4TextModel {
         positions: Option<&Array>,
         target: StreamOrDevice,
     ) -> Result<Array> {
-        match self.forward_open_layer_on(
+        match self.forward_open_layer_on::<false>(
             index, tokens, state, position, input, None, false, None, positions, target,
         )? {
             LayerOutput::Streams(streams) => Ok(streams),
@@ -1580,7 +1785,7 @@ impl Qwen4TextModel {
     /// hold; `leave_open` asks for this layer's output in that form, and is
     /// honoured only on the M5 expert route.
     #[allow(clippy::too_many_arguments)]
-    fn forward_open_layer_on(
+    fn forward_open_layer_on<const M1: bool>(
         &self,
         index: usize,
         tokens: &[u32],
@@ -1609,7 +1814,11 @@ impl Qwen4TextModel {
                     .map(LayerOutput::Streams);
             }
         }
-        if let (Some(graph), LayerState::Linear { gdn, ple }) = (&layer.decode, &mut *state) {
+        let decode = layer
+            .decode
+            .lock()
+            .map_err(|_| anyhow::anyhow!("decode graph poisoned"))?;
+        if let (Some(graph), LayerState::Linear { gdn, ple }) = (&*decode, &mut *state) {
             if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) && position > 0 {
                 ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
                 let x = if let (Some(ple), Some(state)) = (&layer.ple, ple) {
@@ -1627,8 +1836,12 @@ impl Qwen4TextModel {
                 return Ok(LayerOutput::Streams(y));
             }
         }
+        let sparse_decode = layer
+            .sparse_decode
+            .lock()
+            .map_err(|_| anyhow::anyhow!("decode graph poisoned"))?;
         if let (Some(block), Attention::Sparse(attention), LayerState::Sparse(state)) =
-            (&layer.sparse_decode, &layer.attention, &mut *state)
+            (&*sparse_decode, &layer.attention, &mut *state)
         {
             if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) {
                 ensure!(state.offset == position, "Qwen4 QSA offset mismatch");
@@ -1646,7 +1859,7 @@ impl Qwen4TextModel {
                 return Ok(LayerOutput::Streams(out));
             }
         }
-        let branch = self.forward_attention_branch_on(
+        let branch = self.forward_attention_branch_on::<M1>(
             index,
             tokens,
             state,
@@ -1672,13 +1885,16 @@ impl Qwen4TextModel {
                     .forward_branch_on(&branch, target, index as i32)
                     .map(LayerOutput::Streams);
             }
+            Moe::Paged(moe) if M1 && tokens.len() > 1 => {
+                moe.forward_m1_chunk_on(&branch.input, target, index as i32)?
+            }
             Moe::Paged(moe) => moe.forward_on(&branch.input, target, index as i32)?,
         };
         branch.combine_on(&output, target).map(LayerOutput::Streams)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_attention_branch_on(
+    fn forward_attention_branch_on<const M1: bool>(
         &self,
         index: usize,
         tokens: &[u32],
@@ -1709,7 +1925,19 @@ impl Qwen4TextModel {
                 let delta = ple.forward_on(&hyper, tokens, state, target)?;
                 hyper = mlx::ops::binary::add_on(&hyper, &delta, target)?;
             }
-            layer.attn_hc.branch_on(&hyper, target)?
+            // Ordinary weights only: a compiled mixer has its own path.
+            let plain = if M1 && tokens.len() == 1 && matches!(target, StreamOrDevice::Default) {
+                layer.attn_hc.plain_weights()
+            } else {
+                None
+            };
+            match plain {
+                Some(weights) => weights
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("attention mixer poisoned"))?
+                    .m1_branch_on(&hyper, target)?,
+                None => layer.attn_hc.branch_on(&hyper, target)?,
+            }
         };
         if let Some(captures) = capture_input {
             captures.push(branch.input.clone());
@@ -1717,14 +1945,44 @@ impl Qwen4TextModel {
         let output = match (&layer.attention, &mut *state) {
             (Attention::Linear(gdn), LayerState::Linear { gdn: state, .. }) => {
                 ensure!(state.offsets() == [position], "Flash GDN position mismatch");
-                gdn.forward_on(&branch.input, state, target, index as i32)?
+                if M1
+                    && tokens.len() == 1
+                    && position > 0
+                    && matches!(target, StreamOrDevice::Default)
+                {
+                    super::m1_verify::recurrent_step(
+                        gdn,
+                        &branch.input,
+                        state,
+                        target,
+                        index as i32,
+                    )?
+                } else {
+                    gdn.forward_on(&branch.input, state, target, index as i32)?
+                }
             }
             (Attention::Sparse(attention), LayerState::Sparse(state)) => {
                 ensure!(state.offset == position, "Flash QSA position mismatch");
-                attention.forward_positions_on(&branch.input, state, positions, target)?
+                attention.forward_rows_inner::<M1>(
+                    &branch.input,
+                    state,
+                    positions,
+                    false,
+                    target,
+                )?
             }
             _ => anyhow::bail!("Flash layer state mismatch"),
         };
+        // Use the ordinary one-row fused residual and RMS update without
+        // enabling the resident model's compiled graph or hardware profile.
+        if M1 && tokens.len() == 1 && matches!(target, StreamOrDevice::Default) {
+            if let Some(weights) = layer.mlp_hc.plain_weights() {
+                return weights
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("MLP mixer poisoned"))?
+                    .m1_after_branch_on(&branch, &output, target);
+            }
+        }
         layer.mlp_hc.after_branch_on(&branch, &output, target)
     }
 
@@ -1787,7 +2045,7 @@ impl Qwen4TextModel {
                         .map(|p| p.slice(&[0, 0, start][..], &[3, 1, end][..]))
                         .transpose()?;
                     let position = rows[r].position + start;
-                    let branch = self.forward_attention_branch_on(
+                    let branch = self.forward_attention_branch_on::<false>(
                         index,
                         &t[start as usize..end as usize],
                         &mut rows[r].layers[index],
@@ -2005,7 +2263,7 @@ impl Qwen4TextModel {
                     let input =
                         hyper.slice(&[0, r as i32, 0][..], &[1, r as i32 + 1, width][..])?;
                     let position = row.position;
-                    branches.push(self.forward_attention_branch_on(
+                    branches.push(self.forward_attention_branch_on::<false>(
                         index,
                         &tokens[r..r + 1],
                         &mut row.layers[index],
@@ -2056,7 +2314,7 @@ impl Qwen4TextModel {
         Ok(hidden)
     }
 
-    fn forward_inner(
+    fn forward_inner<const M1: bool>(
         &self,
         tokens: &[u32],
         cache: &mut FlashCache,
@@ -2095,7 +2353,8 @@ impl Qwen4TextModel {
         let mut open: Option<(super::hyper::HyperBranch, Array)> = None;
         // A draft tap at layer i consumes the attention input of i + 1.
         // Reuse that input unless PLE changes the streams before the mix.
-        let reuse_taps = chunk && self.dflash_instance.is_some() && self.qwen4_m5.is_enabled();
+        let reuse_taps =
+            chunk && self.dflash_instance.is_some() && (M1 || self.qwen4_m5.is_enabled());
         let mut capture_input = false;
         // The drafted decode after a chunk reads its last hidden row alone,
         // so the last layer adds the others to its history and runs no more.
@@ -2138,7 +2397,7 @@ impl Qwen4TextModel {
             }
             let captured = capture_layers.binary_search(&index).is_ok();
             let leave_open = chunk && !captured && index + 1 < self.layers.len();
-            match self.forward_open_layer_on(
+            match self.forward_open_layer_on::<M1>(
                 index,
                 tokens,
                 state,
@@ -2167,7 +2426,10 @@ impl Qwen4TextModel {
             }
             // Submit bounded subgraphs; do not retain a 48-layer lazy graph.
             // An open layer's expert output is the last thing it computed.
-            if index % 4 == 3 {
+            // The qualified M1 path is fully paged. Each following
+            // layer synchronizes its routes and the final outputs below
+            // are evaluated together, including any retained draft taps.
+            if !M1 && index % 4 == 3 {
                 let group = open.as_ref().map_or(&hyper, |(_, output)| output);
                 if nonblocking {
                     mlx::transforms::async_eval(&[group])?;

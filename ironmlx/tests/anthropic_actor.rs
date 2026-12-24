@@ -325,6 +325,7 @@ async fn anthropic_actor_scheduler_path_emits_6_event_sequence() {
                 ironmlx_runtime::core::runtime_health::PromptLookupHealthConfig::disabled(),
             active_kv_offload: handle.active_kv_offload.clone(),
             immutable_prefix_blocks: handle.immutable_prefix_blocks.clone(),
+            checkpoint_files: None,
         },
     );
     let state = AppState {

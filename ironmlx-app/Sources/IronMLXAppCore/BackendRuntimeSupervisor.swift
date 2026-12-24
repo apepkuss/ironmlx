@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct BackendRecoveryPolicy: Equatable, Sendable {
@@ -5,6 +6,10 @@ public struct BackendRecoveryPolicy: Equatable, Sendable {
     public var automaticRecoveryDelay: TimeInterval
     public var stableWindow: TimeInterval
     public var readinessTimeout: TimeInterval
+    /// How often a DFlash2 server is asked whether its model files changed.
+    public var modelFilesCheckInterval: TimeInterval
+    /// How long the files must stay unchanged before the server restarts on them.
+    public var modelFilesQuietPeriod: TimeInterval
 
     /// The ordinary daemon answers health within a second; a DFlash2 launch
     /// loads its target and draft and runs a startup warmup before it opens
@@ -13,12 +18,16 @@ public struct BackendRecoveryPolicy: Equatable, Sendable {
         maximumAutomaticRecoveryAttempts: Int = 1,
         automaticRecoveryDelay: TimeInterval = 1.0,
         stableWindow: TimeInterval = 60.0,
-        readinessTimeout: TimeInterval = 300.0
+        readinessTimeout: TimeInterval = 300.0,
+        modelFilesCheckInterval: TimeInterval = 5.0,
+        modelFilesQuietPeriod: TimeInterval = 3.0
     ) {
         self.maximumAutomaticRecoveryAttempts = maximumAutomaticRecoveryAttempts
         self.automaticRecoveryDelay = automaticRecoveryDelay
         self.stableWindow = stableWindow
         self.readinessTimeout = readinessTimeout
+        self.modelFilesCheckInterval = modelFilesCheckInterval
+        self.modelFilesQuietPeriod = modelFilesQuietPeriod
     }
 }
 
@@ -124,10 +133,14 @@ public protocol BackendRuntimeManaging: AnyObject {
         parameterConfirmedModelIDs: Set<String>
     )
     func refreshConfirmedSnapshot()
+    /// Restarts a DFlash2 server whose model files changed, and returns once it
+    /// serves again. Such a server cannot load its model again itself.
+    func recoverChangedModelFiles() async throws
 }
 
 extension BackendRuntimeManaging {
     public var launchServesDFlash2: Bool { false }
+    public func recoverChangedModelFiles() async throws {}
 }
 
 @MainActor
@@ -135,6 +148,8 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
     public typealias Sleep = @Sendable (TimeInterval) async -> Void
     public typealias ReadinessWaiter =
         @Sendable (_ config: AppConfig, _ timeout: TimeInterval) async throws -> Void
+    /// Whether the server's model files changed and no request is running on it.
+    public typealias ChangedFilesProbe = @Sendable (_ config: AppConfig) async -> Bool
     public typealias ErrorLogger = @Sendable (String) -> Void
 
     public private(set) var lastEvent: BackendRuntimeEvent?
@@ -170,11 +185,14 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
     private let policy: BackendRecoveryPolicy
     private let sleep: Sleep
     private let readinessWaiter: ReadinessWaiter
+    private let changedFilesProbe: ChangedFilesProbe
     private let errorLogger: ErrorLogger
     private var activeIncident: ActiveBackendIncident?
     private var breakerActive = false
     private var recoveryTask: Task<Void, Never>?
     private var stableWindowTask: Task<Void, Never>?
+    private var modelFilesWatch: Task<Void, Never>?
+    private var modelFilesRecovery: Task<Void, Error>?
     private var launchCompletionWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private var confirmedSnapshot: BackendRecoverySnapshot
     /// Launch whose readiness `launchAndRestore` is awaiting. Its exit fails
@@ -206,6 +224,12 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
             try await BackendAPIClient(host: config.host, port: config.port)
                 .waitUntilReady(timeout: timeout)
         },
+        changedFilesProbe: @escaping ChangedFilesProbe = { config in
+            let client = BackendAPIClient(host: config.host, port: config.port)
+            guard let health = try? await client.fetchHealthz() else { return false }
+            return health.modelFilesChanged == true
+                && health.scheduler.bActive == 0 && health.scheduler.bQueued == 0
+        },
         loadActivity: ModelLoadActivityCenter? = nil,
         errorLogger: @escaping ErrorLogger = { IronMLXAppLogger.error($0) }
     ) {
@@ -224,6 +248,7 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
         self.policy = policy
         self.sleep = sleep
         self.readinessWaiter = readinessWaiter
+        self.changedFilesProbe = changedFilesProbe
         self.errorLogger = errorLogger
         self.confirmedSnapshot = BackendRecoverySnapshot.capture(
             config: configStore.load(),
@@ -243,6 +268,9 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
     public func ensureRunning(
         onProcessReady: (@MainActor @Sendable () -> Void)?
     ) async throws {
+        if let modelFilesRecovery {
+            try? await modelFilesRecovery.value
+        }
         if processManager.isRunning {
             if let launchID = processManager.currentLaunchID,
                state == .starting || state == .recovering {
@@ -297,6 +325,83 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
                 errorCode: DashboardErrorClassifier.code(for: error),
                 error: error.localizedDescription
             )
+        }
+    }
+
+    public func recoverChangedModelFiles() async throws {
+        if let modelFilesRecovery {
+            return try await modelFilesRecovery.value
+        }
+        guard launchServesDFlash2, state == .running, let launchID = currentLaunchID else {
+            return try await ensureRunning()
+        }
+        let recovery = Task { [weak self] in
+            guard let self else { return }
+            defer { self.modelFilesRecovery = nil }
+            // A download may still be replacing files, so give them time to settle.
+            for _ in 0..<30 where !self.modelFilesAreQuiet() {
+                await self.sleep(1)
+            }
+            // Files that cannot launch, such as an unfinished download, must not
+            // take down the running server.
+            if let target = self.servedDFlash2Model?.id {
+                _ = try await ModelDFlash2RuntimeResolver.runtimeAsync(
+                    for: target, useDFlash2: nil, scanner: self.scanner, parameterStore: self.parameterStore
+                )
+            }
+            guard self.currentLaunchID == launchID, self.state == .running else {
+                return
+            }
+            IronMLXAppLogger.info("Restarting the DFlash2 server: its model files changed")
+            let result = await self.restart(intent: .plannedRestart)
+            guard result.success else {
+                throw BackendRuntimeSupervisorError.launchFailed(result.error ?? result.status)
+            }
+        }
+        modelFilesRecovery = recovery
+        try await recovery.value
+    }
+
+    /// The DFlash2 server loads its model only at launch, so the App watches
+    /// for changed model files and restarts it once it is idle.
+    private func watchModelFiles(launchID: UUID) {
+        modelFilesWatch?.cancel()
+        modelFilesWatch = Task { [weak self] in
+            while let self {
+                await self.sleep(self.policy.modelFilesCheckInterval)
+                guard !Task.isCancelled, self.currentLaunchID == launchID, self.isRunning else {
+                    return
+                }
+                guard self.state == .running, self.modelFilesRecovery == nil, self.modelFilesAreQuiet(),
+                      await self.changedFilesProbe(self.configStore.load())
+                else {
+                    continue
+                }
+                guard !Task.isCancelled, self.currentLaunchID == launchID else { return }
+                // Not in this task: the restart replaces it. Files that cannot
+                // launch yet are tried again.
+                Task { try? await self.recoverChangedModelFiles() }
+            }
+        }
+    }
+
+    private var servedDFlash2Model: BackendRecoveryModel? {
+        confirmedSnapshot.models.first { $0.dflash2ModelDir != nil }
+    }
+
+    /// Whether the served model has weights and none of them changed just now.
+    private func modelFilesAreQuiet() -> Bool {
+        guard let directory = servedDFlash2Model?.modelDir,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: directory)
+        else {
+            return false
+        }
+        let weights = names.filter { $0.hasSuffix(".safetensors") }
+        let latest = Date().timeIntervalSince1970 - policy.modelFilesQuietPeriod
+        return !weights.isEmpty && weights.allSatisfy { name in
+            var info = Darwin.stat()
+            let path = URL(fileURLWithPath: directory).appendingPathComponent(name).path
+            return stat(path, &info) == 0 && TimeInterval(info.st_ctimespec.tv_sec) <= latest
         }
     }
 
@@ -514,6 +619,9 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
             throw CancellationError()
         }
         applyRecoveryResult(result, incidentID: incidentID, launchID: launchID)
+        if processManager.currentLaunchServesDFlash2 {
+            watchModelFiles(launchID: launchID)
+        }
         return result
     }
 

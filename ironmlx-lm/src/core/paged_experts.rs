@@ -10,7 +10,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use mlx::{Array, StreamOrDevice};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{atomic::Ordering::Relaxed, mpsc, Arc, Mutex},
     time::Instant,
 };
@@ -96,6 +96,46 @@ mod tests {
 
     #[test]
     #[serial_test::serial(mlx_metal)]
+    fn published_bytes_track_distinct_leases_across_batches_and_eviction() -> Result<()> {
+        let (_fixture, files, spec) = fixture();
+        let mut cache = PagedExperts::new(
+            files,
+            vec![spec.clone(), spec],
+            2 * 5888,
+            16 * 1024,
+            2 * 3840,
+        )?;
+        let check = |cache: &PagedExperts, entries, pins| {
+            cache.finished_batch();
+            let t = &cache.telemetry().experts;
+            assert_eq!(t.payload_bytes.load(Relaxed), entries * 3840u64);
+            assert_eq!(t.pinned_bytes.load(Relaxed), pins * 5888u64);
+            assert_eq!(cache.pin_candidates.lock().unwrap().len() as u64, pins);
+        };
+        let first = cache.lease(0, 0)?;
+        let batch = cache.pack(0, &[0], ().into())?;
+        cache.defer(batch);
+        let other = cache.lease(1, 0)?;
+        check(&cache, 2, 2);
+        drop(first);
+        check(&cache, 2, 2);
+        cache.release_deferred();
+        check(&cache, 2, 1);
+        drop(other);
+        check(&cache, 2, 0);
+        let renewed = cache.lease(0, 0)?;
+        check(&cache, 2, 1);
+        drop(renewed);
+        // Evict a previously published pin before the next publication.
+        drop(cache.lease(0, 1)?);
+        let last = cache.lease(0, 2)?;
+        check(&cache, 2, 1);
+        drop(last);
+        check(&cache, 2, 0);
+        Ok(())
+    }
+    #[test]
+    #[serial_test::serial(mlx_metal)]
     fn pinned_experts_block_eviction_and_release_allows_bounded_progress() {
         let (_fixture, files, spec) = fixture();
         let mut cache = PagedExperts::new(files, vec![spec], 5888, 16 * 1024, 3840).unwrap();
@@ -142,6 +182,24 @@ mod tests {
 
     #[test]
     #[serial_test::serial(mlx_metal)]
+    fn evicting_bytes_frees_the_oldest_entries_and_keeps_the_budget() {
+        let (_fixture, files, spec) = fixture();
+        let mut cache = PagedExperts::new(files, vec![spec], 3 * 5888, 16 * 1024, 3840).unwrap();
+        let pinned = cache.lease(0, 0).unwrap();
+        drop(cache.lease(0, 1).unwrap());
+        drop(cache.lease(0, 2).unwrap());
+        assert_eq!(cache.evict_bytes(0), 0);
+        assert_eq!(cache.evict_bytes(1), 5888);
+        assert_eq!(cache.evict_bytes(usize::MAX), 5888);
+        assert_eq!(cache.evict_bytes(1), 0);
+        drop(pinned);
+        drop(cache.lease(0, 1).unwrap());
+        drop(cache.lease(0, 2).unwrap());
+        assert_eq!(cache.stats().charged_bytes, 3 * 5888);
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
     fn rejects_bad_budgets_and_invalid_working_sets_before_reading_payload() {
         let (_fixture, files, spec) = fixture();
         assert!(PagedExperts::new(
@@ -168,6 +226,38 @@ mod tests {
         let source = cache.files.tensors().next().unwrap().0.to_owned();
         assert!(cache.files.read_rows(&source, 3, 1, 4096).is_err());
     }
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn advised_reads_restore_requested_order_and_respect_leases() -> Result<()> {
+        let (_fixture, files, spec) = fixture();
+        // Four expert payloads fit staging, forcing two separate reads.
+        let store = Arc::new(Mutex::new(PagedExperts::new(
+            files,
+            vec![spec],
+            3 * 5888,
+            4 * 3840,
+            3 * 3840,
+        )?));
+        let ids = [2, 0, 1];
+        let batch = PagedExperts::pack_shared_inner::<true>(&store, 0, &ids, ().into())?;
+        for array in [&batch.arrays.gate_up[0], &batch.arrays.down[0]] {
+            let values = array.to_vec::<u32>()?;
+            for (row, id) in values.chunks_exact(values.len() / 3).zip(ids) {
+                assert!(row.iter().all(|&v| v == 0x11111111 * id));
+            }
+        }
+        assert_eq!(store.lock().unwrap().stats().misses, 3);
+        drop(batch);
+        drop(PagedExperts::pack_shared_inner::<true>(
+            &store,
+            0,
+            &ids,
+            ().into(),
+        )?);
+        assert_eq!(store.lock().unwrap().stats().hits, 3);
+        Ok(())
+    }
+
     #[test]
     #[serial_test::serial(mlx_metal)]
     fn prefill_scans_preserve_decode_hot_experts_and_prefetch_is_bounded() {
@@ -256,6 +346,10 @@ pub struct PagedExperts {
     tables: Vec<ExpertTableSpec>,
     charges: Vec<usize>,
     entries: HashMap<(usize, u32), Entry>,
+    /// Only leased entries can be pinned. New leases require exclusive access,
+    /// but their last reference can disappear outside the cache. Recheck this
+    /// subset at publication, keeping finished_batch callable through &self.
+    pin_candidates: Mutex<HashSet<(usize, u32)>>,
     /// Entries by `(protected, age)`: oldest unprotected first, so the next
     /// victim never needs a walk past the protected ones.
     ages: BTreeMap<(bool, u64), (usize, u32)>,
@@ -350,6 +444,7 @@ impl PagedExperts {
             tables,
             charges,
             entries: HashMap::new(),
+            pin_candidates: Mutex::default(),
             ages: BTreeMap::new(),
             clock: 0,
             cache_bytes,
@@ -406,23 +501,31 @@ impl PagedExperts {
         t.charged_bytes
             .store(self.stats.charged_bytes as u64, Relaxed);
         t.payload_bytes.store(
-            self.entries
-                .values()
-                .map(|e| e.charge - ENTRY_OVERHEAD)
-                .sum::<usize>() as u64,
+            (self.stats.charged_bytes - ENTRY_OVERHEAD * self.entries.len()) as u64,
             Relaxed,
         );
         t.peak_charged_bytes
             .fetch_max(self.stats.peak_charged_bytes as u64, Relaxed);
         t.entries.store(self.entries.len() as u64, Relaxed);
-        t.pinned_bytes.store(
-            self.entries
-                .values()
-                .filter(|e| Arc::strong_count(&e.pin) > 1)
-                .map(|e| e.charge)
-                .sum::<usize>() as u64,
-            Relaxed,
-        );
+        let mut pinned_bytes = 0;
+        let mut candidates = self
+            .pin_candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        candidates.retain(|key| {
+            let entry = &self.entries[key];
+            if Arc::strong_count(&entry.pin) == 1 {
+                return false;
+            }
+            pinned_bytes += entry.charge;
+            true
+        });
+        t.pinned_bytes.store(pinned_bytes as u64, Relaxed);
+    }
+    fn pin_candidates(&mut self) -> &mut HashSet<(usize, u32)> {
+        self.pin_candidates
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
     }
     pub fn finished_batch(&self) {
         self.publish();
@@ -567,10 +670,12 @@ impl PagedExperts {
             }
             self.stats.hits = self.stats.hits.saturating_add(1);
             self.telemetry.experts.current().hits.fetch_add(1, Relaxed);
-            return Ok(ExpertLease {
+            let lease = ExpertLease {
                 arrays: entry.arrays.clone(),
                 _pin: Arc::clone(&entry.pin),
-            });
+            };
+            self.pin_candidates().insert(key);
+            return Ok(lease);
         }
         let charge = self.charges[table];
         while self.protected_bytes > self.cache_bytes / 4 * 3 {
@@ -614,6 +719,7 @@ impl PagedExperts {
             },
         );
         self.ages.insert((false, self.clock), key);
+        self.pin_candidates().insert(key);
         self.stats.charged_bytes += charge;
         self.stats.peak_charged_bytes = self.stats.peak_charged_bytes.max(self.stats.charged_bytes);
         self.stats.misses = self.stats.misses.saturating_add(1);
@@ -642,6 +748,7 @@ impl PagedExperts {
             .map(|(&slot, &key)| (slot, key))?;
         self.ages.remove(&slot);
         let removed = self.entries.remove(&key).expect("indexed cache entry");
+        self.pin_candidates().remove(&key);
         self.stats.charged_bytes -= removed.charge;
         if removed.protected {
             self.protected_bytes -= removed.charge;
@@ -668,6 +775,16 @@ impl PagedExperts {
         self.cache_bytes = bytes;
         let before = self.stats.charged_bytes;
         while self.stats.charged_bytes > self.cache_bytes && self.evict_oldest().is_some() {}
+        self.publish();
+        before - self.stats.charged_bytes
+    }
+
+    /// Evicts the oldest unpinned entries until at least `bytes` are free, or
+    /// none are left, and returns the bytes released. The budget stays: later
+    /// reads fill the cache again.
+    pub fn evict_bytes(&mut self, bytes: usize) -> usize {
+        let before = self.stats.charged_bytes;
+        while before - self.stats.charged_bytes < bytes && self.evict_oldest().is_some() {}
         self.publish();
         before - self.stats.charged_bytes
     }
@@ -759,6 +876,15 @@ impl PagedExperts {
     /// Loading and MLX materialization happen outside the metadata lock. Raw
     /// and decoded replacement overlap is bounded by the staging reservation.
     pub fn pack_shared(
+        store: &Arc<Mutex<Self>>,
+        table: usize,
+        experts: &[u32],
+        target: StreamOrDevice,
+    ) -> Result<ExpertBatch> {
+        Self::pack_shared_inner::<false>(store, table, experts, target)
+    }
+
+    pub(crate) fn pack_shared_inner<const ADVISE: bool>(
         store: &Arc<Mutex<Self>>,
         table: usize,
         experts: &[u32],
@@ -861,8 +987,26 @@ impl PagedExperts {
                 .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
             slots[slot] = Some(cache.lease_loaded(table, experts[slot], Some(arrays))?);
         }
-        for (group, requests) in runs_of {
+        // Give the kernel a head start on at most one more group of
+        // already routed misses. Together with the current group this
+        // spans at most staging_bytes. Hints allocate no MLX buffers and
+        // no_cache ignores them. Keep the original validated reads.
+        // Use the original owning iterator for ordinary packing. Inspect
+        // the remaining slice only when advice is enabled, without moving
+        // the following group into a lookahead buffer.
+        let mut runs = runs_of.into_iter();
+        let mut first_run = true;
+        while let Some((group, requests)) = runs.next() {
             let started = Instant::now();
+            if ADVISE {
+                if first_run {
+                    files.advise_rows_batch(&requests)?;
+                    first_run = false;
+                }
+                if let Some((_, next)) = runs.as_slice().first() {
+                    files.advise_rows_batch(next)?;
+                }
+            }
             let raw = files.read_rows_batch(&requests, staging)?;
             telemetry
                 .experts

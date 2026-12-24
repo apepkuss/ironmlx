@@ -501,12 +501,36 @@ impl DFlash2TargetForwardMode {
     }
 }
 
+/// Optional B1 verifier. Binding happens after both loaders have validated the pair.
+/// The runtime passes only eligible linear greedy windows to this interface.
+pub trait M1PagedVerify {
+    fn bind(
+        &self,
+        target: &std::path::Path,
+        draft_dir: &std::path::Path,
+        draft: &DFlash2DraftModel,
+    ) -> Result<()>;
+    fn bound_to(&self, draft: &DFlash2DraftModel) -> bool;
+    fn forward_m1(
+        &self,
+        mode: DFlash2TargetForwardMode,
+        ids: &Array,
+        positions: &Array,
+        cache: &mut [LayerCache],
+        captures: &[usize],
+    ) -> Result<DFlash2TargetOutput>;
+}
+
 /// Narrow target capability required by DFlash2.
 ///
 /// The trait is deliberately separate from `MtpSpeculativeModel`: DFlash2
 /// captures several target layers and owns a different draft cache and
 /// proposal distribution.
 pub trait DFlash2Target: crate::core::Model {
+    fn dflash2_m1_paged(&self) -> Option<&dyn M1PagedVerify> {
+        None
+    }
+
     /// Target fields the draft checkpoint must match.
     fn dflash2_target_spec(&self) -> DFlash2TargetSpec;
     /// Target-owned pair contract. The default preserves legacy shared RoPE;

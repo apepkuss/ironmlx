@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Synchronization
 import ImageIO
 import Testing
 import UniformTypeIdentifiers
@@ -233,7 +234,9 @@ private struct FakeDFlash2: ChatDFlash2Policy {
 
     func configuredTarget() async -> String? { target?.modelID }
     func usesDFlash2(_ modelID: String) async -> Bool { dflash2Models.contains(modelID) || target?.modelID == modelID }
+    var recover: @Sendable () async throws -> Void = {}
     func servedTarget() async throws -> ChatDFlash2Target? { target }
+    func recoverChangedModelFiles() async throws { try await recover() }
 }
 
 private let starterModel = "mlx-community/Qwen3.5-4B-MLX-4bit"
@@ -865,6 +868,49 @@ struct ChatSessionControllerTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func changedModelFilesRestartOnlyTheExclusiveBackend(exclusive: Bool) async throws {
+        let target = ChatDFlash2Target(modelID: starterModel, contextWindow: 65536, supportsVision: true, reasoning: toggle)
+        let recoveries = Mutex(0)
+        let harness = Harness(
+            loaded: [chatModel(starterModel)],
+            dflash2: FakeDFlash2(target: exclusive ? target : nil, recover: { recoveries.withLock { $0 += 1 } })
+        )
+        await harness.open()
+        harness.states.removeAll()
+        harness.transport.enqueue(.stream([
+            StreamStep(time: 0.1, data: sse("response.failed", #""response":{"status":"failed","error":{"code":"model_files_changed","message":"x"}}"#)),
+        ]))
+        await harness.controller.send(text: "q", imagePaths: [])
+        #expect(harness.errors == [.modelFilesChanged(restarting: exclusive)])
+        #expect(recoveries.withLock { $0 } == (exclusive ? 1 : 0))
+        if exclusive { #expect(harness.states.first == .loading(modelID: starterModel)) }
+        guard case .ready = harness.controller.modelState else {
+            Issue.record("unexpected state: \(harness.controller.modelState)")
+            return
+        }
+    }
+
+    @Test func aRestartThatCannotLoadTheChangedFilesLeavesTheModelFailed() async throws {
+        let target = ChatDFlash2Target(modelID: starterModel, contextWindow: 65536, supportsVision: true, reasoning: toggle)
+        let harness = Harness(loaded: [], dflash2: FakeDFlash2(target: target, recover: {
+            throw BackendRuntimeSupervisorError.launchFailed("invalid header")
+        }))
+        await harness.open()
+        harness.transport.enqueue(.stream([
+            StreamStep(time: 0.1, data: sse("response.failed", #""response":{"status":"failed","error":{"code":"model_files_changed","message":"x"}}"#)),
+        ]))
+        await harness.controller.send(text: "q", imagePaths: [])
+        guard case .server(code: "model_files_unusable", _) = harness.errors.last else {
+            Issue.record("unexpected errors: \(harness.errors)")
+            return
+        }
+        guard case .failed(starterModel, _) = harness.controller.modelState else {
+            Issue.record("unexpected state: \(harness.controller.modelState)")
+            return
+        }
+    }
+
     @Test func failedReplyKeepsRolesAlternating() async throws {
         let harness = Harness(loaded: [chatModel(starterModel)])
         await harness.open()
@@ -873,7 +919,7 @@ struct ChatSessionControllerTests {
             StreamStep(time: 0.2, data: sse("response.failed", #""response":{"status":"failed","error":{"code":"generation_error","message":"boom"}}"#)),
         ]))
         await harness.controller.send(text: "q1", imagePaths: [])
-        #expect(harness.errors == [.server(code: nil, message: "boom")])
+        #expect(harness.errors == [.server(code: "generation_error", message: "boom")])
 
         await harness.controller.send(text: "q2", imagePaths: [])
         #expect(roles(try #require(harness.transport.requests.last)) == ["user"])

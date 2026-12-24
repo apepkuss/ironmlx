@@ -173,6 +173,12 @@ fn try_start_capture() -> (bool, Option<String>) {
 
 use ironmlx_lm::core::model_input::*;
 
+/// The chunk of a direct prefill: the configured size, or the smaller one the
+/// model's load planned for. Larger scheduler windows are not taken here.
+fn direct_prefill_chunk<M: ironmlx_lm::core::model::Model>(model: &M, configured: usize) -> usize {
+    configured.min(model.prefill_chunk_tokens(configured))
+}
+
 fn gemma4_vl_profile_enabled() -> bool {
     std::env::var_os("IRONMLX_GEMMA4_VL_PROFILE").is_some()
 }
@@ -280,7 +286,7 @@ impl<'m, M: ironmlx_lm::core::model::Model + DenseVlMethods> GenerationStream<'m
             (None, None)
         };
 
-        let chunk_size = request.prefill_chunk_size;
+        let chunk_size = direct_prefill_chunk(model, request.prefill_chunk_size);
         let prompt_len_i32 = prompt_len as i32;
         let mut pos: i32 = 0;
         let mut image_pad_consumed: usize = 0;
@@ -552,7 +558,7 @@ impl<'m, M: ironmlx_lm::core::model::Model> GenerationStream<'m, M> {
         };
 
         let rope_delta = 0;
-        let chunk_size = request.prefill_chunk_size;
+        let chunk_size = direct_prefill_chunk(model, request.prefill_chunk_size);
         let prompt_len_i32 = prompt_len as i32;
         let mut pos: i32 = 0;
         let last_logits = loop {

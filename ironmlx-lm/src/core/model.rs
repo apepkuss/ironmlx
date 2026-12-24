@@ -122,6 +122,11 @@ pub trait Model {
     fn paging_telemetry(&self) -> Option<std::sync::Arc<super::paging_stats::PagingTelemetry>> {
         None
     }
+    /// The checkpoint files the model still reads while it runs.
+    #[cfg(unix)]
+    fn checkpoint_files(&self) -> Option<std::sync::Arc<super::tensor_file::ModelTensorFiles>> {
+        None
+    }
     /// Distinguish arithmetic-changing backends in persistent prefix caches.
     fn execution_cache_fingerprint(&self) -> Option<String> {
         None

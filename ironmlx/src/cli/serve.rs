@@ -126,7 +126,8 @@ pub struct ServeArgs {
     /// disables chunking (single-shot forward over the whole prompt).
     /// Intermediate chunks update the cache only; the last chunk runs
     /// the full forward + lm_head. Defaults to `2048` unless supplied by
-    /// `--scheduler-profile`.
+    /// `--scheduler-profile`. Qwen4 MoE may take a smaller chunk to
+    /// keep its experts in memory.
     #[arg(long)]
     pub prefill_chunk_size: Option<usize>,
 
@@ -240,6 +241,10 @@ pub struct ServeArgs {
     /// Opt-in M1 Pro/Max Qwen3.8 affine4 GPU plan. ANE is not used.
     #[arg(long = "m1-profile", default_value = "off", value_parser = parse_m1_profile_mode)]
     pub m1_profile: ironmlx_core::m1_profile::M1ProfileMode,
+
+    /// Opt in to B1 paged verification on qualified M1 Pro Qwen4 + DFlash2 pairs.
+    #[arg(long = "qwen4-m1-dflash2", default_value = "off", value_parser = parse_m1_profile_mode)]
+    pub qwen4_m1_dflash2: ironmlx_core::m1_profile::M1ProfileMode,
 
     /// Neural Engine use, independent of the M5 DFlash2 profile. On qualified
     /// Apple M5 Max machines, `auto` accelerates eligible full 2048-token
@@ -1739,6 +1744,15 @@ where
     family.ensure_tree_supported(&model, dflash2_tree_max_nodes(args))?;
     let block_size_resolution =
         family.resolve_block_size(&model, args.dflash2_block_size, checkpoint_block_size)?;
+    if args.qwen4_m1_dflash2 == ironmlx_core::m1_profile::M1ProfileMode::Auto
+        && family == DFlash2TargetFamily::Qwen4Affine4
+        && scheduler_config.b_max == 1
+        && block_size_resolution.block_size == 8
+    {
+        if let (Some(verifier), Some(root)) = (model.dflash2_m1_paged(), args.model.as_deref()) {
+            verifier.bind(std::path::Path::new(root), draft_dir, &draft)?;
+        }
+    }
     static_memory_estimate.set_allocated_speculative_weights(draft_loader.loaded_tensor_bytes());
     drop(draft_loader);
     load_timer.finish("draft_weights");
@@ -2803,6 +2817,7 @@ mod scheduler_profile_tests {
             dflash2_tree_max_nodes: None,
             m5_dflash2_profile: ironmlx_core::m5_profile::M5ProfileMode::Auto,
             m1_profile: ironmlx_core::m1_profile::M1ProfileMode::Off,
+            qwen4_m1_dflash2: ironmlx_core::m1_profile::M1ProfileMode::Off,
             ane: ironmlx_core::m5_profile::AneMode::Auto,
             dflash2_position_keyed_sampling: false,
             dflash2_tensor_batch_max_width: None,

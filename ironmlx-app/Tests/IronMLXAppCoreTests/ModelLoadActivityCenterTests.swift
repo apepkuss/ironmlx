@@ -1167,6 +1167,89 @@ func dflash2_cancel_during_startup_restore_restarts_plain_without_models() async
     await supervisor.stop(intent: .userStop)
 }
 
+/// A DFlash2 server loads its model only at launch, so the App restarts it
+/// when the files changed: from its own watch, or at once when chat asks.
+@Test(arguments: [(watched: true, loads: true), (false, true), (false, false)])
+@MainActor
+func changedModelFilesRestartTheDFlash2Server(watched: Bool, loads: Bool) async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ironmlx-files-changed-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for (repoID, config) in [(dflash2TargetID, loadActivityDFlash2TargetConfig), (dflash2DraftID, loadActivityDFlash2DraftConfig)] {
+        try writeVerifiedTestSnapshot(
+            root: root, repoID: repoID,
+            files: ["config.json": Data(config.utf8), "model.safetensors": Data("weights".utf8)]
+        )
+    }
+    let configStore = AppConfigStore(url: root.appendingPathComponent("app_config.json"))
+    configStore.save(AppConfig(port: 1, defaultModel: dflash2TargetID, loadedModels: [dflash2TargetID]))
+    let parameterStore = ModelParameterStore(url: root.appendingPathComponent("model_params.json"))
+    try parameterStore.save(ModelParameters(modelID: dflash2TargetID, dflash2Enabled: true, dflash2ModelID: dflash2DraftID))
+    let launches = LaunchCounter()
+    let notificationCenter = NotificationCenter()
+    let processManager = BackendProcessManager(
+        configStore: configStore,
+        terminator: BackendProcessTerminator(sleep: { _ in }),
+        logStore: IronMLXLogStore(rootURL: root.appendingPathComponent("logs")),
+        notificationCenter: notificationCenter,
+        launchPlanProvider: {
+            launches.value += 1
+            return BackendProcessLaunchPlan(
+                processURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"], servesDFlash2: true
+            )
+        }
+    )
+    let probes = ReadinessCounter()
+    let readiness = ReadinessCounter()
+    let supervisor = BackendRuntimeSupervisor(
+        processManager: processManager,
+        configStore: configStore,
+        scanner: LocalModelScanner(rootURL: root),
+        parameterStore: parameterStore,
+        restartCoordinator: RecordingRestorer(),
+        incidentStore: BackendIncidentStore(url: root.appendingPathComponent("incidents.json")),
+        notificationCenter: notificationCenter,
+        policy: BackendRecoveryPolicy(modelFilesQuietPeriod: 0),
+        sleep: { _ in try? await Task.sleep(for: .milliseconds(5)) },
+        readinessWaiter: { _, _ in
+            if await readiness.next() == 2, !loads { throw URLError(.timedOut) }
+        },
+        // Changed until the server has restarted, as seen on the third look.
+        changedFilesProbe: { _ in watched ? await probes.next() == 3 : false }
+    )
+
+    try await supervisor.ensureRunning()
+    let first = supervisor.currentLaunchID
+    // Files that could not launch leave the running server alone.
+    let weights = URL(fileURLWithPath: try LocalModelScanner(rootURL: root).verifiedModelPath(for: dflash2TargetID))
+        .appendingPathComponent("model.safetensors")
+    if !watched {
+        try Data("cut".utf8).write(to: weights)
+        await #expect(throws: (any Error).self) { try await supervisor.recoverChangedModelFiles() }
+        #expect(launches.value == 1)
+        #expect(supervisor.state == .running)
+        try Data("weights".utf8).write(to: weights)
+    }
+    if watched {
+        await eventually { launches.value == 2 && supervisor.state == .running }
+        try await Task.sleep(for: .milliseconds(100))
+    } else if loads {
+        // Asked for twice, restarted once; a start asked for meanwhile waits.
+        async let one: Void = supervisor.recoverChangedModelFiles()
+        async let two: Void = supervisor.recoverChangedModelFiles()
+        _ = try await (one, two)
+    } else {
+        await #expect(throws: BackendRuntimeSupervisorError.self) {
+            try await supervisor.recoverChangedModelFiles()
+        }
+    }
+    #expect(launches.value == 2)
+    #expect(supervisor.currentLaunchID != first)
+    #expect(supervisor.state == (loads ? .running : .failed))
+    #expect(!loads || supervisor.lastIncident == nil)
+    await supervisor.stop(intent: .userStop)
+}
+
 private let loadActivityDFlash2TargetConfig = """
 {
   "model_type": "qwen3_5",

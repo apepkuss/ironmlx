@@ -184,7 +184,7 @@ impl Qwen4TextModel {
             let group_tokens: Vec<u32> = owners.iter().map(|&r| tokens[r]).collect();
             let outputs = if let [(_, row)] = group {
                 vec![
-                    self.forward_inputs_on(
+                    self.forward_inputs_on::<false>(
                         &group_tokens,
                         row,
                         &[],
@@ -290,12 +290,42 @@ impl Qwen4TextModel {
         mode: DFlash2TargetForwardMode,
         target: StreamOrDevice,
     ) -> Result<DFlash2TargetOutput> {
+        self.runtime_inputs_inner::<false>(
+            ids,
+            position_ids,
+            embeddings,
+            lengths,
+            mask,
+            cache,
+            capture_layers,
+            mode,
+            target,
+        )
+    }
+
+    // Default/M5 calls have no indirect M1 dispatch. Only the already
+    // bound pair enters the true specialization through forward_m1.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn runtime_inputs_inner<const M1: bool>(
+        &self,
+        ids: &Array,
+        position_ids: Option<&Array>,
+        embeddings: Option<&Array>,
+        lengths: Option<&[i32]>,
+        mask: Option<&Array>,
+        cache: Option<&mut [LayerCache]>,
+        capture_layers: &[usize],
+        mode: DFlash2TargetForwardMode,
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
         let shape = ids.shape();
         let dims = shape.as_slice();
         ensure!(
             dims.len() == 2 && dims[0] > 0 && dims[1] > 0,
             "Flash token input must be [B,S]"
         );
+        // Whichever path the last image took, no layer runs without experts.
+        self.restore_experts()?;
         self.bind_weight_residency(target);
         let batch = dims[0] as usize;
         let seq = dims[1];
@@ -489,7 +519,7 @@ impl Qwen4TextModel {
         {
             let row = &mut rows[0];
             let result = (|| {
-                let output = self.forward_inputs_on(
+                let output = self.forward_inputs_on::<M1>(
                     &tokens,
                     row,
                     capture_layers,
@@ -742,7 +772,7 @@ impl Qwen4TextModel {
                 let mut row_hidden = Vec::new();
                 let mut row_context = Vec::new();
                 if mode.is_verify() && self.layer_major_verify {
-                    let (output, captured) = self.forward_verify_hidden_tokens_on(
+                    let (output, captured) = self.verify_positions_on::<M1>(
                         input,
                         deferred.then_some(&ids),
                         state,
@@ -793,7 +823,7 @@ impl Qwen4TextModel {
                                 )
                             })
                             .transpose()?;
-                        let output = self.forward_inputs_on(
+                        let output = self.forward_inputs_on::<false>(
                             chunk,
                             state,
                             capture_layers,
@@ -907,6 +937,10 @@ impl Model for Qwen4TextModel {
     }
     fn paging_telemetry(&self) -> Option<Arc<crate::core::paging_stats::PagingTelemetry>> {
         Some(Arc::clone(&self.paging_telemetry))
+    }
+    #[cfg(unix)]
+    fn checkpoint_files(&self) -> Option<Arc<crate::core::tensor_file::ModelTensorFiles>> {
+        Some(Arc::clone(&self.files))
     }
     fn prefill_chunk_tokens(&self, configured: usize) -> usize {
         self.layer_major_chunk_tokens(configured)

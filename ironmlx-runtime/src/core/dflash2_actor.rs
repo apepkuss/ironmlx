@@ -3064,6 +3064,7 @@ mod tests {
                 free_bytes: 8 * GIB,
                 inactive_bytes: 2 * GIB,
                 active_bytes: 8 * GIB,
+                active_file_bytes: 0,
                 wired_bytes: 8 * GIB,
             }),
             mlx_active_bytes: Some(usage.saturating_sub(1)),

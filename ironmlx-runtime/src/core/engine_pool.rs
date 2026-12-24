@@ -265,6 +265,9 @@ struct EngineSlot {
     sequence_limit: std::sync::Mutex<Option<ironmlx_lm::core::residency::SequenceLimitReport>>,
     /// What the loaded engine was admitted with, when a Flash plan set it.
     planned_memory: std::sync::Mutex<Option<PlannedMemory>>,
+    /// The engine was released because its checkpoint files changed, and no
+    /// load has succeeded since.
+    files_changed: AtomicBool,
 }
 
 /// The memory a loaded Flash engine may grow to, as its plan was admitted.
@@ -593,6 +596,8 @@ pub enum EngineUnloadReason {
     Manual,
     Ttl,
     CapacityRejected,
+    /// The checkpoint changed on disk; the request that noticed loads it again.
+    FilesChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -845,6 +850,8 @@ pub struct TestEngine {
     model_weight_bytes: usize,
     /// Usage counters the metrics hub reads, so tests can record into them.
     pub runtime_usage: Arc<crate::core::runtime_usage::ModelRuntimeUsageCounters>,
+    /// Stands for a change of the engine's checkpoint files.
+    pub files_changed: Arc<AtomicBool>,
 }
 
 pub struct EngineLease {
@@ -2778,6 +2785,21 @@ impl EnginePoolInner {
     }
 }
 
+/// Drop a slot's loaded state and wait for its memory to come back, so the
+/// next load plans with it.
+async fn release_engine(loaded: EngineSlotState, model_id: String) {
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        drop(loaded);
+        crate::core::cache::settle_process_async_prefix_store_model(&model_id);
+        mlx::transforms::clear_cache();
+        global_process_memory_governor().refresh_after_release(&mut |_| false);
+    })
+    .await
+    {
+        tracing::warn!(%error, "could not wait for the engine's buffers to be released");
+    }
+}
+
 impl EngineSlot {
     fn planned_memory(&self) -> Option<PlannedMemory> {
         *self
@@ -2880,20 +2902,54 @@ impl EngineSlot {
         let previous_state = std::mem::replace(&mut *state, unloaded);
         drop(state);
         let id = old.model.id.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            drop(previous_state);
-            crate::core::cache::settle_process_async_prefix_store_model(&id);
-            mlx::transforms::clear_cache();
-            global_process_memory_governor().refresh_after_release(&mut |_| false);
-        })
-        .await
-        {
-            tracing::warn!(%error, "could not wait for Qwen4 buffers to be released");
-        }
+        release_engine(previous_state, id).await;
         Ok(Replacement::Rebuild {
             previous: old,
             _snapshot: snapshot,
         })
+    }
+
+    /// Release a loaded engine whose checkpoint files changed: every request
+    /// it still took would fail, until someone loads the model again. The
+    /// caller, holding the slot state, then loads it like an unloaded model.
+    /// An engine with requests in progress is left to them.
+    async fn release_changed_files(&self, state: &mut EngineSlotState) {
+        let EngineSlotState::Loaded {
+            engine,
+            load_attempts,
+            ..
+        } = &*state
+        else {
+            return;
+        };
+        if self.active_requests.load(Ordering::SeqCst) > 0
+            || engine.pending_requests() > 0
+            || !engine.checkpoint_files_changed()
+        {
+            return;
+        }
+        tracing::warn!(model = %self.model.id, "the model's files changed after it was loaded; loading it again");
+        let unloaded = EngineSlotState::Unloaded {
+            reason: EngineUnloadReason::FilesChanged,
+            last_error: None,
+            changed_unix_ms: unix_time_ms(),
+            load_attempts: *load_attempts,
+        };
+        self.files_changed.store(true, Ordering::SeqCst);
+        let previous = std::mem::replace(state, unloaded);
+        self.publish_metrics_state(state);
+        release_engine(previous, self.model.id.clone()).await;
+        self.notify.notify_waiters();
+    }
+
+    /// Says that a failed load followed a change of the model's files, unless
+    /// `error` has a known reason of its own, such as a lack of memory.
+    fn explain_changed_files(&self, error: anyhow::Error) -> anyhow::Error {
+        if self.files_changed.load(Ordering::SeqCst) && classify_load_error(&error).code.is_none() {
+            error.context(super::load_error::ChangedFilesUnusable)
+        } else {
+            error
+        }
     }
 
     /// The public load remains pending until the old configuration is
@@ -2959,6 +3015,7 @@ impl EngineSlot {
             kv_precision: std::sync::Mutex::new(None),
             sequence_limit: std::sync::Mutex::new(None),
             planned_memory: std::sync::Mutex::new(None),
+            files_changed: AtomicBool::new(false),
         }
     }
 
@@ -3123,6 +3180,9 @@ impl EngineSlot {
         loop {
             let next = {
                 let mut state = self.state.lock().await;
+                if trigger == EngineLoadTrigger::Request && may_start_load {
+                    self.release_changed_files(&mut state).await;
+                }
                 match &mut *state {
                     EngineSlotState::Loaded {
                         engine,
@@ -3472,7 +3532,7 @@ impl EngineSlot {
                         tracing::debug!(%error, "cancelled load stopped with an error");
                         LoadCancelled.into()
                     } else {
-                        error
+                        self.explain_changed_files(error)
                     };
                     let load_attempts = self.state.lock().await.load_attempts();
                     if is_load_cancelled(&error) {
@@ -3529,6 +3589,7 @@ impl EngineSlot {
             .planned_memory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = planned;
+        self.files_changed.store(false, Ordering::SeqCst);
         global_process_memory_governor().sample_process();
         let now = unix_time_ms();
         let engine = Arc::new(engine);
@@ -3890,6 +3951,21 @@ impl EngineVariant {
             )),
             _ => None,
         }
+    }
+
+    /// Whether the checkpoint files this engine still reads have changed.
+    fn checkpoint_files_changed(&self) -> bool {
+        let collector = match self {
+            Self::Qwen38FlashNext(state) => &state.health_collector,
+            Self::Qwen4Moe(state) => &state.health_collector,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Test(engine) => return engine.files_changed.load(Ordering::SeqCst),
+            _ => return false,
+        };
+        collector
+            .checkpoint_files
+            .as_ref()
+            .is_some_and(|files| files.sources_changed())
     }
 
     fn context_window(&self) -> Option<usize> {
@@ -5659,6 +5735,7 @@ impl TestLoadHook {
         Ok(EngineVariant::Test(TestEngine {
             model_weight_bytes: 1000,
             runtime_usage: Arc::default(),
+            files_changed: Arc::default(),
         }))
     }
 }
@@ -5872,6 +5949,7 @@ mod tests {
                 free_bytes: gib(8),
                 inactive_bytes: gib(2),
                 active_bytes: gib(4),
+                active_file_bytes: 0,
                 wired_bytes: gib(6),
             }),
         };
@@ -6881,6 +6959,7 @@ mod tests {
             kv_precision: std::sync::Mutex::new(None),
             sequence_limit: std::sync::Mutex::new(None),
             planned_memory: std::sync::Mutex::new(None),
+            files_changed: Default::default(),
         });
 
         let error = slot
@@ -7488,6 +7567,72 @@ mod tests {
                     LoadStage::StartingEngine,
                 ]
             );
+        }
+
+        fn change_files(lease: &crate::core::engine_pool::EngineLease) {
+            let EngineVariant::Test(engine) = lease.engine() else {
+                panic!("test engine");
+            };
+            engine
+                .files_changed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[serial_test::serial(model_load_governor)]
+        async fn a_request_loads_a_model_again_once_its_files_changed() {
+            let fixture = fixture(false).await;
+            let pool = fixture.pool.clone();
+            let (_, first) = pool.resolve_engine(Some("alpha")).await.unwrap();
+            assert_eq!(fixture.hook.loads_started(), 1);
+            change_files(&first);
+            // The engine is left to the request still running on it.
+            let (_, second) = pool.resolve_engine(Some("alpha")).await.unwrap();
+            assert_eq!(fixture.hook.loads_started(), 1);
+            drop((first, second));
+
+            let (a, b) = tokio::join!(
+                pool.resolve_engine(Some("alpha")),
+                pool.resolve_engine(Some("alpha"))
+            );
+            drop((a.unwrap(), b.unwrap()));
+            assert_eq!(fixture.hook.loads_started(), 2);
+            drop(pool.resolve_engine(Some("alpha")).await.unwrap());
+            assert_eq!(fixture.hook.loads_started(), 2);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[serial_test::serial(model_load_governor)]
+        async fn changed_files_that_do_not_load_say_so_until_the_model_loads() {
+            use crate::core::engine_pool::EngineLease;
+            use crate::core::load_error::{classify_load_error, MODEL_FILES_UNUSABLE_CODE};
+            let fixture = fixture(false).await;
+            let pool = fixture.pool.clone();
+            let code = |result: anyhow::Result<(String, EngineLease)>| {
+                classify_load_error(&result.err().expect("load fails")).code
+            };
+            let (_, lease) = pool.resolve_engine(Some("alpha")).await.unwrap();
+            change_files(&lease);
+            drop(lease);
+            fixture
+                .hook
+                .fail_with(Some(|| anyhow::anyhow!("invalid tensor header")));
+            for _ in 0..2 {
+                let failed = pool.resolve_engine(Some("alpha")).await;
+                assert_eq!(code(failed), Some(MODEL_FILES_UNUSABLE_CODE));
+            }
+            fixture.hook.fail_with(None);
+            pool.load_model("alpha").await.expect("a load repairs it");
+            let (_, lease) = pool.resolve_engine(Some("alpha")).await.unwrap();
+
+            // A lack of memory keeps its own reason.
+            change_files(&lease);
+            drop(lease);
+            fixture
+                .hook
+                .fail_with(Some(|| anyhow::anyhow!("failed to allocate")));
+            let failed = pool.resolve_engine(Some("alpha")).await;
+            assert_eq!(code(failed), Some("gpu_memory_insufficient"));
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

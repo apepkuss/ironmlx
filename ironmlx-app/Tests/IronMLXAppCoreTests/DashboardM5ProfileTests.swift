@@ -60,6 +60,8 @@ private func snapshot(_ webView: WKWebView, named name: String) async throws {
     let result = try await webView.evaluateJavaScript("""
     (() => {
       navigateTo('settings'); setLanguage('en');
+      // Both toggles are disabled before M5, so do not depend on this Mac's chip.
+      window.__IRONMLX_GPU_GENERATION__ = 17; syncAneUI();
       // A window-less WKWebView does not advance CSS transitions; disable
       // them so the snapshot shows the settled toggle state.
       const noTransitions = document.createElement('style');
@@ -309,6 +311,8 @@ private func snapshot(_ webView: WKWebView, named name: String) async throws {
     let result = try await webView.evaluateJavaScript("""
     (() => {
       navigateTo('settings'); setLanguage('en');
+      // Both toggles are disabled before M5, so do not depend on this Mac's chip.
+      window.__IRONMLX_GPU_GENERATION__ = 17; syncAneUI();
       const style = document.createElement('style');
       style.textContent = '*, *::before, *::after { transition: none !important; }';
       document.head.appendChild(style);

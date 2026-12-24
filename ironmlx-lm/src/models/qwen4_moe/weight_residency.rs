@@ -44,6 +44,16 @@ fn text_weight(key: &str) -> bool {
         && !key.contains(".mtp.")
 }
 
+/// Whether `key` is a routed expert of layer `first` or a later one, which
+/// `expert_loan` leases.
+fn lendable_expert(key: &str, first: usize) -> bool {
+    key.contains(".mlp.switch_mlp.")
+        && key
+            .strip_prefix("model.layers.")
+            .and_then(|rest| rest.split('.').next()?.parse::<usize>().ok())
+            .is_some_and(|layer| layer >= first)
+}
+
 /// Projections the layers fused into joint buffers at load. The model no
 /// longer reads the checkpoint tensors they were built from, so the lease
 /// holds the joint buffers instead: leasing the originals would keep
@@ -83,6 +93,7 @@ pub(super) fn prepare(
     fused: &FusedProjections,
     full: bool,
     mode: ResidentWeightsMode,
+    first_lendable: usize,
 ) -> Result<(Option<mlx::memory::WeightResidency>, Option<ResidentModel>)> {
     if !full {
         return Ok((None, None));
@@ -92,16 +103,32 @@ pub(super) fn prepare(
     let weights: Vec<_> = loader
         .keys()
         .filter(|key| text_weight(key) && !fused.replaced(key))
+        .collect();
+    let (lendable, weights): (Vec<_>, Vec<_>) = weights
+        .into_iter()
+        .partition(|key| lendable_expert(key, first_lendable));
+    let weights: Vec<_> = weights
+        .into_iter()
         .filter_map(|key| loader.tensor_opt(key))
         .chain(fused.arrays.iter())
         .collect();
-    let budget = weights
-        .iter()
-        .try_fold(64usize << 20, |bytes, a| {
+    let bytes_of = |weights: &[&mlx::Array]| {
+        weights.iter().try_fold(0usize, |bytes, a| {
             a.size()
                 .checked_mul(a.dtype().byte_size())
                 .and_then(|n| bytes.checked_add(n))
         })
+    };
+    let lendable: Vec<_> = lendable
+        .into_iter()
+        .filter_map(|key| loader.tensor_opt(key))
+        .collect();
+    let lease_budget = bytes_of(&weights)
+        .and_then(|bytes| bytes.checked_add(64 << 20))
+        .context("Qwen4 weight residency size overflow")?;
+    // The decision covers the lendable experts' own leases too.
+    let budget = bytes_of(&lendable)
+        .and_then(|bytes| bytes.checked_add(lease_budget))
         .context("Qwen4 weight residency size overflow")?;
     let max_recommended_bytes = mlx::memory::snapshot().max_recommended_bytes.unwrap_or(0);
     let already_resident_bytes = resident_ledger_bytes();
@@ -123,7 +150,7 @@ pub(super) fn prepare(
         return Ok((None, Some(report(decision, 0))));
     }
     let started = std::time::Instant::now();
-    match mlx::memory::WeightResidency::new(&weights, budget) {
+    match mlx::memory::WeightResidency::new(&weights, lease_budget) {
         Ok(lease) => {
             let request_ms = started.elapsed().as_millis() as u64;
             let started = std::time::Instant::now();
@@ -186,6 +213,16 @@ mod tests {
         assert!(!text_weight("vision_tower.blocks.0.weight"));
         assert!(!text_weight("model.mtp.layers.0.weight"));
         assert!(!text_weight("draft.layers.0.weight"));
+    }
+    #[test]
+    fn only_the_last_layers_experts_have_leases_of_their_own() {
+        let experts = |layer| format!("model.layers.{layer}.mlp.switch_mlp.up_proj.scales");
+        assert!(!lendable_expert(&experts(23), 24));
+        assert!(lendable_expert(&experts(24), 24));
+        assert!(lendable_expert(&experts(39), 24));
+        assert!(!lendable_expert(&experts(39), 40));
+        assert!(!lendable_expert("model.layers.39.mlp.gate.weight", 24));
+        assert!(!lendable_expert("lm_head.weight", 0));
     }
     #[test]
     fn fused_projections_leave_the_lease_only_where_every_layer_fused_them() {

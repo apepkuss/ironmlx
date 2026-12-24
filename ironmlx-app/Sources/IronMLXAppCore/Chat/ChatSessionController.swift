@@ -31,6 +31,10 @@ enum ChatError: Error, Equatable, Sendable {
     case contextOverflow
     case server(code: String?, message: String)
     case connection(message: String)
+    /// The model's files changed while it was loaded. The next request loads it
+    /// again, except on the exclusive DFlash2 backend, which the App restarts
+    /// right away.
+    case modelFilesChanged(restarting: Bool)
     case modelLoadFailed(modelID: String, message: String)
     /// See `ChatModelState.noModel`.
     case switchLeftNoModel(modelID: String, previousModelID: String, message: String)
@@ -62,6 +66,9 @@ protocol ChatDFlash2Policy: Sendable {
     /// The served target from `/healthz` and `/v1/models`; nil when the
     /// backend is not running in exclusive DFlash2 mode.
     func servedTarget() async throws -> ChatDFlash2Target?
+    /// Restarts the exclusive backend after its model files changed, and
+    /// returns once it serves again.
+    func recoverChangedModelFiles() async throws
 }
 
 /// For a setup without DFlash2.
@@ -69,6 +76,7 @@ struct NoChatDFlash2: ChatDFlash2Policy {
     func configuredTarget() async -> String? { nil }
     func usesDFlash2(_: String) async -> Bool { false }
     func servedTarget() async throws -> ChatDFlash2Target? { nil }
+    func recoverChangedModelFiles() async throws {}
 }
 
 /// Loads models the way the App does elsewhere: with the cache cap, pin,
@@ -567,12 +575,35 @@ final class ChatSessionController {
                 activeReply = nil
                 modelUnavailable(model.modelID)
                 return
+            case .failed(.server(code: "model_files_changed", _)):
+                let restarting = await dflash2.configuredTarget() != nil
+                guard activeReply === reply else { return }
+                fail(reply, .modelFilesChanged(restarting: restarting))
+                if restarting { await recoverChangedModelFiles(model.modelID) }
+                return
             case let .failed(error):
                 fail(reply, error)
                 return
             }
         }
         fail(reply, .contextOverflow)
+    }
+
+    /// The page shows the model as loading until the restarted backend serves it.
+    private func recoverChangedModelFiles(_ modelID: String) async {
+        modelGeneration += 1
+        let generation = modelGeneration
+        setState(.loading(modelID: modelID))
+        do {
+            try await dflash2.recoverChangedModelFiles()
+            guard generation == modelGeneration else { return }
+            await open(modelID: modelID, needsLoad: false)
+        } catch {
+            guard generation == modelGeneration else { return }
+            let message = error.localizedDescription
+            setState(.failed(modelID: modelID, message: message))
+            onError?(.server(code: "model_files_unusable", message: message))
+        }
     }
 
     /// Characters the page accepts in one message for the current model; the
@@ -647,7 +678,7 @@ final class ChatSessionController {
                         await coalescer.append(event)
                         complete(reply, outputTokens: outputTokens, end: time, truncated: true)
                         return .finished
-                    case let .failed(message):
+                    case let .failed(code, message):
                         await coalescer.finish()
                         if reply.firstToken == nil, let serverMax = Self.contextOverflowLimit(in: message) {
                             return .contextOverflow(
@@ -655,7 +686,7 @@ final class ChatSessionController {
                                 maxOutputTokens: Self.contextOverflowOutputLimit(in: message)
                             )
                         }
-                        return .failed(.server(code: nil, message: message))
+                        return .failed(.server(code: code, message: message))
                     }
                     guard activeReply === reply else { return .finished }
                 }

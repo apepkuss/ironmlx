@@ -40,6 +40,25 @@ pub trait DenseVlMethods {
         target: mlx::StreamOrDevice,
     ) -> crate::Result<mlx::Array>;
 
+    /// Whether [`Self::compute_vision_embeds`] returns evaluated embeddings.
+    /// The encode's memory is then free again as soon as it returns, and
+    /// slices of the embeddings cost a later forward nothing more.
+    fn vision_embeds_are_evaluated(&self) -> bool {
+        false
+    }
+
+    /// Free `bytes` more of weights an image encode does not read, or as many as
+    /// this model can, and return how many that is. The model reads them back
+    /// before its next forward, or in [`Self::restore_lent_weights`].
+    fn lend_weights_for_vision(&self, _bytes: usize) -> crate::Result<usize> {
+        Ok(0)
+    }
+
+    /// Read back what [`Self::lend_weights_for_vision`] freed.
+    fn restore_lent_weights(&self) -> crate::Result<()> {
+        Ok(())
+    }
+
     /// Whether every image block (a run of consecutive image tokens) has to
     /// go through the model in one forward call: its tokens attend to each
     /// other in both directions, so a block cut across two calls is computed

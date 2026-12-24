@@ -189,6 +189,12 @@ impl ApiError {
             Some(SchedulerError::StoreBackpressure { .. }) => {
                 Self::service_unavailable("prefix_store_backpressure", message)
             }
+            None if error
+                .downcast_ref::<GenerationError>()
+                .is_some_and(|error| error.files_changed) =>
+            {
+                Self::internal("model_files_changed", message)
+            }
             None if error.is::<GenerationError>() => Self::internal("generation_error", message),
             None => Self::invalid_request("scheduler_rejected", message),
         }
@@ -477,6 +483,17 @@ mod tests {
         let body = json(anthropic).await;
         assert_eq!(body["error"]["type"], "overloaded_error");
         assert_eq!(body["error"]["code"], "engine_unavailable");
+    }
+
+    #[test]
+    fn changed_model_files_have_their_own_code() {
+        let error = anyhow::Error::from(ironmlx_lm::core::tensor_file::SourceChanged)
+            .context("reading back the experts of layer 38");
+        let shared = GenerationError::from_error(&error);
+        // Wrapped again on its way through an actor.
+        let shared = GenerationError::from_error(&anyhow::Error::new(shared).context("prefill"));
+        let error = ApiError::generation(anyhow::Error::new(shared));
+        assert_eq!(error.code, "model_files_changed");
     }
 
     #[tokio::test]
