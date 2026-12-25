@@ -89,14 +89,16 @@ The M5 profile (`--m5-dflash2-profile`) uses its own MoE table and never inherit
 
 Pair `mlx-community/Qwen4-35B-A3B-4bit` (uniform affine 4-bit, group size 64)
 with `incoai/Qwen4-35B-A3B-DFlash2` (BF16). The server runs one active request
-at a time with linear verification and a default block size of 8. Keep the
-draft in BF16 and disable tree verification and position-keyed sampling.
+at a time with linear verification and a default block size of 8. The BF16
+draft is quantized at load to affine 4-bit by default (`--dflash2-draft-bits 4`);
+`0` keeps it in BF16 and `8` is rejected. The App offers 4-bit (default) and
+BF16. Leave tree verification and position-keyed sampling off.
 `Qwen4-35B-A3B-oQ4e-mtp` retains its embedded MTP and cannot use this draft.
 
 ```bash
 ironmlx serve --model /path/to/Qwen4-35B-A3B-4bit \
   --dflash2-model-dir /path/to/Qwen4-35B-A3B-DFlash2 \
-  --dflash2-draft-bits 0 --max-sequences 1
+  --dflash2-draft-bits 4 --max-sequences 1
 ```
 
 ## Qwen3.8 Flash-Next

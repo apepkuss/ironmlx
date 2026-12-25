@@ -132,13 +132,15 @@ M5 tensor-unit affine4 投影与专家 kernel、tiled 预填充 GEMM、符合条
 
 将 `mlx-community/Qwen4-35B-A3B-4bit`（统一 Affine 4-bit，分组大小 64）
 与 `incoai/Qwen4-35B-A3B-DFlash2`（BF16）配对。服务一次处理一个活跃请求，
-使用线性验证，默认块宽为 8。请保留 BF16 草稿，关闭树验证和按位置采样。
+使用线性验证，默认块宽为 8。BF16 草稿默认在加载时量化为 affine 4-bit
+（`--dflash2-draft-bits 4`）；`0` 保持 BF16，`8` 会被拒绝。App 提供 4-bit（默认）
+和 BF16。请保持树验证和按位置采样关闭。
 `Qwen4-35B-A3B-oQ4e-mtp` 继续使用内置 MTP，无法与此草稿配对。
 
 ```bash
 ironmlx serve --model /path/to/Qwen4-35B-A3B-4bit \
   --dflash2-model-dir /path/to/Qwen4-35B-A3B-DFlash2 \
-  --dflash2-draft-bits 0 --max-sequences 1
+  --dflash2-draft-bits 4 --max-sequences 1
 ```
 
 ## Qwen3.8 Flash-Next
