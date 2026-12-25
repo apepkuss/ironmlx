@@ -2803,6 +2803,7 @@ where
         let mut context_hidden: Option<Array> = None;
         let mut last_hidden: Option<Array> = None;
         let mut position = 0_i32;
+        let prefill_key = crate::core::playback_priority::new_prefill();
 
         while position < prompt_len_i32 {
             for index in 0..batch_size {
@@ -2814,6 +2815,12 @@ where
                 requested_chunk_size,
                 position,
                 DFlash2PrefillExecution::SchedulerB1,
+            );
+            crate::core::playback_priority::before_prefill_chunk(
+                prefill_key,
+                position as usize,
+                batch_size * chunk_len as usize,
+                &|| (0..batch_size).all(&is_cancelled),
             );
             let start = position as usize;
             let stop = start + chunk_len as usize;
@@ -3236,6 +3243,7 @@ where
         let mut stored_position = position;
         let prefill_chunk_size =
             model.dflash2_prefill_chunk_tokens(request.prefill_chunk_size, prompt_len);
+        let prefill_key = crate::core::playback_priority::new_prefill();
         while position < prompt_len_i32 {
             // Experimental, default off: at each bulk chunk boundary release
             // cached buffers sized for the previous chunk (attention scores
@@ -3295,6 +3303,12 @@ where
                 turn_boundary,
                 vl.as_ref().map(|vl| vl.image_token_id),
                 model.requires_row_isolated_multimodal_prefill(),
+            );
+            crate::core::playback_priority::before_prefill_chunk(
+                prefill_key,
+                position as usize,
+                chunk_len as usize,
+                &|| is_cancelled.is_some_and(|is_cancelled| is_cancelled()),
             );
             let start = position as usize;
             let stop = start + chunk_len as usize;

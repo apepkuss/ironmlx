@@ -125,6 +125,10 @@ mod tests {
     use super::SwitchableRouter;
     use crate::server::security::{serve_bound, BoundListeners, ServerNetworkConfig};
 
+    fn companion_options(root: &std::path::Path) -> crate::server::model_manager::CompanionOptions {
+        crate::server::model_manager::companion_app_tests::options(root, |_| {})
+    }
+
     fn startup_load(registry: &LoadRegistry) -> ironmlx_runtime::core::load_registry::LoadHandle {
         registry.begin(LoadBegin {
             load_id: None,
@@ -257,6 +261,7 @@ mod tests {
         let load_id = load.load_id().to_owned();
         load.enter_stage(LoadStage::WarmingUp);
         load.finish_loaded();
+        let root = tempfile::tempdir().unwrap();
         let state = crate::server::responses::eof_tests::state().await;
         let router = crate::server::dflash2_router(
             state,
@@ -264,7 +269,10 @@ mod tests {
             RuntimeMetricsHub::new(MemorySampling::Cached),
             None,
             None,
-        );
+            companion_options(root.path()),
+        )
+        .await
+        .unwrap();
 
         let (status, body) = get_json(&router, "/admin/api/models/loads").await;
         assert_eq!(status, StatusCode::OK);
@@ -276,8 +284,13 @@ mod tests {
             serde_json::to_value(registry.list()).unwrap(),
             body["loads"].clone()
         );
-        let (status, _) = get_json(&router, "/healthz").await;
+        let (status, body) = get_json(&router, "/healthz").await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "single");
+        assert_eq!(body["models"][0]["id"], "eof-test");
+        let (_, body) = get_json(&router, "/v1/models").await;
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"][0]["id"], "eof-test");
         // The parameter dialog asks for the model's load options.
         let request = Request::builder()
             .method("POST")
@@ -347,13 +360,18 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         let state = crate::server::responses::eof_tests::state().await;
-        switchable.activate(crate::server::dflash2_router(
+        let root = tempfile::tempdir().unwrap();
+        let full = crate::server::dflash2_router(
             state,
             registry,
             Arc::clone(&metrics),
             None,
             None,
-        ));
+            companion_options(root.path()),
+        )
+        .await
+        .unwrap();
+        switchable.activate(full);
 
         let (status, body) = get_json(&router, "/admin/api/metrics").await;
         assert_eq!(status, StatusCode::OK);

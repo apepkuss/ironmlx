@@ -669,6 +669,7 @@ fn run_job(model: &mut dyn TtsModel, job: Job) {
         Ok(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> AudioExecutionResult<TtsSummary> {
                 control.status()?;
+                let playback = super::playback_priority::PlaybackProducer::begin();
                 let mut session = model.start(request, control.as_ref())?;
                 let mut frames = 0u64;
                 loop {
@@ -697,6 +698,9 @@ fn run_job(model: &mut dyn TtsModel, job: Job) {
                                 return Err(AudioExecutionError::WorkerStopped);
                             }
                             frames += chunk.pcm.samples.len() as u64;
+                            playback.produced(Duration::from_secs_f64(
+                                chunk.pcm.samples.len() as f64 / f64::from(format.sample_rate),
+                            ));
                             governor.sample_process();
                             // f32 PCM plus its s16 transport representation, including
                             // Vec allocation capacity, remains reserved across send.
@@ -718,11 +722,13 @@ fn run_job(model: &mut dyn TtsModel, job: Job) {
                                     }
                                     Err(mpsc::error::TrySendError::Full(value)) => output = value,
                                 }
+                                playback.set_blocked(true);
                                 if started.elapsed() >= control.limits.slow_consumer_timeout {
                                     return Err(AudioExecutionError::Timeout("slow consumer"));
                                 }
                                 std::thread::park_timeout(Duration::from_millis(5));
                             }
+                            playback.set_blocked(false);
                         }
                     }
                 }

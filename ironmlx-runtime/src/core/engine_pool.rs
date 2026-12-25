@@ -228,7 +228,39 @@ pub struct EngineLoadedModelInfo {
     pub sequence_limit: Option<ironmlx_lm::core::residency::SequenceLimitReport>,
 }
 
+/// The generation model a process serves outside its engine pool. The pool
+/// then loads only models that work beside it, and counts it in its limits.
+#[derive(Clone, Debug)]
+pub struct PrimaryModel {
+    pub id: String,
+    pub weight_bytes: usize,
+}
+
+impl PrimaryModel {
+    /// Another generation model would compete with the primary one for the
+    /// requests, memory and GPU time it was started for.
+    fn admits(&self, model: &EngineModelConfig) -> Result<()> {
+        let admitted = matches!(
+            model.capabilities.runtime_kind,
+            "tts" | "asr" | "alignment" | "diarization" | "embedding" | "decision"
+        ) && model.id != self.id;
+        if admitted {
+            return Ok(());
+        }
+        Err(crate::core::model_management::ModelCapabilityError {
+            code: crate::core::model_management::PRIMARY_MODEL_UNLOAD_REQUIRED_CODE,
+            message: format!(
+                "`{}` is the only generation model this server runs. Unload it before loading `{}`.",
+                self.id, model.id
+            )
+            .into(),
+        }
+        .into())
+    }
+}
+
 struct EnginePoolInner {
+    primary: Option<PrimaryModel>,
     asr_settings: Mutex<HashMap<String, super::asr_execution::AsrSettings>>,
     registry: Mutex<EngineRegistry>,
     slots: Mutex<HashMap<String, Arc<EngineSlot>>>,
@@ -251,17 +283,40 @@ impl EnginePoolInner {
         capacity_policy: EnginePoolCapacityPolicy,
         metrics: Arc<RuntimeMetricsHub>,
     ) -> Self {
-        metrics.set_default_model(registry.default_model());
+        Self::with_primary(
+            None,
+            LoadRegistry::new(),
+            registry,
+            slots,
+            runtime,
+            capacity_policy,
+            metrics,
+        )
+    }
+
+    fn with_primary(
+        primary: Option<PrimaryModel>,
+        load_registry: Arc<LoadRegistry>,
+        registry: EngineRegistry,
+        slots: HashMap<String, Arc<EngineSlot>>,
+        runtime: EngineRuntimeOptions,
+        capacity_policy: EnginePoolCapacityPolicy,
+        metrics: Arc<RuntimeMetricsHub>,
+    ) -> Self {
+        if primary.is_none() {
+            metrics.set_default_model(registry.default_model());
+        }
         metrics.set_model_ttl(runtime.model_ttl);
         metrics.start_activity_clock();
         Self {
+            primary,
             asr_settings: Mutex::new(HashMap::new()),
             registry: Mutex::new(registry),
             slots: Mutex::new(slots),
             runtime,
             capacity_policy,
             load_gate: Mutex::new(()),
-            load_registry: LoadRegistry::new(),
+            load_registry,
             metrics,
             #[cfg(any(test, feature = "test-support"))]
             test_load_hook: std::sync::Mutex::new(None),
@@ -1050,6 +1105,36 @@ impl EnginePoolState {
         })
     }
 
+    /// A dynamic pool beside `primary`, which the process serves itself. The
+    /// pool reports to the server's own `load_registry` and `metrics`.
+    pub fn new_beside(
+        primary: PrimaryModel,
+        load_registry: Arc<LoadRegistry>,
+        metrics: Arc<RuntimeMetricsHub>,
+        runtime: EngineRuntimeOptions,
+        max_loaded_models: Option<usize>,
+    ) -> Result<Self> {
+        let registry = EngineRegistry::empty(max_loaded_models)?;
+        Ok(Self {
+            inner: Arc::new(EnginePoolInner::with_primary(
+                Some(primary),
+                load_registry,
+                registry,
+                HashMap::new(),
+                runtime,
+                EnginePoolCapacityPolicy::Reject,
+                metrics,
+            )),
+        })
+    }
+
+    pub fn primary_model_id(&self) -> Option<&str> {
+        self.inner
+            .primary
+            .as_ref()
+            .map(|primary| primary.id.as_str())
+    }
+
     /// Runtime metrics of this pool's models, for the metrics endpoints.
     pub fn metrics_hub(&self) -> Arc<RuntimeMetricsHub> {
         self.inner.metrics.clone()
@@ -1623,6 +1708,13 @@ impl EnginePoolState {
         options: EngineLoadOptions,
     ) -> Result<EngineModelControlResult> {
         validate_engine_model_config(&model)?;
+        let set_default = match &self.inner.primary {
+            Some(primary) => {
+                primary.admits(&model)?;
+                false
+            }
+            None => set_default,
+        };
         if set_default
             && matches!(
                 model.capabilities.runtime_kind,
@@ -1717,9 +1809,7 @@ impl EnginePoolState {
                     }
                     Ok(())
                 });
-            self.inner
-                .metrics
-                .set_default_model(registry.default_model());
+            self.inner.publish_default_model(&registry);
             registered
         };
         if let Err(error) = registered {
@@ -1792,9 +1882,7 @@ impl EnginePoolState {
                 None => Ok(()),
             }
             .and_then(|()| registry.restore_default_model(previous_default));
-            self.inner
-                .metrics
-                .set_default_model(registry.default_model());
+            self.inner.publish_default_model(&registry);
             restored
         };
         restored?;
@@ -1818,6 +1906,13 @@ impl EnginePoolState {
         pinned: Option<bool>,
     ) -> Result<EngineModelControlResult> {
         validate_engine_model_config(&model)?;
+        let set_default = match &self.inner.primary {
+            Some(primary) => {
+                primary.admits(&model)?;
+                false
+            }
+            None => set_default,
+        };
         if set_default
             && matches!(
                 model.capabilities.runtime_kind,
@@ -1884,9 +1979,7 @@ impl EnginePoolState {
                     }
                     Ok(())
                 });
-            self.inner
-                .metrics
-                .set_default_model(registry.default_model());
+            self.inner.publish_default_model(&registry);
             registered?;
         }
         Ok(slot.control_result().await)
@@ -1947,9 +2040,7 @@ impl EnginePoolState {
         }
         let mut registry = self.inner.registry.lock().await;
         registry.set_default_model(requested)?;
-        self.inner
-            .metrics
-            .set_default_model(registry.default_model());
+        self.inner.publish_default_model(&registry);
         Ok(())
     }
 
@@ -2084,7 +2175,8 @@ impl EnginePoolState {
                 queue_capacity,
                 usage,
                 active_kv_offload,
-                is_default: default_model.as_deref() == Some(id.as_str()),
+                is_default: self.inner.primary.is_none()
+                    && default_model.as_deref() == Some(id.as_str()),
                 max_position_embeddings: health.max_position_embeddings(),
                 pinned: slot.is_pinned(),
                 mtp_disabled_for_memory,
@@ -2656,8 +2748,15 @@ impl EnginePoolInner {
         Ok((memory_reservation, flash_plan))
     }
 
+    /// The primary model stays the default whatever the pool holds.
+    fn publish_default_model(&self, registry: &EngineRegistry) {
+        if self.primary.is_none() {
+            self.metrics.set_default_model(registry.default_model());
+        }
+    }
+
     async fn loaded_count(&self) -> usize {
-        let mut loaded = 0;
+        let mut loaded = usize::from(self.primary.is_some());
         let slots = self.slots.lock().await;
         for slot in slots.values() {
             if matches!(
@@ -2745,7 +2844,10 @@ impl EnginePoolInner {
 
     async fn loaded_model_weight_bytes_excluding(&self, exclude_id: &str) -> usize {
         let slots_snapshot = self.slots.lock().await.clone();
-        let mut total = 0usize;
+        let mut total = self
+            .primary
+            .as_ref()
+            .map_or(0, |primary| primary.weight_bytes);
         for (id, slot) in slots_snapshot {
             if id == exclude_id {
                 continue;

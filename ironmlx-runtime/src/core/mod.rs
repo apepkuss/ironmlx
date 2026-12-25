@@ -37,6 +37,7 @@ pub(crate) mod dflash2_prefix_store;
 pub(crate) mod dflash2_prefix_writer;
 pub(crate) mod dflash2_step_diagnostic;
 pub(crate) mod dflash2_token_diagnostic;
+pub(crate) mod playback_priority;
 pub(crate) mod qwen4_m1_budget;
 pub mod scheduler_actor;
 pub mod task_execution;

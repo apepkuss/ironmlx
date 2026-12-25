@@ -7384,6 +7384,14 @@ impl<M: Model> Scheduler<M> {
             .filter_map(|id| self.governor_admission_reservations.get(id))
             .map(|admission| admission.reservation.bytes())
             .sum();
+        if let Some(id) = ids.first() {
+            crate::core::playback_priority::before_prefill_chunk(
+                id.0,
+                kv_len,
+                requested_tokens.saturating_mul(ids.len()),
+                &|| false,
+            );
+        }
         self.plan_prefill_chunk_owned(requested_tokens, kv_len, ids.len(), own)
     }
 

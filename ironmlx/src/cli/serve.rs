@@ -1888,6 +1888,7 @@ where
         args.request_defaults.max_output_tokens,
         ngram_table,
         kv_precision,
+        companion_options(args)?,
     ))
 }
 
@@ -2667,6 +2668,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                     args.request_defaults.max_output_tokens,
                     None,
                     None,
+                    companion_options(&args)?,
                 ))?;
                 return startup.serve(load, router);
             }
@@ -4513,6 +4515,16 @@ fn startup_memory_limits(
             )?,
         },
     )
+}
+
+/// Settings of the models a DFlash2 server loads beside its own.
+fn companion_options(args: &ServeArgs) -> Result<server::model_manager::CompanionOptions> {
+    Ok(server::model_manager::CompanionOptions {
+        model_dir: PathBuf::from(args.model.as_deref().unwrap_or_default()),
+        runtime: engine_runtime_config(args)?,
+        max_loaded_models: args.max_loaded_models,
+        scheduler_options: SchedulerResolutionOptions::from(args),
+    })
 }
 
 pub(crate) fn engine_runtime_config(

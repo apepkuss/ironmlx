@@ -85,9 +85,46 @@ pub struct ModelManager {
     management: ModelManagement,
     pool: EnginePoolState,
     start_time: Instant,
+    primary: Option<PrimaryModelReport>,
+}
+
+/// Reports the generation model a server runs outside the engine pool.
+type PrimaryModelReport = std::sync::Arc<dyn Fn() -> LoadedModelInfo + Send + Sync>;
+
+/// How a server that runs its generation model outside the engine pool loads
+/// other models beside it.
+pub(crate) struct CompanionOptions {
+    pub(crate) model_dir: PathBuf,
+    pub(crate) runtime: EnginePoolRuntimeConfig,
+    pub(crate) max_loaded_models: Option<usize>,
+    pub(crate) scheduler_options: SchedulerResolutionOptions,
 }
 
 impl ModelManager {
+    /// Manages the models served beside the server's own generation model,
+    /// which `report` describes in every list of loaded models.
+    fn beside(
+        primary: ironmlx_runtime::core::engine_pool::PrimaryModel,
+        report: PrimaryModelReport,
+        load_registry: std::sync::Arc<ironmlx_runtime::core::load_registry::LoadRegistry>,
+        metrics: std::sync::Arc<ironmlx_runtime::core::runtime_metrics::RuntimeMetricsHub>,
+        options: CompanionOptions,
+    ) -> Result<Self> {
+        let pool = EnginePoolState::new_beside(
+            primary,
+            load_registry,
+            metrics,
+            options.runtime.options,
+            options.max_loaded_models,
+        )?;
+        Ok(Self {
+            management: ModelManagement::new(pool.clone(), options.scheduler_options),
+            pool,
+            start_time: Instant::now(),
+            primary: Some(report),
+        })
+    }
+
     pub(crate) fn new(
         runtime: EnginePoolRuntimeConfig,
         max_loaded_models: Option<usize>,
@@ -98,7 +135,28 @@ impl ModelManager {
             management: ModelManagement::new(pool.clone(), scheduler_options),
             pool,
             start_time: Instant::now(),
+            primary: None,
         })
+    }
+
+    /// `outcome`, with the primary model among the loaded ones.
+    fn admin_response(&self, outcome: ModelManagementOutcome) -> AdminModelResponse {
+        let mut response = AdminModelResponse::from(outcome);
+        if let Some(primary) = &self.primary {
+            response.loaded_models.insert(0, primary());
+        }
+        response
+    }
+
+    /// Refuses to manage the primary model: it lives as long as the server.
+    fn ensure_not_primary(&self, model: &str) -> std::result::Result<(), AdminError> {
+        if self.pool.primary_model_id() != Some(model) {
+            return Ok(());
+        }
+        Err(AdminError::conflict_with_code(
+            format!("`{model}` runs for as long as this server does."),
+            Some(ironmlx_runtime::core::model_management::PRIMARY_MODEL_UNLOAD_REQUIRED_CODE),
+        ))
     }
 
     fn start_model_ttl_sweeper(&self) {
@@ -160,7 +218,7 @@ impl ModelManager {
         self.management
             .load_model(parsed)
             .await
-            .map(AdminModelResponse::from)
+            .map(|outcome| self.admin_response(outcome))
             .map_err(|error| self.load_error(error, &load_id))
     }
 
@@ -178,7 +236,7 @@ impl ModelManager {
         // Requests that need no load, and conflicts, answer on the first poll.
         if let Ok(result) = tokio::time::timeout(Duration::ZERO, &mut load).await {
             return result
-                .map(|outcome| LoadStart::Finished(outcome.into()))
+                .map(|outcome| LoadStart::Finished(self.admin_response(outcome)))
                 .map_err(|error| self.load_error(error, &load_id));
         }
         let task = tokio::spawn(load);
@@ -186,7 +244,7 @@ impl ModelManager {
             if task.is_finished() {
                 return match task.await {
                     Ok(result) => result
-                        .map(|outcome| LoadStart::Finished(outcome.into()))
+                        .map(|outcome| LoadStart::Finished(self.admin_response(outcome)))
                         .map_err(|error| self.load_error(error, &load_id)),
                     Err(error) => Err(AdminError::load_task_failed(error)),
                 };
@@ -238,7 +296,7 @@ impl ModelManager {
         self.management
             .register_model(parsed, pinned)
             .await
-            .map(AdminModelResponse::from)
+            .map(|outcome| self.admin_response(outcome))
             .map_err(AdminError::from_management_error)
     }
 
@@ -251,6 +309,9 @@ impl ModelManager {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        if let Some(Err(error)) = model.as_deref().map(|model| self.ensure_not_primary(model)) {
+            return AdminModelResponse::from_error(error.message, error.code);
+        }
         let status = match model.as_deref() {
             Some(model) => match self.pool.unload_dynamic_model(model).await {
                 Ok(result) => match result.state {
@@ -299,6 +360,7 @@ impl ModelManager {
         if model.is_empty() {
             return Err(AdminError::model_required());
         }
+        self.ensure_not_primary(model)?;
         if !self.pool.is_model_loaded(model).await {
             return Err(AdminError::model_not_loaded(model));
         }
@@ -344,11 +406,10 @@ impl ModelManager {
     }
 
     async fn list_loaded(&self) -> Vec<LoadedModelInfo> {
-        self.pool
-            .loaded_model_infos()
-            .await
-            .into_iter()
-            .map(LoadedModelInfo::from)
+        let pool = self.pool.loaded_model_infos().await;
+        let primary = self.primary.iter().map(|report| report());
+        primary
+            .chain(pool.into_iter().map(LoadedModelInfo::from))
             .collect()
     }
 
@@ -603,6 +664,46 @@ async fn app_embeddings_handler(
     super::embeddings::embeddings_with_pool(manager.pool, body).await
 }
 
+/// Routes that load and serve models beside the generation model `engine`,
+/// which the server runs outside the engine pool. The server adds the
+/// generation routes itself.
+pub(super) async fn companion_router<M>(
+    engine: super::AppState<M>,
+    ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+    kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
+    load_registry: std::sync::Arc<ironmlx_runtime::core::load_registry::LoadRegistry>,
+    metrics: std::sync::Arc<ironmlx_runtime::core::runtime_metrics::RuntimeMetricsHub>,
+    options: CompanionOptions,
+) -> Result<(Router, ModelManager)>
+where
+    M: ironmlx_lm::core::model::Model + ironmlx_lm::core::vision::DenseVlMethods + Send + 'static,
+{
+    let voices = super::voices::VoiceStore::open(options.runtime.voice_profile_dir.clone())?;
+    let path = options.model_dir.to_string_lossy().into_owned();
+    let architecture =
+        ironmlx_runtime::core::scheduler_resolution::read_model_type(&options.model_dir)
+            .unwrap_or_default();
+    let primary = ironmlx_runtime::core::engine_pool::PrimaryModel {
+        id: engine.model_id.clone(),
+        weight_bytes: engine.model_weight_bytes,
+    };
+    let report = std::sync::Arc::new(move || {
+        LoadedModelInfo::of_primary(
+            &engine,
+            path.clone(),
+            architecture.clone(),
+            ngram_table,
+            kv_precision,
+        )
+    });
+    let manager = ModelManager::beside(primary, report, load_registry, metrics, options)?;
+    // Only the idle timeout: the process memory monitor would also reclaim
+    // the prefix cache the generation model manages itself.
+    manager.pool.start_model_ttl_sweeper();
+    let router = model_routes(manager.clone(), voices);
+    Ok((router, manager))
+}
+
 fn app_router(manager: ModelManager, voices: super::voices::VoiceStore) -> Router {
     let metrics = manager.pool.metrics_hub();
     Router::new()
@@ -614,6 +715,18 @@ fn app_router(manager: ModelManager, voices: super::voices::VoiceStore) -> Route
         .route("/v1/images/generations", post(app_images_handler))
         .route("/v1/images/edits", post(app_images_edit_handler))
         .route("/v1/messages", post(app_anthropic_handler))
+        .route(
+            "/admin/api/prompt-lookup/clear",
+            post(clear_prompt_lookup_handler),
+        )
+        .with_state(manager.clone())
+        .merge(model_routes(manager, voices))
+        .merge(super::runtime_metrics::routes(metrics))
+}
+
+/// Model management, and the endpoints of models that do not generate text.
+fn model_routes(manager: ModelManager, voices: super::voices::VoiceStore) -> Router {
+    Router::new()
         .route("/v1/audio/speech", post(app_speech_handler))
         .route("/v1/realtime", get(app_realtime_handler))
         .route("/v1/realtime/calls", post(app_webrtc_handler))
@@ -668,16 +781,11 @@ fn app_router(manager: ModelManager, voices: super::voices::VoiceStore) -> Route
         .route("/admin/api/models/mtp/validate", post(validate_mtp_handler))
         .route("/admin/api/models/options", post(model_options_handler))
         .route("/admin/api/models/unload", post(unload_model_handler))
-        .route(
-            "/admin/api/prompt-lookup/clear",
-            post(clear_prompt_lookup_handler),
-        )
         .route("/admin/api/models/pin", post(pin_model_handler))
         .route("/admin/api/models/unpin", post(unpin_model_handler))
         .route("/admin/api/models/default", post(set_default_model_handler))
         .layer(Extension(voices))
         .with_state(manager)
-        .merge(super::runtime_metrics::routes(metrics))
 }
 
 #[derive(Default, Deserialize)]
@@ -740,6 +848,17 @@ async fn app_anthropic_handler(
 
 async fn app_healthz_handler(State(manager): State<ModelManager>) -> Json<AppHealthSnapshot> {
     Json(manager.health_snapshot().await)
+}
+
+/// The models of `manager` for a server's own `/v1/models` and `/healthz`.
+impl ModelManager {
+    pub(super) async fn companion_model_list(&self) -> super::engine::OpenAiModelList {
+        self.pool.model_list().await
+    }
+
+    pub(super) async fn loaded_models_json(&self) -> serde_json::Value {
+        serde_json::to_value(self.list_loaded().await).unwrap_or_default()
+    }
 }
 
 async fn app_models_handler(
@@ -837,7 +956,9 @@ async fn load_plan_handler(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
-    if manager.pool.is_model_loaded(&parsed.model_reference).await {
+    if manager.pool.primary_model_id() == Some(&parsed.model_reference)
+        || manager.pool.is_model_loaded(&parsed.model_reference).await
+    {
         return Json(serde_json::json!({"flash":null,"advisory":true,"reason":"already_loaded"}))
             .into_response();
     }
@@ -1191,7 +1312,11 @@ impl ReasoningCapabilityInfo {
 #[derive(Debug, Clone, Serialize)]
 struct LoadedModelInfo {
     paging: Option<ironmlx_lm::core::paging_stats::PagingSnapshot>,
-    ane: ironmlx_runtime::core::runtime_health::AneModelHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ane: Option<ironmlx_runtime::core::runtime_health::AneModelHealth>,
+    /// Block drafting, for a model that runs with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dflash2: Option<ironmlx_runtime::core::runtime_health::DFlash2HealthInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<ironmlx_decision::DecisionSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1261,11 +1386,86 @@ struct AppHealthSnapshot {
     models: Vec<LoadedModelInfo>,
 }
 
+impl LoadedModelInfo {
+    fn of_primary<M>(
+        engine: &super::AppState<M>,
+        path: String,
+        architecture: String,
+        ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
+        kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
+    ) -> Self
+    where
+        M: ironmlx_lm::core::model::Model
+            + ironmlx_lm::core::vision::DenseVlMethods
+            + Send
+            + 'static,
+    {
+        let health = engine.health_collector.snapshot();
+        Self {
+            paging: health.paging,
+            ane: health.ane.current_model,
+            decision: None,
+            decision_metrics: None,
+            embedding_metrics: None,
+            id: engine.model_id.clone(),
+            model: engine.model_id.clone(),
+            path,
+            architecture,
+            runtime_kind: "causal",
+            supports_streaming: true,
+            supports_vision: health.dflash2.supports_vision,
+            supports_audio: false,
+            supports_mtp: false,
+            supports_prompt_lookup: false,
+            supports_speculative_decoding: true,
+            supports_kv_cache: true,
+            supported_sampling_parameters: &[
+                "max_tokens",
+                "temperature",
+                "top_p",
+                "top_k",
+                "repetition_penalty",
+                "seed",
+            ],
+            runtime_state: EngineRuntimeState::Loaded,
+            scheduler: Some("dflash2"),
+            active_requests: health.scheduler.b_active,
+            queued_requests: health.scheduler.b_queued,
+            queue_capacity: health.scheduler.queue_max,
+            usage: health.dflash2.runtime_usage,
+            active_kv_offload: health
+                .active_kv_offload
+                .enabled
+                .then_some(health.active_kv_offload),
+            is_default: true,
+            pinned: false,
+            max_position_embeddings: health.model.max_position_embeddings,
+            mtp_enabled: false,
+            mtp_disabled_for_memory: false,
+            mtp_model_dir: None,
+            mtp_draft_tokens: None,
+            prompt_lookup_enabled: false,
+            prompt_lookup: None,
+            reasoning: ReasoningCapabilityInfo::from_dialect(
+                engine.tokenizer.native_output_dialect(),
+            ),
+            scheduler_profile: Some(
+                ironmlx_runtime::core::scheduler_resolution::SchedulerProfileKind::Default,
+            ),
+            ngram_table,
+            kv_precision,
+            sequence_limit: None,
+            dflash2: Some(health.dflash2),
+        }
+    }
+}
+
 impl From<EngineLoadedModelInfo> for LoadedModelInfo {
     fn from(info: EngineLoadedModelInfo) -> Self {
         Self {
             paging: info.paging,
-            ane: info.ane,
+            ane: Some(info.ane),
+            dflash2: None,
             id: info.id.clone(),
             model: info.id,
             path: info.path,
@@ -3656,6 +3856,10 @@ mod asr_app_tests;
 #[cfg(test)]
 #[path = "webrtc_app_tests.rs"]
 mod webrtc_app_tests;
+
+#[cfg(test)]
+#[path = "companion_app_tests.rs"]
+pub(crate) mod companion_app_tests;
 
 #[cfg(test)]
 #[path = "load_progress_app_tests.rs"]

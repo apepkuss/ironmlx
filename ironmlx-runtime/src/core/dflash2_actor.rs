@@ -2083,6 +2083,9 @@ where
                 break;
             }
 
+            crate::core::playback_priority::before_decode_step(&|| {
+                active.iter().all(|request| request.event_tx.is_closed())
+            });
             worker_batch_count.fetch_add(1, Ordering::Relaxed);
             let batch_width = active.len();
             DFlash2StepDiagnostic::begin(&mut step_diagnostic, batch_width);

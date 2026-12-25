@@ -174,8 +174,13 @@ pub const MODEL_TASK_MISMATCH_CODE: &str = "model_task_mismatch";
 /// decodes together.
 pub const MTP_MAX_SEQUENCES_EXCEEDED_CODE: &str = "mtp_max_sequences_exceeded";
 
+/// A model that cannot run beside the generation model the process serves
+/// outside its engine pool.
+pub const PRIMARY_MODEL_UNLOAD_REQUIRED_CODE: &str = "dflash2_unload_required";
+
 /// Every code a [`ModelCapabilityError`] carries.
-pub const MODEL_CAPABILITY_CODES: [&str; 6] = [
+pub const MODEL_CAPABILITY_CODES: [&str; 7] = [
+    PRIMARY_MODEL_UNLOAD_REQUIRED_CODE,
     MODEL_TASK_MISMATCH_CODE,
     MTP_MAX_SEQUENCES_EXCEEDED_CODE,
     DIFFUSION_GEMMA_MTP_UNSUPPORTED_CODE,

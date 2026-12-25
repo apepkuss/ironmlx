@@ -4260,6 +4260,7 @@ fn driver_loop<M, A>(
                             Instant::now(),
                         )
                     });
+                    crate::core::playback_priority::before_decode_step(&|| false);
                     let step_result = {
                         let model_lock = model.blocking_lock();
                         mtp_mode.step(

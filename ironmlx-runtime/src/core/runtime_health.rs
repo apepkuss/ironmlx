@@ -144,7 +144,7 @@ pub struct MtpHealthInfo {
     pub sampled_exact_qualification: NeuralExactQualificationHealth,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DFlash2HealthInfo {
     pub enabled: bool,
     pub supports_vision: bool,
@@ -209,7 +209,7 @@ pub struct DFlash2HealthInfo {
 }
 
 /// Process M5 DFlash2 profile (Apple GPU generation 17+).
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct M5ProfileHealth {
     pub installed: bool,
     /// `auto` or `off`.
@@ -229,13 +229,13 @@ pub struct M5ProfileHealth {
     pub ane_status: Option<&'static str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct M5ProfileSetting {
     pub name: &'static str,
     pub value: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct M5PrefillLibraryHealth {
     pub name: &'static str,
     pub source: &'static str,
@@ -274,7 +274,7 @@ impl M5ProfileHealth {
 }
 
 /// The DFlash2 prefix cache's disk store.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct DFlash2PrefixDiskHealth {
     pub enabled: bool,
     pub max_bytes: Option<u64>,
@@ -332,7 +332,7 @@ impl DFlash2PrefixDiskCounters {
 
 /// Experimental DFlash2 tree/linear switch (default off): rows that reach a
 /// window boundary together run width-8 linear windows as one ragged batch.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct DFlash2RaggedLinearHealth {
     pub group_cost_enabled: bool,
     pub group_cost_windows: u64,

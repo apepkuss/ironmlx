@@ -319,6 +319,7 @@ pub(crate) async fn build_dflash2_router<M>(
     default_max_output_tokens: Option<usize>,
     ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
     kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
+    companions: model_manager::CompanionOptions,
 ) -> Result<Router>
 where
     M: Model + DenseVlMethods + ironmlx_lm::models::dflash2::DFlash2Target + Send + 'static,
@@ -358,49 +359,68 @@ where
         )),
         Some(state.model_weight_bytes as u64),
     );
-    Ok(dflash2_router(
+    dflash2_router(
         state,
         load_registry,
         metrics,
         ngram_table,
         kv_precision,
-    ))
+        companions,
+    )
+    .await
 }
 
-/// Routes of the exclusive DFlash2 server.
-pub(crate) fn dflash2_router<M>(
+/// Routes of the DFlash2 server: its own model generates text, and models
+/// for speech, embeddings and decisions load beside it.
+pub(crate) async fn dflash2_router<M>(
     state: AppState<M>,
     load_registry: std::sync::Arc<ironmlx_runtime::core::load_registry::LoadRegistry>,
     metrics: std::sync::Arc<ironmlx_runtime::core::runtime_metrics::RuntimeMetricsHub>,
     ngram_table: Option<ironmlx_lm::core::residency::NgramTableReport>,
     kv_precision: Option<ironmlx_lm::core::residency::KvPrecisionReport>,
-) -> Router
+    companions: model_manager::CompanionOptions,
+) -> Result<Router>
 where
     M: Model + DenseVlMethods + Send + 'static,
 {
-    Router::new()
+    let (companion_routes, manager) = model_manager::companion_router(
+        state.clone(),
+        ngram_table,
+        kv_precision,
+        load_registry,
+        metrics.clone(),
+        companions,
+    )
+    .await?;
+    let health_manager = manager.clone();
+    Ok(Router::new()
         .route("/health", get(|| async { "ok" }))
-        .route("/healthz", get(healthz_handler))
+        .route(
+            "/healthz",
+            get(move |State(state): State<AppState<M>>| async move {
+                Json(SingleActorHealthResponse {
+                    health: state.health_collector.snapshot(),
+                    mode: "single",
+                    models: health_manager.loaded_models_json().await,
+                })
+            }),
+        )
         .route(
             "/v1/models",
             get(move |State(state): State<AppState<M>>| async move {
-                Json(dflash2_model_list(
+                let own = dflash2_model_list(
                     &state.model_id,
                     state.effective_cap_max,
                     state.default_max_output_tokens,
                     state.tokenizer.native_output_dialect(),
                     ngram_table,
                     kv_precision,
+                );
+                Json(with_companion_models(
+                    own,
+                    manager.companion_model_list().await,
                 ))
             }),
-        )
-        .route(
-            "/admin/api/models/options",
-            post(model_manager::model_options_handler),
-        )
-        .route(
-            "/admin/api/models/loads",
-            get(startup_status::registry_loads_handler).with_state(load_registry),
         )
         .route(
             "/admin/api/prompt-lookup/clear",
@@ -410,7 +430,25 @@ where
         .route("/v1/responses", post(responses::responses))
         .route("/v1/messages", post(anthropic::messages))
         .with_state(state)
-        .merge(runtime_metrics::routes(metrics))
+        .merge(companion_routes)
+        .merge(runtime_metrics::routes(metrics)))
+}
+
+/// `own` followed by the entries of the models registered beside it.
+fn with_companion_models(
+    own: DFlash2ModelList,
+    companions: engine::OpenAiModelList,
+) -> serde_json::Value {
+    let mut list = serde_json::json!(own);
+    let mut companions = serde_json::json!(companions);
+    if let (Some(data), Some(others)) = (
+        list["data"].as_array_mut(),
+        companions["data"].as_array_mut(),
+    ) {
+        data.append(others);
+    }
+    list["models"] = companions["models"].take();
+    list
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -429,8 +467,7 @@ struct DFlash2ModelInfo {
     object: &'static str,
     created: u64,
     owned_by: &'static str,
-    /// Same contract as the `reasoning` field of `/admin/api/models/loaded`,
-    /// which the exclusive DFlash2 server does not serve.
+    /// Same contract as the `reasoning` field of `/admin/api/models/loaded`.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<model_manager::ReasoningCapabilityInfo>,
     /// How this launch holds the model's n-gram table, as in
@@ -499,7 +536,7 @@ struct SingleActorHealthResponse<T> {
     #[serde(flatten)]
     health: T,
     mode: &'static str,
-    models: [(); 0],
+    models: serde_json::Value,
 }
 
 impl<T> SingleActorHealthResponse<T> {
@@ -507,7 +544,7 @@ impl<T> SingleActorHealthResponse<T> {
         Self {
             health,
             mode: "single",
-            models: [],
+            models: serde_json::json!([]),
         }
     }
 }
