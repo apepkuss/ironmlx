@@ -120,7 +120,7 @@ the panel.
 cancelling a reload keeps the version that is loaded now. Cancelling a switch to
 DFlash2 restores the previous configuration and loads the earlier models again.
 If you cancel the DFlash2 model that the App restores at startup, the backend
-restarts in normal mode with no models loaded; the model's DFlash2 setting is
+restarts in normal mode without it; the model's DFlash2 setting is
 kept, so you can load it with DFlash2 again later.
 
 ## Runtime status

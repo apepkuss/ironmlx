@@ -101,7 +101,7 @@ Entries of `GET /admin/api/models/loaded` include `scheduler_profile`, the sched
 
 ### Model loads (App)
 
-These routes are App only. Like the other `/admin/api/models` routes, and unlike [log-level management](#log-level-management-loopback-only), they are also served on the LAN listener: no key on loopback, `Authorization: Bearer <API-Key>` on LAN. A DFlash2 server also answers `GET /admin/api/models/loads`, including during its startup load, but has no load or cancel route.
+These routes are App only. Like the other `/admin/api/models` routes, and unlike [log-level management](#log-level-management-loopback-only), they are also served on the LAN listener: no key on loopback, `Authorization: Bearer <API-Key>` on LAN. A DFlash2 server also answers them; during its startup load only `GET /admin/api/models/loads` is available. It loads only [models that run beside its target](dflash2-server-api.md#models-beside-the-target).
 
 `POST /admin/api/models/load` loads a model; its model fields are shown in the [audio resource example](audio-speech-api.md#register-local-resources). Two optional fields control load tracking:
 

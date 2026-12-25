@@ -60,11 +60,24 @@ The recorded `z-lab/Qwen3.8-27B-DFlash2` checkpoint declares block size 8, so au
 The scanner identifies `DFlash2DraftModel` as an auxiliary artifact. A draft appears in the selector only if it satisfies backend constraints and matches the target's hidden size, vocabulary, context length, layer count, RMS epsilon and RoPE theta. FFN widths are not compared because the draft has its own FFN, and the number of target taps is independent of the draft's depth. Flash's intentional RoPE-theta difference is checked against its author pair contract below. Incomplete or incompatible artifacts are rejected.
 
 Dashboard exposes the DFlash2 switch, compatible draft, draft precision and Tensor Batch limit. Block size is shown read-only: it is the selected checkpoint width capped at Q8, and a value saved by an earlier App version is ignored. Wider explicit blocks remain a CLI option. An empty tensor batch limit uses the backend default of 4. The effective tensor batch width is also bounded by Max Sequences.
-Enabling DFlash2 retains one default target and restarts the backend into the fixed target/draft actor. Disabling or changing its settings also requires a controlled restart. Validation, startup or recovery failure restores the prior configuration and model parameters, then restarts the previous path.
+Enabling DFlash2 makes the target the default and only chat model and restarts the backend into the fixed target/draft actor; loaded speech, embedding and decision models load again beside it. Disabling or changing its settings also requires a controlled restart. Validation, startup or recovery failure restores the prior configuration and model parameters, then restarts the previous path.
 
-The App retains `GET /v1/models` with the stable target ID but no dynamic model-management API. Dashboard and menu bar recover target/draft state from health and saved settings without exposing the draft as an ordinary model.
+`GET /v1/models` and `/healthz` list the target first, followed by the [models that run beside it](#models-beside-the-target). Dashboard and menu bar recover target/draft state from health and saved settings without exposing the draft as an ordinary model.
 The loaded DFlash2 target can be pinned from the model list. The DFlash2 server never unloads its target automatically, so the pin is kept in the App configuration without a backend call; when DFlash2 is turned off, the target reloads through the engine pool with the pin and stays exempt from TTL auto-unload and automatic release.
 Dashboard shows target/draft, block size, precision, TPS, acceptance rate, windows, rollbacks, residual corrections and peak memory. Health and diagnostics also include tensor width limit, observed maximum width, windows, group count and divergence splits.
+
+## Models beside the target
+
+A DFlash2 server also runs speech synthesis, speech recognition, alignment, diarization, embedding and decision models in the same process. Load, unload, pin and register them with the same `/admin/api/models` routes as the ordinary App backend, and call them with their usual inference routes. For example, with the server on port 8080:
+
+```bash
+curl -s http://127.0.0.1:8080/admin/api/models/load -H 'Content-Type: application/json' -d '{"model":"tts","model_dir":"/path/to/Breeze-TTS-2-mlx"}'
+```
+
+- Chat and image models are refused with the code `dflash2_unload_required`. So are unloading and pinning the target itself: it ends with the server.
+- `--max-loaded-models` counts the target, `--memory-limit-model-gb` and `--memory-limit-total-gb` include its memory, and `--model-ttl-minutes` applies only to the other models.
+- While speech is synthesized, text generation gives way when less than 0.1 s of audio is ahead of playback, so the audio keeps up with normal playback speed. Text generation is slower during that time; its output does not change. This applies to every text model that shares a server with a speech model, not only to DFlash2.
+- When a machine cannot synthesize speech in real time on its own, text generation stops giving way after 2 s of accumulated gaps in one request.
 
 ## Qwen3.6 35B A3B (MoE)
 

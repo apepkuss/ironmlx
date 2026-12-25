@@ -106,7 +106,7 @@ App 的 `/healthz` 模型条目返回 `embedding_metrics`，包含向量请求�
 
 ### 模型加载任务（App）
 
-以下路由仅 App 提供。与其他 `/admin/api/models` 路由相同、与[日志级别管理](#日志级别管理仅本机)不同，它们也挂载在 LAN 监听端：本机回环无需 Key，LAN 需带 `Authorization: Bearer <API-Key>`。DFlash2 服务也提供 `GET /admin/api/models/loads`（启动加载期间同样可用），但没有加载和取消路由。
+以下路由仅 App 提供。与其他 `/admin/api/models` 路由相同、与[日志级别管理](#日志级别管理仅本机)不同，它们也挂载在 LAN 监听端：本机回环无需 Key，LAN 需带 `Authorization: Bearer <API-Key>`。DFlash2 服务也提供这些路由，启动加载期间只有 `GET /admin/api/models/loads` 可用；它只能加载[与 target 同时运行的模型](dflash2-server-api.md#与-target-同时运行的模型)。
 
 `POST /admin/api/models/load` 加载模型，模型字段见[音频资源注册示例](audio-speech-api.md#注册本地资源)。以下两个可选字段用于跟踪加载：
 

@@ -85,13 +85,12 @@ Tensor Batch 上限。block size 只读显示，取所选 checkpoint 宽度并�
 旧版 App 保存的值会被忽略，更宽的显式 block 只能通过 CLI 指定。Tensor Batch 上限留空时不下发显式参数，由后端使用默认值
 `4`；填写正整数时作为高级安全护栏下发。App 帮助信息同步说明该值与全局
 Max Sequences 的最小值关系。
-DFlash2 与 MTP、Prompt Lookup 严格互斥。启用后 App 只保留一个 default target，重启
-后端并以固定 target/draft actor 提供服务；禁用或修改 DFlash2 参数同样通过受控重启
+DFlash2 与 MTP、Prompt Lookup 严格互斥。启用后 target 成为默认且唯一的对话模型，App 重启
+后端并以固定 target/draft actor 提供服务，已加载的语音、向量和决策模型随后在旁边重新加载；禁用或修改 DFlash2 参数同样通过受控重启
 生效。配置校验、启动或恢复失败时，App 恢复此前的配置与模型参数，再重启原执行路径。
 
-App 的 DFlash2 模式继续公开 `GET /v1/models`，其中只包含稳定的 target ID，供 OpenAI
-compatible 客户端发现。该模式不公开动态模型管理 API；Dashboard 与菜单栏从
-`/healthz` 和持久化配置恢复 target/draft 状态，不把 draft 暴露为普通模型。
+`GET /v1/models` 与 `/healthz` 先列出 target，再列出[与它同时运行的模型](#与-target-同时运行的模型)。
+Dashboard 与菜单栏从 `/healthz` 和持久化配置恢复 target/draft 状态，不把 draft 暴露为普通模型。
 已加载的 DFlash2 target 可以在模型列表中固定（📌）。DFlash2 服务本身不会自动卸载 target，
 因此固定只记录在 App 配置中，不调用后端；关闭 DFlash2 后，target 经引擎池带着固定重新加载，
 继续免于 TTL 自动卸载和自动释放。
@@ -99,6 +98,23 @@ compatible 客户端发现。该模式不公开动态模型管理 API；Dashboar
 Dashboard 运行态展示 target/draft、block size、draft 精度、TPS、接受率、窗口数、
 回滚数、精确残差修正数和峰值内存；`/healthz` 与诊断包同时记录 tensor batch 的
 生效上限、实际最大宽度、窗口数、建组数和分歧拆分数。
+
+## 与 target 同时运行的模型
+
+DFlash2 服务可以在同一进程里运行语音合成、语音识别、对齐、说话人分离、向量和决策模型。
+加载、卸载、固定和注册使用与普通 App 后端相同的 `/admin/api/models` 路由，推理使用各自原有的接口。
+例如服务在 8080 端口时：
+
+```bash
+curl -s http://127.0.0.1:8080/admin/api/models/load -H 'Content-Type: application/json' -d '{"model":"tts","model_dir":"/path/to/Breeze-TTS-2-mlx"}'
+```
+
+- 对话和图像模型会被拒绝，错误码为 `dflash2_unload_required`；卸载或固定 target 本身也是如此，它随服务结束。
+- `--max-loaded-models` 把 target 计算在内，`--memory-limit-model-gb` 和 `--memory-limit-total-gb`
+  包含它占用的内存，`--model-ttl-minutes` 只作用于其他模型。
+- 合成语音时，如果已生成的音频领先播放不到 0.1 秒，文字生成会让出 GPU，使音频跟得上正常播放。
+  这段时间文字生成会变慢，内容不变。所有与语音模型同在一个服务里的文字模型都是如此，不限于 DFlash2。
+- 如果机器单独合成语音也达不到实时，单个请求累计断音 2 秒后，文字生成不再让路。
 
 ## Qwen3.6 35B A3B（MoE）
 
