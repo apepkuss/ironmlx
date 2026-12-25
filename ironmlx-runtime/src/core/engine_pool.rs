@@ -140,6 +140,48 @@ fn estimated_engine_weight_bytes(model: &EngineModelConfig) -> Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("model load size overflow"))
 }
 
+/// Refuse the model that `serve` starts with when its weights, with those of
+/// its draft model, pass one of the launch's limits. Same estimate as a pool
+/// load, taken before any weight is read. Flash-graph models plan their load
+/// under the limits instead.
+pub fn check_startup_memory_limits<'a>(
+    limits: &EnginePoolMemoryLimits,
+    model_id: &str,
+    model_dir: &'a std::path::Path,
+    draft_dir: Option<&'a std::path::Path>,
+) -> Result<()> {
+    if *limits == EnginePoolMemoryLimits::default() {
+        return Ok(());
+    }
+    let bytes = estimated_weight_bytes_for_roots(std::iter::once(model_dir).chain(draft_dir))?;
+    check_startup_weight_bytes(limits, model_id, bytes)
+}
+
+/// The same for weights of a known size.
+pub fn check_startup_weight_bytes(
+    limits: &EnginePoolMemoryLimits,
+    model_id: &str,
+    needed_bytes: usize,
+) -> Result<()> {
+    let demand = MemoryDemand {
+        needed_bytes,
+        in_use_bytes: 0,
+        adaptive: false,
+    };
+    limits
+        .check_model_memory_limit(model_id, demand)
+        .and_then(|()| limits.check_total_memory_limit(model_id, demand))
+        .map_err(|error| {
+            match error
+                .downcast_ref::<super::runtime_config::MemoryLimitExceeded>()
+                .map(super::runtime_config::MemoryLimitExceeded::startup_message)
+            {
+                Some(message) => error.context(message),
+                None => error,
+            }
+        })
+}
+
 #[derive(Clone)]
 pub struct EnginePoolState {
     inner: Arc<EnginePoolInner>,
@@ -6449,8 +6491,21 @@ mod tests {
         let refused = error.downcast_ref::<super::MemoryLimitExceeded>().unwrap();
         assert_eq!(
             refused.startup_message(),
-            "Total memory limit reached: this model needs 81.0 GB, and --memory-limit-total-gb allows 80.0 GB. It counts weights, KV cache and runtime overhead. Lower --max-cache-cap or --max-sequences, or raise --memory-limit-total-gb (or leave it out), then try again."
+            "Total memory limit reached: this model needs 81.0 GB, and --memory-limit-total-gb allows 80.0 GB. It counts weights, KV cache and runtime overhead. Raise --memory-limit-total-gb (or leave it out), then try again."
         );
+        let error = limits
+            .check_total_memory_limit(
+                "m",
+                super::MemoryDemand {
+                    adaptive: true,
+                    ..demand(81 * G, 0)
+                },
+            )
+            .unwrap_err();
+        let refused = error.downcast_ref::<super::MemoryLimitExceeded>().unwrap();
+        assert!(refused.startup_message().contains(
+            "Lower --max-cache-cap or --max-sequences, or raise --memory-limit-total-gb"
+        ));
         // A model over the limit by itself: nothing to unload, and no word on
         // what the others hold, whether or not that was counted.
         for in_use in [0, 5 * G] {
@@ -6498,6 +6553,49 @@ mod tests {
             .expect_err("active bytes above limit must fail");
 
         assert!(format!("{error:#}").contains("engine pool total memory limit exceeded"));
+    }
+
+    #[test]
+    fn startup_memory_limits_count_the_model_and_its_draft() {
+        let model_dir = write_minimal_model_config("qwen3_5");
+        let draft_dir = write_minimal_model_config("qwen3_5_mtp");
+        for dir in [&model_dir, &draft_dir] {
+            std::fs::write(dir.join("model.safetensors"), vec![0_u8; 512])
+                .expect("write weight size fixture");
+        }
+        let check = |model, total, draft| {
+            super::check_startup_memory_limits(
+                &EnginePoolMemoryLimits {
+                    model_memory_limit_bytes: model,
+                    total_memory_limit_bytes: total,
+                },
+                "alpha",
+                &model_dir,
+                draft,
+            )
+        };
+        let draft = Some(draft_dir.as_path());
+        for (model, total, draft) in [
+            (None, None, draft),
+            (Some(512), Some(512), None),
+            (Some(1024), Some(1024), draft),
+            // A draft embedded in the target counts once.
+            (Some(512), None, Some(model_dir.as_path())),
+        ] {
+            check(model, total, draft).expect("within the limits");
+        }
+        for (model, total, draft, flag) in [
+            (Some(511), None, None, "--memory-limit-model-gb"),
+            (None, Some(511), None, "--memory-limit-total-gb"),
+            (None, Some(1023), draft, "--memory-limit-total-gb"),
+        ] {
+            let error = check(model, total, draft).expect_err("over the limit");
+            assert!(error.to_string().contains(flag), "{error:#}");
+            assert!(crate::core::load_error::is_load_memory_shortfall(&error));
+        }
+        for dir in [model_dir, draft_dir] {
+            std::fs::remove_dir_all(dir).expect("cleanup model fixture");
+        }
     }
 
     #[tokio::test]

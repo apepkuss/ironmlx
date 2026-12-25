@@ -908,7 +908,12 @@ impl MemoryLimitExceeded {
                 "--memory-limit-total-gb",
                 "this model needs",
                 "It counts weights, KV cache and runtime overhead.",
-                "Lower --max-cache-cap or --max-sequences, or raise",
+                // Only an adaptive load was measured with its context.
+                if self.demand.adaptive {
+                    "Lower --max-cache-cap or --max-sequences, or raise"
+                } else {
+                    "Raise"
+                },
             ),
         };
         format!(

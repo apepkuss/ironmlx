@@ -78,21 +78,22 @@ pub struct ServeArgs {
     #[arg(long = "model-ttl-minutes")]
     pub model_ttl_minutes: Option<u64>,
 
-    /// Total MLX active memory guardrail in GiB for App / EnginePool mode.
-    /// A Flash-graph model plans its load under it, alone (with or without
-    /// DFlash2) or beside the models already loaded. If omitted, no explicit
-    /// total memory limit is applied.
+    /// Total MLX active memory guardrail in GiB. A Flash-graph model plans its
+    /// load under it, alone (with or without DFlash2) or beside the models
+    /// already loaded. Any other model is refused when its weights, with those
+    /// of its draft model and of the models already loaded, pass it. If
+    /// omitted, no explicit total memory limit is applied.
     #[arg(
         long = "memory-limit-total-gb",
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     pub memory_limit_total_gb: Option<usize>,
 
-    /// Loaded model weight guardrail in GiB for App / EnginePool mode: the
-    /// weights of all loaded models together, without KV cache or runtime
-    /// overhead, which --memory-limit-total-gb includes. A Flash-graph model
-    /// plans its weights under it as well. If omitted, no explicit model-only
-    /// memory limit is applied.
+    /// Loaded model weight guardrail in GiB: the weights of all loaded models
+    /// together, without KV cache or runtime overhead, which
+    /// --memory-limit-total-gb includes. A Flash-graph model plans its weights
+    /// under it as well. If omitted, no explicit model-only memory limit is
+    /// applied.
     #[arg(
         long = "memory-limit-model-gb",
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
@@ -1476,6 +1477,21 @@ fn flash_load_plan(
     ))
 }
 
+/// The launch's memory limits for a model that `serve` loads outside the
+/// engine pool, which checks them itself.
+fn check_startup_memory_limits(
+    args: &ServeArgs,
+    model_dir: &Path,
+    draft_dir: Option<&Path>,
+) -> Result<()> {
+    ironmlx_runtime::core::engine_pool::check_startup_memory_limits(
+        &startup_memory_limits(args)?,
+        &single_model_id(args)?,
+        model_dir,
+        draft_dir,
+    )
+}
+
 fn run_dflash2(
     args: &ServeArgs,
     model_dir: &Path,
@@ -1554,6 +1570,10 @@ fn load_dflash2_router(
             &mut resolved_scheduler,
             plan.max_sequences(),
         );
+    }
+    if flash_plan.is_none() {
+        // The draft may take less than its files: it is counted once loaded.
+        check_startup_memory_limits(args, model_dir, None)?;
     }
     let ngram_table = flash_plan
         .as_ref()
@@ -1772,6 +1792,18 @@ where
     }
     mlx::clear_cache();
     load_timer.finish("prewarm");
+    if !matches!(
+        family,
+        DFlash2TargetFamily::Qwen4Affine4 | DFlash2TargetFamily::Qwen38FlashNext
+    ) {
+        // Only the weights are allocated here, see below. Flash-graph targets
+        // planned their load, draft included, under the limits.
+        ironmlx_runtime::core::engine_pool::check_startup_weight_bytes(
+            &startup_memory_limits(args)?,
+            &single_model_id(args)?,
+            mlx::memory::snapshot().active_bytes,
+        )?;
+    }
     {
         // Keep the loaded target and draft weights GPU-resident: macOS cannot
         // then compress them between requests, and an idle gap does not make
@@ -2045,16 +2077,7 @@ fn run_engine_pool(args: ServeArgs, manifest_path: &Path) -> Result<()> {
             prefix_lru_cache_max_bytes: args.prefix_lru_cache_max_bytes,
             max_image_pixels: args.max_image_pixels,
             model_ttl,
-            memory_limits: ironmlx_runtime::core::engine_pool::EnginePoolMemoryLimits {
-                total_memory_limit_bytes: resolve_memory_limit_bytes(
-                    args.memory_limit_total_gb,
-                    "--memory-limit-total-gb",
-                )?,
-                model_memory_limit_bytes: resolve_memory_limit_bytes(
-                    args.memory_limit_model_gb,
-                    "--memory-limit-model-gb",
-                )?,
-            },
+            memory_limits: startup_memory_limits(&args)?,
             active_kv_offload,
             resident_weights: args.resident_weights,
         },
@@ -2304,6 +2327,9 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             &mut resolved_scheduler,
             plan.max_sequences(),
         );
+    }
+    if flash_plan.is_none() {
+        check_startup_memory_limits(&args, &model_dir, args.mtp_model_dir.as_deref())?;
     }
     // open_multimodal so Qwen VL checkpoints retain vision_tower.* keys.
     let loader = if let Some(plan) = &flash_plan {
@@ -4472,6 +4498,23 @@ impl From<&ServeArgs> for SchedulerResolutionOptions {
     }
 }
 
+fn startup_memory_limits(
+    args: &ServeArgs,
+) -> Result<ironmlx_runtime::core::runtime_config::EnginePoolMemoryLimits> {
+    Ok(
+        ironmlx_runtime::core::runtime_config::EnginePoolMemoryLimits {
+            total_memory_limit_bytes: resolve_memory_limit_bytes(
+                args.memory_limit_total_gb,
+                "--memory-limit-total-gb",
+            )?,
+            model_memory_limit_bytes: resolve_memory_limit_bytes(
+                args.memory_limit_model_gb,
+                "--memory-limit-model-gb",
+            )?,
+        },
+    )
+}
+
 pub(crate) fn engine_runtime_config(
     args: &ServeArgs,
 ) -> Result<server::engine::EnginePoolRuntimeConfig> {
@@ -4486,16 +4529,7 @@ pub(crate) fn engine_runtime_config(
             prefix_lru_cache_max_bytes: args.prefix_lru_cache_max_bytes,
             max_image_pixels: args.max_image_pixels,
             model_ttl: resolve_model_ttl(args)?,
-            memory_limits: ironmlx_runtime::core::runtime_config::EnginePoolMemoryLimits {
-                total_memory_limit_bytes: resolve_memory_limit_bytes(
-                    args.memory_limit_total_gb,
-                    "--memory-limit-total-gb",
-                )?,
-                model_memory_limit_bytes: resolve_memory_limit_bytes(
-                    args.memory_limit_model_gb,
-                    "--memory-limit-model-gb",
-                )?,
-            },
+            memory_limits: startup_memory_limits(args)?,
             active_kv_offload: resolve_active_kv_offload_config(args)?,
             resident_weights: args.resident_weights,
         },
