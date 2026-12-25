@@ -4465,6 +4465,7 @@ impl EngineVariant {
                 active_and_queued,
                 queue_capacity: Some(queue_capacity),
                 usage: None,
+                attach_waker: None,
             })
         };
         let lane = |lane: &Arc<crate::core::diffusion_execution::DiffusionGemmaLane>| {
@@ -4508,14 +4509,17 @@ impl EngineVariant {
                 Box::new(state.queue_counter()),
                 super::decision_execution::DECISION_QUEUE_CAPACITY,
             ),
-            Self::Audio(state) => queue(
-                Box::new(state.queue_counter()),
-                super::audio_execution::AUDIO_QUEUE_CAPACITY,
-            ),
+            Self::Audio(state) => Arc::new(QueueMetricsSource {
+                active_and_queued: Box::new(state.queue_counter()),
+                queue_capacity: Some(super::audio_execution::AUDIO_QUEUE_CAPACITY),
+                usage: None,
+                attach_waker: Some(Box::new(state.request_waker())),
+            }),
             Self::DiffusionGemma(state) => Arc::new(QueueMetricsSource {
                 active_and_queued: lane(&state.lane),
                 queue_capacity: Some(state.lane.stats().queue_capacity),
                 usage: Some((state.runtime_usage.clone(), false)),
+                attach_waker: None,
             }),
             Self::QwenImage(state) => queue(lane(&state.lane), state.lane.stats().queue_capacity),
             #[cfg(any(test, feature = "test-support"))]
@@ -4523,6 +4527,7 @@ impl EngineVariant {
                 active_and_queued: Box::new(|| (0, 0)),
                 queue_capacity: None,
                 usage: Some((engine.runtime_usage.clone(), true)),
+                attach_waker: None,
             }),
         }
     }
@@ -4539,7 +4544,11 @@ struct QueueMetricsSource {
         Arc<crate::core::runtime_usage::ModelRuntimeUsageCounters>,
         bool,
     )>,
+    /// For an engine that wakes the hub itself when a request starts to run.
+    attach_waker: Option<AttachWaker>,
 }
+
+type AttachWaker = Box<dyn Fn(Arc<tokio::sync::Notify>) + Send + Sync>;
 
 impl ModelMetricsSource for QueueMetricsSource {
     fn read(&self) -> Option<ModelMetricsReading> {
@@ -4563,6 +4572,9 @@ impl ModelMetricsSource for QueueMetricsSource {
     fn attach_request_waker(&self, waker: &Arc<tokio::sync::Notify>) {
         if let Some((usage, _)) = &self.usage {
             usage.attach_request_waker(waker.clone());
+        }
+        if let Some(attach) = &self.attach_waker {
+            attach(waker.clone());
         }
     }
 

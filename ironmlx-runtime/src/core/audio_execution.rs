@@ -15,11 +15,11 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 
 pub const AUDIO_QUEUE_CAPACITY: usize = 4;
 pub const AUDIO_CHUNK_FRAMES: usize = 8192;
@@ -252,6 +252,9 @@ pub enum AudioOutput {
 struct Counts {
     active: AtomicUsize,
     queued: AtomicUsize,
+    /// Woken when a request starts to run. The engine lease, which also wakes
+    /// it, is taken before the request counts here.
+    request_waker: OnceLock<Arc<Notify>>,
 }
 
 impl Counts {
@@ -260,6 +263,14 @@ impl Counts {
             self.active.load(Ordering::SeqCst),
             self.queued.load(Ordering::SeqCst),
         )
+    }
+
+    fn start(self: &Arc<Self>) -> Active {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        if let Some(waker) = self.request_waker.get() {
+            waker.notify_one();
+        }
+        Active(self.clone())
     }
 }
 struct Queued(Arc<Counts>);
@@ -581,6 +592,14 @@ impl AudioRuntime {
         move || counts.active_and_queued()
     }
 
+    /// Stores the waker without holding the runtime. Only the first is kept.
+    pub(crate) fn request_waker(&self) -> impl Fn(Arc<Notify>) + Send + Sync + 'static {
+        let counts = self.inner.counts.clone();
+        move |waker| {
+            let _ = counts.request_waker.set(waker);
+        }
+    }
+
     pub async fn submit(
         &self,
         request: TtsRequest,
@@ -626,7 +645,7 @@ impl AudioRuntime {
                 permit
             }
         };
-        self.inner.counts.active.fetch_add(1, Ordering::SeqCst);
+        let active = self.inner.counts.start();
         let control = Arc::new(RequestControl {
             cancelled: AtomicBool::new(false),
             started: Instant::now(),
@@ -649,7 +668,7 @@ impl AudioRuntime {
             terminal,
             playback: playback.clone(),
             _permit: permit,
-            _active: Active(self.inner.counts.clone()),
+            _active: active,
             _input: input,
             _lease: lease,
         };
@@ -1019,6 +1038,19 @@ mod tests {
             output.next().await,
             Err(AudioExecutionError::Timeout("execution"))
         ));
+    }
+    #[tokio::test]
+    async fn a_started_request_wakes_the_metrics_when_it_is_counted() {
+        let counts = Arc::new(Counts::default());
+        let waker = Arc::new(Notify::new());
+        counts.request_waker.set(waker.clone()).unwrap();
+        let active = counts.start();
+        tokio::time::timeout(Duration::from_millis(50), waker.notified())
+            .await
+            .expect("woken");
+        assert_eq!(counts.active_and_queued(), (1, 0));
+        drop(active);
+        assert_eq!(counts.active_and_queued(), (0, 0));
     }
     #[test]
     fn dropping_consumer_cancels_its_worker() {
