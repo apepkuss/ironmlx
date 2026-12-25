@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Text generation waits below this much audio ahead of playback ...
@@ -106,6 +106,51 @@ impl PlaybackProducer {
     /// so that nothing has to make way for it.
     pub(crate) fn set_blocked(&self, blocked: bool) {
         self.update(|playback| playback.blocked = blocked);
+    }
+
+    /// The next part of one speech starts. Each part may take a moment to
+    /// its first audio, so it gets the whole allowance again.
+    fn resume(&self) {
+        self.update(|playback| {
+            playback.blocked = false;
+            playback.starved = Duration::ZERO;
+        });
+    }
+}
+
+/// One playback that consecutive audio requests produce together: audio that
+/// is still to be played when a part ends counts for the next part, and
+/// nothing makes way between parts.
+#[derive(Clone)]
+pub struct SpeechPlayback(Arc<PlaybackProducer>);
+
+impl SpeechPlayback {
+    pub fn begin() -> Self {
+        let producer = PlaybackProducer::begin();
+        producer.set_blocked(true);
+        Self(Arc::new(producer))
+    }
+
+    pub(crate) fn part(&self) -> SpeechPart {
+        self.0.resume();
+        SpeechPart(self.0.clone())
+    }
+}
+
+/// The running part of a [`SpeechPlayback`]; dropping it ends the part.
+pub(crate) struct SpeechPart(Arc<PlaybackProducer>);
+
+impl std::ops::Deref for SpeechPart {
+    type Target = PlaybackProducer;
+
+    fn deref(&self) -> &PlaybackProducer {
+        &self.0
+    }
+}
+
+impl Drop for SpeechPart {
+    fn drop(&mut self) {
+        self.0.set_blocked(true);
     }
 }
 
@@ -284,6 +329,30 @@ mod tests {
         playback.waited(start + 20 * MS, start + 21 * MS);
         assert_eq!(playback.starved, 13 * MS);
         assert_eq!(playback.yielded, 13 * MS);
+    }
+
+    #[test]
+    #[serial_test::serial(playback_priority)]
+    fn parts_of_a_speech_share_its_playback() {
+        let state = |speech: &SpeechPlayback, now| {
+            let playbacks = playbacks();
+            let playback = playbacks.iter().find(|p| p.id == speech.0 .0).unwrap();
+            (playback.needs_gpu(now, LOW), playback.starved)
+        };
+        let speech = SpeechPlayback::begin();
+        let now = Instant::now();
+        assert!(!state(&speech, now).0, "no part runs yet");
+        let part = speech.part();
+        assert!(state(&speech, now).0);
+        part.produced(Duration::from_secs(5));
+        part.update(|playback| playback.starved = STARVED_LIMIT);
+        drop(part);
+        let part = speech.part();
+        // The next part starts with 5 s of audio in hand and its own allowance.
+        assert_eq!(state(&speech, now), (false, Duration::ZERO));
+        assert!(state(&speech, now + Duration::from_secs(6)).0);
+        drop(part);
+        assert!(!state(&speech, now + Duration::from_secs(6)).0);
     }
 
     #[test]

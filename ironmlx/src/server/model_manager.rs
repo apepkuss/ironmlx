@@ -637,6 +637,19 @@ async fn app_speech_handler(
     super::audio::speech_with_pool(manager.pool, voices, request).await
 }
 
+async fn app_speech_stream_handler(
+    State(manager): State<ModelManager>,
+    voices: Extension<super::voices::VoiceStore>,
+    voice: axum::extract::Path<String>,
+    parameters: Result<
+        axum::extract::Query<super::audio::elevenlabs::Parameters>,
+        axum::extract::rejection::QueryRejection,
+    >,
+    upgrade: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    super::audio::elevenlabs::with_pool(manager.pool, voices, voice, parameters, upgrade)
+}
+
 async fn app_systemone_handler(
     State(manager): State<ModelManager>,
     body: std::result::Result<
@@ -728,6 +741,10 @@ fn app_router(manager: ModelManager, voices: super::voices::VoiceStore) -> Route
 fn model_routes(manager: ModelManager, voices: super::voices::VoiceStore) -> Router {
     Router::new()
         .route("/v1/audio/speech", post(app_speech_handler))
+        .route(
+            "/v1/text-to-speech/:voice_id/stream-input",
+            get(app_speech_stream_handler),
+        )
         .route("/v1/realtime", get(app_realtime_handler))
         .route("/v1/realtime/calls", post(app_webrtc_handler))
         .route(

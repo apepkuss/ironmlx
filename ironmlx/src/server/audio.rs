@@ -1,4 +1,6 @@
 //! Strict speech transport over the native audio execution lane.
+pub(super) mod elevenlabs;
+
 use super::api_error::{ApiError, ApiProtocol};
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -13,8 +15,9 @@ use ironmlx_audio::{
 use ironmlx_runtime::core::{
     audio_execution::{
         speech_request, AudioExecutionError, AudioOutput, AudioOutputChunk, AudioResponse,
+        AudioRuntime,
     },
-    engine_pool::{EnginePoolState, EngineVariant},
+    engine_pool::{EngineLease, EnginePoolState, EngineVariant},
     process_memory::{global_process_memory_governor, MemoryReservation},
 };
 use serde::Deserialize;
@@ -83,6 +86,25 @@ impl SpeechRequest {
                 "model and input must be nonempty",
             )));
         }
+        self.validate_voice()?;
+        if self.input.len() > 65536 {
+            return Err(Box::new(ApiError::from_status(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "audio_input_too_large",
+                "input exceeds 65536 UTF-8 bytes",
+            )));
+        }
+        if !matches!(
+            (self.stream, self.response_format.as_str()),
+            (false, "wav") | (true, "pcm")
+        ) {
+            return Err(Box::new(ApiError::invalid_request("unsupported_audio_response", "use response_format wav for complete output, or stream true with response_format pcm")));
+        }
+        Ok(())
+    }
+
+    /// Everything but the text and the output format.
+    fn validate_voice(&self) -> Result<(), Box<ApiError>> {
         let has_reference = self
             .ref_audio
             .as_ref()
@@ -128,19 +150,6 @@ impl SpeechRequest {
                 "invalid_audio_request",
                 "invalid Breeze generation parameters",
             )));
-        }
-        if self.input.len() > 65536 {
-            return Err(Box::new(ApiError::from_status(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "audio_input_too_large",
-                "input exceeds 65536 UTF-8 bytes",
-            )));
-        }
-        if !matches!(
-            (self.stream, self.response_format.as_str()),
-            (false, "wav") | (true, "pcm")
-        ) {
-            return Err(Box::new(ApiError::invalid_request("unsupported_audio_response", "use response_format wav for complete output, or stream true with response_format pcm")));
         }
         Ok(())
     }
@@ -232,11 +241,12 @@ pub(super) async fn speech_with_pool(
     response
 }
 
-async fn execute(
-    pool: EnginePoolState,
-    voices: super::voices::VoiceStore,
-    request: Request,
-) -> Result<Response, ApiError> {
+struct Admission {
+    slot: tokio::sync::OwnedSemaphorePermit,
+    input_memory: MemoryReservation,
+}
+
+fn admit() -> Result<Admission, Box<ApiError>> {
     // Admission and governor reservation precede reading any body bytes. The
     // common middleware delegates this route's bounded read here.
     let slot = input_slots().try_acquire_owned().map_err(|_| {
@@ -250,6 +260,15 @@ async fn execute(
     let input_memory = governor
         .try_reserve(INPUT_RESERVATION, "audio input")
         .map_err(|e| runtime_error(e.into()))?;
+    Ok(Admission { slot, input_memory })
+}
+
+async fn execute(
+    pool: EnginePoolState,
+    voices: super::voices::VoiceStore,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let admission = admit().map_err(|error| *error)?;
     if !request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -278,6 +297,90 @@ async fn execute(
             "The request body exceeds 32 MiB",
         )
     })?;
+    let Prepared {
+        runtime,
+        lease,
+        input_memory,
+        request,
+        stream,
+    } = prepare(pool, voices, admission, move || {
+        let req: SpeechRequest = serde_json::from_slice(&bytes)
+            .map_err(|e| ApiError::invalid_request("invalid_json", e.to_string()))?;
+        req.validate()?;
+        Ok(req)
+    })
+    .await?;
+    let format = runtime.output_format();
+    let granularity = runtime.streaming_granularity();
+    let mut output = runtime
+        .submit(request, input_memory, lease)
+        .await
+        .map_err(runtime_error)?;
+    if stream {
+        let first = match output.next().await.map_err(runtime_error)? {
+            Some(AudioOutput::Chunk(chunk)) => encode_chunk(chunk).map_err(model_error)?,
+            _ => {
+                return Err(ApiError::internal(
+                    "empty_audio_output",
+                    "Model finished without playable audio",
+                ))
+            }
+        };
+        let chunks = futures::stream::unfold(
+            (Some(first), output, false),
+            |(first, mut output, done)| async move {
+                if done {
+                    return None;
+                }
+                if let Some(first) = first {
+                    return Some((Ok::<Bytes, std::io::Error>(first), (None, output, false)));
+                }
+                match output.next().await {
+                    Ok(Some(AudioOutput::Chunk(chunk))) => match encode_chunk(chunk) {
+                        Ok(bytes) => Some((Ok(bytes), (None, output, false))),
+                        Err(error) => Some((
+                            Err(std::io::Error::other(error.to_string())),
+                            (None, output, true),
+                        )),
+                    },
+                    Ok(Some(AudioOutput::Finished(_))) => None,
+                    Ok(None) => Some((
+                        Err(std::io::Error::other("missing audio completion")),
+                        (None, output, true),
+                    )),
+                    Err(error) => Some((
+                        Err(std::io::Error::other(error.to_string())),
+                        (None, output, true),
+                    )),
+                }
+            },
+        );
+        Ok(audio_headers(
+            Response::new(Body::from_stream(chunks)),
+            true,
+            format,
+            granularity,
+        ))
+    } else {
+        collect_wav(output, format).await
+    }
+}
+
+struct Prepared {
+    runtime: AudioRuntime,
+    lease: EngineLease,
+    input_memory: MemoryReservation,
+    request: ironmlx_audio::TtsRequest,
+    stream: bool,
+}
+
+/// Parse and check a request, decode its reference voice and load the model.
+async fn prepare(
+    pool: EnginePoolState,
+    voices: super::voices::VoiceStore,
+    Admission { slot, input_memory }: Admission,
+    parse: impl FnOnce() -> Result<SpeechRequest, Box<ApiError>> + Send + 'static,
+) -> Result<Prepared, ApiError> {
     let permit = tokio::time::timeout(Duration::from_secs(60), input_execution().acquire_owned())
         .await
         .map_err(|_| runtime_error(AudioExecutionError::Timeout("input queue")))?
@@ -285,10 +388,7 @@ async fn execute(
     // CPU parsing owns the admission and memory guards even when the HTTP
     // future is dropped. Queued async acquisition above is cancel-safe.
     let (req, slot, permit, input_memory) = tokio::task::spawn_blocking(move || {
-        let req: SpeechRequest = serde_json::from_slice(&bytes)
-            .map_err(|e| ApiError::invalid_request("invalid_json", e.to_string()))?;
-        req.validate()?;
-        Ok::<_, Box<ApiError>>((req, slot, permit, input_memory))
+        Ok::<_, Box<ApiError>>((parse()?, slot, permit, input_memory))
     })
     .await
     .map_err(|_| ApiError::internal("audio_input_failed", "Input worker failed"))?
@@ -363,6 +463,34 @@ async fn execute(
             "The selected model is not an audio model",
         ));
     }
+    let (runtime, lease) = resolve(pool, model).await?;
+    if runtime.is_breeze() {
+        if !request.reference.samples.is_empty() && options.ref_text.is_none() {
+            return Err(ApiError::invalid_request(
+                "invalid_audio_reference",
+                "Breeze voice cloning requires ref_text matching the complete reference audio",
+            ));
+        }
+        request.breeze = Some(options);
+    } else if has_breeze_options || request.reference.samples.is_empty() {
+        return Err(ApiError::invalid_request(
+            "invalid_audio_request",
+            "Breeze parameters require a Breeze TTS model",
+        ));
+    }
+    Ok(Prepared {
+        runtime,
+        lease,
+        input_memory,
+        request,
+        stream,
+    })
+}
+
+async fn resolve(
+    pool: EnginePoolState,
+    model: String,
+) -> Result<(AudioRuntime, EngineLease), ApiError> {
     // Detached load survives disconnect/timeout, keeping EnginePool's load gate,
     // snapshot lease and reservation alive until the loader actually exits.
     let load = tokio::spawn(async move { pool.resolve_engine(Some(&model)).await });
@@ -397,74 +525,7 @@ async fn execute(
         ));
     };
     let runtime = runtime.clone();
-    if runtime.is_breeze() {
-        if !request.reference.samples.is_empty() && options.ref_text.is_none() {
-            return Err(ApiError::invalid_request(
-                "invalid_audio_reference",
-                "Breeze voice cloning requires ref_text matching the complete reference audio",
-            ));
-        }
-        request.breeze = Some(options);
-    } else if has_breeze_options || request.reference.samples.is_empty() {
-        return Err(ApiError::invalid_request(
-            "invalid_audio_request",
-            "Breeze parameters require a Breeze TTS model",
-        ));
-    }
-    let format = runtime.output_format();
-    let granularity = runtime.streaming_granularity();
-    let mut output = runtime
-        .submit(request, input_memory, lease)
-        .await
-        .map_err(runtime_error)?;
-    if stream {
-        let first = match output.next().await.map_err(runtime_error)? {
-            Some(AudioOutput::Chunk(chunk)) => encode_chunk(chunk).map_err(model_error)?,
-            _ => {
-                return Err(ApiError::internal(
-                    "empty_audio_output",
-                    "Model finished without playable audio",
-                ))
-            }
-        };
-        let chunks = futures::stream::unfold(
-            (Some(first), output, false),
-            |(first, mut output, done)| async move {
-                if done {
-                    return None;
-                }
-                if let Some(first) = first {
-                    return Some((Ok::<Bytes, std::io::Error>(first), (None, output, false)));
-                }
-                match output.next().await {
-                    Ok(Some(AudioOutput::Chunk(chunk))) => match encode_chunk(chunk) {
-                        Ok(bytes) => Some((Ok(bytes), (None, output, false))),
-                        Err(error) => Some((
-                            Err(std::io::Error::other(error.to_string())),
-                            (None, output, true),
-                        )),
-                    },
-                    Ok(Some(AudioOutput::Finished(_))) => None,
-                    Ok(None) => Some((
-                        Err(std::io::Error::other("missing audio completion")),
-                        (None, output, true),
-                    )),
-                    Err(error) => Some((
-                        Err(std::io::Error::other(error.to_string())),
-                        (None, output, true),
-                    )),
-                }
-            },
-        );
-        Ok(audio_headers(
-            Response::new(Body::from_stream(chunks)),
-            true,
-            format,
-            granularity,
-        ))
-    } else {
-        collect_wav(output, format).await
-    }
+    Ok((runtime, lease))
 }
 
 /// Bytes retains the reservation through hyper's consumption, cloning and drop.

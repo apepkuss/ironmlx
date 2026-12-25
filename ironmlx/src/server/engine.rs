@@ -406,6 +406,10 @@ pub(crate) fn engine_pool_router() -> Router<EnginePoolState> {
         .route("/v1/images/edits", post(openai_images_edits))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/audio/speech", post(super::audio::speech))
+        .route(
+            "/v1/text-to-speech/:voice_id/stream-input",
+            get(super::audio::elevenlabs::stream_input),
+        )
         .route("/v1/realtime", get(super::realtime::realtime))
         .route("/v1/realtime/calls", post(super::webrtc::create))
         .route(

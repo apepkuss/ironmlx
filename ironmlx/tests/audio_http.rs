@@ -898,6 +898,118 @@ async fn real_indextts_manifest_preload_and_registration_validation() {
     eprintln!("Strict language-model type and audio-override registration validation passed");
 }
 
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn text_stream(server: &Server, voice: &str, query: &str) -> Socket {
+    let base = server.base.replacen("http:", "ws:", 1);
+    let url = format!("{base}/v1/text-to-speech/{voice}/stream-input?{query}");
+    tokio_tungstenite::connect_async(url).await.unwrap().0
+}
+
+async fn send_text(ws: &mut Socket, message: Value) {
+    use futures::SinkExt;
+    let message = tokio_tungstenite::tungstenite::Message::Text(message.to_string());
+    ws.send(message).await.unwrap();
+}
+
+/// The next event, or the code the server closed the connection with.
+async fn next_event(ws: &mut Socket) -> Result<Value, u16> {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    match ws.next().await.unwrap().unwrap() {
+        Message::Text(text) => Ok(serde_json::from_str(&text).unwrap()),
+        Message::Close(frame) => Err(frame.unwrap().code.into()),
+        other => panic!("unexpected message: {other:?}"),
+    }
+}
+
+async fn rest_of_audio(ws: &mut Socket) -> Vec<u8> {
+    let mut pcm = Vec::new();
+    loop {
+        let event = next_event(ws).await.unwrap();
+        if event["isFinal"] == true {
+            assert!(event["audio"].is_null());
+            assert_eq!(next_event(ws).await, Err(1000));
+            return pcm;
+        }
+        pcm.extend(audio_of(&event));
+    }
+}
+
+fn audio_of(event: &Value) -> Vec<u8> {
+    let audio = event["audio"].as_str().unwrap_or_else(|| panic!("{event}"));
+    base64::engine::general_purpose::STANDARD
+        .decode(audio)
+        .unwrap()
+}
+
+/// A client must be able to hear sentence one before it knows sentence two.
+async fn assert_text_stream(server: &Server) {
+    const QUERY: &str = "model_id=breeze&output_format=pcm_24000&seed=17";
+    const VOICE: &str = "breeze-reference";
+    let init = || json!({"text":" ", "voice_settings":null, "try_trigger_generation":true});
+
+    let mut ws = text_stream(server, VOICE, QUERY).await;
+    send_text(&mut ws, init()).await;
+    for text in ["Welcome ", "back! "] {
+        send_text(&mut ws, json!({"text":text, "try_trigger_generation":true})).await;
+    }
+    let first = audio_of(&next_event(&mut ws).await.unwrap());
+    assert!(!first.is_empty());
+    // An open connection between two sentences must not occupy the model.
+    let other = json!({"model":"breeze", "input":"Welcome back!", "voice":VOICE, "response_format":"pcm", "stream":true, "seed":17});
+    let other = server.post("/v1/audio/speech", &other).await;
+    assert_eq!(other.status(), 200);
+    let other = other.bytes().await.unwrap();
+    send_text(&mut ws, json!({"text":"It is nice to hear from you"})).await;
+    send_text(&mut ws, json!({"text":" ", "flush":true})).await;
+    send_text(&mut ws, json!({"text":""})).await;
+    let mut pcm = first;
+    pcm.extend(rest_of_audio(&mut ws).await);
+    // The same voice, seed and sentence give the same audio as the HTTP
+    // endpoint, apart from the 5 ms fade where the next sentence joins.
+    let same = other.len() - 240;
+    assert_eq!(pcm[..same], other[..same]);
+    assert!(pcm.len() > other.len() + 24_000);
+
+    // Text that is left when the client falls silent is spoken.
+    let mut ws = text_stream(server, VOICE, &format!("{QUERY}&inactivity_timeout=1")).await;
+    send_text(&mut ws, json!({"text":"Welcome back"})).await;
+    assert!(!rest_of_audio(&mut ws).await.is_empty());
+
+    let long = "word ".repeat(20_000);
+    for (voice, query, message, code) in [
+        ("missing", QUERY, init(), "voice_not_found"),
+        (
+            VOICE,
+            "model_id=breeze&output_format=pcm_16000",
+            init(),
+            "invalid_speech_stream",
+        ),
+        (VOICE, QUERY, json!({"flush":true}), "invalid_speech_stream"),
+        (VOICE, QUERY, json!({"text":long}), "invalid_speech_stream"),
+    ] {
+        let mut ws = text_stream(server, voice, query).await;
+        send_text(&mut ws, message).await;
+        let event = next_event(&mut ws).await.unwrap();
+        assert_eq!(event["error"], code, "{event}");
+        assert!(event["message"].is_string());
+        assert_eq!(next_event(&mut ws).await, Err(1008));
+    }
+    let base = server.base.replacen("http:", "ws:", 1);
+    let mp3 = format!("{base}/v1/text-to-speech/{VOICE}/stream-input?model_id=breeze");
+    let error = tokio_tungstenite::connect_async(mp3).await.unwrap_err();
+    assert!(error.to_string().contains("400"), "{error}");
+
+    // Leaving in the middle of a sentence frees the model.
+    let mut ws = text_stream(server, VOICE, QUERY).await;
+    send_text(&mut ws, json!({"text":"Please continue speaking clearly and naturally while the client disconnects. "})).await;
+    next_event(&mut ws).await.unwrap();
+    drop(ws);
+    server.idle("breeze").await;
+}
+
 /// Run once per BF16/MXFP8 snapshot with IRONMLX_BREEZE_SNAPSHOT.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires complete local Breeze snapshot and native GPU inference"]
@@ -957,6 +1069,9 @@ async fn real_breeze_design_clone_stream_cancel_and_reload() {
     let cloned = response.bytes().await.unwrap();
     assert_eq!(status, 200, "clone: {}", String::from_utf8_lossy(&cloned));
     assert!(cloned.len() > 44 && &cloned[..4] == b"RIFF");
+    tokio::time::timeout(Duration::from_secs(120), assert_text_stream(&server))
+        .await
+        .expect("text stream timed out");
     design["stream"] = json!(true);
     design["response_format"] = json!("pcm");
     let response = server.post("/v1/audio/speech", &design).await;

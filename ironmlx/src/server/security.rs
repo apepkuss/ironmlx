@@ -208,23 +208,18 @@ async fn authenticate_lan(
     {
         return super::webrtc::preflight(&request);
     }
-    let Some(value) = request.headers().get(header::AUTHORIZATION) else {
-        return protocol_error_response(
-            StatusCode::UNAUTHORIZED,
-            "auth_invalid",
-            "A valid Bearer API key is required.",
-            protocol,
-        );
+    let headers = request.headers();
+    let text = |value: &axum::http::HeaderValue| value.to_str().ok().map(str::to_owned);
+    let bearer = headers.get(header::AUTHORIZATION).map(|value| {
+        text(value).and_then(|value| value.strip_prefix("Bearer ").map(str::to_owned))
+    });
+    // ElevenLabs clients send the same key in a header of their own.
+    let own = || {
+        super::audio::elevenlabs::is_stream_input(request.uri().path())
+            .then(|| headers.get("xi-api-key").and_then(text))
+            .flatten()
     };
-    let Ok(value) = value.to_str() else {
-        return protocol_error_response(
-            StatusCode::UNAUTHORIZED,
-            "auth_invalid",
-            "A valid Bearer API key is required.",
-            protocol,
-        );
-    };
-    let Some(api_key) = value.strip_prefix("Bearer ") else {
+    let Some(api_key) = bearer.unwrap_or_else(own) else {
         return protocol_error_response(
             StatusCode::UNAUTHORIZED,
             "auth_invalid",
@@ -578,6 +573,42 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_elevenlabs_key_header_opens_the_speech_stream_only() {
+        const STREAM: &str = "/v1/text-to-speech/narrator/stream-input";
+        let router = lan_api_router(
+            Router::new()
+                .route(
+                    "/v1/text-to-speech/:id/stream-input",
+                    get(|| async { "ok" }),
+                )
+                .route("/v1/models", get(|| async { "ok" })),
+            Sha256::digest(b"imx_correct").into(),
+        );
+        for (path, name, value, status) in [
+            (STREAM, "xi-api-key", "imx_correct", StatusCode::OK),
+            (
+                STREAM,
+                "authorization",
+                "Bearer imx_correct",
+                StatusCode::OK,
+            ),
+            (STREAM, "xi-api-key", "imx_wrong", StatusCode::UNAUTHORIZED),
+            (STREAM, "x-other", "imx_correct", StatusCode::UNAUTHORIZED),
+            (
+                "/v1/models",
+                "xi-api-key",
+                "imx_correct",
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let request = Request::builder().uri(path).header(name, value);
+            let request = request.body(Body::empty()).unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{path} {name}");
         }
     }
 

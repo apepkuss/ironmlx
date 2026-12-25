@@ -1,5 +1,6 @@
 //! Bounded, worker-local audio execution sharing the process memory governor.
 //! Only owned host PCM crosses the worker boundary; model/session objects never do.
+pub use super::playback_priority::SpeechPlayback;
 use super::{
     engine_pool::EngineLease,
     process_memory::{global_process_memory_governor, MemoryReservation},
@@ -276,6 +277,7 @@ impl Drop for Active {
 
 struct Job {
     request: TtsRequest,
+    playback: SpeechPlayback,
     control: Arc<RequestControl>,
     tx: mpsc::Sender<AudioOutputChunk>,
     terminal: oneshot::Sender<AudioExecutionResult<TtsSummary>>,
@@ -585,6 +587,18 @@ impl AudioRuntime {
         input: MemoryReservation,
         lease: EngineLease,
     ) -> AudioExecutionResult<AudioResponse> {
+        self.submit_part(request, input, lease, &SpeechPlayback::begin())
+            .await
+    }
+
+    /// Submit one part of a speech whose parts are played back to back.
+    pub async fn submit_part(
+        &self,
+        request: TtsRequest,
+        input: MemoryReservation,
+        lease: EngineLease,
+        playback: &SpeechPlayback,
+    ) -> AudioExecutionResult<AudioResponse> {
         match lease.engine() {
             super::engine_pool::EngineVariant::Audio(runtime)
                 if Arc::ptr_eq(&runtime.inner, &self.inner) => {}
@@ -633,6 +647,7 @@ impl AudioRuntime {
             control,
             tx,
             terminal,
+            playback: playback.clone(),
             _permit: permit,
             _active: Active(self.inner.counts.clone()),
             _input: input,
@@ -654,6 +669,7 @@ fn run_job(model: &mut dyn TtsModel, job: Job) {
         control,
         tx,
         terminal,
+        playback,
         _permit,
         _active,
         _input,
@@ -669,7 +685,7 @@ fn run_job(model: &mut dyn TtsModel, job: Job) {
         Ok(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> AudioExecutionResult<TtsSummary> {
                 control.status()?;
-                let playback = super::playback_priority::PlaybackProducer::begin();
+                let playback = playback.part();
                 let mut session = model.start(request, control.as_ref())?;
                 let mut frames = 0u64;
                 loop {

@@ -316,6 +316,9 @@ impl ApiError {
         .expect("API error envelope is serializable")
     }
 
+    pub(crate) fn status(&self) -> StatusCode {
+        self.status
+    }
     pub(crate) fn code(&self) -> &'static str {
         self.code
     }
