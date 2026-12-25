@@ -2142,25 +2142,11 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         previousConfig: AppConfig,
         callback: ModelOperationCallback
     ) {
-        let previousParameters = parameterStore.parameters(for: model)
-        do {
-            try parameterStore.recordDFlash2LoadPreference(
-                modelID: model,
-                enabled: false,
-                dflash2ModelID: nil
-            )
-        } catch {
-            deliverModelOperationResult(
-                error: error.localizedDescription,
-                code: DashboardErrorClassifier.code(for: error),
-                callback: callback
-            )
-            return
-        }
+        // Leaving the loaded list is enough to end DFlash2 mode. The saved setting
+        // stays, so the next load uses DFlash2 again.
         var ordinaryConfig = previousConfig
         ordinaryConfig.recordUnloadedModel(model)
         guard configStore.save(ordinaryConfig) else {
-            try? parameterStore.replaceParameters(for: model, with: previousParameters)
             deliverModelOperationResult(
                 error: "DFlash2 unload configuration could not be persisted.",
                 code: "settings_persist_failed",
@@ -2181,7 +2167,6 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                 return
             }
             _ = self.configStore.save(previousConfig)
-            try? self.parameterStore.replaceParameters(for: model, with: previousParameters)
             await MainActor.run {
                 self.backend.refreshConfirmedSnapshot()
             }

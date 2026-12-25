@@ -474,6 +474,43 @@ import WebKit
 }
 
 @MainActor
+@Test func unloadingTheDFlash2ModelKeepsItsDFlash2Setting() async throws {
+    let targetID = "mlx-community/Qwen3.8-27B-4bit"
+    let draftID = "z-lab/Qwen3.8-27B-DFlash2"
+    let root = try dashboardDFlash2ModelRoot(targetID: targetID, draftID: draftID)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let configStore = AppConfigStore(url: root.appendingPathComponent("app_config.json"))
+    configStore.save(AppConfig(defaultModel: targetID, loadedModels: [targetID]))
+    let parameterStore = ModelParameterStore(url: root.appendingPathComponent("model_params.json"))
+    try parameterStore.save(ModelParameters(modelID: targetID, dflash2Enabled: true, dflash2ModelID: draftID))
+    let backend = TestRuntimeBackend(state: .running, isRunning: true)
+    let webView = CapturingDashboardWebView()
+    let bridge = DashboardBridge(
+        webView: webView,
+        configStore: configStore,
+        backend: backend,
+        scanner: LocalModelScanner(rootURL: root),
+        parameterStore: parameterStore,
+        notificationCenter: NotificationCenter(),
+        modelStatusClientFactory: { _, _ in OrdinaryDashboardModelStatusClient(modelID: targetID) }
+    )
+
+    bridge.userContentController(
+        WKUserContentController(),
+        didReceive: DashboardTestMessage(name: "unloadModel", body: targetID)
+    )
+
+    let result = try #require(await webView.script(containing: "onModelUnloaded("))
+    #expect(result.contains(#"\"success\":true"#))
+    #expect(backend.calls.contains("restart:\(BackendStopIntent.plannedRestart.rawValue)"))
+    let parameters = parameterStore.parameters(for: targetID)
+    #expect(parameters?.dflash2Enabled == true)
+    #expect(parameters?.dflash2ModelID == draftID)
+    // Unloaded, the setting must not bring the DFlash2 server back at launch.
+    #expect(configStore.load().configuredDFlash2Target(parameterStore: parameterStore) == nil)
+}
+
+@MainActor
 @Test func dashboardScannedModelsExposeQuantizationAndReadiness() async throws {
     let root = try dashboardBridgeNotificationModelRoot(
         repoID: "mlx-community/Affine-6bit",
@@ -1345,6 +1382,20 @@ private struct DFlash2HealthDashboardModelStatusClient: DashboardModelStatusFetc
     func fetchHealthz() async throws -> HealthzSnapshot {
         health
     }
+}
+
+private final class DashboardTestMessage: WKScriptMessage {
+    private let testName: String
+    private let testBody: Any
+
+    init(name: String, body: Any) {
+        testName = name
+        testBody = body
+        super.init()
+    }
+
+    override var name: String { testName }
+    override var body: Any { testBody }
 }
 
 @MainActor
