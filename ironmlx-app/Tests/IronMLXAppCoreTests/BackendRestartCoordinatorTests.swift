@@ -524,6 +524,61 @@ func restartNeverPromotesAudioOrEmbeddingToGenerationDefault(runtimeKind: String
     #expect(loaderCalls.isEmpty, "\(loaderCalls)")
 }
 
+@Test @MainActor func restoreBesideDFlash2LoadsOnlyTheModelsThatRunBesideIt() async throws {
+    let (root, _) = try restartModelRoot(repoID: "mlx-community/Tiny-4bit")
+    let speechID = "mlx-community/Qwen3-ASR-0.6B-8bit"
+    let speech = try writeVerifiedTestSnapshot(
+        root: root,
+        repoID: speechID,
+        files: [
+            "config.json": try JSONSerialization.data(withJSONObject: asrConfig(large: false)),
+            "tokenizer_config.json": Data("{}".utf8),
+            "preprocessor_config.json": Data("{}".utf8),
+            "vocab.json": Data("{}".utf8),
+            "merges.txt": Data("#version: 0.2".utf8),
+            "model.safetensors": Data("weights".utf8),
+        ]
+    )
+    let scanner = LocalModelScanner(rootURL: root)
+    let parameterStore = ModelParameterStore(url: root.appendingPathComponent("model_params.json"))
+    var snapshot = BackendRecoverySnapshot.capture(
+        config: AppConfig(
+            port: 9068,
+            defaultModel: "mlx-community/Target",
+            loadedModels: ["mlx-community/Target", speechID, "mlx-community/Tiny-4bit"],
+            pinnedModels: [speechID]
+        ),
+        scanner: scanner,
+        parameterStore: parameterStore
+    )
+    snapshot.models[0].dflash2ModelDir = "/draft"
+
+    func restore(using loader: FakeRestartModelLoader) async -> BackendRestartResult {
+        await BackendRestartCoordinator(
+            scanner: scanner,
+            parameterStore: parameterStore,
+            clientFactory: { _, _ in loader }
+        ).restore(snapshot, launchID: nil, launchServesDFlash2: true)
+    }
+
+    let loader = FakeRestartModelLoader()
+    let result = await restore(using: loader)
+    #expect(result.success)
+    #expect(result.status == "dflash2_model_loaded")
+    #expect(result.model == "mlx-community/Target")
+    #expect(result.loadedModels == ["mlx-community/Target", speechID])
+    let calls = await loader.calls
+    #expect(calls.count == 2, "\(calls)")
+    #expect(calls.first?.hasPrefix("register:\(speechID):\(speech.path):false:") == true, "\(calls)")
+    #expect(calls.last?.hasPrefix("load:\(speechID):\(speech.path):false:") == true, "\(calls)")
+
+    // The target keeps running when a model beside it fails to load.
+    let failed = await restore(using: FakeRestartModelLoader(loadError: URLError(.badServerResponse)))
+    #expect(!failed.success)
+    #expect(failed.loadedModels == ["mlx-community/Target"])
+    #expect(failed.failedModels == [speechID])
+}
+
 @Test @MainActor func restartUsesFirstConfirmedModelAsDefaultWhenNoPreferenceExists() async throws {
     let (root, snapshot) = try restartModelRoot(repoID: "mlx-community/Tiny-4bit")
     let loader = FakeRestartModelLoader()

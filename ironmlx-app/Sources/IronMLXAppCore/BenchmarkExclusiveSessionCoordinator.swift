@@ -16,6 +16,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
         try ensureIdle(health)
 
         let loadedModels = try await client.fetchLoadedModels()
+        try ensureNoDFlash2(loadedModels)
         let nonTargetModels = loadedModels
             .filter { !$0.pinned && !matches(model: $0, targetModel: targetModel) }
             .map(\.id)
@@ -52,6 +53,7 @@ public actor BenchmarkExclusiveSessionCoordinator {
         try ensureIdle(health)
 
         let loadedModels = try await client.fetchLoadedModels()
+        try ensureNoDFlash2(loadedModels)
         let validatedTargetPath = try await validateModelPath?(targetModel, targetModelPath)
             ?? targetModelPath
         let targetWasPinned = loadedModels.first {
@@ -257,6 +259,14 @@ public actor BenchmarkExclusiveSessionCoordinator {
         )
     }
 
+    /// The DFlash2 model cannot be unloaded or reloaded in place, so a session
+    /// is refused before it unloads the models beside it.
+    private func ensureNoDFlash2(_ models: [BackendLoadedModelInfo]) throws {
+        if models.contains(where: { $0.dflash2?.enabled == true }) {
+            throw BenchmarkExclusiveSessionError.dflash2Running
+        }
+    }
+
     private func ensureIdle(_ health: HealthzSnapshot) throws {
         let active = health.scheduler.bActive
         let queued = health.scheduler.bQueued
@@ -331,6 +341,7 @@ public struct BenchmarkExclusiveRestoreResult: Codable, Equatable, Sendable {
 public enum BenchmarkExclusiveSessionError: LocalizedError, Equatable, Sendable {
     case activeRequests(active: Int, queued: Int)
     case alreadyRunning
+    case dflash2Running
     case notPrepared
 
     public var errorDescription: String? {
@@ -339,6 +350,8 @@ public enum BenchmarkExclusiveSessionError: LocalizedError, Equatable, Sendable 
             return "Benchmark cannot start while requests are running or queued. Active: \(active), queued: \(queued)."
         case .alreadyRunning:
             return "A benchmark session is already running."
+        case .dflash2Running:
+            return "Unload the current DFlash2 model before running a benchmark."
         case .notPrepared:
             return "Benchmark exclusive session has not been prepared."
         }
@@ -350,6 +363,8 @@ public enum BenchmarkExclusiveSessionError: LocalizedError, Equatable, Sendable 
             return "benchmark_active_requests"
         case .alreadyRunning:
             return "benchmark_already_running"
+        case .dflash2Running:
+            return "dflash2_unload_required"
         case .notPrepared:
             return "benchmark_not_prepared"
         }

@@ -20,6 +20,21 @@ import Testing
     }
 }
 
+@Test func benchmarkExclusiveSessionIsRefusedWhileDFlash2Runs() async throws {
+    let client = MockBenchmarkModelClient(
+        health: healthSnapshot(active: 0, queued: 0),
+        loadedModels: [
+            dashboardDFlash2LoadedModel(id: "target"),
+            loadedModel("speech", path: "/models/speech", isDefault: false),
+        ]
+    )
+    let coordinator = BenchmarkExclusiveSessionCoordinator()
+    await #expect(throws: BenchmarkExclusiveSessionError.dflash2Running) {
+        _ = try await coordinator.prepare(client: client, targetModel: "target", targetModelPath: "/models/target")
+    }
+    #expect(Set(try await client.fetchLoadedModels().map(\.id)) == ["target", "speech"])
+}
+
 @Test func benchmarkExclusivePrepareUnloadsNonTargetModelsAndSetsTargetDefault() async throws {
     let client = MockBenchmarkModelClient(
         health: healthSnapshot(active: 0, queued: 0),

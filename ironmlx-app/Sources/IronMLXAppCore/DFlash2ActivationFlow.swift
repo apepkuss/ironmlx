@@ -23,7 +23,7 @@ enum DFlash2AppActivationError: LocalizedError, DashboardErrorCodeProviding {
 }
 
 /// A Dashboard switch to DFlash2: the App config already names the target as
-/// the only loaded model; this verifies the files, stops the backend and
+/// the only generation model; this verifies the files, stops the backend and
 /// starts it in DFlash2 mode, tracked as one load. A failure or a cancel puts
 /// the previous config and parameters back; once the backend was stopped it
 /// restarts with them, so the models loaded before the switch load again.
@@ -64,8 +64,16 @@ struct DFlash2ActivationFlow {
                 await backend.stop(intent: .plannedRestart)
                 try Task.checkCancellation()
                 loadActivity.enterAppStage(ticket, .restartingBackend)
-                let result = await backend.restart(intent: .plannedRestart)
+                var result = await backend.restart(intent: .plannedRestart)
                 try Task.checkCancellation()
+                if !result.success, result.loadedModels.contains(model) {
+                    // The target runs; only a model beside it failed to load,
+                    // which the backend state reports on its own.
+                    IronMLXAppLogger.error(
+                        "DFlash2 model \(model) loaded without \(result.failedModels): \(result.error ?? result.status)"
+                    )
+                    result.success = true
+                }
                 guard result.success else {
                     throw DFlash2AppActivationError.restartFailed(
                         message: result.error ?? "DFlash2 backend restart failed.",

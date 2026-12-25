@@ -271,7 +271,7 @@ public extension AppConfig {
 
     /// The model the backend runs in DFlash2 mode: a loaded model whose
     /// `model_params.json` entry enables DFlash2. The default model plays no
-    /// part. Activation leaves the target as the only loaded model, so several
+    /// part. Activation keeps only models that run beside the target, so several
     /// candidates come only from older or hand-edited files; the earliest in
     /// the persisted load order then wins, so every caller picks the same one.
     func configuredDFlash2Target(parameterStore: ModelParameterStore) -> String? {
@@ -281,6 +281,18 @@ public extension AppConfig {
     func configuredDFlash2Target(isDFlash2Enabled: (String) -> Bool) -> String? {
         // Not `restoredModelReferences`, which moves the default to the front.
         Self.normalizedModelReferences(loadedModels ?? []).first(where: isDFlash2Enabled)
+    }
+
+    /// The pins to record for the backend's list. The DFlash2 model is never
+    /// unloaded on its own, so the backend reports no pin for it and the App
+    /// keeps its own.
+    func pinnedReferences(reportedBy models: [BackendLoadedModelInfo]) -> [String] {
+        let recorded = Set(pinnedModelReferences)
+        return Self.normalizedModelReferences(
+            models
+                .filter { $0.pinned || ($0.dflash2?.enabled == true && recorded.contains($0.id)) }
+                .map(\.id)
+        )
     }
 
     // A status query answered for an older intent must not replace a newer one.

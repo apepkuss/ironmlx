@@ -409,8 +409,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                     if healthz.dflash2?.enabled == true,
                        let target = AppConfig.normalizedModelReference(healthz.model.name),
                        let draft = self.parameterStore.parameters(for: target)?.dflash2ModelID,
-                       !legacy.runtimeModels.isEmpty {
-                        legacy.runtimeModels[0].dflash2DraftModel = draft
+                       let index = legacy.runtimeModels.firstIndex(where: { $0.id == target }) {
+                        legacy.runtimeModels[index].dflash2DraftModel = draft
                     }
                     let json = try Self.jsonString(legacy)
                     await MainActor.run {
@@ -1847,15 +1847,16 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             return
         }
         let config = configStore.load()
-        if configuredDFlash2Target(in: config) != nil {
+        let capabilities = scanner.model(for: model)?.capabilities
+        let besideDFlash2 = configuredDFlash2Target(in: config) != nil
+        if besideDFlash2, capabilities?.runsBesideDFlash2 != true {
             deliverModelOperationResult(
-                error: "Unload the current DFlash2 model before loading another model.",
+                error: "Unload the current DFlash2 model before loading another generation model.",
                 code: "dflash2_unload_required",
                 callback: callback
             )
             return
         }
-        let capabilities = scanner.model(for: model)?.capabilities
         let pinned = config.pinnedModelReferences.contains(model)
         let resolvedModel: String
         do {
@@ -1952,7 +1953,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         }
                     )
                     let loadedModels = try await client.fetchLoadedModels()
-                    let setDefault = !["embedding", "asr", "alignment", "diarization"].contains(capabilities?.runtimeKind ?? "") && Self.shouldSetDefaultWhenLoadingModel(
+                    let setDefault = !besideDFlash2 && !["embedding", "asr", "alignment", "diarization"].contains(capabilities?.runtimeKind ?? "") && Self.shouldSetDefaultWhenLoadingModel(
                         model,
                         config: config,
                         currentLoadedModelCount: loadedModels.count
@@ -2037,11 +2038,13 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             return
         }
         var dflash2Config = previousConfig
+        // The target replaces every other generation model; speech and the other
+        // models that run beside it load again after the restart.
         dflash2Config.loadedModels = [model]
+            + modelsBesideDFlash2(previousConfig.restoredModelReferences, target: model)
         dflash2Config.defaultModel = model
-        dflash2Config.pinnedModels = previousConfig.pinnedModelReferences.contains(model)
-            ? [model]
-            : []
+        dflash2Config.pinnedModels = previousConfig.pinnedModelReferences
+            .filter(dflash2Config.restoredModelReferences.contains)
         guard configStore.save(dflash2Config) else {
             try? parameterStore.replaceParameters(for: model, with: previousParameters)
             deliverModelOperationResult(
@@ -2233,8 +2236,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
-    /// The DFlash2 server hosts a single target and has no model-management
-    /// API, so its pin is App state only: it is persisted with the loaded
+    /// The DFlash2 server never unloads its target on its own and accepts no
+    /// pin for it, so that pin is App state only: it is persisted with the loaded
     /// target, carried by the recovery snapshot, and passed to the engine pool
     /// when DFlash2 is turned off and the target reloads normally.
     private func setDFlash2PinnedModel(_ target: String, pinned: Bool, path: String) {
@@ -2824,8 +2827,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
 
     private func setDefaultModel(_ modelReference: String) {
         let model = modelReference.trimmingCharacters(in: .whitespacesAndNewlines)
-        // A fixed DFlash2 actor serves only its target, so no other model can be
-        // registered as the default while it runs.
+        // The DFlash2 target stays the default while it runs.
         if let target = configuredDFlash2Target(in: configStore.load()) {
             if target != model {
                 sendJavaScript("onDefaultModelRejected(\(Self.jsStringLiteral(target)))")
@@ -2997,8 +2999,9 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         guard previousTarget == model else {
             sendScannedModels()
             // No DFlash2 launch is running, so the draft fields do not matter
-            // to the loaded model, but the other edits must still reach it.
-            return previousTarget != nil
+            // to the loaded model, but the other edits must still reach it, as
+            // must those of a model that runs beside the DFlash2 target.
+            return previousTarget != nil && scanner.model(for: model)?.capabilities?.runsBesideDFlash2 != true
         }
         backend.refreshConfirmedSnapshot()
         Task {
@@ -3232,19 +3235,18 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         var loaded = Set<String>()
         var pinned = Set<String>()
         var mtpEnabled = Set<String>()
-        var dflash2Enabled = Set<String>()
         if let target = configuredDFlash2Target(in: config) {
-            loaded.insert(target)
-            if config.pinnedModelReferences.contains(target) {
-                pinned.insert(target)
+            await syncModelsBesideDFlash2(target: target, config: config)
+            let current = configStore.load()
+            if let target = configuredDFlash2Target(in: current) {
+                return configuredDFlash2State(target: target, config: current)
             }
-            dflash2Enabled.insert(target)
-            return (loaded, pinned, mtpEnabled, dflash2Enabled)
+            return persistedModelState(config: current)
         }
         if canSyncBackendModelState {
             let launchID = backend.currentLaunchID
             let client = modelStatusClientFactory(config.host, config.port)
-            // The DFlash2 server has no model admin routes; its health names the model it serves.
+            // The config does not list the DFlash2 model yet; health names it.
             if backend.launchServesDFlash2 {
                 return await recoverDFlash2ModelState(client: client)
                     ?? persistedModelState(config: config)
@@ -3275,7 +3277,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         mtpEnabled.insert(model.id)
                     }
                 }
-                return (loaded, pinned, mtpEnabled, dflash2Enabled)
+                return (loaded, pinned, mtpEnabled, [])
             } catch {
                 IronMLXAppLogger.error("Failed to fetch loaded models: \(error)")
                 if let recovered = await recoverDFlash2ModelState(client: client) {
@@ -3333,8 +3335,37 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         mtpEnabledModels: Set<String>,
         dflash2EnabledModels: Set<String>
     ) {
-        let pinned = config.pinnedModelReferences.contains(target) ? Set([target]) : Set<String>()
-        return (Set([target]), pinned, [], Set([target]))
+        let loaded = Set([target] + modelsBesideDFlash2(config.restoredModelReferences, target: target))
+        return (loaded, loaded.intersection(config.pinnedModelReferences), [], [target])
+    }
+
+    /// The entries of `references` the backend loads next to the DFlash2 `target`.
+    private func modelsBesideDFlash2(_ references: [String], target: String) -> [String] {
+        references.filter {
+            $0 != target && scanner.model(for: $0)?.capabilities?.runsBesideDFlash2 == true
+        }
+    }
+
+    /// Records the models the running DFlash2 server reports next to `target`,
+    /// so one it unloaded for being idle no longer shows as loaded.
+    private func syncModelsBesideDFlash2(target: String, config: AppConfig) async {
+        guard canSyncBackendModelState, backend.launchServesDFlash2 else {
+            return
+        }
+        let launchID = backend.currentLaunchID
+        do {
+            let models = try await modelStatusClientFactory(config.host, config.port).fetchLoadedModels()
+            guard canSyncBackendModelState,
+                  backend.currentLaunchID == launchID,
+                  config.hasSameModelIntent(as: configStore.load()),
+                  models.contains(where: { $0.id == target && $0.dflash2?.enabled == true })
+            else {
+                return
+            }
+            syncPersistedLoadedModelsIfNeeded(models)
+        } catch {
+            IronMLXAppLogger.error("Failed to fetch the models beside DFlash2: \(error)")
+        }
     }
 
     private func persistedModelState(config: AppConfig) -> (
@@ -3356,8 +3387,8 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             sendModelParameters()
         }
         let backendLoaded = AppConfig.normalizedModelReferences(models.map(\.id))
-        let backendPinned = AppConfig.normalizedModelReferences(models.filter(\.pinned).map(\.id))
         let config = configStore.load()
+        let backendPinned = config.pinnedReferences(reportedBy: models)
         let persistedLoaded = AppConfig.normalizedModelReferences(config.loadedModels ?? [])
         let persistedPinned = config.pinnedModelReferences
         let backendDefault = AppConfig.normalizedModelReference(models.first(where: \.isDefault)?.id)
@@ -3381,11 +3412,13 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
         }
         let loaded = models.map(\.id)
         let backendDefault = models.first(where: \.isDefault)?.id
-        let currentDefault = configStore.load().defaultModelReference
+        let currentConfig = configStore.load()
+        let currentDefault = currentConfig.defaultModelReference
+        let pinned = currentConfig.pinnedReferences(reportedBy: models)
         let defaultModel = backendDefault ?? preferredDefaultModel ?? currentDefault
         updateConfig {
             $0.replaceLoadedModels(loaded, defaultModel: backendDefault)
-            $0.replacePinnedModels(models.filter(\.pinned).map(\.id))
+            $0.replacePinnedModels(pinned)
             if let defaultModel {
                 $0.defaultModel = defaultModel
             }
@@ -3430,11 +3463,17 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                     + "onLocalModelsScanned(\(Self.jsStringLiteral(json)))"
                 self.sendJavaScript(afterScanJavaScript.map { "\(scanJavaScript);\($0)" } ?? scanJavaScript)
             }
-            if self.canSyncBackendModelState,
-               !self.backend.launchServesDFlash2,
-               self.configuredDFlash2Target(in: config) == nil {
+            let servesDFlash2 = self.configuredDFlash2Target(in: config) != nil
+            // While a switch is pending the old launch still runs.
+            if self.canSyncBackendModelState, self.backend.launchServesDFlash2 == servesDFlash2 {
                 let client = BackendAPIClient(host: config.host, port: config.port)
-                await self.registerChangedLocalModels(models, config: config, client: client)
+                await self.registerChangedLocalModels(
+                    servesDFlash2
+                        ? models.filter { $0.capabilities?.runsBesideDFlash2 == true }
+                        : models,
+                    config: config,
+                    client: client
+                )
             }
         }
     }
@@ -3640,8 +3679,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
             loadedModels: { try await client.fetchLoadedModels() })
     }
 
-    /// Exclusive DFlash2 serving exposes health and /v1/models, not daemon admin APIs,
-    /// so its target is confirmed from health instead of the loaded-model list.
+    /// The DFlash2 target is confirmed from health, which reports its draft state.
     static func loadedAgentModel(
         _ modelID: String,
         dflash2Target: String?,

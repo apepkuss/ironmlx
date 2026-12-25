@@ -79,7 +79,7 @@ public struct BackendProcessLaunchPlan: Sendable {
     public var command: String
     public var standardInputData: Data?
     public var logLevel: AppLogLevel
-    /// The process is the DFlash2 server: it serves one target model and has no model admin routes.
+    /// The process is the DFlash2 server: its target model runs for the whole launch, and only models that run beside it load and unload.
     public var servesDFlash2: Bool
 
     public init(

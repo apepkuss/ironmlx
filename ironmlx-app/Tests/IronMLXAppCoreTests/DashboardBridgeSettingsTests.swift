@@ -784,6 +784,83 @@ import WebKit
     withExtendedLifetime(bridge) {}
 }
 
+@MainActor
+@Test func dashboardShowsTheModelsRunningBesideDFlash2() async throws {
+    let targetID = "mlx-community/Qwen3.8-27B-4bit"
+    let draftID = "z-lab/Qwen3.8-27B-DFlash2"
+    let root = try dashboardDFlash2ModelRoot(targetID: targetID, draftID: draftID)
+    for speech in ["org/asr", "org/idle-asr"] {
+        _ = try writeVerifiedTestSnapshot(
+            root: root,
+            repoID: speech,
+            files: [
+                "config.json": Data(
+                    #"{"model_type":"qwen3_asr","architectures":["Qwen3ASRForConditionalGeneration"]}"#.utf8
+                ),
+                "model.safetensors": Data("weights".utf8),
+                "tokenizer.json": Data("{}".utf8),
+                "tokenizer_config.json": Data("{}".utf8),
+                "preprocessor_config.json": Data("{}".utf8),
+            ]
+        )
+    }
+    let configStore = AppConfigStore(url: root.appendingPathComponent("app_config.json"))
+    // The backend unloaded one speech model since the App last asked.
+    configStore.save(AppConfig(
+        defaultModel: targetID,
+        loadedModels: [targetID, "org/asr", "org/idle-asr"],
+        pinnedModels: [targetID]
+    ))
+    let parameterStore = ModelParameterStore(url: root.appendingPathComponent("model_params.json"))
+    try parameterStore.save(ModelParameters(
+        modelID: targetID,
+        dflash2Enabled: true,
+        dflash2ModelID: draftID
+    ))
+    let client = SuspendedDashboardModelStatusClient()
+    let backend = TestRuntimeBackend(state: .running, isRunning: true)
+    backend.launchServesDFlash2 = true
+    let webView = CapturingDashboardWebView()
+    let notificationCenter = NotificationCenter()
+    let bridge = DashboardBridge(
+        webView: webView,
+        configStore: configStore,
+        backend: backend,
+        scanner: LocalModelScanner(rootURL: root),
+        parameterStore: parameterStore,
+        notificationCenter: notificationCenter,
+        modelStatusClientFactory: { _, _ in client }
+    )
+
+    notificationCenter.post(name: .ironMLXLoadedModelsDidChange, object: nil)
+    await client.waitUntilFetchStarted()
+    var speech = dashboardDFlash2LoadedModel(id: "org/asr")
+    speech.dflash2 = nil
+    speech.isDefault = false
+    speech.pinned = true
+    await client.finishLoadedModelFetch(with: [dashboardDFlash2LoadedModel(id: targetID), speech])
+
+    let script = try #require(await webView.script(containing: "onLocalModelsScanned"))
+    let target = try dashboardModel(from: script, id: targetID)
+    #expect(target["loaded"] as? Bool == true)
+    #expect((target["dflash2"] as? [String: Any])?["enabled"] as? Bool == true)
+    #expect(try dashboardModel(from: script, id: "org/asr")["loaded"] as? Bool == true)
+    #expect(try dashboardModel(from: script, id: "org/idle-asr")["loaded"] as? Bool == false)
+    let config = configStore.load()
+    #expect(config.restoredModelReferences == [targetID, "org/asr"])
+    // The backend reports no pin for the DFlash2 model; the App keeps its own.
+    #expect(Set(config.pinnedModelReferences) == [targetID, "org/asr"])
+    #expect(config.defaultModelReference == targetID)
+    #expect(parameterStore.parameters(for: targetID)?.dflash2Enabled == true)
+    withExtendedLifetime(bridge) {}
+}
+
+func dashboardDFlash2LoadedModel(id: String) -> BackendLoadedModelInfo {
+    LegacyHealthAdapter()
+        .legacyStatus(from: dashboardDFlash2HealthSnapshot(modelID: id))
+        .runtimeModels[0]
+}
+
 private actor CountingDFlash2HealthClient: DashboardModelStatusFetching {
     let health: HealthzSnapshot
     private(set) var loadedModelFetches = 0

@@ -311,6 +311,9 @@ public struct BackendLaunchConfiguration: Equatable {
             )
             appendIntegerFlag("--memory-limit-total-gb", options.memoryLimitTotalGB, to: &arguments)
             appendIntegerFlag("--memory-limit-model-gb", options.memoryLimitModelGB, to: &arguments)
+            // These govern the speech and other models that run beside the target.
+            appendIntegerFlag("--max-loaded-models", options.maxLoadedModels, to: &arguments)
+            appendIntegerFlag("--model-ttl-minutes", options.modelTtlMinutes, to: &arguments)
             if let ngramTable = dflash2Runtime.ngramTable {
                 arguments += ["--ngram-table", ngramTable]
             }

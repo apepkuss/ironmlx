@@ -45,7 +45,7 @@ public protocol BackendModelRestoring: Sendable {
     /// Restores `snapshot` into the backend launch `launchID`.
     func restore(_ snapshot: BackendRecoverySnapshot, launchID: UUID?) async -> BackendRestartResult
     /// Restores `snapshot` into the backend launch `launchID`; `launchServesDFlash2` says that
-    /// launch is the DFlash2 server, which has no model admin routes.
+    /// launch is the DFlash2 server, which loads only models that run beside its target.
     func restore(
         _ snapshot: BackendRecoverySnapshot,
         launchID: UUID?,
@@ -157,26 +157,17 @@ public struct BackendRestartCoordinator: Sendable {
     }
 
     /// Registers every local model with the launch `launchID`, then loads the
-    /// snapshot's models. A DFlash2 server launch gets no registrations: it
-    /// serves its one target model and has no model admin routes.
+    /// snapshot's models. A DFlash2 server launch already runs its target, so
+    /// only the models that run beside it are registered and loaded.
     public func restore(
         _ snapshot: BackendRecoverySnapshot,
         launchID: UUID?,
         launchServesDFlash2: Bool
     ) async -> BackendRestartResult {
         let config = snapshot.config
-        // The capture gives a draft only to the target the launch ran, and the
-        // fixed actor loads that target alone; other entries are not served.
-        if let dflash2Model = snapshot.models.first(where: { $0.dflash2ModelDir != nil }) {
-            return BackendRestartResult(
-                success: true,
-                status: "dflash2_model_loaded",
-                port: config.port,
-                model: dflash2Model.id,
-                modelLoaded: true,
-                loadedModels: [dflash2Model.id]
-            )
-        }
+        // The capture gives a draft only to the target the launch ran.
+        let dflash2Target = snapshot.models.first(where: { $0.dflash2ModelDir != nil })?.id
+        let besideDFlash2 = dflash2Target != nil || launchServesDFlash2
         let client = clientFactory(config.host, config.port)
         let pinnedModels = Set(config.pinnedModelReferences)
         let localModels = scanner.scan(
@@ -184,8 +175,10 @@ public struct BackendRestartCoordinator: Sendable {
             pinnedModels: pinnedModels,
             mtpEnabledModels: []
         )
-        let registrationFailures = launchServesDFlash2 ? [] : await LocalModelBackendRegistrar.register(
-            localModels: localModels,
+        let registrationFailures = await LocalModelBackendRegistrar.register(
+            localModels: besideDFlash2
+                ? localModels.filter { $0.capabilities?.runsBesideDFlash2 == true }
+                : localModels,
             defaultModel: config.defaultModelReference,
             scanner: scanner,
             parameterStore: parameterStore,
@@ -202,11 +195,19 @@ public struct BackendRestartCoordinator: Sendable {
                 .filter { recoveryModelIDs.contains($0.model) }
                 .map { ($0.model, $0) }
         )
-        var loadedModels: [String] = []
+        var loadedModels: [String] = [dflash2Target].compactMap { $0 }
         var cancelledModels: [String] = []
         var failures: [BackendModelRecoveryFailure] = []
-        let recoveryModels = snapshot.models.sorted(by: Self.recoveryOrder)
-        let defaultCandidates = recoveryModels.filter { model in
+        let recoveryModels = snapshot.models
+            .filter { model in
+                guard besideDFlash2 else { return true }
+                let capabilities = model.capabilities
+                    ?? localModels.first(where: { $0.id == model.id })?.capabilities
+                return model.id != dflash2Target && capabilities?.runsBesideDFlash2 == true
+            }
+            .sorted(by: Self.recoveryOrder)
+        // The DFlash2 target stays the default while it runs.
+        let defaultCandidates = besideDFlash2 ? [] : recoveryModels.filter { model in
             let capabilities = model.capabilities ?? localModels.first(where: { $0.id == model.id })?.capabilities
             return !["embedding", "asr", "alignment", "diarization"].contains(capabilities?.runtimeKind ?? "")
         }
@@ -261,7 +262,8 @@ public struct BackendRestartCoordinator: Sendable {
                 success: false,
                 status: partial ? "models_partially_loaded" : "model_load_failed",
                 port: config.port,
-                model: config.defaultModelReference
+                model: dflash2Target
+                    ?? config.defaultModelReference
                     ?? recoveryModels.first(where: \.isDefault)?.id
                     ?? loadedModels.first,
                 modelLoaded: !loadedModels.isEmpty,
@@ -277,9 +279,12 @@ public struct BackendRestartCoordinator: Sendable {
 
         var result = BackendRestartResult(
             success: true,
-            status: loadedModels.isEmpty ? "restarted" : "models_loaded",
+            status: dflash2Target != nil
+                ? "dflash2_model_loaded"
+                : loadedModels.isEmpty ? "restarted" : "models_loaded",
             port: config.port,
-            model: config.defaultModelReference
+            model: dflash2Target
+                ?? config.defaultModelReference
                 ?? recoveryModels.first(where: \.isDefault)?.id
                 ?? loadedModels.first,
             modelLoaded: !loadedModels.isEmpty,

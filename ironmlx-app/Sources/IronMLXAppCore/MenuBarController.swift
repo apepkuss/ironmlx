@@ -492,14 +492,21 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     // A pending DFlash2 restart is still answered by the old daemon, whose list
-    // must not erase the startup intent that the restart is about to read.
+    // must not erase the startup intent that the restart is about to read. The
+    // DFlash2 server names its own model, so its list can be trusted.
     static func backendModelListCanReplacePersistedState(
+        models: [BackendLoadedModelInfo],
         queriedConfig: AppConfig,
         currentConfig: AppConfig,
         parameterStore: ModelParameterStore
     ) -> Bool {
-        queriedConfig.hasSameModelIntent(as: currentConfig)
-            && currentConfig.configuredDFlash2Target(parameterStore: parameterStore) == nil
+        guard queriedConfig.hasSameModelIntent(as: currentConfig) else {
+            return false
+        }
+        guard let target = currentConfig.configuredDFlash2Target(parameterStore: parameterStore) else {
+            return true
+        }
+        return models.contains { $0.id == target && $0.dflash2?.enabled == true }
     }
 
     private func persistLoadedModelsIfNeeded(
@@ -507,10 +514,11 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         queriedConfig: AppConfig
     ) {
         let loaded = AppConfig.normalizedModelReferences(models.map(\.id))
-        let pinned = AppConfig.normalizedModelReferences(models.filter(\.pinned).map(\.id))
         let backendDefault = AppConfig.normalizedModelReference(models.first(where: \.isDefault)?.id)
         let config = configStore.load()
+        let pinned = config.pinnedReferences(reportedBy: models)
         guard Self.backendModelListCanReplacePersistedState(
+            models: models,
             queriedConfig: queriedConfig,
             currentConfig: config,
             parameterStore: parameterStore

@@ -102,7 +102,9 @@ private var defaultDataPathArguments: [String] {
     #expect(!config.arguments.contains("--ssd-prefix-cache-max-gb"))
     #expect(argumentValue("--prefix-lru-cache-max-bytes", in: config.arguments) == "2147483648")
     #expect(!config.arguments.contains("--active-kv-offload"))
-    #expect(!config.arguments.contains("--max-loaded-models"))
+    // Speech and other models run beside the target under the same limits.
+    #expect(argumentValue("--max-loaded-models", in: config.arguments) == "4")
+    #expect(argumentValue("--model-ttl-minutes", in: config.arguments) == "30")
 }
 
 @Test func dflash2LaunchCarriesTheModelsSavedLoadAndRequestDefaults() {

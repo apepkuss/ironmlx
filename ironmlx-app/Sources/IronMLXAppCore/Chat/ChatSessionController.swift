@@ -55,7 +55,7 @@ struct ChatDFlash2Target: Equatable, Sendable {
 }
 
 /// DFlash2 is configured in the Dashboard. An exclusive DFlash2 backend
-/// serves one model and has no model admin API, so chat uses that model as
+/// serves one chat model for its whole launch, so chat uses that model as
 /// it runs and never loads a DFlash2 model itself.
 protocol ChatDFlash2Policy: Sendable {
     /// The exclusive DFlash2 target the App runs, decided the way the

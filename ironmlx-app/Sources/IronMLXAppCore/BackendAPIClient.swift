@@ -815,6 +815,12 @@ public struct BackendModelAdminResponse: Codable, Equatable, Sendable {
 }
 
 public struct BackendModelCapabilities: Codable, Equatable, Sendable {
+    /// Models that load beside the DFlash2 model; the backend refuses every
+    /// other kind while it serves DFlash2 (`PrimaryModel::admits`).
+    public var runsBesideDFlash2: Bool {
+        ["tts", "asr", "alignment", "diarization", "embedding", "decision"].contains(runtimeKind)
+    }
+
     public var runtimeKind: String
     public var supportsStreaming: Bool
     public var supportsVision: Bool

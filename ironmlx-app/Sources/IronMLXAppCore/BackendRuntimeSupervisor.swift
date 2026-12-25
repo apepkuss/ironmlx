@@ -121,7 +121,7 @@ public protocol BackendRuntimeManaging: AnyObject {
     var lastError: String? { get }
     var lastEvent: BackendRuntimeEvent? { get }
     var lastIncident: BackendIncidentRecord? { get }
-    /// Whether the running process was launched as the DFlash2 server, which has no model admin routes.
+    /// Whether the running process was launched as the DFlash2 server.
     var launchServesDFlash2: Bool { get }
 
     func ensureRunning() async throws
@@ -447,6 +447,7 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
         parameterConfirmedModelIDs: Set<String> = []
     ) {
         let config = configStore.load()
+        let pinnedModels = Set(config.pinnedReferences(reportedBy: models))
         let captured = BackendRecoverySnapshot.capture(
             config: config,
             scanner: scanner,
@@ -481,7 +482,7 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
             confirmed?.id = model.id
             confirmed?.modelDir = model.path
             confirmed?.isDefault = model.isDefault
-            confirmed?.pinned = model.pinned
+            confirmed?.pinned = pinnedModels.contains(model.id)
             confirmed?.mtpModelDir = model.mtpModelDir
             confirmed?.mtpDraftTokens = model.mtpDraftTokens
             confirmed?.dflash2ModelDir = capturedByID[model.id]?.dflash2ModelDir
@@ -676,7 +677,7 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
     }
 
     /// The user cancelled restoring a DFlash2 model: the backend starts in
-    /// ordinary mode with no models. The model's DFlash2 preference stays, so
+    /// ordinary mode with only the models that ran beside it. The model's DFlash2 preference stays, so
     /// a later manual load uses DFlash2 again; the config no longer lists it
     /// as loaded or default, which would relaunch DFlash2.
     private func restartWithoutModels(
@@ -700,7 +701,7 @@ public final class BackendRuntimeSupervisor: BackendRuntimeManaging {
         loadActivity?.finish(ticket, .cancelled(code: ModelLoadCancelledError.dflash2StartupCode))
         notificationCenter.post(name: .ironMLXLoadedModelsDidChange, object: self)
         var snapshot = currentSnapshot()
-        snapshot.models = []
+        snapshot.models.removeAll { $0.capabilities?.runsBesideDFlash2 != true }
         return try await launchAndRestore(
             snapshot: snapshot,
             launchState: launchState,

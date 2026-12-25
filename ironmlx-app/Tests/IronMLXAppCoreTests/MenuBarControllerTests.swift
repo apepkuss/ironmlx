@@ -357,20 +357,30 @@ func menuBarBackendListCannotEraseDFlash2StartupIntent() throws {
 
     // The query started before the DFlash2 intent was saved.
     #expect(!MenuBarController.backendModelListCanReplacePersistedState(
+        models: [],
         queriedConfig: idle,
         currentConfig: dflash2,
         parameterStore: parameters
     ))
     // The query started after the save, while the old daemon still answers.
     #expect(!MenuBarController.backendModelListCanReplacePersistedState(
+        models: [],
         queriedConfig: dflash2,
         currentConfig: dflash2,
         parameterStore: parameters
     ))
     // Ordinary daemons stay authoritative for their loaded-model list.
     #expect(MenuBarController.backendModelListCanReplacePersistedState(
+        models: [],
         queriedConfig: idle,
         currentConfig: idle,
+        parameterStore: parameters
+    ))
+    // The DFlash2 server lists its own model, so its list is authoritative too.
+    #expect(MenuBarController.backendModelListCanReplacePersistedState(
+        models: [dashboardDFlash2LoadedModel(id: model)],
+        queriedConfig: dflash2,
+        currentConfig: dflash2,
         parameterStore: parameters
     ))
 }

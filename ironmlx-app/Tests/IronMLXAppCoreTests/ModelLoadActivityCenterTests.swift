@@ -1052,6 +1052,37 @@ func dflash2SwitchShowsWhyTheLaunchCouldNotLoadTheModel() async throws {
     #expect(activity.message == "needs up to 38.6 GB, and the limit is 5.0 GB")
 }
 
+@MainActor
+@Test func dflash2SwitchStandsWhenOnlyAModelBesideItFailsToLoad() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let configStore = AppConfigStore(url: root.appendingPathComponent("app_config.json"))
+    let switched = AppConfig(port: 1, defaultModel: dflash2TargetID, loadedModels: [dflash2TargetID, "speech"])
+    #expect(configStore.save(switched))
+    let backend = StartupBlockingBackend(configStore: configStore, refusal: BackendRestartResult(
+        success: false,
+        status: "models_partially_loaded",
+        port: 1,
+        modelLoaded: true,
+        loadedModels: [dflash2TargetID],
+        failedModels: ["speech"]
+    ))
+    let flow = DFlash2ActivationFlow(
+        backend: backend,
+        configStore: configStore,
+        parameterStore: ModelParameterStore(url: root.appendingPathComponent("model_params.json")),
+        loadActivity: makeCenter(FakeModelLoadClient(loads: [])),
+        verify: {}
+    )
+    let result = try await flow.run(
+        model: dflash2TargetID, kind: .load, previousConfig: AppConfig(port: 1), previousParameters: nil)
+    #expect(result.success)
+    #expect(result.failedModels == ["speech"])
+    #expect(configStore.load() == switched)
+    #expect(backend.configsAtRestart.count == 1)
+}
+
 private actor RecordingRestorer: BackendModelRestoring {
     private(set) var snapshots: [BackendRecoverySnapshot] = []
 
