@@ -174,6 +174,88 @@ leases, execution permits and computation reservations remain owned until a
 cancellation checkpoint and final GPU synchronization. Unloading an active model
 enters draining; it cannot free the model beneath its worker.
 
+## Speak text while it is written
+
+`GET /v1/text-to-speech/{voice_id}/stream-input` is a WebSocket that follows the
+[ElevenLabs protocol](https://elevenlabs.io/docs/api-reference/text-to-speech/v-1-text-to-speech-voice-id-stream-input):
+send text as a language model writes it, and receive the audio of the first
+sentence while later ones are still being written. `voice_id` is the ID of a
+[voice profile](#voice-profiles). Breeze TTS 2 sends audio while it generates a
+sentence; IndexTTS sends it when a sentence is complete.
+
+| Query parameter | Meaning |
+| --- | --- |
+| `model_id` | Required: a registered speech model |
+| `output_format` | Required: `pcm_24000` for Breeze TTS 2, `pcm_22050` for IndexTTS. The ElevenLabs default is MP3, which is not available |
+| `seed` | Optional, 0–4294967295 |
+| `inactivity_timeout` | Seconds without a message until the input ends: 1–180, default 20 |
+| `enable_ssml_parsing` | Must be absent or `false` |
+
+Messages are JSON text of at most 64 KiB:
+
+```json
+{"text":" "}
+{"text":"The first sentence is "}
+{"text":"complete. The second one "}
+{"text":"is still being written.","flush":true}
+{"text":""}
+```
+
+- Audio is generated sentence by sentence, or by clause in long sentences.
+  `flush` speaks the remaining text at once and keeps the connection open.
+- An empty `text` speaks the remaining text and ends the input. A single space
+  keeps an idle connection open. When `inactivity_timeout` passes, the server
+  speaks what it has received and ends the speech normally.
+- The first message may set the options of [Breeze TTS 2](#breeze-tts-2) with
+  an IronMLX extension: `"ironmlx":{"instructions":"calm","cfg_scale":1.6}`. It
+  accepts `instructions`, `cfg_scale`, `max_tokens`, `temperature`, `top_p` and
+  `top_k`.
+- `voice_settings`, `generation_config`, `try_trigger_generation`, `auto_mode`,
+  `language_code` and other ElevenLabs settings are accepted without effect.
+
+The server answers with Base64 audio in the requested format, and ends with
+`isFinal` and close code 1000. Character timing is not available, so
+`alignment` and `normalizedAlignment` are always `null`:
+
+```json
+{"audio":"<Base64>","isFinal":null,"normalizedAlignment":null,"alignment":null}
+{"audio":null,"isFinal":true,"normalizedAlignment":null,"alignment":null}
+```
+
+An error before the connection opens is an ordinary HTTP error. Later ones
+arrive as `{"message":"…","error":"voice_not_found","code":1008}`, followed by
+close code 1008 for a mistake of the client or 1011 for a failure of the server.
+To interrupt the speech, close the connection and clear the audio that the
+player has queued.
+
+On the LAN listener the API key goes into `xi-api-key`, the header that
+ElevenLabs clients use, or into `Authorization: Bearer`. Keys in the URL or in a
+message are not accepted. At most 16 connections can be open. An open connection
+does not occupy the model between sentences: every sentence queues like a
+request to `/v1/audio/speech`. The multi-context endpoint `multi-stream-input` is
+not available.
+
+The official ElevenLabs Python SDK works through `convert_realtime`. It always
+connects with TLS, so use it with the LAN listener and the exported CA:
+
+```python
+# SSL_CERT_FILE=/path/to/exported-ca.pem
+client = ElevenLabs(base_url="https://<selected-ip>:<port>", api_key="<API-Key>")
+audio = client.text_to_speech.convert_realtime(
+    voice_id="speaker_a", text=text_chunks, model_id="<model>", output_format="pcm_24000"
+)
+```
+
+The SDK holds text back until it meets English punctuation or a space. End each
+piece of Chinese or Japanese text with a space to have it sent at once; the
+server removes spaces between such characters.
+
+The [Node example](../examples/speech-stream-client.mjs) speaks standard input:
+
+```bash
+your-text-generator | node examples/speech-stream-client.mjs --voice speaker_a > speech.pcm
+```
+
 ## Limits and scheduling
 
 The model-specific values below describe IndexTTS. See [Breeze TTS 2](#breeze-tts-2)

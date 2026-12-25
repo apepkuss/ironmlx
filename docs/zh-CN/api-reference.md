@@ -31,6 +31,7 @@
 | `POST` | `/v1/messages` | Messages 推理 | App / EnginePool / CLI; 兼容模型 | [文本与视觉 API](text-vision-api.md#anthropic-messages) |
 | `POST` | `/v1/embeddings` | 文本、图片、音频与组合向量 | App / EnginePool; EmbeddingGemma 2 | [Embedding API](text-embeddings.md#调用) |
 | `POST` | `/v1/audio/speech` | 语音合成 | App / EnginePool; 音频模型 | [语音合成 API](audio-speech-api.md#请求) |
+| `GET` | `/v1/text-to-speech/{voice_id}/stream-input` | 边写边读；ElevenLabs WebSocket 协议 | App / EnginePool；音频模型 | [语音合成 API](audio-speech-api.md#边写边读) |
 | `POST` | `/v1/audio/transcriptions` | 语音识别；对齐时间戳或 SRT/WebVTT 字幕 | App / EnginePool；ASR 模型 | [语音识别 API](audio-transcriptions-api.md) |
 | `POST` | `/v1/audio/alignments` | 已有文字与音频对齐；JSON 或 SRT/WebVTT（IronMLX 扩展） | App / EnginePool；ForcedAligner 模型 | [独立强制对齐](audio-transcriptions-api.md#独立强制对齐ironmlx-扩展) |
 | `POST` | `/v1/audio/diarizations` | 说话人时间段；JSON、RTTM 或文件 SSE（IronMLX 扩展） | App / EnginePool; Nemotron 3 Diarization | [API](audio-transcriptions-api.md) |

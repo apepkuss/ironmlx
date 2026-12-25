@@ -153,6 +153,77 @@ Breeze 为 `incremental_waveform`。流中只有无 WAV
 和计算 reservation 会保留到取消检查点及最后一次 GPU 同步完成。卸载活动模型时
 模型进入 draining，不能在 worker 仍在使用时释放模型。
 
+## 边写边读
+
+`GET /v1/text-to-speech/{voice_id}/stream-input` 是遵循
+[ElevenLabs 协议](https://elevenlabs.io/docs/api-reference/text-to-speech/v-1-text-to-speech-voice-id-stream-input)的
+WebSocket：语言模型写出文字就立即发送，后面的句子还在写时，就能收到第一句的语音。
+`voice_id` 是[声音配置](#声音配置)的 ID。Breeze TTS 2 在生成一句话的过程中就持续发送音频，
+IndexTTS 在一句话合成完后发送。
+
+| 查询参数 | 说明 |
+| --- | --- |
+| `model_id` | 必填：已注册的语音模型 |
+| `output_format` | 必填：Breeze TTS 2 为 `pcm_24000`，IndexTTS 为 `pcm_22050`。ElevenLabs 默认的 MP3 不可用 |
+| `seed` | 可选，0–4294967295 |
+| `inactivity_timeout` | 多少秒没有收到消息就结束输入：1–180，默认 20 |
+| `enable_ssml_parsing` | 必须省略或为 `false` |
+
+消息为 JSON 文本，每条不超过 64 KiB：
+
+```json
+{"text":" "}
+{"text":"第一句"}
+{"text":"已经写完。第二句"}
+{"text":"还在写","flush":true}
+{"text":""}
+```
+
+- 按句子生成语音，长句按分句生成。`flush` 立即读出剩余文字，并保持连接。
+- 空的 `text` 会读出剩余文字并结束输入。单个空格可让空闲的连接保持打开。超过
+  `inactivity_timeout` 后，服务端读完已收到的文字，然后正常结束。
+- 第一条消息可以用 IronMLX 扩展字段设置 [Breeze TTS 2](#breeze-tts-2) 的参数：
+  `"ironmlx":{"instructions":"温柔自然","cfg_scale":1.6}`。支持 `instructions`、`cfg_scale`、
+  `max_tokens`、`temperature`、`top_p` 和 `top_k`。
+- `voice_settings`、`generation_config`、`try_trigger_generation`、`auto_mode`、`language_code`
+  等其他 ElevenLabs 设置可以发送，但不起作用。
+
+服务端返回所选格式的 Base64 音频，最后以 `isFinal` 和关闭码 1000 结束。目前不提供逐字时间，
+因此 `alignment` 和 `normalizedAlignment` 始终为 `null`：
+
+```json
+{"audio":"<Base64>","isFinal":null,"normalizedAlignment":null,"alignment":null}
+{"audio":null,"isFinal":true,"normalizedAlignment":null,"alignment":null}
+```
+
+连接建立前的错误是普通 HTTP 错误。之后的错误以
+`{"message":"…","error":"voice_not_found","code":1008}` 返回，随后关闭连接：客户端用法错误的关闭码为
+1008，服务端故障为 1011。需要打断语音时，关闭连接并清空播放器中排队的音频。
+
+在 LAN 监听端口上，API key 可以放在 ElevenLabs 客户端使用的 `xi-api-key` 请求头，也可以放在
+`Authorization: Bearer` 中；不接受放在 URL 或消息里的 key。最多同时打开 16 个连接。连接在句子之间
+不占用模型，每句话与 `/v1/audio/speech` 请求一样排队。暂不提供多上下文端点 `multi-stream-input`。
+
+官方 ElevenLabs Python SDK 可通过 `convert_realtime` 使用。它始终用 TLS 连接，因此要连 LAN
+监听端口，并使用导出的 CA：
+
+```python
+# SSL_CERT_FILE=/path/to/exported-ca.pem
+client = ElevenLabs(base_url="https://<selected-ip>:<port>", api_key="<API-Key>")
+audio = client.text_to_speech.convert_realtime(
+    voice_id="speaker_a", text=text_chunks, model_id="<model>", output_format="pcm_24000"
+)
+```
+
+SDK 遇到英文标点或空格才会发送文字。传入中文或日文时，请在每段文字末尾加一个空格，让它立即发送；
+服务端会去掉这些文字之间的空格。
+
+[Node 示例](../../examples/speech-stream-client.mjs)读出标准输入中的文字：
+
+```bash
+your-text-generator | node examples/speech-stream-client.mjs --voice speaker_a > speech.pcm
+```
+
 ## 限制与调度
 
 下表的模型专属数值适用于 IndexTTS。Breeze 的文本、输出和内存策略见

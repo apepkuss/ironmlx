@@ -7,7 +7,8 @@ HTTP，外部主机无法访问此监听器。
 
 `lan` 模式会在一个明确选择且当前有效的局域网 IP 上增加监听器。该监听器始终使用
 HTTPS，并要求所有路由（健康检查、推理、模型管理和管理路由）都带有
-`Authorization: Bearer <API Key>`。通配、组播、未指定和 loopback 地址都会被拒绝；
+`Authorization: Bearer <API Key>`。通配、组播、未指定和 loopback 地址都会被拒绝。
+只有[边写边读的语音 WebSocket](audio-speech-api.md#边写边读) 还接受用 `xi-api-key` 请求头传入同一个 key。
 loopback 监听器仍供本地 App 与 Dashboard 使用。
 
 ## LAN 客户端加入

@@ -31,6 +31,7 @@ Availability depends on the serving mode and configured compatible models. This 
 | `POST` | `/v1/messages` | Messages inference | App / EnginePool / CLI; compatible model | [Text and vision API](text-vision-api.md#anthropic-messages) |
 | `POST` | `/v1/embeddings` | Text, image, audio and combined vectors | App / EnginePool; EmbeddingGemma 2 | [Embedding API](text-embeddings.md#api) |
 | `POST` | `/v1/audio/speech` | Speech synthesis | App / EnginePool; audio model | [Speech synthesis API](audio-speech-api.md#request) |
+| `GET` | `/v1/text-to-speech/{voice_id}/stream-input` | Speak text while it is written; ElevenLabs WebSocket protocol | App / EnginePool; audio model | [Speech synthesis API](audio-speech-api.md#speak-text-while-it-is-written) |
 | `POST` | `/v1/audio/transcriptions` | Speech recognition; aligned timestamps or SRT/WebVTT output | App / EnginePool; ASR model | [Speech recognition API](audio-transcriptions-api.md) |
 | `POST` | `/v1/audio/alignments` | Align supplied text with audio; JSON or SRT/WebVTT (IronMLX extension) | App / EnginePool; ForcedAligner model | [Independent forced alignment](audio-transcriptions-api.md#independent-forced-alignment-ironmlx-extension) |
 | `POST` | `/v1/audio/diarizations` | Speaker activity; JSON, RTTM or file SSE (IronMLX extension) | App / EnginePool; Nemotron 3 Diarization | [API](audio-transcriptions-api.md) |
