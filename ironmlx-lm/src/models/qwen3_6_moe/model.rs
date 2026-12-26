@@ -312,6 +312,12 @@ impl Qwen36MoeModel {
 }
 
 impl Model for Qwen36MoeModel {
+    /// The checkpoint's own dtype, whatever `torch_dtype` says: an fp16 export
+    /// may still declare bfloat16.
+    fn cache_dtype(&self) -> Dtype {
+        self.hidden_dtype()
+    }
+
     fn requires_split_batched_prefill_for_token_parity(&self) -> bool {
         self.inner.requires_split_batched_prefill_for_token_parity()
     }

@@ -106,6 +106,20 @@ impl ModelMeta {
         })
     }
 
+    /// The cost above counts two-byte K/V; a cache of a wider `dtype` holds
+    /// proportionally more.
+    pub fn with_cache_dtype(mut self, dtype: Dtype) -> Self {
+        let width = dtype.byte_size() / 2;
+        if width > 1 {
+            let cost = self.cache_cost();
+            self.cache_cost = Some(CacheCost {
+                bytes_per_token: cost.bytes_per_token.saturating_mul(width),
+                fixed_bytes_per_sequence: cost.fixed_bytes_per_sequence.saturating_mul(width),
+            });
+        }
+        self
+    }
+
     pub fn effective_head_dim(&self) -> i32 {
         self.head_dim
             .unwrap_or(self.hidden_size / self.num_attention_heads)
@@ -455,7 +469,34 @@ pub trait Model {
 
 #[cfg(test)]
 mod tests {
-    use super::Model;
+    use super::{Model, ModelMeta};
+    use mlx::Dtype;
+
+    #[test]
+    fn cache_cost_follows_the_cache_dtype() {
+        let meta = ModelMeta {
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            hidden_size: 32,
+            head_dim: None,
+            weight_bytes: 0,
+            max_position_embeddings: 128,
+            spatial_merge_size: 2,
+            cache_cost: None,
+            prefill_peak: None,
+        };
+        let two_bytes = meta.cache_cost();
+        for dtype in [Dtype::Bfloat16, Dtype::Float16] {
+            assert_eq!(meta.with_cache_dtype(dtype).cache_cost(), two_bytes);
+        }
+        assert_eq!(
+            meta.with_cache_dtype(Dtype::Float32)
+                .cache_cost()
+                .bytes_per_token,
+            2 * two_bytes.bytes_per_token
+        );
+    }
 
     fn _assert_trait_signature_exists<M: Model>(_: &M) {}
 }

@@ -159,7 +159,7 @@ impl LlamaModel {
                     .config_raw_value()
                     .get("torch_dtype")
                     .and_then(serde_json::Value::as_str),
-            );
+            ) && embed_tokens.output_dtype() == Dtype::Bfloat16;
         Ok(Self {
             embed_tokens,
             layers,
@@ -262,19 +262,19 @@ impl LlamaModel {
         };
         let offset: Array = (&offsets_vec[..], &[batch][..]).try_into()?;
 
+        let mut h = self.embed_tokens.forward_on(input_ids, target)?;
         // Build the internal causal mask when the engine did not supply one and
         // this is a multi-token (prefill) forward. Decode (L == 1) needs none.
         let owned_mask: Option<Array> = match mask {
-            Some(_) => None,
+            Some(_) => crate::core::model_input::attention_mask_for(mask, h.dtype(), target)?,
             None if seq_len > 1 => {
                 let lc = offsets_vec.iter().copied().max().unwrap_or(0) + seq_len;
-                Some(build_internal_causal_mask(seq_len, lc, Dtype::Bfloat16)?)
+                Some(build_internal_causal_mask(seq_len, lc, h.dtype())?)
             }
             None => None,
         };
-        let effective_mask: Option<&Array> = mask.or(owned_mask.as_ref());
+        let effective_mask: Option<&Array> = owned_mask.as_ref().or(mask);
 
-        let mut h = self.embed_tokens.forward_on(input_ids, target)?;
         for (i, layer) in self.layers.iter().enumerate() {
             let LayerCache::Full(c) = &mut caches[i] else {
                 return Err(anyhow!("llama: expected LayerCache::Full at layer {i}"));
@@ -404,10 +404,17 @@ impl LlamaModel {
             cache_cost: None,
             prefill_peak: None,
         }
+        .with_cache_dtype(self.embed_tokens.output_dtype())
     }
 }
 
 impl Model for LlamaModel {
+    /// The checkpoint's own dtype, whatever `torch_dtype` says: an fp16 export
+    /// may still declare bfloat16.
+    fn cache_dtype(&self) -> Dtype {
+        self.embed_tokens.output_dtype()
+    }
+
     fn make_cache(&self, batch: i32, cap: i32, dtype: Dtype) -> Result<Vec<LayerCache>> {
         LlamaModel::make_cache(self, batch, cap, dtype)
     }
@@ -585,8 +592,12 @@ impl crate::core::vision::DenseVlMethods for LlamaModel {
 
 #[cfg(test)]
 mod tests {
+    use mlx::{Array, Dtype};
+
     use super::LlamaModel;
-    use crate::core::Model;
+    use crate::core::cache::layer::enable_paged_kv_caches;
+    use crate::core::model_input::build_batch_attention_mask;
+    use crate::core::{Loader, Model};
 
     #[test]
     fn fresh_prefill_batch_limit_keeps_short_prompts_batched() {
@@ -601,5 +612,76 @@ mod tests {
             <LlamaModel as Model>::fresh_prefill_batch_limit(32_619, 4),
             1
         );
+    }
+
+    /// An fp16 checkpoint whose config claims bfloat16, as SmolLM and
+    /// Llama-3.2-1B ship.
+    fn mislabelled_fp16_model(dir: &std::path::Path) -> crate::Result<LlamaModel> {
+        let mut tensors: Vec<(String, Vec<usize>)> = vec![
+            ("model.embed_tokens.weight".into(), vec![16, 64]),
+            ("model.norm.weight".into(), vec![64]),
+        ];
+        for (name, shape) in [
+            ("self_attn.q_proj", vec![64, 64]),
+            ("self_attn.k_proj", vec![64, 64]),
+            ("self_attn.v_proj", vec![64, 64]),
+            ("self_attn.o_proj", vec![64, 64]),
+            ("mlp.gate_proj", vec![64, 64]),
+            ("mlp.up_proj", vec![64, 64]),
+            ("mlp.down_proj", vec![64, 64]),
+            ("input_layernorm", vec![64]),
+            ("post_attention_layernorm", vec![64]),
+        ] {
+            tensors.push((format!("model.layers.0.{name}.weight"), shape));
+        }
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, shape) in tensors {
+            let start = data.len();
+            for i in 0..shape.iter().product::<usize>() {
+                // fp16 0.5 or 0.25.
+                data.extend_from_slice(&[0x00, if i % 3 == 0 { 0x38 } else { 0x34 }]);
+            }
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "F16", "shape": shape, "data_offsets": [start, data.len()],
+                }),
+            );
+        }
+        let header = serde_json::to_vec(&header)?;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.extend(data);
+        std::fs::write(dir.join("model.safetensors"), file)?;
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"llama","torch_dtype":"bfloat16","hidden_size":64,
+                "num_hidden_layers":1,"intermediate_size":64,"num_attention_heads":2,
+                "num_key_value_heads":2,"vocab_size":16,"tie_word_embeddings":true}"#,
+        )?;
+        LlamaModel::from_loader(&Loader::open(dir)?)
+    }
+
+    #[test]
+    fn fp16_weights_run_on_paged_kv_whatever_the_config_says() -> crate::Result<()> {
+        let dir = std::env::temp_dir().join(format!("ironmlx-llama-fp16-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let model = mislabelled_fp16_model(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        let model = model?;
+        assert_eq!(model.cache_dtype(), Dtype::Float16);
+
+        let tokens: Array = (&[1_u32, 2, 3, 4, 5, 6][..], &[2_i32, 3][..]).try_into()?;
+        // The scheduler's batched mask is bf16; without one the model builds its own.
+        let scheduler_mask = build_batch_attention_mask(&[3, 2], 3, Dtype::Bfloat16)?;
+        for mask in [Some(&scheduler_mask), None] {
+            let mut cache = Model::make_cache(&model, 2, 16, model.cache_dtype())?;
+            enable_paged_kv_caches(&mut cache, 4, 16)?;
+            let hidden = model.run_layers(&tokens, None, mask, Some(&mut cache), ().into())?;
+            assert_eq!(hidden.dtype(), Dtype::Float16);
+            mlx::transforms::eval(&[&hidden])?;
+        }
+        Ok(())
     }
 }

@@ -836,10 +836,17 @@ impl Qwen35MoeModel {
             ),
             prefill_peak: None,
         }
+        .with_cache_dtype(self.hidden_dtype())
     }
 }
 
 impl Model for Qwen35MoeModel {
+    /// The checkpoint's own dtype, whatever `torch_dtype` says: an fp16 export
+    /// may still declare bfloat16.
+    fn cache_dtype(&self) -> Dtype {
+        self.hidden_dtype()
+    }
+
     fn make_cache(&self, batch: i32, cap: i32, dtype: Dtype) -> Result<Vec<LayerCache>> {
         Qwen35MoeModel::make_cache(self, batch, cap, dtype)
     }

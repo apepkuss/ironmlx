@@ -245,6 +245,9 @@ impl Qwen35MoeTextModel {
         let _fast_paths = self
             .affine4_fast_paths
             .then(crate::nn::moe_fast_path::scope);
+        let cast_mask =
+            crate::core::model_input::attention_mask_for(attention_mask, hidden.dtype(), target)?;
+        let attention_mask = cast_mask.as_ref().or(attention_mask);
         let (cos, sin) = self.mrope.cos_sin(position_ids)?;
         let mut x = hidden.clone();
         match cache {

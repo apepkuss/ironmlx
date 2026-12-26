@@ -2,7 +2,7 @@
 
 use crate::Result;
 use anyhow::anyhow;
-use mlx::{Array, Dtype};
+use mlx::{Array, Dtype, StreamOrDevice};
 
 /// Build a position_ids Array of shape `[3, 1, len]` with values
 /// `[start_pos, start_pos+1, ..., start_pos+len-1]` repeated across all 3 streams.
@@ -67,6 +67,19 @@ pub fn build_position_ids_batched(prompt_lens: &[i32], max_len: i32) -> Result<A
     }
     let arr: Array = (&flat[..], &[3_i32, b as i32, max_len][..]).try_into()?;
     Ok(arr)
+}
+
+/// `mask` in the dtype of the hidden states it is applied to. The scheduler
+/// builds additive masks in bf16, which does not promote to an fp16 model's
+/// attention output. `None`: use `mask` as it is.
+pub fn attention_mask_for(
+    mask: Option<&Array>,
+    hidden: Dtype,
+    target: StreamOrDevice,
+) -> Result<Option<Array>> {
+    mask.filter(|mask| mask.dtype() != hidden && mask.dtype() != Dtype::Bool)
+        .map(|mask| Ok(mask.astype_on(hidden, target)?))
+        .transpose()
 }
 
 /// Build an additive attention mask `[B, 1, max_len, max_len]` for a

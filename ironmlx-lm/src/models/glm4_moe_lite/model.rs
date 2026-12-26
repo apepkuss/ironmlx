@@ -303,22 +303,22 @@ impl Glm4MoeLiteModel {
             Some((&offsets_vec[..], &[batch][..]).try_into()?)
         };
 
+        let mut h = self.embed_tokens.forward_on(input_ids, target)?;
         // Build the internal causal mask when the engine did not supply one and
         // this is a multi-token (prefill) forward. Decode (L == 1) needs none.
         let owned_mask: Option<Array> = match mask {
-            Some(_) => None,
+            Some(_) => crate::core::model_input::attention_mask_for(mask, h.dtype(), target)?,
             None if seq_len > 1 => {
                 // B is always 1 here: mask=None only happens on the B=1
                 // prefix-forward / chunked-prefill paths (batched_prefill
                 // always passes an explicit mask).
                 let lc = offsets_vec.iter().copied().max().unwrap_or(0) + seq_len;
-                Some(build_internal_causal_mask(seq_len, lc, Dtype::Bfloat16)?)
+                Some(build_internal_causal_mask(seq_len, lc, h.dtype())?)
             }
             None => None,
         };
-        let effective_mask: Option<&Array> = mask.or(owned_mask.as_ref());
+        let effective_mask: Option<&Array> = owned_mask.as_ref().or(mask);
 
-        let mut h = self.embed_tokens.forward_on(input_ids, target)?;
         for (i, layer) in self.layers.iter().enumerate() {
             let LayerCache::Mla(c) = &mut caches[i] else {
                 return Err(anyhow!(
@@ -449,10 +449,17 @@ impl Glm4MoeLiteModel {
             cache_cost: None,
             prefill_peak: None,
         }
+        .with_cache_dtype(self.embed_tokens.output_dtype())
     }
 }
 
 impl Model for Glm4MoeLiteModel {
+    /// The checkpoint's own dtype, whatever `torch_dtype` says: an fp16 export
+    /// may still declare bfloat16.
+    fn cache_dtype(&self) -> Dtype {
+        self.embed_tokens.output_dtype()
+    }
+
     fn make_cache(&self, batch: i32, cap: i32, dtype: Dtype) -> Result<Vec<LayerCache>> {
         Glm4MoeLiteModel::make_cache(self, batch, cap, dtype)
     }

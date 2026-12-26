@@ -256,6 +256,12 @@ impl MiniCpmV46Model {
 }
 
 impl crate::core::model::Model for MiniCpmV46Model {
+    /// The checkpoint's own dtype, whatever `torch_dtype` says: an fp16 export
+    /// may still declare bfloat16.
+    fn cache_dtype(&self) -> Dtype {
+        self.text.hidden_dtype()
+    }
+
     fn make_cache(
         &self,
         batch: i32,
@@ -444,6 +450,7 @@ impl crate::core::model::Model for MiniCpmV46Model {
             cache_cost: None,
             prefill_peak: None,
         }
+        .with_cache_dtype(self.text.hidden_dtype())
     }
 
     fn num_hidden_layers(&self) -> usize {

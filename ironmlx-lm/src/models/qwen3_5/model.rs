@@ -486,6 +486,7 @@ impl Qwen35Model {
             cache_cost: Some(qwen35_dflash2_target_cache_cost(cfg).into()),
             prefill_peak: None,
         }
+        .with_cache_dtype(self.hidden_dtype())
     }
 
     /// Composition-only fallback estimate for memory budgeting (B1-p2.5).
@@ -1299,6 +1300,12 @@ impl Qwen35Model {
 }
 
 impl crate::core::model::Model for Qwen35Model {
+    /// The checkpoint's own dtype, whatever `torch_dtype` says: an fp16 export
+    /// may still declare bfloat16.
+    fn cache_dtype(&self) -> Dtype {
+        self.hidden_dtype()
+    }
+
     fn m1_execution_plan(
         &self,
     ) -> Option<std::sync::Arc<ironmlx_core::m1_profile::M1ExecutionPlan>> {
