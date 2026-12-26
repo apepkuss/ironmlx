@@ -916,9 +916,9 @@ impl Qwen4TextModel {
             )
         });
         // Prefixes of 8-bit keys and values hold other values than BF16 ones,
-        // and are stored as those rows.
+        // and are stored as those rows; so are their recurrent states.
         let active = if self.packs_kv() {
-            format!("{active};kv=int8-rows")
+            format!("{active};kv=int8-rows;state=int8-rows")
         } else {
             active
         };
@@ -970,6 +970,7 @@ impl Model for Qwen4TextModel {
             // The target's attention layers store their packed rows; the
             // draft head's stay BF16.
             cost.bytes_per_token -= self.config.packed_kv_saved_bytes_per_token();
+            cost.fixed_bytes_per_sequence -= self.config.packed_state_saved_bytes();
         }
         cost
     }
@@ -1005,6 +1006,7 @@ impl Model for Qwen4TextModel {
                 let mut cache = FlashLayerCache::new(rows, Arc::clone(&self.instance), index, cap)?;
                 cache.prefix_config = Some(Arc::new(self.config.clone()));
                 cache.prefix_contract = self.execution_cache_fingerprint();
+                cache.packs_recurrent = self.packs_kv();
                 Ok(LayerCache::Flash(cache))
             })
             .collect()

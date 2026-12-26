@@ -214,6 +214,9 @@ pub struct FlashLayerCache {
     cap: i32,
     pub(crate) prefix_config: Option<Arc<super::config::FlashTextConfig>>,
     pub(crate) prefix_contract: Option<String>,
+    /// Durable prefixes hold recurrent states as 8-bit rows; the running
+    /// state stays fp32.
+    pub(crate) packs_recurrent: bool,
     offsets: Vec<i32>,
     pub(crate) prefixes: Vec<Vec<LayerSnapshot>>,
 }
@@ -242,6 +245,7 @@ impl FlashLayerCache {
             offsets,
             prefix_config: None,
             prefix_contract: None,
+            packs_recurrent: false,
             prefixes: Vec::new(),
         })
     }

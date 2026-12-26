@@ -1,8 +1,12 @@
 //! Versioned, row-local durable Flash state. Unlike rollback snapshots this
 //! codec binds validated state to the destination model, never a saved Arc.
 use super::{
-    cache::FlashLayerCache, config::FlashTextConfig, history::History, kv_pack::PACKED_ROW,
-    layer_state::LayerState, qsa_state::QsaState,
+    cache::FlashLayerCache,
+    config::FlashTextConfig,
+    history::History,
+    kv_pack::{self, PACKED_ROW},
+    layer_state::LayerState,
+    qsa_state::QsaState,
 };
 use crate::core::cache::{
     prefix_payload::{PrefixLayerKind, PrefixLayerSpec, PrefixTensorSpec},
@@ -10,7 +14,7 @@ use crate::core::cache::{
 };
 use anyhow::{ensure, Context, Result};
 use mlx::ops::{indexing::slice_strided, shape::concatenate};
-use mlx::{Array, Dtype};
+use mlx::{Array, Dtype, StreamOrDevice};
 
 const VERSION: i32 = 1;
 fn spec(dtype: Dtype, shape: impl Into<Vec<i32>>) -> PrefixTensorSpec {
@@ -18,6 +22,37 @@ fn spec(dtype: Dtype, shape: impl Into<Vec<i32>>) -> PrefixTensorSpec {
         dtype,
         shape: shape.into(),
     }
+}
+
+/// The packed 8-bit rows ([`kv_pack`]) that hold a recurrent state of shape
+/// `dims`; `None` when it does not divide into whole rows.
+fn packed_recurrent_dims(dims: &[i32]) -> Option<[i32; 4]> {
+    let &[batch, heads, values, keys] = dims else {
+        return None;
+    };
+    let size = values * keys;
+    (size > 0 && size % kv_pack::ROW == 0).then_some([
+        batch,
+        heads,
+        size / kv_pack::ROW,
+        PACKED_ROW,
+    ])
+}
+
+fn pack_recurrent(state: &Array) -> Result<Array> {
+    let shape = state.shape();
+    let [batch, heads, rows, _] =
+        packed_recurrent_dims(shape.as_slice()).context("recurrent state does not pack")?;
+    let rows = state
+        .astype(Dtype::Bfloat16)?
+        .reshape([batch, heads, rows, kv_pack::ROW])?;
+    kv_pack::pack_on(&rows, StreamOrDevice::default())
+}
+
+fn unpack_recurrent(packed: &Array, dims: &[i32]) -> Result<Array> {
+    Ok(kv_pack::unpack_on(packed, StreamOrDevice::default())?
+        .reshape(dims)?
+        .astype(Dtype::Float32)?)
 }
 
 /// Tensor layout of one durable QSA row of `len` positions: keys, values,
@@ -198,7 +233,11 @@ impl FlashLayerCache {
         match &self.rows[0] {
             LayerState::Linear { gdn, ple } => {
                 tensors.push(PrefixTensorSpec::from_array(gdn.conv_state()));
-                tensors.push(PrefixTensorSpec::from_array(gdn.recurrent_state()));
+                let recurrent = PrefixTensorSpec::from_array(gdn.recurrent_state());
+                tensors.push(match packed_recurrent_dims(&recurrent.shape) {
+                    Some(dims) if self.packs_recurrent => spec(Dtype::Uint8, dims),
+                    _ => recurrent,
+                });
                 tensors.push(spec(
                     Dtype::Uint32,
                     vec![if ple.is_some() {
@@ -264,7 +303,11 @@ impl FlashLayerCache {
                 };
                 vec![
                     gdn.conv_state().clone(),
-                    gdn.recurrent_state().clone(),
+                    if expected.tensors[2].dtype == Dtype::Uint8 {
+                        pack_recurrent(gdn.recurrent_state())?
+                    } else {
+                        gdn.recurrent_state().clone()
+                    },
                     history,
                     convolution,
                 ]
@@ -352,7 +395,12 @@ impl FlashLayerCache {
         let restored = match &self.rows[row] {
             LayerState::Linear { gdn, ple } => {
                 let mut gdn = GatedDeltaCache::from_snapshot(&gdn.snapshot(), self.cap())?;
-                gdn.restore_prefix_state_for_row_on(&tensors[1], &tensors[2], 0, len, ())?;
+                let recurrent = if tensors[2].dtype() == Dtype::Uint8 {
+                    unpack_recurrent(&tensors[2], gdn.recurrent_state().shape().as_slice())?
+                } else {
+                    tensors[2].clone()
+                };
+                gdn.restore_prefix_state_for_row_on(&tensors[1], &recurrent, 0, len, ())?;
                 let mut ple = ple.clone();
                 if let Some(ple) = &mut ple {
                     ple.history.restore(
@@ -785,6 +833,80 @@ mod tests {
                 .unwrap()[5],
             0
         );
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn a_packed_recurrent_state_reads_back_within_half_a_step() {
+        // [heads 2, values 16, keys 32]: two rows of 256 a head.
+        let make = |packs| {
+            let gdn = GatedDeltaCache::new_with_cap(1, 4, 8, 2, 32, 16, Dtype::Bfloat16, 64);
+            let mut cache = FlashLayerCache::new(
+                vec![LayerState::Linear {
+                    gdn: Box::new(gdn.unwrap()),
+                    ple: None,
+                }],
+                Arc::new(()),
+                0,
+                64,
+            )
+            .unwrap();
+            cache.prefix_config = Some(Arc::new(cfg()));
+            cache.packs_recurrent = packs;
+            cache
+        };
+        let state = |cache: &FlashLayerCache| {
+            let LayerState::Linear { gdn, .. } = &cache.rows[0] else {
+                unreachable!()
+            };
+            (
+                gdn.recurrent_state().shape().as_slice().to_vec(),
+                gdn.recurrent_state().to_vec::<f32>().unwrap(),
+            )
+        };
+        let mut source = make(true);
+        let (dims, zeros) = state(&source);
+        let values: Vec<f32> = (0..zeros.len())
+            .map(|i| ((i * 37 % 256) as f32 - 128.0) * if i < 256 { 0.5 } else { 0.001 })
+            .collect();
+        let LayerState::Linear { gdn, .. } = &mut source.rows[0] else {
+            unreachable!()
+        };
+        let recurrent = Array::try_from((values.as_slice(), dims.as_slice())).unwrap();
+        let conv = gdn.conv_state().clone();
+        gdn.restore_prefix_state_for_row_on(&conv, &recurrent, 0, 3, ())
+            .unwrap();
+        source.refresh_offsets();
+
+        let (payload, len) = source.durable_prefix_for_row(0).unwrap();
+        assert_eq!(payload[2].shape().as_slice(), [1, 2, 2, PACKED_ROW]);
+        assert_eq!(
+            source.durable_prefix_spec(len).unwrap().tensors[2],
+            PrefixTensorSpec::from_array(&payload[2])
+        );
+        let mut destination = make(true);
+        destination
+            .restore_durable_prefix(&payload, 0, len)
+            .unwrap();
+        for (row, (got, want)) in state(&destination)
+            .1
+            .chunks(256)
+            .zip(values.chunks(256))
+            .enumerate()
+        {
+            let largest = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (a, b) in got.iter().zip(want) {
+                // Half a step, and the two roundings to BF16.
+                assert!(
+                    (a - b).abs() <= largest * (0.5 / 127.0 + 1.0 / 128.0),
+                    "row {row}"
+                );
+            }
+        }
+        // A cache that keeps exact states takes no packed one.
+        assert!(make(false)
+            .restore_durable_prefix(&payload, 0, len)
+            .is_err());
     }
 
     #[test]

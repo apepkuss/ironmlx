@@ -109,6 +109,21 @@ impl FlashTextConfig {
         sparse * 2 * self.num_key_value_heads as usize * (2 * ROW - PACKED_ROW) as usize
     }
 
+    /// What storing the layers' recurrent states as packed 8-bit rows takes
+    /// off a stored prefix.
+    pub(crate) fn packed_state_saved_bytes(&self) -> usize {
+        use super::kv_pack::{PACKED_ROW, ROW};
+        let linear = self
+            .layer_types
+            .iter()
+            .filter(|t| t.as_str() == "linear_attention")
+            .count();
+        let state = self.linear_num_value_heads as usize
+            * self.linear_value_head_dim as usize
+            * self.linear_key_head_dim as usize;
+        linear * (state / ROW as usize) * (4 * ROW - PACKED_ROW) as usize
+    }
+
     /// Parse a checkpoint `config.json` whose root and text `model_type` are
     /// the ones the calling model expects.
     pub fn parse(
