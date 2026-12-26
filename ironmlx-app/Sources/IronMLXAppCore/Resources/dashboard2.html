@@ -6650,7 +6650,7 @@
       <div id="modal-kv-precision-section" style="display:none;margin-top:14px;border-top:0.5px solid var(--border);padding-top:14px;">
         <div class="modal-row">
           <div class="modal-field">
-            <div class="field-label-with-help"><label for="modal-kv-precision" data-i18n="kv_precision_mode">KV CACHE PRECISION</label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About KV cache precision" data-i18n-aria-label="kv_precision_help_label" aria-describedby="kv-precision-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="kv-precision-help" role="tooltip" data-i18n="kv_precision_help">How precisely this model keeps the attention cache of a conversation. 8-bit takes about half the memory of 16-bit, so longer contexts fit. The same prompt can get a different reply than with 16-bit. If “Active KV cache offload” has to move the cache to the SSD, that load uses 16-bit.</span></span></div>
+            <div class="field-label-with-help"><label for="modal-kv-precision" data-i18n="kv_precision_mode">KV CACHE PRECISION</label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About KV cache precision" data-i18n-aria-label="kv_precision_help_label" aria-describedby="kv-precision-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="kv-precision-help" role="tooltip" data-i18n="kv_precision_help">How precisely this model keeps the attention cache of a conversation. 8-bit takes about half the memory of 16-bit, so longer contexts fit. The same prompt can get a different reply than with 16-bit.</span></span></div>
             <select id="modal-kv-precision"></select>
             <div class="model-params-scheduler-profile" id="modal-kv-precision-status" hidden></div>
           </div>
@@ -7350,12 +7350,11 @@
       warn_model_reload_deferred: "The model is processing requests. New parameters will be applied automatically after the model becomes idle.",
       kv_precision_mode: "KV CACHE PRECISION",
       kv_precision_help_label: "About KV cache precision",
-      kv_precision_help: "How precisely this model keeps the attention cache of a conversation. 8-bit takes about half the memory of 16-bit, so longer contexts fit. The same prompt can get a different reply than with 16-bit. If “Active KV cache offload” has to move the cache to the SSD, that load uses 16-bit.",
+      kv_precision_help: "How precisely this model keeps the attention cache of a conversation. 8-bit takes about half the memory of 16-bit, so longer contexts fit. The same prompt can get a different reply than with 16-bit.",
       kv_precision_bf16: "16-bit",
       kv_precision_int8: "8-bit",
       kv_precision_now_bf16: "Loaded now: 16-bit",
       kv_precision_now_int8: "Loaded now: 8-bit",
-      kv_precision_now_fallback: "Loaded now: 16-bit, because the KV cache is moved to the SSD",
       ngram_table_mode: "N-GRAM TABLE",
       ngram_table_help_label: "About the n-gram table",
       ngram_table_help: "This model looks up an n-gram table for every token. Keeping it in memory processes prompts faster; reading it from disk saves that memory. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.",
@@ -8271,12 +8270,11 @@
       warn_model_reload_deferred: "模型正在处理请求，新参数将在该模型空闲后自动重新加载。",
       kv_precision_mode: "KV 缓存精度",
       kv_precision_help_label: "关于 KV 缓存精度",
-      kv_precision_help: "此模型保存对话注意力缓存所用的精度。8 位占用的内存约为 16 位的一半，可容纳更长的上下文。同一提示词的回复可能与 16 位不同。如果“活跃 KV Cache 分层卸载”需要把缓存转存到 SSD，则该次加载使用 16 位。",
+      kv_precision_help: "此模型保存对话注意力缓存所用的精度。8 位占用的内存约为 16 位的一半，可容纳更长的上下文。同一提示词的回复可能与 16 位不同。",
       kv_precision_bf16: "16 位",
       kv_precision_int8: "8 位",
       kv_precision_now_bf16: "当前加载：16 位",
       kv_precision_now_int8: "当前加载：8 位",
-      kv_precision_now_fallback: "当前加载：16 位，因为 KV 缓存转存到 SSD",
       ngram_table_mode: "N-GRAM 表",
       ngram_table_help_label: "了解 n-gram 表",
       ngram_table_help: "该模型每个 token 都要查 n-gram 表。常驻内存时提示词处理更快；从磁盘读取可省下这部分内存。若加载时内存放不下，本次加载会改为从磁盘读取并提示你。",
@@ -9200,12 +9198,11 @@
       warn_model_reload_deferred: "模型正在處理請求，新參數將在該模型閒置後自動重新載入。",
       kv_precision_mode: "KV 快取精度",
       kv_precision_help_label: "關於 KV 快取精度",
-      kv_precision_help: "此模型儲存對話注意力快取所用的精度。8 位元占用的記憶體約為 16 位元的一半，可容納更長的上下文。相同提示詞的回覆可能與 16 位元不同。如果「活躍 KV Cache 分層卸載」需要把快取轉存到 SSD，則該次載入使用 16 位元。",
+      kv_precision_help: "此模型儲存對話注意力快取所用的精度。8 位元占用的記憶體約為 16 位元的一半，可容納更長的上下文。相同提示詞的回覆可能與 16 位元不同。",
       kv_precision_bf16: "16 位元",
       kv_precision_int8: "8 位元",
       kv_precision_now_bf16: "目前載入：16 位元",
       kv_precision_now_int8: "目前載入：8 位元",
-      kv_precision_now_fallback: "目前載入：16 位元，因為 KV 快取轉存到 SSD",
       ngram_table_mode: "N-GRAM 表",
       ngram_table_help_label: "瞭解 n-gram 表",
       ngram_table_help: "此模型每個 token 都要查 n-gram 表。常駐記憶體時提示詞處理更快；從磁碟讀取可省下這部分記憶體。若載入時記憶體放不下，本次載入會改為從磁碟讀取並提示你。",
@@ -10124,12 +10121,11 @@
       warn_model_reload_deferred: "モデルはリクエストを処理中です。新しいパラメータはモデルがアイドル状態になった後に自動で適用されます。",
       kv_precision_mode: "KV キャッシュ精度",
       kv_precision_help_label: "KV キャッシュ精度について",
-      kv_precision_help: "このモデルが会話のアテンションキャッシュを保持する精度です。8 ビットのメモリ使用量は 16 ビットの約半分で、より長いコンテキストが収まります。同じプロンプトでも 16 ビットとは返答が異なることがあります。「アクティブ KV キャッシュのオフロード」がキャッシュを SSD に退避する場合、その読み込みでは 16 ビットを使用します。",
+      kv_precision_help: "このモデルが会話のアテンションキャッシュを保持する精度です。8 ビットのメモリ使用量は 16 ビットの約半分で、より長いコンテキストが収まります。同じプロンプトでも 16 ビットとは返答が異なることがあります。",
       kv_precision_bf16: "16 ビット",
       kv_precision_int8: "8 ビット",
       kv_precision_now_bf16: "現在の読み込み：16 ビット",
       kv_precision_now_int8: "現在の読み込み：8 ビット",
-      kv_precision_now_fallback: "現在の読み込み：16 ビット（KV キャッシュを SSD に退避するため）",
       ngram_table_mode: "N-GRAM テーブル",
       ngram_table_help_label: "n-gram テーブルについて",
       ngram_table_help: "このモデルはトークンごとに n-gram テーブルを参照します。メモリに常駐させるとプロンプト処理が速くなり、ディスクから読み込むとその分のメモリを節約できます。読み込み時にメモリに収まらない場合は、その読み込みではディスクから読み込み、お知らせします。",
@@ -11048,12 +11044,11 @@
       warn_model_reload_deferred: "모델이 요청을 처리 중입니다. 새 파라미터는 모델이 유휴 상태가 된 뒤 자동으로 적용됩니다.",
       kv_precision_mode: "KV 캐시 정밀도",
       kv_precision_help_label: "KV 캐시 정밀도 정보",
-      kv_precision_help: "이 모델이 대화의 어텐션 캐시를 저장하는 정밀도입니다. 8비트는 16비트의 약 절반만 메모리를 사용하므로 더 긴 컨텍스트를 담을 수 있습니다. 같은 프롬프트라도 16비트와 답변이 다를 수 있습니다. ‘활성 KV 캐시 오프로드’가 캐시를 SSD로 옮겨야 하면 해당 로드는 16비트를 사용합니다.",
+      kv_precision_help: "이 모델이 대화의 어텐션 캐시를 저장하는 정밀도입니다. 8비트는 16비트의 약 절반만 메모리를 사용하므로 더 긴 컨텍스트를 담을 수 있습니다. 같은 프롬프트라도 16비트와 답변이 다를 수 있습니다.",
       kv_precision_bf16: "16비트",
       kv_precision_int8: "8비트",
       kv_precision_now_bf16: "현재 로드: 16비트",
       kv_precision_now_int8: "현재 로드: 8비트",
-      kv_precision_now_fallback: "현재 로드: 16비트(KV 캐시를 SSD로 옮기기 때문)",
       ngram_table_mode: "N-GRAM 테이블",
       ngram_table_help_label: "n-gram 테이블 정보",
       ngram_table_help: "이 모델은 토큰마다 n-gram 테이블을 조회합니다. 메모리에 상주시키면 프롬프트 처리가 빨라지고, 디스크에서 읽으면 그만큼 메모리를 절약합니다. 로드할 때 메모리에 들어가지 않으면 그 로드에서는 디스크에서 읽고 알려 드립니다.",
@@ -13703,8 +13698,7 @@
     const shown = !!(window.__KV_PRECISION_OPTION__ && report);
     line.hidden = !shown;
     line.textContent = !shown ? ''
-      : report.requested === 'int8' && report.mode === 'bf16' ? dict.kv_precision_now_fallback
-        : dict['kv_precision_now_' + report.mode] || report.mode;
+      : dict['kv_precision_now_' + report.mode] || report.mode;
   }
 
   // How the loaded model holds its table now, including a resident request

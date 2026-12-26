@@ -587,6 +587,7 @@ impl QsaAttention {
                         kv,
                         hd,
                         cfg.indexer_compress_ratio,
+                        false,
                     )?;
                     if let (Some(k), Some(v)) = (&state.keys, &state.values) {
                         history.append(&k.exact_on(target)?, &v.exact_on(target)?, target)?;

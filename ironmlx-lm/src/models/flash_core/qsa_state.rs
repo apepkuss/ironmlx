@@ -69,6 +69,9 @@ pub struct QsaState {
     pub(crate) window: Option<WindowRows>,
     /// Keys and values are packed 8-bit rows ([`super::kv_pack`]).
     pub(crate) packed: bool,
+    /// The BF16 values of the packed rows a state that may page still holds
+    /// in memory, kept from one token to the next: at most the hot window.
+    unpacked: Option<[History; 2]>,
     pub offset: i32,
     #[cfg(unix)]
     pub(crate) active: Option<std::sync::Arc<crate::core::active_pages::ActivePagesPool>>,
@@ -256,6 +259,7 @@ impl QsaState {
         self.retained_block_ratio = None;
         self.resident_prefix = None;
         self.window = None;
+        self.unpacked = None;
         self.offset = 0;
         #[cfg(unix)]
         {
@@ -283,6 +287,50 @@ impl QsaState {
         self.packed
     }
 
+    /// Whether [`Self::unpacked_on`] serves this state's packed rows: those of
+    /// a state that may page have no kernel that reads them in place.
+    pub(crate) fn keeps_unpacked(&self) -> bool {
+        self.packed && !self.allows_resident_prefix()
+    }
+
+    pub(crate) fn drop_unpacked(&mut self) {
+        self.unpacked = None;
+    }
+
+    /// The BF16 values of the whole history, `k`/`v` being the packed rows
+    /// just appended at `offset`. Only those are unpacked when the values
+    /// before them are at hand.
+    pub(crate) fn unpacked_on(
+        &mut self,
+        k: &Array,
+        v: &Array,
+        target: StreamOrDevice,
+    ) -> Result<(Array, Array)> {
+        let kept = self
+            .unpacked
+            .take()
+            .filter(|[keys, _]| keys.len() == self.offset);
+        let values = if let Some(mut values) = kept {
+            for (history, rows) in values.iter_mut().zip([k, v]) {
+                let fresh = super::kv_pack::unpack_on(rows, target)?;
+                history.append_on(&fresh, self.cap, target)?;
+            }
+            values
+        } else {
+            let unpack = |history: &Option<History>| {
+                let rows = history.as_ref().context("missing QSA history")?;
+                History::exact(
+                    super::kv_pack::unpack_on(&rows.view_on(target)?, target)?,
+                    2,
+                )
+            };
+            [unpack(&self.keys)?, unpack(&self.values)?]
+        };
+        let views = (values[0].view_on(target)?, values[1].view_on(target)?);
+        self.unpacked = Some(values);
+        Ok(views)
+    }
+
     pub fn new(cap: i32) -> Result<Self> {
         ensure!(cap > 0, "QSA cache capacity must be positive");
         Ok(Self {
@@ -299,6 +347,7 @@ impl QsaState {
             positions: None,
             window: None,
             packed: false,
+            unpacked: None,
             offset: 0,
             #[cfg(unix)]
             active: None,
@@ -328,16 +377,10 @@ impl QsaState {
     pub(crate) fn uses_paged_at(&self, end: i32, heads: i32, dim: i32) -> bool {
         #[cfg(unix)]
         {
+            let token = 2 * heads as usize * super::kv_pack::row_bytes(dim, self.packed);
             self.paged.is_some()
                 || self.active.as_ref().is_some_and(|pool| {
-                    (end as usize)
-                        .saturating_mul(heads as usize)
-                        .saturating_mul(dim as usize)
-                        .saturating_mul(4)
-                        > pool
-                            .config
-                            .cache_bytes
-                            .max(4096 * heads as usize * dim as usize * 4)
+                    (end as usize).saturating_mul(token) > pool.config.cache_bytes.max(4096 * token)
                 })
         }
         #[cfg(not(unix))]
@@ -353,6 +396,11 @@ impl QsaState {
             "invalid QSA rollback offset"
         );
         self.window = None;
+        if let Some(values) = &mut self.unpacked {
+            for history in values.iter_mut() {
+                history.truncate(offset.min(history.len()))?;
+            }
+        }
         let frozen = self
             .position_prefix
             .as_ref()

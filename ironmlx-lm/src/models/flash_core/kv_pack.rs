@@ -321,6 +321,15 @@ pub fn unpack_on(x: &Array, target: StreamOrDevice) -> Result<Array> {
     Ok(out.take_at(0)?)
 }
 
+/// Bytes of a key or value row of `dim` values, BF16 or packed.
+pub(crate) fn row_bytes(dim: i32, packed: bool) -> usize {
+    if packed {
+        PACKED_ROW as usize
+    } else {
+        2 * dim as usize
+    }
+}
+
 /// Whether `x` holds packed rows.
 pub fn is_packed(x: &Array) -> bool {
     x.dtype() == Dtype::Uint8 && x.shape().as_slice().last() == Some(&PACKED_ROW)

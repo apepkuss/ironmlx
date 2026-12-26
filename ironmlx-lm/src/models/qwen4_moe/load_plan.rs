@@ -432,6 +432,14 @@ impl Qwen4LoadPlan {
             .and_then(|n| n.checked_mul(4))
             .context("Flash QSA scratch overflow")?
             .max(64 * MIB);
+        let requested = request
+            .kv_precision
+            .unwrap_or_else(super::text_model::default_kv_precision);
+        // Pages on the SSD hold the same rows as a history in memory.
+        let kv_precision = KvPrecisionReport {
+            requested,
+            mode: requested,
+        };
         // Include immutable old/new KV handles and up to eight recurrent
         // verification snapshots. This conservative envelope is used by both
         // initial load planning and per-request runtime admission.
@@ -443,9 +451,13 @@ impl Qwen4LoadPlan {
                 .filter(|kind| kind.as_str() != "linear_attention")
                 .count() as u64;
             let ratio = cfg.indexer_compress_ratio as u64;
+            let row = crate::models::flash_core::kv_pack::row_bytes(
+                cfg.head_dim,
+                kv_precision.mode == KvPrecision::Int8,
+            );
             let token_bytes = (cfg.num_key_value_heads as u64)
-                .checked_mul(cfg.head_dim as u64)
-                .and_then(|n| n.checked_mul(4))
+                .checked_mul(2)
+                .and_then(|n| n.checked_mul(row as u64))
                 .context("Flash active-state token estimate overflow")?;
             // One ratio-sized immutable record plus its checksum header. Extra
             // pages cover speculative and branch-local tails without reusing
@@ -467,14 +479,6 @@ impl Qwen4LoadPlan {
         // Only the optional M5 projection tables depend on the GPU profile.
         let draft_bytes = request.draft_bytes;
         let tiered = request.active_pages.is_some();
-        let requested = request
-            .kv_precision
-            .unwrap_or_else(super::text_model::default_kv_precision);
-        // Pages on the SSD hold BF16 rows.
-        let kv_precision = KvPrecisionReport {
-            requested,
-            mode: if tiered { KvPrecision::Bf16 } else { requested },
-        };
         let (per_token, fixed_per_sequence) =
             request_cache_cost(tiered, draft_bytes != 0, kv_precision.mode);
         let sequence_bytes = (request.max_cache_cap as u64)
@@ -856,6 +860,8 @@ impl Qwen4LoadPlan {
         if self.resident_ple_bytes > 0 {
             model.load_resident_ple(self.resident_ple_bytes, loader.cancelled())?;
         }
+        // The pages of an active state hold the rows of this precision.
+        model.kv_precision = self.kv_precision.mode;
         if let Some(config) = &self.active_pages {
             model = model.with_active_state(config.clone())?;
         }
@@ -865,7 +871,6 @@ impl Qwen4LoadPlan {
             .and_then(|n| n.checked_add(usize::try_from(self.m5_projection_bytes).ok()?))
             .and_then(|n| n.checked_add(usize::try_from(self.prefill_temporary_bytes).ok()?))
             .context("Flash runtime reservation overflow")?;
-        model.kv_precision = self.kv_precision.mode;
         model.prefill_peak = Some(self.prefill_peak);
         model.prefill_chunk_limit = self.resident_prefill_chunk;
         model.prefill_room_bytes = usize::try_from(
@@ -1038,7 +1043,7 @@ fn packed_saving(kv: KvPrecision) -> u64 {
 }
 
 /// Request-state reservation for a load with or without the MTP draft, whose
-/// histories hold `kv` rows. Histories paged to the SSD hold BF16 ones.
+/// histories hold `kv` rows. One paged to the SSD keeps none of them in memory.
 pub fn request_cache_cost(tiered: bool, draft: bool, kv: KvPrecision) -> (u64, u64) {
     if tiered {
         flash_cache_cost(tiered)
@@ -1486,10 +1491,10 @@ mod tests {
             plain.residency.peak_bytes - packed.residency.peak_bytes
                 >= 2 * 4096 * QWEN4_PACKED_KV_SAVED_BYTES_PER_TOKEN
         );
-        // A history on the SSD keeps BF16 rows and says so.
+        // A history on the SSD keeps the rows the load asked for.
         assert_eq!(
             paged.kv_precision,
-            report(KvPrecision::Int8, KvPrecision::Bf16)
+            report(KvPrecision::Int8, KvPrecision::Int8)
         );
         assert_eq!(paged.request_cache_cost, flash_cache_cost(true));
         let (per_token, fixed) = request_cache_cost(false, true, KvPrecision::Bf16);

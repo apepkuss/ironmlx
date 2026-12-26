@@ -357,10 +357,9 @@ impl Qwen4TextModel {
     }
 
     /// Whether this model's caches keep their keys and values as packed
-    /// 8-bit rows: where its load asked for them and the history stays in
-    /// memory. A history paged to the SSD keeps BF16 pages.
+    /// 8-bit rows, in memory and in the pages of a history on the SSD.
     pub(crate) fn packs_kv(&self) -> bool {
-        self.kv_precision == KvPrecision::Int8 && self.active_pages.is_none()
+        self.kv_precision == KvPrecision::Int8
     }
 
     pub(super) fn load_resident_ple(&mut self, bytes: u64, cancelled: &CancelFlag) -> Result<()> {
@@ -938,10 +937,11 @@ impl Qwen4TextModel {
         );
         super::load_plan::validate_active_config(&config, &self.config)?;
         let pool = crate::core::active_pages::ActivePagesPool::new(config)?;
+        let row =
+            crate::models::flash_core::kv_pack::row_bytes(self.config.head_dim, self.packs_kv());
         pool.stats.set_hot_window_tokens(
-            (pool.config.cache_bytes as u64
-                / (self.config.num_key_value_heads as u64 * self.config.head_dim as u64 * 4))
-                .max(4096),
+            (pool.config.cache_bytes / (2 * self.config.num_key_value_heads as usize * row))
+                .max(4096) as u64,
         );
         tracing::info!(
             read_cache_bytes = pool.config.cache_bytes,

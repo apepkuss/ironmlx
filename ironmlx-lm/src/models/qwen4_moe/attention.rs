@@ -888,10 +888,6 @@ impl QsaAttention {
             state.resident_prefix = None;
         }
         let attended = if state.uses_paged_at(state.offset + seq, kv, hd) {
-            ensure!(
-                !state.packed_kv(),
-                "8-bit QSA keys and values do not page to the SSD yet"
-            );
             #[cfg(unix)]
             {
                 let mut history = if let Some(history) = state.paged.take() {
@@ -902,6 +898,7 @@ impl QsaAttention {
                         kv,
                         hd,
                         cfg.indexer_compress_ratio,
+                        state.packed_kv(),
                     )?;
                     if let (Some(k), Some(v)) = (&state.keys, &state.values) {
                         history.append(&k.exact_on(target)?, &v.exact_on(target)?, target)?;
@@ -925,6 +922,7 @@ impl QsaAttention {
                     target,
                 )?;
                 state.paged = Some(history);
+                state.drop_unpacked();
                 state.keys = None;
                 state.values = None;
                 output
@@ -950,6 +948,12 @@ impl QsaAttention {
             };
             append(&mut state.keys, &k, 2, tail_cap, target)?;
             append(&mut state.values, &v, 2, tail_cap, target)?;
+            let unpacked = if !prefill && state.keeps_unpacked() {
+                Some(state.unpacked_on(&k, &v, target)?)
+            } else {
+                state.drop_unpacked();
+                None
+            };
             // After a single token or a prefill chunk these may be strided
             // views, which the single-query attention kernels read in place.
             let k = state.keys.as_ref().unwrap().view_on(target)?;
@@ -997,7 +1001,9 @@ impl QsaAttention {
                     Ok((read(k)?, read(v)?))
                 }
             };
-            let (k, v) = if state.resident_prefix.is_some() && !ordinary_indexed {
+            let (k, v) = if let Some(values) = unpacked {
+                values
+            } else if state.resident_prefix.is_some() && !ordinary_indexed {
                 let (k, v) = state.resident_kv_on(target)?;
                 read_pair(&k, &v)?
             } else {

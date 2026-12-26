@@ -1,5 +1,6 @@
 //! Sparse QSA history with immutable SSD pages and bounded selected-page
 //! gathers. Indexer summaries and recurrent/PLE state remain in RAM.
+use super::kv_pack::{self, row_bytes, PACKED_ROW, ROW};
 use crate::core::active_pages::{gather_into, ActivePage, ActivePageFile, ActivePagesPool};
 use anyhow::{ensure, Context, Result};
 use mlx::ops::shape::{concatenate_on, contiguous_on, stack_on, transpose_axes_on};
@@ -15,6 +16,8 @@ pub(crate) struct PagedQsa {
     ratio: usize,
     heads: i32,
     dim: i32,
+    /// Pages hold packed 8-bit rows (see [`kv_pack`]) instead of BF16 ones.
+    packed: bool,
     /// What the next multi-row attention reads first, started by the append
     /// before it. Owned by this history alone and dropped on any change.
     ahead: std::sync::Mutex<Option<Box<Ahead>>>,
@@ -23,7 +26,9 @@ pub(crate) struct PagedQsa {
 }
 /// A model's own multi-row prefill kernels for a paged history. Both take
 /// absolute page selections `[1, rows, picks]` and absolute query ends
-/// `[1, rows]`; `None` keeps the generic kernel.
+/// `[1, rows]`; `None` keeps the generic kernel. A history of packed rows
+/// reaches `whole` as those rows and a span fold as the BF16 values they
+/// read back as.
 pub(crate) trait PagedPrefill {
     /// Attention over the whole history: `k`/`v` hold every page.
     fn whole(
@@ -109,6 +114,7 @@ impl Clone for PagedQsa {
             ratio: self.ratio,
             heads: self.heads,
             dim: self.dim,
+            packed: self.packed,
             ahead: std::sync::Mutex::default(),
             picks: std::sync::atomic::AtomicUsize::new(
                 self.picks.load(std::sync::atomic::Ordering::Relaxed),
@@ -117,14 +123,22 @@ impl Clone for PagedQsa {
     }
 }
 impl PagedQsa {
-    pub fn new(pool: Arc<ActivePagesPool>, heads: i32, dim: i32, ratio: i32) -> Result<Self> {
+    /// An empty history whose appends are BF16 rows of `dim`, or with
+    /// `packed` the packed rows of [`kv_pack`].
+    pub fn new(
+        pool: Arc<ActivePagesPool>,
+        heads: i32,
+        dim: i32,
+        ratio: i32,
+        packed: bool,
+    ) -> Result<Self> {
         ensure!(
-            heads > 0 && dim > 0 && ratio > 0,
+            heads > 0 && dim > 0 && ratio > 0 && (!packed || dim == ROW),
             "invalid active QSA geometry"
         );
         let bytes = (heads as usize)
-            .checked_mul(dim as usize)
-            .and_then(|n| n.checked_mul(4))
+            .checked_mul(row_bytes(dim, packed))
+            .and_then(|n| n.checked_mul(2))
             .and_then(|n| n.checked_mul(ratio as usize))
             .context("active QSA page overflow")?;
         let file = pool.file(bytes)?;
@@ -137,12 +151,21 @@ impl PagedQsa {
             ratio: ratio as usize,
             heads,
             dim,
+            packed,
             ahead: std::sync::Mutex::default(),
             picks: std::sync::atomic::AtomicUsize::new(0),
         })
     }
     fn token_bytes(&self) -> usize {
-        self.heads as usize * self.dim as usize * 4
+        2 * self.heads as usize * row_bytes(self.dim, self.packed)
+    }
+    /// Elements and type of a stored key or value row.
+    fn row(&self) -> (i32, Dtype) {
+        if self.packed {
+            (PACKED_ROW, Dtype::Uint8)
+        } else {
+            (self.dim, Dtype::Bfloat16)
+        }
     }
     fn page_bytes(&self) -> usize {
         self.ratio * self.token_bytes()
@@ -151,13 +174,14 @@ impl PagedQsa {
         *self.ahead.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         let shape = keys.shape();
         let dims = shape.as_slice();
+        let (width, dtype) = self.row();
         ensure!(
             dims.len() == 4
                 && dims[0] == 1
                 && dims[1] == self.heads
                 && dims[2] > 0
-                && dims[3] == self.dim
-                && keys.dtype() == Dtype::Bfloat16
+                && dims[3] == width
+                && keys.dtype() == dtype
                 && values.shape() == shape
                 && values.dtype() == keys.dtype(),
             "invalid active QSA append"
@@ -226,7 +250,14 @@ impl PagedQsa {
         self.tokens = tokens;
         Ok(())
     }
-    fn arrays(&self, pages: &[usize], target: StreamOrDevice) -> Result<(Array, Array)> {
+    /// The keys and values of `pages`: the rows as stored with `stored_rows`,
+    /// else their BF16 values.
+    fn arrays(
+        &self,
+        pages: &[usize],
+        stored_rows: bool,
+        target: StreamOrDevice,
+    ) -> Result<(Array, Array)> {
         ensure!(
             !pages.is_empty()
                 && pages
@@ -252,50 +283,61 @@ impl PagedQsa {
             .collect();
         let tail = (stored < pages.len()).then(|| Arc::clone(&self.tail));
         let staging = fill(&disk, tail.as_deref().map(Vec::as_slice), self.page_bytes())?;
-        self.wrap(staging, pages.len(), target)
+        self.wrap(staging, pages.len(), stored_rows, target)
     }
-    /// Wraps a filled staging buffer of `pages` pages as keys and values.
+    /// Wraps a filled staging buffer of `pages` pages as keys and values, see
+    /// [`Self::arrays`].
     fn wrap(
         &self,
         staging: Arc<Staging>,
         pages: usize,
+        stored_rows: bool,
         target: StreamOrDevice,
     ) -> Result<(Array, Array)> {
         let tokens = i32::try_from(pages * self.ratio)?;
+        let (width, dtype) = self.row();
         // SAFETY: the staging memory is page aligned, filled above and never
         // written again; the owner keeps it alive through the GPU's last use.
         let packed = unsafe {
             mlx::fast::array_from_external_buffer_owned(
                 staging.address(),
                 staging.len(),
-                &[tokens, 2, self.heads, self.dim],
-                Dtype::Bfloat16,
+                &[tokens, 2, self.heads, width],
+                dtype,
                 staging.clone(),
             )?
         };
+        let (rows, width) = if self.packed && !stored_rows {
+            (kv_pack::unpack_on(&packed, target)?, self.dim)
+        } else {
+            (packed, width)
+        };
         let get = |which| -> Result<Array> {
             let array = mlx::ops::indexing::slice_strided_on(
-                &packed,
+                &rows,
                 [0, which, 0, 0],
-                [tokens, which + 1, self.heads, self.dim],
+                [tokens, which + 1, self.heads, width],
                 [1, 1, 1, 1],
                 target,
             )?
-            .reshape_on([1, tokens, self.heads, self.dim], target)?;
+            .reshape_on([1, tokens, self.heads, width], target)?;
             Ok(transpose_axes_on(&array, [0, 2, 1, 3], target)?)
         };
         Ok((get(0)?, get(1)?))
     }
+    /// The whole history as the rows it stores.
     pub fn materialize(&self, target: StreamOrDevice) -> Result<(Array, Array)> {
+        let (width, _) = self.row();
         let (k, v) = self.arrays(
             &(0..self.tokens.div_ceil(self.ratio)).collect::<Vec<_>>(),
+            true,
             target,
         )?;
         let cut = |a: &Array| -> Result<Array> {
             Ok(mlx::ops::indexing::slice_strided_on(
                 a,
                 [0, 0, 0, 0],
-                [1, self.heads, self.tokens as i32, self.dim],
+                [1, self.heads, self.tokens as i32, width],
                 [1, 1, 1, 1],
                 target,
             )?)
@@ -358,7 +400,12 @@ impl PagedQsa {
         })
     }
     /// The pages of `span`, from the read started ahead when it matches.
-    fn take_or_read(&self, span: (usize, usize), target: StreamOrDevice) -> Result<(Array, Array)> {
+    fn take_or_read(
+        &self,
+        span: (usize, usize),
+        stored_rows: bool,
+        target: StreamOrDevice,
+    ) -> Result<(Array, Array)> {
         let ahead = self
             .ahead
             .lock()
@@ -377,9 +424,9 @@ impl PagedQsa {
                 // reference; no array wraps the memory yet.
                 let bytes = unsafe { staging.bytes_mut((span.1 - span.0) * size) };
                 bytes[offset..offset + ahead.extra.len()].copy_from_slice(&ahead.extra);
-                self.wrap(staging, span.1 - span.0, target)
+                self.wrap(staging, span.1 - span.0, stored_rows, target)
             }
-            None => self.arrays(&(span.0..span.1).collect::<Vec<_>>(), target),
+            None => self.arrays(&(span.0..span.1).collect::<Vec<_>>(), stored_rows, target),
         }
     }
     /// Multi-row sparse attention that reads the history once, in contiguous
@@ -392,8 +439,9 @@ impl PagedQsa {
         target: StreamOrDevice,
     ) -> Result<Array> {
         let spans = self.spans();
-        let read = |&(lo, hi): &(usize, usize)| self.arrays(&(lo..hi).collect::<Vec<_>>(), target);
-        let mut next = Some(self.take_or_read(spans[0], target)?);
+        let read =
+            |&(lo, hi): &(usize, usize)| self.arrays(&(lo..hi).collect::<Vec<_>>(), false, target);
+        let mut next = Some(self.take_or_read(spans[0], false, target)?);
         for (index, &(lo, hi)) in spans.iter().enumerate() {
             let (k, v) = next.take().context("active QSA span was not read")?;
             fold.fold(&k, &v, (i32::try_from(lo)?, i32::try_from(hi)?))?;
@@ -429,13 +477,13 @@ impl PagedQsa {
                 // selection on the GPU, so the model's kernel sees what it
                 // sees without paging. Rows that cannot reach every page read
                 // more than they select, but only within that one gather.
-                let (k, v) = self.take_or_read((0, pages), target)?;
+                let (k, v) = self.take_or_read((0, pages), true, target)?;
                 return match prefill.whole(q, &k, &v, selected, &ends)? {
                     Some(output) => Ok(output),
                     None => super::qsa_kernel::prefill_on(
                         q,
-                        &k,
-                        &v,
+                        &kv_pack::values_on(&k, target)?,
+                        &kv_pack::values_on(&v, target)?,
                         selected,
                         &ends,
                         scale,
@@ -508,9 +556,9 @@ impl PagedQsa {
             let whole_history =
                 tile.pages.len() == pages && tile.pages.last() == Some(&(pages - 1));
             let (k, v) = if whole_history {
-                self.take_or_read((0, pages), target)?
+                self.take_or_read((0, pages), false, target)?
             } else {
-                self.arrays(&tile.pages, target)?
+                self.arrays(&tile.pages, false, target)?
             };
             let queries = mlx::ops::indexing::slice_strided_on(
                 q,
@@ -545,8 +593,8 @@ impl PagedQsa {
                     let mask = Array::try_from((mask.as_slice(), [1, 1, 1, self.tokens as i32]))?;
                     mlx::fast::scaled_dot_product_attention_on(
                         &queries,
-                        &keys,
-                        &values,
+                        &kv_pack::values_on(&keys, target)?,
+                        &kv_pack::values_on(&values, target)?,
                         scale,
                         "",
                         if selected.is_some() {
@@ -617,14 +665,38 @@ unsafe impl Sync for Staging {}
 impl Staging {
     /// Metal wraps external memory in whole 16 KiB pages.
     const PAGE: usize = 16 << 10;
+    /// From this size on the memory is mapped, not allocated: a prefill's
+    /// gathers all differ in length, and the allocator kept the freed ones,
+    /// 4 GB of them over a 128K prompt on M5 Max.
+    const MAPPED: usize = 16 << 20;
     fn new(bytes: usize) -> Result<Self> {
         let layout = std::alloc::Layout::from_size_align(
             bytes.max(1).next_multiple_of(Self::PAGE),
             Self::PAGE,
         )?;
-        // SAFETY: the layout has a non-zero size.
-        let address = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
-            .context("active QSA staging allocation failed")?;
+        let address = if layout.size() < Self::MAPPED {
+            // SAFETY: the layout has a non-zero size.
+            unsafe { std::alloc::alloc_zeroed(layout) }
+        } else {
+            // SAFETY: a new private mapping of a non-zero size.
+            let address = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    layout.size(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_ANON | libc::MAP_PRIVATE,
+                    -1,
+                    0,
+                )
+            };
+            if address == libc::MAP_FAILED {
+                std::ptr::null_mut()
+            } else {
+                address.cast()
+            }
+        };
+        let address =
+            std::ptr::NonNull::new(address).context("active QSA staging allocation failed")?;
         Ok(Self { address, layout })
     }
     fn address(&self) -> usize {
@@ -643,8 +715,13 @@ impl Staging {
 }
 impl Drop for Staging {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout.
-        unsafe { std::alloc::dealloc(self.address.as_ptr(), self.layout) };
+        if self.layout.size() < Self::MAPPED {
+            // SAFETY: allocated in `new` with this layout.
+            unsafe { std::alloc::dealloc(self.address.as_ptr(), self.layout) };
+        } else {
+            // SAFETY: mapped in `new` with this size.
+            unsafe { libc::munmap(self.address.as_ptr().cast(), self.layout.size()) };
+        }
     }
 }
 
@@ -847,7 +924,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let mut history = PagedQsa::new(pool.clone(), 2, 256, 4).unwrap();
+        let mut history = PagedQsa::new(pool.clone(), 2, 256, 4, false).unwrap();
         history.append(&k, &v, ().into()).unwrap();
         // Unsorted picks with leading sentinels, distinct per row and causal.
         let mut seed = 0x9e37_79b9u32;
@@ -905,6 +982,88 @@ mod tests {
         drop(pool);
         std::fs::remove_dir(root).unwrap();
     }
+    /// Pages of packed rows attend exactly as pages of the BF16 values those
+    /// rows read back as, on every route, and keep the rows themselves.
+    #[test]
+    #[ignore = "requires actual Apple GPU; packed pages against BF16 pages"]
+    fn packed_pages_attend_as_the_values_they_read_back_as() {
+        let root = std::env::temp_dir().join(format!("qsa-packed-{}", uuid::Uuid::new_v4()));
+        let pages = 992;
+        let pool = |packed: bool| {
+            ActivePagesPool::new(crate::core::active_pages::ActivePagesConfig {
+                root: root.join(if packed { "packed" } else { "plain" }),
+                cache_bytes: 1 << 20,
+                pack_bytes: (pages * 4 * 4 * row_bytes(256, packed)).max(4 << 20),
+                disk_bytes: 64 << 20,
+                min_free_bytes: 0,
+            })
+            .unwrap()
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        let seq = 6147i32;
+        let noise = |rows: i32, heads: i32, step: f32| {
+            let data =
+                mlx::ops::constructors::arange(0., (heads * rows * 256) as f64, 1., Dtype::Float32)
+                    .unwrap();
+            let step = Array::try_from((&[step][..], [1])).unwrap();
+            mlx::ops::unary::sin(&mlx::ops::binary::multiply(&data, &step).unwrap())
+                .unwrap()
+                .reshape([1, heads, rows, 256])
+                .unwrap()
+                .astype(Dtype::Bfloat16)
+                .unwrap()
+        };
+        let bytes = |a: &Array| a.to_vec::<u8>().unwrap();
+        let values = |a: &Array| a.to_vec::<half::bf16>().unwrap();
+        let rows =
+            [1.1f32, 0.37].map(|step| kv_pack::pack_on(&noise(seq, 2, step), ().into()).unwrap());
+        let read = [0, 1].map(|i| kv_pack::unpack_on(&rows[i], ().into()).unwrap());
+        let mut packed = PagedQsa::new(pool(true), 2, 256, 4, true).unwrap();
+        let mut plain = PagedQsa::new(pool(false), 2, 256, 4, false).unwrap();
+        assert!(packed.append(&read[0], &read[1], ().into()).is_err());
+        // Two appends, the first ending inside a page.
+        for (lo, hi) in [(0, 4099), (4099, seq)] {
+            let cut = |a: &Array, width: i32| a.slice([0, 0, lo, 0], [1, 2, hi, width]).unwrap();
+            packed
+                .append(&cut(&rows[0], 264), &cut(&rows[1], 264), ().into())
+                .unwrap();
+            plain
+                .append(&cut(&read[0], 256), &cut(&read[1], 256), ().into())
+                .unwrap();
+        }
+        // One query, a few that fit one gather, and many that need spans;
+        // then one query over a history rolled back below the sparse kernel.
+        for (count, picks, end) in [(1, 96, seq), (4, 96, seq), (16, 128, seq), (1, 96, 3901)] {
+            packed.trim(end as usize).unwrap();
+            plain.trim(end as usize).unwrap();
+            let start = end - count;
+            let selection: Vec<i32> = (0..count)
+                .flat_map(|row| {
+                    let stride = (start + row + 1) / 4 / picks;
+                    (0..picks).map(move |i| i * stride + (row * 5 + i) % stride)
+                })
+                .collect();
+            let selected = Array::try_from((selection.as_slice(), [1, count, picks])).unwrap();
+            let q = noise(count, 16, 1.7);
+            let attend = |history: &PagedQsa| {
+                values(
+                    &history
+                        .attention(&q, Some(&selected), start, 1. / 16., None, ().into())
+                        .unwrap(),
+                )
+            };
+            assert_eq!(attend(&packed), attend(&plain), "{count} rows to {end}");
+        }
+        let (k, v) = packed.materialize(().into()).unwrap();
+        for (stored, row) in [k, v].iter().zip(&rows) {
+            assert_eq!(
+                bytes(stored),
+                bytes(&row.slice([0, 0, 0, 0], [1, 2, 3901, 264]).unwrap())
+            );
+        }
+        drop((packed, plain));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     #[ignore = "requires actual Apple GPU; bounded multi-batch writes and Q1 prefill tiles"]
     fn large_append_q1_tiles_and_partial_write_failure_are_transactional() {
@@ -932,7 +1091,7 @@ mod tests {
             .unwrap()
             .astype(Dtype::Bfloat16)
             .unwrap();
-        let mut history = PagedQsa::new(pool.clone(), 2, 256, 4).unwrap();
+        let mut history = PagedQsa::new(pool.clone(), 2, 256, 4, false).unwrap();
         history.append(&k, &v, ().into()).unwrap();
         assert_eq!(history.tokens, seq as usize);
         let picks: Vec<i32> = (0..1024).collect();
@@ -981,7 +1140,7 @@ mod tests {
             ..cfg
         })
         .unwrap();
-        let mut history = PagedQsa::new(pool.clone(), 2, 256, 4).unwrap();
+        let mut history = PagedQsa::new(pool.clone(), 2, 256, 4, false).unwrap();
         assert!(history.append(&k, &v, ().into()).is_err());
         assert_eq!(history.tokens, 0);
         assert!(history.pages.is_empty() && history.tail.is_empty());

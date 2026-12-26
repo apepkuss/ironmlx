@@ -419,10 +419,9 @@ test('the K/V precision choice shows for models whose backend offers it', () => 
   assert.equal(shown({ runtime: { requested: 'int8', mode: 'int8' } }), '当前加载：8 位');
   assert.equal(shown({ dflash2: { requested: 'int8', mode: 'int8' } }), '当前加载：8 位');
   assert.equal(shown({ runtime: { requested: 'bf16', mode: 'bf16' } }), '当前加载：16 位');
-  assert.match(shown({ runtime: { requested: 'int8', mode: 'bf16' } }), /16 位，因为/);
 
   for (const language of ['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko']) {
-    for (const key of ['mode', 'help_label', 'help', 'bf16', 'int8', 'now_bf16', 'now_int8', 'now_fallback']) {
+    for (const key of ['mode', 'help_label', 'help', 'bf16', 'int8', 'now_bf16', 'now_int8']) {
       assert.ok(I18N[language][`kv_precision_${key}`], `${language} ${key}`);
     }
     assert.ok(!('kv_quant_int8' in I18N[language]));

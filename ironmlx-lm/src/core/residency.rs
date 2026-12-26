@@ -372,8 +372,8 @@ pub struct KvPrecisionOption {
     pub default: KvPrecision,
 }
 
-/// What one load decided for the K/V precision: histories paged to the SSD
-/// keep BF16 whatever was requested.
+/// What one load asked for and keeps its K/V at, in memory or in pages on the
+/// SSD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct KvPrecisionReport {
     pub requested: KvPrecision,
