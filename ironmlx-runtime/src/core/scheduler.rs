@@ -17508,6 +17508,10 @@ impl<M: Model> Scheduler<M> {
         let cold_materialization = self.cold_materialization_held.take();
         match result {
             Ok(events) => {
+                // A prompt restored whole plans a first chunk but no last one.
+                for state in self.slots.iter().flatten() {
+                    self.prefill_progress_usage().finish_prefill(state.id.0);
+                }
                 self.commit_all_governor_admissions();
                 if let Some(guard) = cold_materialization {
                     guard.commit();
@@ -21001,6 +21005,7 @@ impl<M: Model> Scheduler<M> {
             })
             .collect::<Vec<_>>();
         for id in finished_ids {
+            self.prefill_progress_usage().finish_prefill(id.0);
             if let Some(table) = self.request_block_tables.get(&id).copied() {
                 if let Some(cache) = self.cache.as_mut() {
                     release_full_paged_cache_owner(cache, table.owner)?;
@@ -25062,6 +25067,21 @@ mod tests {
 
         // Cancelled before its last chunk.
         scheduler.evict(long).expect("evict");
+        assert_eq!(progress(&scheduler), None);
+
+        // Finished without a last chunk, as a prompt restored whole is.
+        let restored = scheduler
+            .admit(mk_req((0..6000).collect()))
+            .expect("restored");
+        scheduler
+            .plan_prefill_chunk_for(restored, 2048, 0)
+            .expect("plan restored");
+        for state in scheduler.slots.iter_mut().flatten() {
+            state.finished = true;
+        }
+        scheduler
+            .gc_finished_rows::<()>(&mut HashMap::new())
+            .expect("collect finished rows");
         assert_eq!(progress(&scheduler), None);
     }
 
