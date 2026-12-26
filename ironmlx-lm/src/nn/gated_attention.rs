@@ -764,21 +764,14 @@ impl GatedAttention {
                 .map(|validity| slice_batch_row_or_broadcast(validity, row, target))
                 .transpose()?;
             let row_lens = per_row_lens.map(|lens| [lens[row as usize]]);
-            let mut row_cache = KVCache::new(
-                1,
-                self.cfg.num_kv_heads,
-                self.cfg.head_dim,
-                self.cfg.head_dim,
-                x.dtype(),
-                cache.cap(),
-            )
-            .with_step(cache.cap());
-            row_cache.adopt_row_from(cache, 0, row as usize)?;
             // The batch mask covers the widest history; a B1 cache fetch only
-            // exposes this row's valid keys.
-            let key_len =
-                row_cache.offsets()[0] + row_lens.map_or(row_x.shape()[1], |lens| lens[0]);
+            // exposes this row's valid keys. A single new token sees all of
+            // them, so it needs no mask and takes the B1 decode route:
+            // TurboQuant leaves its packed attention when given one.
+            let new_len = row_lens.map_or(row_x.shape()[1], |lens| lens[0]);
+            let key_len = cache.offsets()[row as usize] + new_len;
             let row_mask = row_mask
+                .filter(|_| !(row_x.shape()[1] == 1 && new_len == 1))
                 .map(|mask| -> Result<Array> {
                     let mut stops = mask.shape().as_slice().to_vec();
                     let last = stops.len() - 1;
@@ -797,19 +790,40 @@ impl GatedAttention {
                     )?)
                 })
                 .transpose()?;
-            let row_output = self.forward_on(
-                &row_x,
-                mrope,
-                &row_cos,
-                &row_sin,
-                row_mask.as_ref(),
-                row_validity.as_ref(),
-                row_lens.as_ref().map(<[i32; 1]>::as_slice),
-                Some(&mut row_cache),
-                target,
-                layer_idx,
-            )?;
-            cache.adopt_row_from(&row_cache, row as usize, 0)?;
+            let attend = |row_cache: &mut KVCache| {
+                self.forward_on(
+                    &row_x,
+                    mrope,
+                    &row_cos,
+                    &row_sin,
+                    row_mask.as_ref(),
+                    row_validity.as_ref(),
+                    row_lens.as_ref().map(<[i32; 1]>::as_slice),
+                    Some(row_cache),
+                    target,
+                    layer_idx,
+                )
+            };
+            let row_output = if cache.paged().is_some() {
+                cache.with_paged_row(row as usize, attend)?
+            } else {
+                let mut row_cache = KVCache::new(
+                    1,
+                    self.cfg.num_kv_heads,
+                    self.cfg.head_dim,
+                    self.cfg.head_dim,
+                    x.dtype(),
+                    cache.cap(),
+                )
+                .with_step(cache.cap());
+                if let Some(packed) = cache.turboquant() {
+                    row_cache = row_cache.with_turboquant(packed.bits())?;
+                }
+                row_cache.adopt_row_from(cache, 0, row as usize)?;
+                let output = attend(&mut row_cache)?;
+                cache.adopt_row_from(&row_cache, row as usize, 0)?;
+                output
+            };
             outputs.push(row_output);
         }
         let refs = outputs.iter().collect::<Vec<_>>();
@@ -1627,7 +1641,7 @@ mod tests {
 
     #[test]
     #[serial(mlx_metal)]
-    fn batch_isolated_ragged_decode_matches_independent_rows() -> crate::Result<()> {
+    fn batch_isolated_ragged_rows_match_independent_rows() -> crate::Result<()> {
         let values = |dims: &[i32], seed: i32| -> crate::Result<Array> {
             let data = (0..dims.iter().product::<i32>())
                 .map(|i| ((i * seed % 37) as f32 - 18.0) * 0.01)
@@ -1642,12 +1656,27 @@ mod tests {
         };
         attn.o_proj = Linear::new_fp(values(&[32, 32], 11)?, None);
         let mrope = Mrope::new(8, 1e7, 1.0, &[2, 1, 1], true)?;
-        for batch in [2, 4] {
-            let mut cache = KVCache::new(batch, 2, 8, 8, Dtype::Float32, 32);
+        for (batch, seq, paged) in [
+            (2, 1, false),
+            (4, 1, false),
+            (2, 1, true),
+            (4, 1, true),
+            (3, 5, false),
+            (3, 5, true),
+        ] {
+            let new_cache = |rows| -> crate::Result<KVCache> {
+                let cache = KVCache::new(rows, 2, 8, 8, Dtype::Float32, 32);
+                if paged {
+                    cache.with_paged(4, 64)
+                } else {
+                    Ok(cache)
+                }
+            };
+            let mut cache = new_cache(batch)?;
             let mut independent = Vec::new();
             let offsets = (0..batch).map(|row| 3 + 2 * row).collect::<Vec<_>>();
             for (row, &len) in offsets.iter().enumerate() {
-                let mut solo = KVCache::new(1, 2, 8, 8, Dtype::Float32, 32);
+                let mut solo = new_cache(1)?;
                 solo.update_and_fetch(
                     &values(&[1, 2, len, 8], row as i32 + 13)?,
                     &values(&[1, 2, len, 8], row as i32 + 17)?,
@@ -1656,14 +1685,15 @@ mod tests {
                 cache.adopt_row_from(&solo, row, 0)?;
                 independent.push(solo);
             }
-            let x = values(&[batch, 1, 32], 19)?;
-            let cos = constructors::ones((batch, 1, 8), Dtype::Float32)?;
-            let sin = Array::zeros((batch, 1, 8), Dtype::Float32)?;
-            let lens = vec![1; batch as usize];
+            let x = values(&[batch, seq, 32], 19)?;
+            let cos = constructors::ones((batch, seq, 8), Dtype::Float32)?;
+            let sin = Array::zeros((batch, seq, 8), Dtype::Float32)?;
+            // A longer append is right-padded: later rows bring fewer real tokens.
+            let lens = (0..batch).map(|row| (seq - row).max(1)).collect::<Vec<_>>();
             let mask = crate::core::model_input::build_batched_append_attention_mask(
                 &offsets,
                 &lens,
-                1,
+                seq,
                 Dtype::Float32,
             )?;
             let batched = {
@@ -1685,8 +1715,8 @@ mod tests {
             for (row, solo) in independent.iter_mut().enumerate() {
                 let row_mask = crate::core::model_input::build_batched_append_attention_mask(
                     &[offsets[row]],
-                    &[1],
-                    1,
+                    &[lens[row]],
+                    seq,
                     Dtype::Float32,
                 )?;
                 expected.push(attn.forward_on(
@@ -1696,18 +1726,20 @@ mod tests {
                     &slice_batch_row_or_broadcast(&sin, row as i32, ().into())?,
                     Some(&row_mask),
                     None,
-                    Some(&[1]),
+                    Some(&[lens[row]]),
                     Some(solo),
                     (),
                     -1,
                 )?);
             }
             let expected = mlx::ops::shape::concatenate(&expected.iter().collect::<Vec<_>>(), 0)?;
-            assert_eq!(batched.to_vec::<f32>()?, expected.to_vec::<f32>()?);
             assert_eq!(
-                cache.offsets(),
-                offsets.iter().map(|n| n + 1).collect::<Vec<_>>()
+                batched.to_vec::<f32>()?,
+                expected.to_vec::<f32>()?,
+                "batch {batch} seq {seq} paged {paged}"
             );
+            let ends = offsets.iter().zip(&lens).map(|(at, n)| at + n);
+            assert_eq!(cache.offsets(), ends.collect::<Vec<_>>());
         }
         Ok(())
     }

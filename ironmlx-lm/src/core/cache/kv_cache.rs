@@ -470,6 +470,39 @@ impl KVCache {
         Ok(true)
     }
 
+    /// Run `f` with this paged cache narrowed to `row`, as a one-row cache
+    /// over the same pages: nothing is copied, and what `f` appends lands in
+    /// the row. Every row is bound again afterwards, also when `f` fails.
+    pub fn with_paged_row<R>(
+        &mut self,
+        row: usize,
+        f: impl FnOnce(&mut Self) -> Result<R>,
+    ) -> Result<R> {
+        let owners = self
+            .paged
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("KVCache::with_paged_row: storage is not paged"))?
+            .execution_owners()
+            .to_vec();
+        let owner = *owners.get(row).ok_or_else(|| {
+            anyhow::anyhow!(
+                "KVCache::with_paged_row: row {row} >= batch {}",
+                owners.len()
+            )
+        })?;
+        // A rebind keeps the records of bound owners only.
+        let mut lineage = self.prefix_lineage.clone();
+        self.bind_paged_execution_rows(&[owner])?;
+        let result = f(self);
+        if let Some(slot) = lineage.get_mut(row) {
+            *slot = self.prefix_lineage(0).cloned();
+        }
+        self.bind_paged_execution_rows(&owners)?;
+        self.prefix_lineage = lineage;
+        self.truncate_prefix_lineage_to_offsets();
+        result
+    }
+
     /// Give each row the record its owner carried before a rebind (`None`
     /// for owners that had no bound row), then cut each record to the row's
     /// committed offset.
@@ -4970,6 +5003,33 @@ mod tests {
             // Unbound owners lose their record; unknown is the safe answer.
             assert_eq!(covered(&c, 0), None);
             assert_eq!(covered(&c, 1), None);
+        }
+
+        /// Narrowing to a row appends to that row only and leaves every row
+        /// bound with its record, whether or not the closure succeeds.
+        #[test]
+        #[serial_test::serial(mlx_metal)]
+        fn paged_row_view_appends_in_place_and_restores_every_row() {
+            let mut c = paged(2, 128);
+            fill(&mut c, &[256, 512]);
+            c.set_prefix_lineage(0, Some(lineage(&[256])));
+            c.set_prefix_lineage(1, Some(lineage(&[512])));
+            let copies = |c: &KVCache| c.paged_physical_stats().unwrap().adopt_page_copies;
+            let before = copies(&c);
+            c.with_paged_row(1, |row| {
+                assert_eq!(row.offsets(), &[512]);
+                fill(row, &[1]);
+                Ok(())
+            })
+            .expect("append through the row view");
+            assert_eq!(c.offsets(), &[256, 513]);
+            assert_eq!(copies(&c), before);
+            c.with_paged_row(0, |_| -> crate::Result<()> { anyhow::bail!("stop") })
+                .expect_err("the closure's error");
+            assert_eq!(c.offsets(), &[256, 513]);
+            assert_eq!(covered(&c, 0), Some(256));
+            assert_eq!(covered(&c, 1), Some(512));
+            assert!(c.with_paged_row(2, |_| Ok(())).is_err());
         }
 
         #[test]
