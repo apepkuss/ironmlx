@@ -81,7 +81,13 @@ thread_local! {
 pub(super) struct Armed;
 
 pub(super) fn arm(tree: WindowTree) -> Armed {
-    ARMED.set(Some(Rc::new(tree)));
+    arm_shared(&Rc::new(tree))
+}
+
+/// [`arm`] for a tree armed more than once, as one request's part of a window
+/// it shares with others is.
+pub(super) fn arm_shared(tree: &Rc<WindowTree>) -> Armed {
+    ARMED.set(Some(Rc::clone(tree)));
     Armed
 }
 

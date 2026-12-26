@@ -633,12 +633,13 @@ impl PathWidthPolicy {
     /// [`Self::tree_width`] of a chain.
     pub(crate) fn width(&self, confidence: &[f32]) -> usize {
         let parents: Vec<i32> = (0..confidence.len() as i32).collect();
-        self.tree_width(confidence, &parents)
+        self.tree_width(confidence, &parents).0
     }
 
     /// How many of a tree's leading proposals to verify, at least one, given
-    /// the row each follows and its log-probability after that row.
-    pub(crate) fn tree_width(&self, confidence: &[f32], parents: &[i32]) -> usize {
+    /// the row each follows and its log-probability after that row; and the
+    /// probability that each row, the anchor first, is on the accepted path.
+    pub(crate) fn tree_width(&self, confidence: &[f32], parents: &[i32]) -> (usize, Vec<f64>) {
         let (base, slope) = self.cost_line();
         let prior = (
             Self::PRIOR_TOKENS * Self::PRIOR_WINDOWS,
@@ -646,7 +647,6 @@ impl PathWidthPolicy {
         );
         let us_per_token = (self.pace.1 + prior.1) / (self.pace.0 + prior.0);
         let (mut best, mut gain) = ((f64::NEG_INFINITY, 1), 0.0);
-        // The probability that each row is on the accepted path.
         let mut reach = vec![1.0];
         for (node, (value, kind)) in confidence.iter().zip(Self::kinds(parents)).enumerate() {
             let (accepted, attempted) = self.accept[kind][Self::bin(*value)];
@@ -657,7 +657,7 @@ impl PathWidthPolicy {
                 best = (gain, node + 1);
             }
         }
-        best.1.min(confidence.len().max(1))
+        (best.1.min(confidence.len().max(1)), reach)
     }
 
     /// [`Self::observe_tree`] for a chain that kept its first `accepted`
@@ -726,6 +726,90 @@ impl PathWidthPolicy {
         }
         self.pace.0 = self.pace.0 * Self::DECAY + path.len() as f64;
         self.pace.1 = self.pace.1 * Self::DECAY + sample;
+    }
+}
+
+/// How the rows of a window that several requests share are divided: the most
+/// promising proposals first, whichever request they belong to, and as many
+/// as raise the tokens per second of all of them together.
+///
+/// Widths never change a request's tokens, only how soon they come.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedWidthPolicy {
+    /// Decayed tokens and expected time of the shared windows, by requests.
+    pace: [(f64, f64); Self::MAX_REQUESTS + 1],
+}
+
+impl Default for SharedWidthPolicy {
+    fn default() -> Self {
+        let mut pace = [(0.0, 0.0); Self::MAX_REQUESTS + 1];
+        for (requests, pace) in pace.iter_mut().enumerate().skip(1) {
+            let rows = (Self::PRIOR_ROWS * requests as f64) as usize;
+            *pace = (
+                Self::PRIOR_TOKENS * requests as f64 * Self::PRIOR_WINDOWS,
+                Self::expected_us(requests, rows) * Self::PRIOR_WINDOWS,
+            );
+        }
+        Self { pace }
+    }
+}
+
+impl SharedWidthPolicy {
+    pub(crate) const MAX_REQUESTS: usize = 4;
+    /// Rows of one product of the window kernels.
+    const BLOCK: usize = 8;
+    const DECAY: f64 = 0.97;
+    const PRIOR_TOKENS: f64 = 2.6;
+    const PRIOR_ROWS: f64 = 3.5;
+    const PRIOR_WINDOWS: f64 = 6.0;
+
+    /// Window time on an M5 Max, measured over 2 to 4 requests and 4 to 16
+    /// rows: every request drafts and attends on its own, and a second block
+    /// of rows takes a second product of every projection.
+    fn expected_us(requests: usize, rows: usize) -> f64 {
+        4800.0
+            + 1900.0 * requests as f64
+            + 500.0 * rows as f64
+            + 1500.0 * rows.saturating_sub(1).div_euclid(Self::BLOCK) as f64
+    }
+
+    /// How many proposals of each request to verify, at least one, in at most
+    /// `limit` rows. `reach` holds the probability that each row is on the
+    /// accepted path, the request's anchor first.
+    pub(crate) fn widths(&self, reach: &[&[f64]], limit: usize) -> Vec<usize> {
+        let requests = reach.len();
+        let mut widths: Vec<usize> = reach.iter().map(|r| r.len().min(2) - 1).collect();
+        let mut rows = requests + widths.iter().sum::<usize>();
+        let mut gain: f64 = reach.iter().filter_map(|r| r.get(1)).sum();
+        let (tokens, us) = self.pace[requests.min(Self::MAX_REQUESTS)];
+        let us_per_token = us / tokens;
+        let score = |gain: f64, rows| gain * us_per_token - Self::expected_us(requests, rows);
+        let mut best = (score(gain, rows), widths.clone());
+        while rows < limit {
+            let Some((at, value)) = reach
+                .iter()
+                .zip(&widths)
+                .enumerate()
+                .filter_map(|(at, (reach, &width))| Some((at, *reach.get(width + 1)?)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+            else {
+                break;
+            };
+            widths[at] += 1;
+            rows += 1;
+            gain += value;
+            let score = score(gain, rows);
+            if score > best.0 {
+                best = (score, widths.clone());
+            }
+        }
+        best.1
+    }
+
+    pub(crate) fn observe(&mut self, requests: usize, rows: usize, tokens: usize) {
+        let pace = &mut self.pace[requests.min(Self::MAX_REQUESTS)];
+        pace.0 = pace.0 * Self::DECAY + tokens as f64;
+        pace.1 = pace.1 * Self::DECAY + Self::expected_us(requests, rows);
     }
 }
 
@@ -3432,6 +3516,23 @@ mod tests {
     /// Alternatives count apart from a row's first proposal, and a node is
     /// worth its whole path.
     #[test]
+    fn shared_widths_give_rows_to_the_likeliest_proposals() {
+        let policy = SharedWidthPolicy::default();
+        let sure = [1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65];
+        let poor = [1.0, 0.2, 0.05, 0.02, 0.01, 0.01, 0.01, 0.01];
+        let widths = policy.widths(&[&sure, &poor], 16);
+        assert!(widths[0] > widths[1] && widths[1] >= 1, "{widths:?}");
+        // The order of the requests does not matter.
+        let swapped = policy.widths(&[&poor, &sure], 16);
+        assert_eq!([swapped[1], swapped[0]], widths[..]);
+        // Anchors and proposals of all requests stay within the rows.
+        let four = policy.widths(&[&sure[..]; 4], 16);
+        assert!(four.iter().sum::<usize>() + 4 <= 16, "{four:?}");
+        // A request without proposals verifies its anchor only.
+        assert_eq!(policy.widths(&[&[1.0], &sure], 16)[0], 0);
+    }
+
+    #[test]
     fn tree_width_follows_paths() {
         let log = |values: &[f32]| values.iter().map(|p| p.ln()).collect::<Vec<_>>();
         // 0 -> {1, 2}, 1 -> 3, 2 -> 4
@@ -3440,9 +3541,11 @@ mod tests {
         assert_eq!(PathWidthPolicy::kinds(&[0, 1, 2, 3]), [0, 1, 2, 2]);
         let policy = PathWidthPolicy::default();
         let sure = log(&[0.5, 0.45, 0.99, 0.99]);
-        assert_eq!(policy.tree_width(&sure, &parents), 4);
+        assert_eq!(policy.tree_width(&sure, &parents).0, 4);
         assert_eq!(
-            policy.tree_width(&log(&[0.99, 0.01, 0.01, 0.01]), &parents),
+            policy
+                .tree_width(&log(&[0.99, 0.01, 0.01, 0.01]), &parents)
+                .0,
             1
         );
         // Only proposals after a kept row were tried.

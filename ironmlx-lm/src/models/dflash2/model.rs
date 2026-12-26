@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use mlx::{Array, Dtype, StreamOrDevice};
 
 use crate::core::Loader;
@@ -363,32 +363,16 @@ impl DFlash2DraftModel {
     }
 
     /// See [`NativeDraft::propose_rows_on`]; `None` where the pair has no
-    /// device-side proposal trees.
-    #[allow(clippy::too_many_arguments)]
+    /// kernels for it.
     pub fn propose_rows_on<T: DFlash2Target>(
         &self,
         model: &T,
-        anchor: &Array,
-        [proposals, nodes]: [usize; 2],
-        common: bool,
-        draw: Option<super::chain::Draw>,
-        hidden: &Array,
-        kept: Option<&Array>,
-        cache: &mut DFlash2DraftCache,
+        shape: [usize; 2],
+        lanes: &mut [DFlash2DraftLane<'_>],
         t: StreamOrDevice,
-    ) -> Result<Option<[Array; 4]>> {
+    ) -> Result<Option<Vec<[Array; 4]>>> {
         match &self.0 {
-            DraftKind::Native(d) => d.propose_rows_on(
-                model,
-                anchor,
-                [proposals, nodes],
-                common,
-                draw,
-                hidden,
-                kept,
-                cache,
-                t,
-            ),
+            DraftKind::Native(d) => d.propose_rows_on(model, shape, lanes, t),
             DraftKind::Inkling { .. } => Ok(None),
         }
     }
@@ -666,16 +650,18 @@ impl NativeDraft {
                 let mut cache = self.make_cache(0)?;
                 if let Some(rows) = self.propose_rows_on(
                     target_model,
-                    &anchor,
                     [proposals, proposals],
-                    common,
-                    draw,
-                    &context,
-                    Some(&kept),
-                    &mut cache,
+                    &mut [DFlash2DraftLane {
+                        anchor: anchor.clone(),
+                        context: context.clone(),
+                        kept: Some(kept.clone()),
+                        common,
+                        draw,
+                        cache: &mut cache,
+                    }],
                     target,
                 )? {
-                    mlx::transforms::eval(&rows.each_ref())?;
+                    mlx::transforms::eval(&rows.iter().flatten().collect::<Vec<_>>())?;
                 }
             }
         }
@@ -864,15 +850,10 @@ impl NativeDraft {
     fn propose_rows_on<T: DFlash2Target>(
         &self,
         target_model: &T,
-        anchor: &Array,
         [proposals, nodes]: [usize; 2],
-        common: bool,
-        draw: Option<super::chain::Draw>,
-        target_hidden: &Array,
-        kept: Option<&Array>,
-        cache: &mut DFlash2DraftCache,
+        lanes: &mut [DFlash2DraftLane<'_>],
         target: StreamOrDevice,
-    ) -> Result<Option<[Array; 4]>> {
+    ) -> Result<Option<Vec<[Array; 4]>>> {
         if !target_model.dflash2_draft_window_kernels() {
             return Ok(None);
         }
@@ -880,27 +861,44 @@ impl NativeDraft {
         let mask = self.config.dflash_config.mask_token_id;
         let masks = vec![mask; proposals];
         let masks = Array::try_from((masks.as_slice(), [1, i32::try_from(proposals)?]))?;
-        let input = mlx::ops::shape::concatenate_on(&[anchor, &masks], 1, target)?;
-        let (hidden, logits, _, anchor) = self.proposal_lattice_on(
-            target_model,
-            &input,
-            target_hidden,
-            cache,
-            target,
-            false,
-            kept,
-            common,
-        )?;
-        self.selector.select_rows_on(
-            &hidden,
-            &logits,
-            &anchor,
-            nodes,
-            mask,
-            target_model.dflash2_tree_chances(),
-            draw,
-            target,
-        )
+        let inputs = lanes
+            .iter()
+            .map(|lane| mlx::ops::shape::concatenate_on(&[&lane.anchor, &masks], 1, target))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let draws: Vec<_> = lanes.iter_mut().map(|lane| lane.draw.take()).collect();
+        let mut lattices: Vec<LatticeLane<'_>> = lanes
+            .iter_mut()
+            .zip(&inputs)
+            .map(|(lane, input_ids)| LatticeLane {
+                input_ids,
+                target_hidden: &lane.context,
+                kept: lane.kept.as_ref(),
+                common: lane.common,
+                cache: lane.cache,
+            })
+            .collect();
+        let mut proposed = Vec::with_capacity(draws.len());
+        for ((hidden, logits, _, anchor), draw) in self
+            .proposal_lattices_on(target_model, &mut lattices, target, false)?
+            .into_iter()
+            .zip(draws)
+        {
+            let Some(rows) = self.selector.select_rows_on(
+                &hidden,
+                &logits,
+                &anchor,
+                nodes,
+                mask,
+                target_model.dflash2_tree_chances(),
+                draw,
+                target,
+            )?
+            else {
+                return Ok(None);
+            };
+            proposed.push(rows);
+        }
+        Ok(Some(proposed))
     }
 
     /// Greedy proposals for rows at different draft-cache positions (each
@@ -1168,71 +1166,145 @@ impl NativeDraft {
         tree: bool,
         kept: Option<&Array>,
         common: bool,
-    ) -> Result<(Array, Array, Option<Array>, Array)> {
-        self.validate_proposal(input_ids, target_hidden, cache, tree)?;
-        let input_shape = input_ids.shape();
-        let input_dims = input_shape.as_slice();
-        let batch = input_dims[0];
-        let _batch_stable_qmm = (batch > 1).then(crate::nn::batch_stable_qmm::linear_scope);
+    ) -> Result<Lattice> {
+        let mut lane = [LatticeLane {
+            input_ids,
+            target_hidden,
+            kept,
+            common,
+            cache,
+        }];
+        self.proposal_lattices_on(target_model, &mut lane, target, tree)?
+            .pop()
+            .context("missing DFlash2 proposals")
+    }
+
+    /// The proposals of several requests, each with the arithmetic of its
+    /// own draft: the device takes one layer of all of them at a time.
+    fn proposal_lattices_on<T: DFlash2Target>(
+        &self,
+        target_model: &T,
+        lanes: &mut [LatticeLane<'_>],
+        target: StreamOrDevice,
+        tree: bool,
+    ) -> Result<Vec<Lattice>> {
         let _drafter_fusion = crate::nn::dflash2_drafter_fusion::scope();
-        let hidden_shape = target_hidden.shape();
-        let hidden_dims = hidden_shape.as_slice();
-        let mut hidden = target_model.dflash2_embed_on(input_ids, target)?;
-        let context = self
-            .hidden_norm
-            .forward_on(&self.fc.forward_on(target_hidden, target)?, target)?;
-        let context_after = cache.layers[0].len_after_append(hidden_dims[1]);
-        let mask = proposal_mask(
-            self.config.is_causal,
-            input_dims[1],
-            context_after,
-            self.config.sliding_window,
-            hidden.dtype(),
-            target,
-        )?;
-        let mask = match kept {
-            Some(kept) => {
-                hide_rejected_context(&mask, kept, context_after, hidden_dims[1], target)?
-            }
-            None => mask,
-        };
         // Hand the context projection and every layer to the GPU as soon as
         // it is built: drafting starts while the rest of its graph is encoded.
         let staged = target_model.dflash2_draft_fast_paths();
-        if staged {
-            mlx::transforms::async_eval(&[&context, &hidden])?;
+        let mut hiddens = Vec::with_capacity(lanes.len());
+        let mut contexts = Vec::with_capacity(lanes.len());
+        let mut masks = Vec::with_capacity(lanes.len());
+        for lane in lanes.iter() {
+            self.validate_proposal(lane.input_ids, lane.target_hidden, lane.cache, tree)?;
+            let _batch_stable_qmm =
+                (lane.input_ids.shape_at(0) > 1).then(crate::nn::batch_stable_qmm::linear_scope);
+            let hidden = target_model.dflash2_embed_on(lane.input_ids, target)?;
+            let context = self
+                .hidden_norm
+                .forward_on(&self.fc.forward_on(lane.target_hidden, target)?, target)?;
+            let added = lane.target_hidden.shape_at(1);
+            let context_after = lane.cache.layers[0].len_after_append(added);
+            let mask = proposal_mask(
+                self.config.is_causal,
+                lane.input_ids.shape_at(1),
+                context_after,
+                self.config.sliding_window,
+                hidden.dtype(),
+                target,
+            )?;
+            masks.push(match lane.kept {
+                Some(kept) => hide_rejected_context(&mask, kept, context_after, added, target)?,
+                None => mask,
+            });
+            hiddens.push(hidden);
+            contexts.push(context);
         }
-        for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            hidden = layer.forward_on(&hidden, &context, &mask, layer_cache, kept, target)?;
+        if staged {
+            mlx::transforms::async_eval(&contexts.iter().chain(&hiddens).collect::<Vec<_>>())?;
+        }
+        for (index, layer) in self.layers.iter().enumerate() {
+            for (at, (lane, hidden)) in lanes.iter_mut().zip(&mut hiddens).enumerate() {
+                let _batch_stable_qmm = (lane.input_ids.shape_at(0) > 1)
+                    .then(crate::nn::batch_stable_qmm::linear_scope);
+                *hidden = layer.forward_on(
+                    hidden,
+                    &contexts[at],
+                    &masks[at],
+                    &mut lane.cache.layers[index],
+                    lane.kept,
+                    target,
+                )?;
+            }
             if staged {
-                mlx::transforms::async_eval(&[&hidden])?;
+                mlx::transforms::async_eval(&hiddens.iter().collect::<Vec<_>>())?;
             }
         }
-        hidden = self.norm.forward_on(&hidden, target)?;
-        let proposal_hidden = mlx::ops::indexing::slice_strided_on(
-            &hidden,
-            &[0_i32, 1, 0][..],
-            &[batch, input_dims[1], self.config.hidden_size][..],
-            &[1_i32, 1, 1][..],
-            target,
-        )?;
-        let extra = if batch == 1 {
-            cache.extra_vocab.clone()
-        } else {
-            Vec::new()
-        };
-        // Trees draft on the draft vocabulary too (when the target has one).
-        let (logits, vocab_ids) =
-            draft_logits_on(target_model, &proposal_hidden, true, &extra, common, target)?;
-        let anchor = mlx::ops::indexing::slice_strided_on(
-            input_ids,
-            &[0_i32, 0][..],
-            &[batch, 1][..],
-            &[1_i32, 1][..],
-            target,
-        )?;
-        Ok((proposal_hidden, logits, vocab_ids, anchor))
+        lanes
+            .iter()
+            .zip(hiddens)
+            .map(|(lane, hidden)| {
+                let batch = lane.input_ids.shape_at(0);
+                let _batch_stable_qmm = (batch > 1).then(crate::nn::batch_stable_qmm::linear_scope);
+                let hidden = self.norm.forward_on(&hidden, target)?;
+                let proposal_hidden = mlx::ops::indexing::slice_strided_on(
+                    &hidden,
+                    &[0_i32, 1, 0][..],
+                    &[batch, lane.input_ids.shape_at(1), self.config.hidden_size][..],
+                    &[1_i32, 1, 1][..],
+                    target,
+                )?;
+                let extra = if batch == 1 {
+                    lane.cache.extra_vocab.clone()
+                } else {
+                    Vec::new()
+                };
+                // Trees draft on the draft vocabulary too (when the target has one).
+                let (logits, vocab_ids) = draft_logits_on(
+                    target_model,
+                    &proposal_hidden,
+                    true,
+                    &extra,
+                    lane.common,
+                    target,
+                )?;
+                let anchor = mlx::ops::indexing::slice_strided_on(
+                    lane.input_ids,
+                    &[0_i32, 0][..],
+                    &[batch, 1][..],
+                    &[1_i32, 1][..],
+                    target,
+                )?;
+                Ok((proposal_hidden, logits, vocab_ids, anchor))
+            })
+            .collect()
     }
+}
+
+/// Proposal hidden states, their logits, the logits' token ids and the anchor.
+type Lattice = (Array, Array, Option<Array>, Array);
+
+/// One request's part of [`NativeDraft::proposal_lattices_on`].
+struct LatticeLane<'a> {
+    input_ids: &'a Array,
+    target_hidden: &'a Array,
+    kept: Option<&'a Array>,
+    common: bool,
+    cache: &'a mut DFlash2DraftCache,
+}
+
+/// One request's draft in [`DFlash2DraftModel::propose_rows_on`].
+pub struct DFlash2DraftLane<'a> {
+    /// The newest token, `[1, 1]`.
+    pub anchor: Array,
+    /// The target's features of the context the draft has not read.
+    pub context: Array,
+    /// How many of `context`'s rows count, where the device decides it.
+    pub kept: Option<Array>,
+    /// Whether to propose from the vocabulary's common tokens alone.
+    pub common: bool,
+    pub draw: Option<super::chain::Draw>,
+    pub cache: &'a mut DFlash2DraftCache,
 }
 
 /// Draft logits of `proposal_hidden`: on the target's draft vocabulary when

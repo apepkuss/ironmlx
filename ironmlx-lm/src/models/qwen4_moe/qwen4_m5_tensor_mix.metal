@@ -4,10 +4,11 @@
 const uint lane = thread_index_in_simdgroup;
 const int h = simdgroup_index_in_threadgroup / SK, slice = simdgroup_index_in_threadgroup % SK;
 const int tile = threadgroup_position_in_grid.x;
-const int row = iron_tile_row(lane), col = iron_tile_col(lane);
+const int top = M > 8 ? int(threadgroup_position_in_grid.y) * 8 : 0;
+const int row = top + iron_tile_row(lane), col = iron_tile_col(lane);
 constexpr int STEP = 4 / SK;
 IronTile acc = iron_tile(
-    x, 256, M, w, sb, 8192, h * 64 + tile, slice * STEP, (slice + 1) * STEP, lane);
+    x + top * 256, 256, M - top, w, sb, 8192, h * 64 + tile, slice * STEP, (slice + 1) * STEP, lane);
 threadgroup float4 sums[4 * SK * 64];
 const int mine = simdgroup_index_in_threadgroup * 64 + lane;
 for (int f = 0; f < 2; ++f)

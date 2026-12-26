@@ -117,6 +117,8 @@ struct Layer {
     linear_block: Option<super::qwen4_m5::LinearBlock>,
     batch_linear_block: Option<super::qwen4_m5::BatchLinearBlock>,
     window_rows_block: Option<super::qwen4_m5::WindowRowsLinearBlock>,
+    /// With the one-pass window profile.
+    shared_block: Option<super::qwen4_m5::SharedLinearBlock>,
     attention: Attention,
     ple: Option<PleLayer>,
     attn_hc: HyperConnection,
@@ -227,6 +229,18 @@ pub struct FlashOutput {
 pub struct FlashHiddenOutput {
     pub hidden: Array,
     pub captures: Vec<Array>,
+}
+
+/// One request's part of a verification window that several share.
+pub(super) struct SharedLane {
+    /// `[1, rows]`.
+    pub(super) ids: Array,
+    /// [`Qwen4TextModel::start_window_on`]'s outputs, if it ran.
+    pub(super) started: Option<Vec<Array>>,
+    pub(super) tree: std::rc::Rc<window_tree::WindowTree>,
+    /// `[3, 1, rows]`.
+    pub(super) positions: Array,
+    pub(super) cache: FlashCache,
 }
 
 pub(crate) type GroupPrefixes = Vec<Vec<Vec<LayerSnapshot>>>;
@@ -623,6 +637,7 @@ impl Qwen4TextModel {
                 linear_block: None,
                 batch_linear_block: None,
                 window_rows_block: None,
+                shared_block: None,
                 attention,
                 ple,
                 attn_hc: HyperConnection::from_weights(
@@ -687,6 +702,15 @@ impl Qwen4TextModel {
                     Self::VERIFY_WINDOW_ROWS.0,
                     Self::VERIFY_WINDOW_ROWS.1,
                 )?);
+                if qwen4_m5.window() {
+                    layer.shared_block = Some(super::qwen4_m5::SharedLinearBlock::new(
+                        &layer.attn_hc,
+                        delta,
+                        &layer.mlp_hc,
+                        experts,
+                        qwen4_m5,
+                    )?);
+                }
             }
             // The thread that runs a lendable layer compiles it (`expert_loan`).
             if index + lendable_layers < cfg.num_hidden_layers {
@@ -1759,6 +1783,261 @@ impl Qwen4TextModel {
             row.position += seq as i32;
         }
         Ok((hidden, prefixes))
+    }
+
+    /// Most rows of a pass that several requests' windows share.
+    pub(super) const SHARED_WINDOW_ROWS: usize = 2 * window_tree::MAX_ROWS;
+
+    /// One-pass verification windows of several requests, at most
+    /// [`Self::SHARED_WINDOW_ROWS`] rows in all. Each request's rows have the
+    /// arithmetic of its own window, whichever requests share the pass. The
+    /// output holds every request's rows in turn; the snapshots are by layer,
+    /// then request. On error every cache is restored.
+    pub(super) fn verify_shared_window_on(
+        &self,
+        lanes: &mut [SharedLane],
+        capture_layers: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<(FlashHiddenOutput, GroupPrefixes)> {
+        let rows: usize = lanes.iter().map(|lane| lane.tree.rows()).sum();
+        ensure!(
+            lanes.len() > 1
+                && rows <= Self::SHARED_WINDOW_ROWS
+                && lanes.iter().all(|lane| lane.tree.rows() > 1)
+                && self.dflash_instance.is_some()
+                && !self.use_mtp_hidden()
+                && self.qwen4_m5.window()
+                && self.active_pages.is_none()
+                && matches!(target, StreamOrDevice::Default),
+            "unsupported shared Qwen4 window"
+        );
+        for lane in lanes.iter() {
+            self.validate_window(lane.tree.rows() as i32, &lane.cache, capture_layers)?;
+            ensure!(
+                lane.cache.position > 0,
+                "a shared Qwen4 window needs a prefix"
+            );
+        }
+        let _phase = crate::core::paging_stats::PhaseGuard::enter(
+            crate::core::paging_stats::PagingPhase::Verify,
+        );
+        let bases: Vec<_> = lanes.iter().map(|lane| lane.cache.snapshot()).collect();
+        let result = self.shared_window_inner(lanes, capture_layers, target);
+        if result.is_err() {
+            for (lane, base) in lanes.iter_mut().zip(&bases) {
+                lane.cache.restore(base)?;
+            }
+        }
+        result
+    }
+
+    fn shared_window_inner(
+        &self,
+        lanes: &mut [SharedLane],
+        capture_layers: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<(FlashHiddenOutput, GroupPrefixes)> {
+        let _window = self.qwen4_m5.window_scope();
+        let _shared = crate::nn::product_stable_qmm::shared_scope();
+        let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+        let width = self.config.hc_count * self.config.hidden_size;
+        let bound = Array::try_from((&[self.config.vocab_size - 1][..], ()))?;
+        let mut spans = Vec::with_capacity(lanes.len());
+        let mut end = 0;
+        for lane in lanes.iter_mut() {
+            let first = end;
+            end += lane.tree.rows() as i32;
+            spans.push((first, end));
+            lane.ids = lane
+                .ids
+                .astype_on(Dtype::Uint32, target)?
+                .minimum_on(&bound, target)?;
+        }
+        let total = end;
+        let resident_ple = self
+            .resident_ple_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0;
+        let host_tokens = |lane: &SharedLane| -> Result<Vec<u32>> { Ok(lane.ids.to_vec::<u32>()?) };
+        let mut tokens: Vec<Vec<u32>> = vec![Vec::new(); lanes.len()];
+        let mut prefixes: GroupPrefixes = (0..self.layers.len())
+            .map(|_| lanes.iter().map(|_| Vec::new()).collect())
+            .collect();
+        let mut histories = Vec::new();
+        let mut captures = Vec::new();
+        let mut submitted = SubmittedGroup(None);
+        let mut hyper = None;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let next = if let (Some(shared), Some(block)) =
+                (&layer.shared_block, &layer.linear_block)
+            {
+                if index == 0 && lanes.iter().all(|lane| lane.started.is_some()) {
+                    // Every request's own pass over its proposals already ran.
+                    let mut parts = Vec::with_capacity(lanes.len());
+                    for (lane, prefix) in lanes.iter_mut().zip(&mut prefixes[index]) {
+                        let started = lane.started.take().expect("checked window start");
+                        let LayerState::Linear { gdn, ple: None } = &mut lane.cache.layers[index]
+                        else {
+                            anyhow::bail!("a window start needs a plain linear layer")
+                        };
+                        block.commit(&started, gdn, &lane.tree, Some(prefix))?;
+                        parts.push(
+                            started[0]
+                                .slice(&[0, 0, 0][..], &[1, lane.tree.rows() as i32, width][..])?,
+                        );
+                    }
+                    mlx::ops::shape::concatenate_on(&parts.iter().collect::<Vec<_>>(), 1, target)?
+                } else {
+                    let mut input = match hyper.take() {
+                        Some(hyper) => hyper,
+                        None => {
+                            let ids: Vec<&Array> = lanes.iter().map(|lane| &lane.ids).collect();
+                            self.window_streams_of_on(
+                                &mlx::ops::shape::concatenate_on(&ids, 1, target)?,
+                                target,
+                            )?
+                        }
+                    };
+                    let mut ple_states: Vec<Vec<super::ple::PleState>> =
+                        lanes.iter().map(|_| Vec::new()).collect();
+                    if let Some(ple) = &layer.ple {
+                        let mut deltas = Vec::with_capacity(lanes.len());
+                        for (r, lane) in lanes.iter_mut().enumerate() {
+                            if !resident_ple && tokens[r].is_empty() {
+                                tokens[r] = host_tokens(lane)?;
+                            }
+                            let LayerState::Linear {
+                                ple: Some(state), ..
+                            } = &mut lane.cache.layers[index]
+                            else {
+                                anyhow::bail!("missing PLE state")
+                            };
+                            if resident_ple {
+                                histories.push((index, r, state.history.clone()));
+                            }
+                            let _tree = window_tree::arm_shared(&lane.tree);
+                            let (first, end) = spans[r];
+                            deltas.push(ple.forward_collect_on(
+                                &input.slice(&[0, first, 0][..], &[1, end, width][..])?,
+                                &tokens[r],
+                                resident_ple.then_some(&lane.ids),
+                                state,
+                                Some(&mut ple_states[r]),
+                                target,
+                            )?);
+                        }
+                        input = &input
+                            + &mlx::ops::shape::concatenate_on(
+                                &deltas.iter().collect::<Vec<_>>(),
+                                1,
+                                target,
+                            )?;
+                        if index <= 1 {
+                            mlx::transforms::async_eval(&[&input])?;
+                        }
+                    }
+                    let states = lanes
+                        .iter()
+                        .map(|lane| match &lane.cache.layers[index] {
+                            LayerState::Linear { gdn, .. } => Ok((&**gdn, &*lane.tree)),
+                            LayerState::Sparse(_) => anyhow::bail!("expected a linear layer"),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let (y, outputs) = shared.run(&input, &states)?;
+                    for (r, (lane, outputs)) in lanes.iter_mut().zip(&outputs).enumerate() {
+                        let LayerState::Linear { gdn, .. } = &mut lane.cache.layers[index] else {
+                            unreachable!()
+                        };
+                        let prefix = &mut prefixes[index][r];
+                        block.commit(outputs, gdn, &lane.tree, Some(prefix))?;
+                        for (snapshot, ple) in
+                            prefix.iter_mut().zip(std::mem::take(&mut ple_states[r]))
+                        {
+                            if let LayerSnapshot::Linear(_, state) = snapshot {
+                                *state = Some(ple);
+                            }
+                        }
+                    }
+                    y
+                }
+            } else {
+                let (Attention::Sparse(attention), Moe::Qwen4M5(moe)) =
+                    (&layer.attention, &layer.mlp)
+                else {
+                    anyhow::bail!("Qwen4 layer {index} has no shared window")
+                };
+                let hyper = hyper.take().context("missing window streams")?;
+                let _linear = crate::nn::product_stable_qmm::scope();
+                let branch = layer.attn_hc.branch_on(&hyper, target)?;
+                let mut states = lanes
+                    .iter_mut()
+                    .map(|lane| {
+                        let position = lane.cache.position;
+                        match &mut lane.cache.layers[index] {
+                            LayerState::Sparse(state) if state.offset == position => {
+                                Ok((state, &lane.tree, &lane.positions))
+                            }
+                            _ => anyhow::bail!("Qwen4 QSA position mismatch"),
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let y = attention.forward_shared_window_on(&branch.input, &mut states, target)?;
+                let mlp = layer.mlp_hc.after_branch_on(&branch, &y, target)?;
+                let _scope = crate::nn::moe_fast_path::scope();
+                moe.forward_branch_on(&mlp, target, index as i32)?
+            };
+            ensure!(
+                next.shape().as_slice() == [1, total, width],
+                "Qwen4 shared window shape"
+            );
+            let capture = capture_layers.binary_search(&index).is_ok();
+            if capture {
+                captures.push(self.capture_layer_on(index, &next, target)?);
+            }
+            if index % 4 == 3 || index <= 1 {
+                if capture {
+                    mlx::transforms::async_eval(&[&next, captures.last().unwrap()])?;
+                } else {
+                    mlx::transforms::async_eval(&[&next])?;
+                }
+                submitted.0 = Some(next.clone());
+            }
+            hyper = Some(next);
+        }
+        let hidden = self.scheduler_hidden_on(&hyper.context("missing window streams")?, target)?;
+        mlx::transforms::async_eval(&[&hidden])?;
+        submitted.0 = Some(hidden.clone());
+        for (lane, tokens) in lanes.iter().zip(&mut tokens) {
+            if tokens.is_empty() {
+                *tokens = host_tokens(lane)?;
+            }
+        }
+        for (layer, r, base) in histories {
+            let lane = &mut lanes[r];
+            let mut rows: Vec<super::ple_index::PleHistory> = Vec::new();
+            for ((snapshot, &token), &parent) in prefixes[layer][r]
+                .iter_mut()
+                .zip(&tokens[r])
+                .zip(lane.tree.parents())
+            {
+                let mut history = rows.get(parent as usize).unwrap_or(&base).clone();
+                history.advance_token(token)?;
+                let LayerSnapshot::Linear(_, Some(ple)) = snapshot else {
+                    anyhow::bail!("missing PLE prefix")
+                };
+                ple.history = history.clone();
+                rows.push(history);
+            }
+            let LayerState::Linear { ple: Some(ple), .. } = &mut lane.cache.layers[layer] else {
+                anyhow::bail!("missing PLE state")
+            };
+            ple.history = rows.pop().context("empty shared window")?;
+        }
+        submitted.0 = None;
+        for lane in lanes.iter_mut() {
+            lane.cache.position += lane.tree.rows() as i32;
+        }
+        Ok((FlashHiddenOutput { hidden, captures }, prefixes))
     }
 
     #[allow(clippy::too_many_arguments)]

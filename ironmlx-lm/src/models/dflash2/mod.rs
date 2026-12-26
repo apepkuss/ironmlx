@@ -18,7 +18,9 @@ mod selector;
 mod topk;
 
 pub use config::{DFlash2Config, DFlash2TargetSpec};
-pub use model::{DFlash2DraftCache, DFlash2DraftModel, DFlash2DraftPrecision, DFlash2TreeSpec};
+pub use model::{
+    DFlash2DraftCache, DFlash2DraftLane, DFlash2DraftModel, DFlash2DraftPrecision, DFlash2TreeSpec,
+};
 
 use mlx::{Array, StreamOrDevice};
 
@@ -501,6 +503,16 @@ impl DFlash2TargetForwardMode {
     }
 }
 
+/// One request's tree in a window that several share; the fields are the
+/// arguments of [`DFlash2Target::dflash2_forward_window_on`].
+pub struct DFlash2WindowLane<'a> {
+    pub started: Option<DFlash2VerifyStart>,
+    pub ids: Array,
+    pub parents: &'a [i32],
+    pub start: i32,
+    pub cache: &'a mut [LayerCache],
+}
+
 /// Optional B1 verifier. Binding happens after both loaders have validated the pair.
 /// The runtime passes only eligible linear greedy windows to this interface.
 pub trait M1PagedVerify {
@@ -652,6 +664,24 @@ pub trait DFlash2Target: crate::core::Model {
         _target: StreamOrDevice,
     ) -> Result<DFlash2TargetOutput> {
         anyhow::bail!("target does not verify proposal trees in one window")
+    }
+
+    /// Most rows of a window that several requests' trees share, or 0 where
+    /// each request takes its own [`Self::dflash2_forward_window_on`].
+    fn dflash2_shared_window_rows(&self) -> usize {
+        0
+    }
+
+    /// [`Self::dflash2_forward_window_on`] for several requests in one pass.
+    /// The output holds the rows of every lane in turn, each with the bits of
+    /// its own window.
+    fn dflash2_forward_shared_window_on(
+        &self,
+        _lanes: &mut [DFlash2WindowLane<'_>],
+        _captures: &[usize],
+        _target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        anyhow::bail!("target does not share verification windows")
     }
 
     /// Draft-only projection onto a fixed subset of the target vocabulary:

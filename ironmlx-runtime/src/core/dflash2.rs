@@ -17,7 +17,7 @@ use thiserror::Error;
 use crate::core::chat_prefix::ChatTurnBoundary;
 use crate::core::dflash2_budget::{
     DFlash2BudgetPolicyKind, DFlash2DraftBudgetPolicy, DFlash2PolicyDomain, DFlash2WindowRole,
-    DSparkWindowPolicy, PathWidthPolicy,
+    DSparkWindowPolicy, PathWidthPolicy, SharedWidthPolicy,
 };
 use crate::core::generation_types::{GenerateEvent, GenerateRequest};
 use crate::core::speculative::{
@@ -26,6 +26,7 @@ use crate::core::speculative::{
 };
 use crate::core::vl_prefix::PrefixFingerprint;
 use crate::Result;
+use ironmlx_lm::core::cache::layer::LayerCacheSnapshot;
 use ironmlx_lm::core::cache::prefix_payload::{PagedPrefixEntry, PrefixLayerPayload};
 use ironmlx_lm::core::model_input::build_position_ids;
 use ironmlx_lm::core::model_input::{
@@ -33,7 +34,7 @@ use ironmlx_lm::core::model_input::{
     slice_vision_embeds_rows, vl_rope_delta,
 };
 use ironmlx_lm::core::speculative_ops::{resolve_speculative_tokens, SpeculativeResolution};
-use ironmlx_lm::models::dflash2::chain;
+use ironmlx_lm::models::dflash2::{chain, DFlash2DraftLane, DFlash2VerifyStart, DFlash2WindowLane};
 use {
     ironmlx_core::sampler::prepare_target_tokens_with_uniforms_batch,
     ironmlx_core::sampler::prepare_uniforms, ironmlx_core::sampler::sample_position_keyed_v1_batch,
@@ -1953,6 +1954,69 @@ impl ChainedDraft {
             draws: drawn.then_some(draws),
         }
     }
+}
+
+/// A tree window's draft, still on the device.
+struct TreeDraft {
+    window_started: Instant,
+    stage_clock: Option<StageClock>,
+    current_token: u32,
+    /// Tokens the request may still emit.
+    remaining: usize,
+    common: bool,
+    rejecting: bool,
+    /// The anchor and every proposal, `[1, rows]`.
+    ids: Array,
+    tree_parents: Array,
+    confidence: Array,
+    draws: Option<Array>,
+    started: Option<DFlash2VerifyStart>,
+}
+
+/// A tree window whose rows the host has read.
+struct TreeWindow {
+    window_started: Instant,
+    stage_clock: Option<StageClock>,
+    current_token: u32,
+    remaining: usize,
+    common: bool,
+    rejecting: bool,
+    draws: Option<Array>,
+    started: Option<DFlash2VerifyStart>,
+    history_before: usize,
+    /// The anchor's position.
+    start: i32,
+    /// Proposals to verify.
+    width: usize,
+    /// The estimated probability that each row is on the accepted path.
+    reach: Vec<f64>,
+    confidence: Vec<f32>,
+    parents: Vec<i32>,
+    ids: Array,
+    row_uniforms: Vec<f32>,
+    uniforms: Option<Array>,
+    snapshots: Vec<LayerCacheSnapshot>,
+}
+
+/// What a tree window's verify gave, still on the device.
+struct TreeHead {
+    context_hidden: Array,
+    logits: Array,
+    proposals: Array,
+    picked: Array,
+    certain: Option<Array>,
+    candidates: Option<(Array, Array)>,
+    repick_key: Option<u64>,
+    /// Taken once its draft is submitted.
+    next: Option<NextDraft>,
+}
+
+/// What the tree after a window is drafted from, still on the device.
+struct NextDraft {
+    anchor: Array,
+    context: Array,
+    kept: Array,
+    draw: Option<chain::Draw>,
 }
 
 impl<M> Drop for DFlash2TextGenerationStream<'_, M>
@@ -6126,16 +6190,220 @@ where
     /// The next tree is drafted behind the verify, on the context and anchor
     /// the device resolves.
     fn fill_row_tree_window(&mut self, current_token: u32) -> Result<()> {
+        let Some(drafted) = self.draft_row_tree(current_token)? else {
+            return Ok(());
+        };
+        let mut window = self.plan_row_tree(drafted)?;
+        self.open_row_tree(&mut window)?;
+        let t = StreamOrDevice::default();
+        let verify_started = Instant::now();
+        let verified = self.model.dflash2_forward_window_on(
+            window.started.take(),
+            &window.ids,
+            &window.parents,
+            window.start,
+            &mut self.target_cache,
+            &self.draft.config().dflash_config.target_layer_ids,
+            t,
+        )?;
+        self.counters.verify_build_us = self
+            .counters
+            .verify_build_us
+            .saturating_add(elapsed_us(verify_started));
+        StageClock::mark(
+            &mut window.stage_clock,
+            "verify",
+            &[&verified.hidden, &verified.context_hidden],
+        )?;
+        let projection_started = Instant::now();
+        let logits = self.model.dflash2_project_hidden_on(&verified.hidden, t)?;
+        self.counters.projection_build_us = self
+            .counters
+            .projection_build_us
+            .saturating_add(elapsed_us(projection_started));
+        let head = self.pick_row_tree(&window, verified.context_hidden, logits)?;
+        let mut head = [(0, window, head)];
+        let next = Self::draft_next_row_trees(&mut [self], &mut head)?.pop();
+        let [(_, window, head)] = head;
+        self.commit_row_tree(window, head, next.flatten(), false)
+    }
+
+    /// Most rows of a window this request can share with others now, or 0.
+    pub(crate) fn shared_tree_rows(&self) -> usize {
+        if self.finished
+            || !self.pending_tokens.is_empty()
+            || self.current_draft_budget() == 0
+            || self.p2_options.tree_max_nodes > 0
+            || self.long_tree_nodes().is_some()
+            || self.row_tree_nodes() == 0
+            || self
+                .request
+                .max_new_tokens
+                .saturating_sub(self.emitted_new_tokens)
+                == 0
+        {
+            return 0;
+        }
+        self.model.dflash2_shared_window_rows()
+    }
+
+    /// [`Self::fill_row_tree_window`] for several requests of one model in
+    /// one pass. Each gets the tokens of its own window; only the widths,
+    /// which share the pass's rows, may differ. One result per stream.
+    pub(crate) fn fill_shared_row_tree_windows(
+        streams: &mut [&mut Self],
+        policy: &mut SharedWidthPolicy,
+    ) -> Vec<Result<()>> {
+        let mut results: Vec<Result<()>> = streams.iter().map(|_| Ok(())).collect();
+        let mut drafted = Vec::with_capacity(streams.len());
+        for (stream, result) in streams.iter_mut().zip(&mut results) {
+            let draft = match stream.history.last().copied() {
+                Some(token) => stream.draft_row_tree(token),
+                None => Err(anyhow!("DFlash2 stream history is empty")),
+            };
+            drafted.push(draft.unwrap_or_else(|error| {
+                *result = Err(error);
+                None
+            }));
+        }
+        let mut windows: Vec<(usize, TreeWindow)> = Vec::with_capacity(streams.len());
+        for (index, draft) in drafted.into_iter().enumerate() {
+            let Some(draft) = draft else { continue };
+            match streams[index].plan_row_tree(draft) {
+                Ok(window) => windows.push((index, window)),
+                Err(error) => results[index] = Err(error),
+            }
+        }
+        let limit = streams
+            .iter()
+            .map(|stream| stream.model.dflash2_shared_window_rows())
+            .min()
+            .unwrap_or(0);
+        if windows.len() > 1 {
+            let reach: Vec<&[f64]> = windows.iter().map(|(_, w)| w.reach.as_slice()).collect();
+            let widths = policy.widths(&reach, limit);
+            for ((_, window), width) in windows.iter_mut().zip(widths) {
+                window.width = width;
+            }
+        }
+        let requests = windows.len();
+        let rows = windows.iter().map(|(_, w)| w.width + 1).sum::<usize>();
+        let before: usize = streams.iter().map(|s| s.history.len()).sum();
+        let shared = Self::verify_shared_row_trees(streams, &mut windows);
+        match shared {
+            Ok(outputs) => {
+                let mut heads = Vec::with_capacity(windows.len());
+                for ((index, window), (context, logits)) in windows.into_iter().zip(outputs) {
+                    match streams[index].pick_row_tree(&window, context, logits) {
+                        Ok(head) => heads.push((index, window, head)),
+                        Err(error) => results[index] = Err(error),
+                    }
+                }
+                match Self::draft_next_row_trees(streams, &mut heads) {
+                    Ok(next) => {
+                        for ((index, window, head), next) in heads.into_iter().zip(next) {
+                            results[index] =
+                                streams[index].commit_row_tree(window, head, next, true);
+                        }
+                    }
+                    Err(error) => {
+                        let error = format!("{error:#}");
+                        for (index, _, _) in heads {
+                            results[index] = Err(anyhow!("shared DFlash2 draft: {error}"));
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                for (index, _) in &windows {
+                    results[*index] = Err(anyhow!("shared DFlash2 window: {error}"));
+                }
+            }
+        }
+        let after: usize = streams.iter().map(|s| s.history.len()).sum();
+        if requests > 1 && results.iter().all(Result::is_ok) {
+            policy.observe(requests, rows, after - before);
+        }
+        results
+    }
+
+    /// Each window's context features and logits.
+    fn verify_shared_row_trees(
+        streams: &mut [&mut Self],
+        windows: &mut [(usize, TreeWindow)],
+    ) -> Result<Vec<(Array, Array)>> {
+        let t = StreamOrDevice::default();
+        for (index, window) in windows.iter_mut() {
+            streams[*index].open_row_tree(window)?;
+        }
+        let verify_started = Instant::now();
+        let Some(&(first, _)) = windows.first() else {
+            return Ok(Vec::new());
+        };
+        let (model, draft) = (streams[first].model, streams[first].draft);
+        let captures = &draft.config().dflash_config.target_layer_ids;
+        let verified = if let [(index, window)] = windows {
+            model.dflash2_forward_window_on(
+                window.started.take(),
+                &window.ids,
+                &window.parents,
+                window.start,
+                &mut streams[*index].target_cache,
+                captures,
+                t,
+            )?
+        } else {
+            let mut lanes = Vec::with_capacity(windows.len());
+            let mut of = windows.iter_mut().peekable();
+            for (index, stream) in streams.iter_mut().enumerate() {
+                if let Some((_, window)) = of.next_if(|(own, _)| *own == index) {
+                    lanes.push(DFlash2WindowLane {
+                        started: window.started.take(),
+                        ids: window.ids.clone(),
+                        parents: &window.parents,
+                        start: window.start,
+                        cache: &mut stream.target_cache,
+                    });
+                }
+            }
+            model.dflash2_forward_shared_window_on(&mut lanes, captures, t)?
+        };
+        let logits = model.dflash2_project_hidden_on(&verified.hidden, t)?;
+        let build_us = elapsed_us(verify_started);
+        let mut first_row = 0_i32;
+        windows
+            .iter()
+            .map(|(index, window)| {
+                let counters = &mut streams[*index].counters;
+                counters.verify_build_us = counters.verify_build_us.saturating_add(build_us);
+                let end = first_row + i32::try_from(window.width + 1)?;
+                let own = |rows: &Array| {
+                    mlx::ops::indexing::slice_on(
+                        rows,
+                        [0, first_row, 0],
+                        [1, end, rows.shape_at(2)],
+                        t,
+                    )
+                };
+                let parts = (own(&verified.context_hidden)?, own(&logits)?);
+                first_row = end;
+                Ok(parts)
+            })
+            .collect()
+    }
+
+    /// The window's proposal tree, and the verify's first layer over it.
+    fn draft_row_tree(&mut self, current_token: u32) -> Result<Option<TreeDraft>> {
         let window_started = Instant::now();
         let remaining = self
             .request
             .max_new_tokens
             .saturating_sub(self.emitted_new_tokens);
         if remaining == 0 {
-            return Ok(());
+            return Ok(None);
         }
-        let mut stage_clock = StageClock::start()?;
-        let history_before = self.history.len();
+        let stage_clock = StageClock::start()?;
         let t = StreamOrDevice::default();
         let (positions, nodes) = (self.block_size - 1, self.row_tree_nodes());
         // Proposals for ordinary text need only the vocabulary's first ids.
@@ -6159,44 +6427,27 @@ where
             && !sampler.seed_given
             && self.model.dflash2_rejection_sampling()
             && chain::takes_top_k(sampler.top_k.unwrap_or(0));
-        let window_key = |stream: &mut Self, salt: u64| -> Result<u64> {
-            let key = match stream.sample_key {
-                Some(key) => key,
-                None => {
-                    let state = stream.prng_state.to_vec::<u32>()?;
-                    let key = state
-                        .iter()
-                        .fold(0, |key, &word| (key << 32) | u64::from(word));
-                    *stream.sample_key.insert(key)
-                }
-            };
-            Ok(position_bits(key ^ salt, stream.counters.windows as u64))
-        };
-        let draw_of = |seed: u64| chain::Draw {
-            seed,
-            temperature: sampler.temperature,
-        };
         let draft = match self.chained.take() {
             Some(draft) => draft,
             None => {
                 let draw = if rejecting {
-                    Some(draw_of(window_key(self, DRAW_SALT)?))
+                    Some(self.tree_draw(DRAW_SALT)?)
                 } else {
                     None
                 };
+                let drawn = draw.is_some();
+                let mut lane = [DFlash2DraftLane {
+                    anchor: current.clone(),
+                    context: self.pending_context_hidden.clone(),
+                    kept: None,
+                    common,
+                    draw,
+                    cache: &mut self.draft_cache,
+                }];
                 self.draft
-                    .propose_rows_on(
-                        self.model,
-                        &current,
-                        [positions, nodes],
-                        common,
-                        draw,
-                        &self.pending_context_hidden,
-                        None,
-                        &mut self.draft_cache,
-                        t,
-                    )?
-                    .map(|rows| ChainedDraft::from_rows(rows, draw.is_some()))
+                    .propose_rows_on(self.model, [positions, nodes], &mut lane, t)?
+                    .and_then(|mut rows| rows.pop())
+                    .map(|rows| ChainedDraft::from_rows(rows, drawn))
                     .ok_or_else(|| anyhow!("DFlash2 proposal tree kernels unavailable"))?
             }
         };
@@ -6216,23 +6467,90 @@ where
         let started =
             self.model
                 .dflash2_start_verify_on(&ids, &device_parents, &self.target_cache, t)?;
+        Ok(Some(TreeDraft {
+            window_started,
+            stage_clock,
+            current_token,
+            remaining,
+            common,
+            rejecting,
+            ids,
+            tree_parents,
+            confidence: draft.confidence,
+            draws: draft.draws,
+            started,
+        }))
+    }
+
+    /// This window's 64 random bits for one use.
+    fn window_key(&mut self, salt: u64) -> Result<u64> {
+        let key = self.request_key()?;
+        Ok(position_bits(key ^ salt, self.counters.windows as u64))
+    }
+
+    fn request_key(&mut self) -> Result<u64> {
+        if let Some(key) = self.sample_key {
+            return Ok(key);
+        }
+        let state = self.prng_state.to_vec::<u32>()?;
+        let key = state
+            .iter()
+            .fold(0, |key, &word| (key << 32) | u64::from(word));
+        Ok(*self.sample_key.insert(key))
+    }
+
+    fn tree_draw(&mut self, salt: u64) -> Result<chain::Draw> {
+        Ok(chain::Draw {
+            seed: self.window_key(salt)?,
+            temperature: self.request.sampler.temperature,
+        })
+    }
+
+    /// Reads the tree and picks how many of its proposals to verify.
+    fn plan_row_tree(&mut self, draft: TreeDraft) -> Result<TreeWindow> {
+        let history_before = self.history.len();
         let host_sync_started = Instant::now();
         let confidence = draft.confidence.to_vec::<f32>()?;
         let mut parents = vec![-1_i32];
-        parents.extend(tree_parents.to_vec::<i32>()?);
+        parents.extend(draft.tree_parents.to_vec::<i32>()?);
         self.counters.host_sync_us = self
             .counters
             .host_sync_us
             .saturating_add(elapsed_us(host_sync_started));
-        let offered = confidence.len().min(remaining);
-        let width = self
+        let offered = confidence.len().min(draft.remaining);
+        let (width, reach) = self
             .path_width_policy()
-            .map_or(offered, |policy| {
+            .map_or((offered, vec![1.0; offered + 1]), |policy| {
                 policy.tree_width(&confidence[..offered], &parents[1..=offered])
-            })
-            .clamp(1, offered.max(1));
-        let rows = width + 1;
+            });
+        Ok(TreeWindow {
+            window_started: draft.window_started,
+            stage_clock: draft.stage_clock,
+            current_token: draft.current_token,
+            remaining: draft.remaining,
+            common: draft.common,
+            rejecting: draft.rejecting,
+            draws: draft.draws,
+            started: draft.started,
+            history_before,
+            start: i32::try_from(history_before - 1)? + self.rope_delta,
+            width: width.clamp(1, offered.max(1)),
+            reach,
+            confidence,
+            parents,
+            ids: draft.ids,
+            row_uniforms: Vec::new(),
+            uniforms: None,
+            snapshots: Vec::new(),
+        })
+    }
+
+    /// Settles the window's rows and readies the caches for its verify.
+    fn open_row_tree(&mut self, window: &mut TreeWindow) -> Result<()> {
+        let t = StreamOrDevice::default();
+        let rows = window.width + 1;
         let rows_i32 = i32::try_from(rows)?;
+        let parents = &mut window.parents;
         parents.truncate(rows);
         let mut depths = vec![0_i32; rows];
         for row in 1..rows {
@@ -6243,32 +6561,20 @@ where
         // gives the same text however the widths fall. Rows at the same depth
         // are alternatives for one position.
         let sampling_started = Instant::now();
-        let mut row_uniforms: Vec<f32> = Vec::new();
-        let uniforms = if self.request.sampler.is_greedy() {
-            None
-        } else {
-            let key = match self.sample_key {
-                Some(key) => key,
-                None => {
-                    let state = self.prng_state.to_vec::<u32>()?;
-                    let key = state
-                        .iter()
-                        .fold(0, |key, &word| (key << 32) | u64::from(word));
-                    *self.sample_key.insert(key)
-                }
-            };
-            row_uniforms = depths
+        if !self.request.sampler.is_greedy() {
+            let key = self.request_key()?;
+            window.row_uniforms = depths
                 .iter()
-                .map(|&depth| position_uniform(key, history_before as u64 + depth as u64))
+                .map(|&depth| position_uniform(key, window.history_before as u64 + depth as u64))
                 .collect();
-            Some((row_uniforms.as_slice(), &[rows_i32][..]).try_into()?)
-        };
+            window.uniforms = Some((window.row_uniforms.as_slice(), &[rows_i32][..]).try_into()?);
+        }
         self.counters.sampling_us = self
             .counters
             .sampling_us
             .saturating_add(elapsed_us(sampling_started));
-        StageClock::mark(&mut stage_clock, "draft", &[&ids])?;
-        let snapshots = self
+        StageClock::mark(&mut window.stage_clock, "draft", &[&window.ids])?;
+        window.snapshots = self
             .target_cache
             .iter()
             .map(LayerCache::dflash2_transaction_snapshot)
@@ -6276,36 +6582,28 @@ where
         for layer in &mut self.target_cache {
             layer.begin_speculative_prefix_capture()?;
         }
-        let verify_started = Instant::now();
-        let ids = mlx::ops::indexing::slice_on(&ids, [0, 0], [1, rows_i32], t)?;
-        let verified = self.model.dflash2_forward_window_on(
-            started,
-            &ids,
-            &parents,
-            i32::try_from(history_before - 1)? + self.rope_delta,
-            &mut self.target_cache,
-            &self.draft.config().dflash_config.target_layer_ids,
-            t,
-        )?;
-        self.counters.verify_build_us = self
-            .counters
-            .verify_build_us
-            .saturating_add(elapsed_us(verify_started));
-        StageClock::mark(
-            &mut stage_clock,
-            "verify",
-            &[&verified.hidden, &verified.context_hidden],
-        )?;
-        let projection_started = Instant::now();
-        let logits = self.model.dflash2_project_hidden_on(&verified.hidden, t)?;
-        self.counters.projection_build_us = self
-            .counters
-            .projection_build_us
-            .saturating_add(elapsed_us(projection_started));
+        window.ids = mlx::ops::indexing::slice_on(&window.ids, [0, 0], [1, rows_i32], t)?;
+        Ok(())
+    }
+
+    /// Submits the target's picks after every row, and the next tree on the
+    /// path they take.
+    fn pick_row_tree(
+        &mut self,
+        window: &TreeWindow,
+        context_hidden: Array,
+        logits: Array,
+    ) -> Result<TreeHead> {
+        let t = StreamOrDevice::default();
+        let rows = window.width + 1;
+        let rows_i32 = i32::try_from(rows)?;
+        let sampler = self.request.sampler;
+        let rejecting = window.rejecting;
+        let uniforms = &window.uniforms;
         let sampling_started = Instant::now();
         // The target's token after every row, and whether the device's pick
         // is the sampler's.
-        let (picked, certain) = match &uniforms {
+        let (picked, certain) = match uniforms {
             None => (argmax_last(&logits)?, None),
             Some(uniforms) => {
                 let width = logits.shape_at(2);
@@ -6316,9 +6614,9 @@ where
                     min_p: sampler.min_p.unwrap_or(0.0),
                 };
                 let logits = logits.reshape(&[rows_i32, width][..])?;
-                let sampled = match &draft.draws {
+                let sampled = match &window.draws {
                     Some(draws) if rejecting => {
-                        let key = window_key(self, TEST_SALT)?;
+                        let key = self.window_key(TEST_SALT)?;
                         let seeds: Vec<u32> = (0..rows as u64)
                             .flat_map(|row| {
                                 let seed = position_bits(key, row);
@@ -6338,7 +6636,7 @@ where
         let picked = picked.reshape(&[1, rows_i32][..])?;
         // A constrained request checks what each row's filters can keep
         // against its grammar: the candidates the device read for the rows.
-        let candidates = match (&self.constraint, &uniforms) {
+        let candidates = match (&self.constraint, uniforms) {
             (Some(_), Some(_)) => {
                 let width = logits.shape_at(2);
                 Some(
@@ -6351,7 +6649,7 @@ where
         // A row a draw of whose own a constrained, unseeded request has to
         // take again draws it apart from the window's.
         let repick_key = if rejecting && self.constraint.is_some() {
-            Some(window_key(self, REPICK_SALT)?)
+            Some(self.window_key(REPICK_SALT)?)
         } else {
             None
         };
@@ -6360,44 +6658,139 @@ where
             .sampling_us
             .saturating_add(elapsed_us(sampling_started));
         let schedule_started = Instant::now();
-        let mut outputs = vec![&picked, &verified.context_hidden];
+        let mut outputs = vec![&picked, &context_hidden];
         outputs.extend(certain.as_ref());
         if let Some((ids, values)) = &candidates {
             outputs.extend([ids, values]);
         }
         mlx::transforms::async_eval(&outputs)?;
-        let proposals = mlx::ops::indexing::slice_on(&ids, [0, 1], [1, rows_i32], t)?;
+        let proposals = mlx::ops::indexing::slice_on(&window.ids, [0, 1], [1, rows_i32], t)?;
         // The path's context rows in order, filled up behind it.
         let mut next = None;
-        if remaining > rows {
-            let parents: Array = (parents.as_slice(), &[rows_i32][..]).try_into()?;
+        if window.remaining > rows {
+            let parents: Array = (window.parents.as_slice(), &[rows_i32][..]).try_into()?;
             let (kept, anchor, path) = chain::resolve_tree_on(&proposals, &parents, &picked, t)?;
-            let context = mlx::ops::indexing::take_on(&verified.context_hidden, &path, 1, t)?;
-            let draw = if rejecting {
-                Some(draw_of(window_key(self, DRAW_SALT ^ NEXT_SALT)?))
+            let context = mlx::ops::indexing::take_on(&context_hidden, &path, 1, t)?;
+            let draw = if window.rejecting {
+                Some(self.tree_draw(DRAW_SALT ^ NEXT_SALT)?)
             } else {
                 None
             };
-            let draft = self.draft.propose_rows_on(
-                self.model,
-                &anchor,
-                [positions, nodes],
-                common,
+            next = Some(NextDraft {
+                anchor,
+                context,
+                kept,
                 draw,
-                &context,
-                Some(&kept),
-                &mut self.draft_cache,
-                t,
-            )?;
-            if let Some(draft) = draft {
-                mlx::transforms::async_eval(&draft.each_ref())?;
-                next = Some(ChainedDraft::from_rows(draft, draw.is_some()));
-            }
+            });
         }
         self.counters.verify_schedule_us = self
             .counters
             .verify_schedule_us
             .saturating_add(elapsed_us(schedule_started));
+        Ok(TreeHead {
+            context_hidden,
+            logits,
+            proposals,
+            picked,
+            certain,
+            candidates,
+            repick_key,
+            next,
+        })
+    }
+
+    /// Submits the trees that follow several windows; each is the one its
+    /// request drafts alone.
+    fn draft_next_row_trees(
+        streams: &mut [&mut Self],
+        heads: &mut [(usize, TreeWindow, TreeHead)],
+    ) -> Result<Vec<Option<ChainedDraft>>> {
+        let started = Instant::now();
+        let mut next: Vec<Option<ChainedDraft>> = heads.iter().map(|_| None).collect();
+        let mut shape = None;
+        let mut owners = Vec::with_capacity(heads.len());
+        let mut lanes = Vec::with_capacity(heads.len());
+        let mut of = heads.iter_mut().enumerate().peekable();
+        let mut pair = None;
+        for (index, stream) in streams.iter_mut().enumerate() {
+            let Some((at, (_, window, head))) = of.next_if(|(_, (own, _, _))| *own == index) else {
+                continue;
+            };
+            let Some(draft) = head.next.take() else {
+                continue;
+            };
+            pair = Some((stream.model, stream.draft));
+            let own = [stream.block_size - 1, stream.row_tree_nodes()];
+            anyhow::ensure!(
+                shape.is_none_or(|shape| shape == own),
+                "requests that share a window draft trees of one size"
+            );
+            shape = Some(own);
+            owners.push((at, draft.draw.is_some()));
+            lanes.push(DFlash2DraftLane {
+                anchor: draft.anchor,
+                context: draft.context,
+                kept: Some(draft.kept),
+                common: window.common,
+                draw: draft.draw,
+                cache: &mut stream.draft_cache,
+            });
+        }
+        if let (Some((model, draft)), Some(shape)) = (pair, shape) {
+            let drafts =
+                draft.propose_rows_on(model, shape, &mut lanes, StreamOrDevice::default())?;
+            if let Some(drafts) = drafts {
+                mlx::transforms::async_eval(&drafts.iter().flatten().collect::<Vec<_>>())?;
+                for ((at, drawn), rows) in owners.into_iter().zip(drafts) {
+                    next[at] = Some(ChainedDraft::from_rows(rows, drawn));
+                }
+            }
+        }
+        for (index, _, _) in heads.iter() {
+            let counters = &mut streams[*index].counters;
+            counters.verify_schedule_us = counters
+                .verify_schedule_us
+                .saturating_add(elapsed_us(started));
+        }
+        Ok(next)
+    }
+
+    /// Reads the picks, commits the path they take and appends its tokens.
+    /// `shared`: the pass verified other requests' windows too.
+    fn commit_row_tree(
+        &mut self,
+        window: TreeWindow,
+        head: TreeHead,
+        next: Option<ChainedDraft>,
+        shared: bool,
+    ) -> Result<()> {
+        let t = StreamOrDevice::default();
+        let TreeWindow {
+            window_started,
+            mut stage_clock,
+            current_token,
+            remaining,
+            history_before,
+            width,
+            confidence,
+            parents,
+            row_uniforms,
+            uniforms,
+            snapshots,
+            ..
+        } = window;
+        let TreeHead {
+            context_hidden,
+            logits,
+            proposals,
+            picked,
+            certain,
+            candidates,
+            repick_key,
+            next: _,
+        } = head;
+        let rows = width + 1;
+        let rows_i32 = i32::try_from(rows)?;
         let host_sync_started = Instant::now();
         let proposals = proposals.to_vec::<u32>()?;
         let mut picked = picked.to_vec::<u32>()?;
@@ -6541,10 +6934,10 @@ where
             .dflash2_commit_tree_on(&mut self.target_cache, &snapshots, &path, t)?;
         self.pending_context_hidden =
             if accepted == width && path == (0..rows_i32).collect::<Vec<_>>() {
-                verified.context_hidden
+                context_hidden
             } else {
                 let path: Array = (path.as_slice(), &[kept_i32][..]).try_into()?;
-                mlx::ops::indexing::take_on(&verified.context_hidden, &path, 1, t)?
+                mlx::ops::indexing::take_on(&context_hidden, &path, 1, t)?
             };
         if let Some(next) = next {
             let rejected = rows - path.len();
@@ -6640,11 +7033,13 @@ where
                 "accepted": accepted,
                 "committed": committed,
                 "window_us": window_us,
+                "shared": shared,
             })
         });
         self.record_budget_window(width, window_us, DFlash2WindowRole::Exploit);
         // The first window also drafts over the prompt's context.
-        let steady = self.counters.windows > 1;
+        // A shared pass's time is not that of this request's rows.
+        let steady = self.counters.windows > 1 && !shared;
         if let Some(policy) = self.path_policy.as_mut() {
             policy.observe_tree(
                 &confidence[..width],

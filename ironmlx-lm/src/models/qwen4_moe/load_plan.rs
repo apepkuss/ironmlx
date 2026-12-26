@@ -289,6 +289,9 @@ impl Qwen4LoadPlan {
     /// with a draft or with request K/V on the SSD keep
     /// the requested chunk: their paths are not qualified with a lowered one.
     pub fn inspect(path: &Path, request: &Qwen4LoadRequest) -> Result<Self> {
+        if request.max_sequences > 1 && request.draft_bytes != 0 && drafts_with_dflash2(path)? {
+            return Self::inspect_shared_window(path, request);
+        }
         let requested = Self::inspect_chunk(path, request);
         let short = match &requested {
             Ok(plan) => plan.residency.mode == ExpertResidency::Ssd,
@@ -331,6 +334,41 @@ impl Qwen4LoadPlan {
             }
         }
         requested
+    }
+
+    /// The plan of a target that DFlash2 drafts for. Only the M5 window
+    /// verifies several requests in one pass; without it they decode one
+    /// after another. Concurrency takes only the room one request leaves: it
+    /// never costs the window, the resident experts or the n-gram table.
+    fn inspect_shared_window(path: &Path, request: &Qwen4LoadRequest) -> Result<Self> {
+        let plan = |max_sequences| {
+            Self::inspect_chunk(
+                path,
+                &Qwen4LoadRequest {
+                    max_sequences,
+                    ..request.clone()
+                },
+            )
+        };
+        let single = plan(1)?;
+        if !single.m5.window() {
+            return Ok(single);
+        }
+        let most = request
+            .max_sequences
+            .min(super::dflash2::SHARED_WINDOW_REQUESTS);
+        for sequences in (2..=most).rev() {
+            let layout = PlanLayout {
+                sequences,
+                ..single.layout()
+            };
+            if let Ok(shared) = plan(sequences) {
+                if shared.layout() == layout {
+                    return Ok(shared);
+                }
+            }
+        }
+        Ok(single)
     }
 
     /// [`Self::inspect`] with exactly the requested prefill chunk.
@@ -708,7 +746,8 @@ impl Qwen4LoadPlan {
             execution: request.execution,
         })
     }
-    /// What a plan for a larger context must keep of this one to replace it.
+    /// What a plan for a larger context or more requests must keep of this one
+    /// to replace it.
     fn layout(&self) -> PlanLayout {
         PlanLayout {
             capability_rank: self.capability_rank(),
@@ -1034,6 +1073,14 @@ pub fn flash_cache_cost(tiered: bool) -> (u64, u64) {
     } else {
         (FLASH_CACHE_BYTES_PER_TOKEN, FLASH_FIXED_BYTES_PER_SEQUENCE)
     }
+}
+
+/// Whether the checkpoint is the uniform 4-bit one, which has no MTP head and
+/// is drafted for by DFlash2.
+fn drafts_with_dflash2(path: &Path) -> Result<bool> {
+    let root: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(path.join("config.json"))?)?;
+    Ok(super::config::uniform_affine4(&root))
 }
 
 /// Contexts a load that sets none may serve beyond the scheduler default,
@@ -1446,14 +1493,15 @@ mod tests {
         );
         assert_eq!(paged.request_cache_cost, flash_cache_cost(true));
         let (per_token, fixed) = request_cache_cost(false, true, KvPrecision::Bf16);
-        let extra = 256 * MIB
-            + 2 * ((per_token - plain.request_cache_cost.0) * 4096 + fixed
-                - plain.request_cache_cost.1);
+        // Without the M5 window DFlash2 decodes one request at a time, so the
+        // plan holds one of the two sequences asked for.
+        let (plain_per_token, plain_fixed) = plain.request_cache_cost;
         for plan in [drafted, serial] {
             assert_eq!(plan.request_cache_cost, (per_token, fixed));
+            assert_eq!(plan.residency.sequences, 1);
             assert_eq!(
-                plan.residency.peak_bytes,
-                plain.residency.peak_bytes + extra
+                plan.residency.peak_bytes + 2 * (plain_per_token * 4096 + plain_fixed),
+                plain.residency.peak_bytes + 256 * MIB + per_token * 4096 + fixed
             );
         }
         assert!(over_budget.is_err());

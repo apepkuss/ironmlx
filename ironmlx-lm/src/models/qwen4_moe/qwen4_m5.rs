@@ -401,6 +401,37 @@ impl Delta {
         }
         Ok(outputs)
     }
+    /// A window's rows between the input and output projections: `inputs` are
+    /// [`Self::trace`]'s with the projected rows in place of the hidden ones,
+    /// and so are the outputs.
+    fn trace_projected(gdn: &GatedDeltaNet, inputs: &[&Array]) -> Result<Vec<Array>> {
+        let config = gdn.config();
+        let mut cache = GatedDeltaCache::new_with_cap(
+            1,
+            config.conv_kernel_size,
+            config.conv_dim(),
+            config.num_v_heads,
+            config.head_v_dim,
+            config.head_k_dim,
+            inputs[0].dtype(),
+            9,
+        )?;
+        cache.update_conv(inputs[1].clone());
+        cache.update_recurrent(inputs[2].clone());
+        cache.advance(&[1])?;
+        let mut prefixes = Vec::new();
+        let y = gdn.forward_projected_on(
+            inputs[0],
+            &mut cache,
+            StreamOrDevice::Default,
+            &mut prefixes,
+            inputs[3],
+            inputs
+                .get(4..9)
+                .map(|kept| std::array::from_fn(|i| kept[i])),
+        )?;
+        Ok(std::iter::once(y).chain(prefixes).collect())
+    }
     /// One token for each of 2 to 4 requests, `x` `[B, 1, H]`, with the
     /// requests' states stacked on axis 0. Every row's arithmetic is its own
     /// width-1 [`Self::trace`]. Returns `[y, conv, recurrent]`.
@@ -1284,14 +1315,7 @@ impl LinearBlock {
         let mut inputs = vec![input, cache.conv_state()];
         match cache.pending_replay().filter(|_| replays) {
             Some((state, replay)) => {
-                let mut list = vec![0; crate::nn::m5_window::ROWS as usize + 1];
-                anyhow::ensure!(
-                    replay.rows.len() < list.len(),
-                    "Qwen4 recurrent replay is longer than a window"
-                );
-                list[0] = replay.rows.len() as i32;
-                list[1..=replay.rows.len()].copy_from_slice(&replay.rows);
-                kept = Array::try_from((list.as_slice(), [list.len() as i32]))?;
+                kept = replay_rows(&replay.rows)?;
                 inputs.extend([state, parents]);
                 inputs.extend(&replay.inputs);
                 inputs.push(&kept);
@@ -1366,6 +1390,164 @@ impl LinearBlock {
         }
         Ok(())
     }
+}
+
+/// [`LinearBlock`] for one-pass windows of several requests at once. The
+/// mixers, projections and experts take every request's rows as one window,
+/// whose rows do not depend on one another; each request's recurrence runs on
+/// its own rows and state. Every row's arithmetic is that of its own window.
+pub(super) struct SharedLinearBlock {
+    /// Streams `[1, M, 8192]` to the GDN's projected rows and the branch's
+    /// injection gates.
+    enter: CompiledFn,
+    /// One request's projected rows and states to its gated rows and what
+    /// [`LinearBlock::commit`] takes.
+    recur: CompiledFn,
+    /// Streams, gates and all gated rows to the next streams.
+    leave: CompiledFn,
+}
+
+impl SharedLinearBlock {
+    pub(super) fn new(
+        attn: &super::hyper::HyperConnection,
+        delta: &Delta,
+        mlp: &super::hyper::HyperConnection,
+        experts: &Experts,
+        profile: Qwen4M5Profile,
+    ) -> Result<Self> {
+        let DeltaWeights::M5(delta) = &delta.weights else {
+            bail!("expected Qwen4 M5 GDN")
+        };
+        let t = StreamOrDevice::Default;
+        type Run = Box<dyn Fn(&[&Array]) -> Result<Vec<Array>> + Send>;
+        let part = |run: Run| {
+            compile(
+                move |inputs| {
+                    let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+                    let _window = profile.window_scope();
+                    let _linear = crate::nn::position_stable_linear::scope();
+                    let _experts = moe_fast_path::scope();
+                    run(inputs).map_err(|e| mlx::Error::Mlx(e.to_string()))
+                },
+                ShapeMode::Fixed,
+            )
+        };
+        let poisoned = |what: &str| anyhow::anyhow!("{what} poisoned");
+        let attn = attn
+            .compiled_weights()
+            .context("missing M5 attention mixer")?;
+        let gdn = Arc::clone(&delta.weights);
+        let enter = part(Box::new(move |inputs| {
+            let branch = attn
+                .lock()
+                .map_err(|_| poisoned("attention mixer"))?
+                .branch_on(inputs[0], t)?;
+            let rows = gdn
+                .lock()
+                .map_err(|_| poisoned("GDN"))?
+                .project_rows_on(&branch.input, t)?;
+            Ok(vec![rows, branch.injection])
+        }))?;
+        let gdn = Arc::clone(&delta.weights);
+        let recur = part(Box::new(move |inputs| {
+            Delta::trace_projected(&*gdn.lock().map_err(|_| poisoned("GDN"))?, inputs)
+        }))?;
+        let gdn = Arc::clone(&delta.weights);
+        let mlp = mlp.compiled_weights().context("missing M5 expert mixer")?;
+        let experts = Arc::clone(&experts.0.weights);
+        let leave = part(Box::new(move |inputs| {
+            let y = gdn
+                .lock()
+                .map_err(|_| poisoned("GDN"))?
+                .output_rows_on(inputs[2], t)?;
+            let branch = super::hyper::HyperBranch {
+                input: y.clone(),
+                residual: inputs[0].clone(),
+                injection: inputs[1].clone(),
+            };
+            let branch = mlp
+                .lock()
+                .map_err(|_| poisoned("expert mixer"))?
+                .after_branch_on(&branch, &y, t)?;
+            Ok(vec![experts
+                .lock()
+                .map_err(|_| poisoned("experts"))?
+                .forward_qwen4_branch_on(&branch, t, 0)?])
+        }))?;
+        Ok(Self {
+            enter,
+            recur,
+            leave,
+        })
+    }
+
+    /// `input` holds each request's rows in turn. Returns the streams after
+    /// the layer and, for each request, outputs for [`LinearBlock::commit`];
+    /// the caches are only read.
+    pub(super) fn run(
+        &self,
+        input: &Array,
+        lanes: &[(&GatedDeltaCache, &super::window_tree::WindowTree)],
+    ) -> Result<(Array, Vec<Vec<Array>>)> {
+        let [rows, injection] = self
+            .enter
+            .invoke_metal_block(&[input])?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Qwen4 shared window projection arity"))?;
+        let width = rows.shape().as_slice()[2];
+        let mut first = 0;
+        let mut outputs = Vec::with_capacity(lanes.len());
+        for (cache, tree) in lanes {
+            let next = first + tree.rows() as i32;
+            let own = rows.slice(&[0, first, 0][..], &[1, next, width][..])?;
+            first = next;
+            let kept;
+            let mut inputs = vec![&own, cache.conv_state()];
+            match cache.pending_replay() {
+                Some((state, replay)) => {
+                    kept = replay_rows(&replay.rows)?;
+                    inputs.extend([state, tree.array()]);
+                    inputs.extend(&replay.inputs);
+                    inputs.push(&kept);
+                }
+                None => inputs.extend([cache.recurrent_state(), tree.array()]),
+            }
+            let took = usize::from(inputs.len() > 4);
+            let mut out = self.recur.invoke_metal_block(&inputs)?;
+            anyhow::ensure!(
+                out.len() == tree.rows() + 5 + took,
+                "invalid Qwen4 shared recurrence outputs"
+            );
+            if took == 0 {
+                out.push(cache.recurrent_state().clone());
+            }
+            outputs.push(out);
+        }
+        let gated = mlx::ops::shape::concatenate_on(
+            &outputs.iter().map(|out| &out[0]).collect::<Vec<_>>(),
+            1,
+            StreamOrDevice::Default,
+        )?;
+        let [y] = self
+            .leave
+            .invoke_metal_block(&[input, &injection, &gated])?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Qwen4 shared window output arity"))?;
+        Ok((y, outputs))
+    }
+}
+
+/// The rows a recurrent replay takes, as its kernel reads them: their count,
+/// then each.
+fn replay_rows(rows: &[i32]) -> Result<Array> {
+    let mut list = vec![0; crate::nn::m5_window::ROWS as usize + 1];
+    anyhow::ensure!(
+        rows.len() < list.len(),
+        "Qwen4 recurrent replay is longer than a window"
+    );
+    list[0] = rows.len() as i32;
+    list[1..=rows.len()].copy_from_slice(rows);
+    Ok(Array::try_from((list.as_slice(), [list.len() as i32]))?)
 }
 
 /// One decode token from each of 2 to 4 requests through a linear-attention

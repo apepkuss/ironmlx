@@ -1,6 +1,6 @@
 //! Hyper-connection kernels of a DFlash2 verification window, on the tiled
 //! products of [`crate::nn::m5_window`].
-use crate::nn::m5_window::{kernel, rows_of, WindowTiles};
+use crate::nn::m5_window::{blocks, kernel, rows_of, WindowTiles};
 use anyhow::Result;
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
 use std::sync::OnceLock;
@@ -37,7 +37,7 @@ pub(super) fn hyper_down_on(
     .template_int("NPAD", tiles.padded)
     .template_int("PARTS", PARTS)
     .template_int("SK", SLICES)
-    .grid(tiles.padded * PARTS * SLICES, 1, 1)
+    .grid(tiles.padded * PARTS * SLICES, blocks(rows), 1)
     .threadgroup(32 * SLICES, 1, 1)
     .stream(t)
     .dispatch()?
@@ -98,7 +98,7 @@ pub(super) fn hyper_mix_on(
     .output_dtypes(&[Dtype::Bfloat16])
     .template_int("M", rows)
     .template_int("SK", SLICES)
-    .grid(64 * 128 * SLICES, 1, 1)
+    .grid(64 * 128 * SLICES, blocks(rows), 1)
     .threadgroup(128 * SLICES, 1, 1)
     .stream(t)
     .dispatch()?;

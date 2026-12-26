@@ -221,16 +221,21 @@ fn built<'a>(
 const FROZEN_ROWS: i32 = 2048;
 
 /// Unpacked frozen prefixes by the identity of their packed rows, which each
-/// entry keeps alive so no other array takes that identity. Every layer of a
-/// request holds two; a prefill and the end of a request drop them all.
+/// entry keeps alive so no other array takes that identity, the last used at
+/// the end. Every sparse layer of a request holds two; a prefill and the end
+/// of a request drop them all.
 static UNPACKED: std::sync::Mutex<Vec<(usize, Array, Array)>> = std::sync::Mutex::new(Vec::new());
-const UNPACKED_ENTRIES: usize = 64;
+/// Two for each sparse layer of the requests that may decode together.
+const UNPACKED_ENTRIES: usize = 24 * super::dflash2::SHARED_WINDOW_REQUESTS;
 
 fn unpacked_prefix_on(packed: &Array, target: StreamOrDevice) -> Result<Array> {
     let id = packed.id();
     let mut held = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, _, rows)) = held.iter().find(|(key, _, _)| *key == id) {
-        return Ok(rows.clone());
+    if let Some(at) = held.iter().position(|(key, _, _)| *key == id) {
+        let entry = held.remove(at);
+        let rows = entry.2.clone();
+        held.push(entry);
+        return Ok(rows);
     }
     let rows = kv_pack::unpack_on(packed, target)?;
     if held.len() == UNPACKED_ENTRIES {

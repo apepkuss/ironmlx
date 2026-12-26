@@ -7,14 +7,15 @@ const uint lane = thread_index_in_simdgroup;
 const int sg = simdgroup_index_in_threadgroup;
 const int tile = threadgroup_position_in_grid.x / PARTS,
           run = threadgroup_position_in_grid.x % PARTS;
+const int top = M > 8 ? int(threadgroup_position_in_grid.y) * 8 : 0;
 constexpr int STEP = 128 / (PARTS * SK);
 const int first = (run * SK + sg) * STEP;
-IronTile acc = iron_tile(x, 8192, M, w, sb, NPAD, tile, first, first + STEP, lane);
+IronTile acc = iron_tile(x + top * 8192, 8192, M - top, w, sb, NPAD, tile, first, first + STEP, lane);
 threadgroup float4 part[SK * 64];
 for (int f = 0; f < 2; ++f)
   part[(sg * 2 + f) * 32 + lane] = acc.v[f];
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int row = iron_tile_row(lane), col = iron_tile_col(lane);
+const int row = top + iron_tile_row(lane), col = iron_tile_col(lane);
 if (sg == 0 && row < M)
   for (int f = 0; f < 2; ++f) {
     for (int s = 1; s < SK; ++s)

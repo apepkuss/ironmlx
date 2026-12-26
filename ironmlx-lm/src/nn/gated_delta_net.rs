@@ -421,6 +421,76 @@ impl GatedDeltaNet {
         x: &Array,
         mask: Option<&Array>,
         per_row_lens: Option<&[i32]>,
+        cache: Option<&mut GatedDeltaCache>,
+        target: StreamOrDevice,
+        layer_idx: i32,
+        prefixes: Option<&mut Vec<Array>>,
+        parents: Option<&Array>,
+        pending: Option<[&Array; 5]>,
+    ) -> Result<Array> {
+        self.forward_inner_on(
+            x,
+            false,
+            mask,
+            per_row_lens,
+            cache,
+            target,
+            layer_idx,
+            prefixes,
+            parents,
+            pending,
+        )
+    }
+
+    /// The input projections of verification rows, for
+    /// [`Self::forward_projected_on`]; the rows may belong to several
+    /// requests.
+    pub(crate) fn project_rows_on(&self, x: &Array, target: StreamOrDevice) -> Result<Array> {
+        self.fused_input_projection()
+            .ok_or_else(|| anyhow!("shared GDN rows need the fused input projection"))?
+            .forward_on(x, target)
+    }
+
+    /// The output projection of [`Self::forward_projected_on`]'s rows.
+    pub(crate) fn output_rows_on(&self, x: &Array, target: StreamOrDevice) -> Result<Array> {
+        self.out_proj.forward_on(x, target)
+    }
+
+    /// [`Self::forward_with_prefixes_on`] between its projections: takes one
+    /// request's rows of [`Self::project_rows_on`] and returns the output
+    /// projection's input.
+    pub(crate) fn forward_projected_on(
+        &self,
+        projected: &Array,
+        cache: &mut GatedDeltaCache,
+        target: StreamOrDevice,
+        prefixes: &mut Vec<Array>,
+        parents: &Array,
+        pending: Option<[&Array; 5]>,
+    ) -> Result<Array> {
+        self.forward_inner_on(
+            projected,
+            true,
+            None,
+            None,
+            Some(cache),
+            target,
+            0,
+            Some(prefixes),
+            Some(parents),
+            pending,
+        )
+    }
+
+    /// `projected`: `x` is the fused input projection's output, and the
+    /// result the output projection's input.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner_on(
+        &self,
+        x: &Array,
+        projected: bool,
+        mask: Option<&Array>,
+        per_row_lens: Option<&[i32]>,
         mut cache: Option<&mut GatedDeltaCache>,
         target: StreamOrDevice,
         layer_idx: i32,
@@ -442,7 +512,7 @@ impl GatedDeltaNet {
                 dims.len()
             ));
         }
-        if dims[2] != self.cfg.hidden_size {
+        if dims[2] != self.cfg.hidden_size && !projected {
             return Err(anyhow!(
                 "GatedDeltaNet::forward: x.last_dim={} != hidden_size={}",
                 dims[2],
@@ -611,7 +681,11 @@ impl GatedDeltaNet {
                         || (self.flash_math && seq <= super::product_stable_qmm::stable_rows())
                         || long_prefill
                     {
-                        let output = projection.forward_on(x, target)?;
+                        let output = if projected {
+                            x.clone()
+                        } else {
+                            projection.forward_on(x, target)?
+                        };
                         fused_output = Some(output.clone());
                         let mut parts = mlx::ops::shape::split_at_on(
                             &output,
@@ -820,6 +894,10 @@ impl GatedDeltaNet {
         anyhow::ensure!(
             parents.is_none() || fused_prep.is_some(),
             "a GDN window tree needs the fused preparation"
+        );
+        anyhow::ensure!(
+            !projected || fused_prep.is_some(),
+            "projected GDN rows need the fused preparation"
         );
         // Step 2a: prepend conv_state
         let conv_input = if let Some(p) = fused_prep.as_ref() {
@@ -1427,6 +1505,9 @@ impl GatedDeltaNet {
                 self.norm.forward_on(&y, Some(&z_per_head), target)?
             };
             let normed_flat = normed.reshape_on((batch, seq, self.cfg.value_dim()), target)?;
+            if projected {
+                return Ok(normed_flat);
+            }
             self.out_proj.forward_on(&normed_flat, target)?
         };
 

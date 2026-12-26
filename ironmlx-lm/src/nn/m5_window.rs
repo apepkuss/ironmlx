@@ -1,7 +1,8 @@
 //! One-pass affine4 projections of a speculative verification window on the M5 tensor
 //! units. Windows of one to eight rows share these kernels, whose product
 //! always spans eight rows: a row's bits do not depend on the window's width,
-//! so verification, rollback and single-token steps agree.
+//! so verification, rollback and single-token steps agree. A pass over
+//! several requests' windows takes up to two such products.
 use crate::nn::linear::QuantizedLinearParts;
 use anyhow::Result;
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
@@ -108,12 +109,18 @@ pub(crate) fn kernel<'a>(
     Ok(slot.get().unwrap())
 }
 
+/// Eight-row products of a pass over `rows`.
+pub(crate) fn blocks(rows: i32) -> i32 {
+    (rows + ROWS - 1) / ROWS
+}
+
 /// Rows of a BF16 activation the window kernels take, if they do.
 pub(crate) fn rows_of(x: &Array, inputs: i32) -> Option<i32> {
     let shape = x.shape();
     let (&k, leading) = shape.as_slice().split_last()?;
     let rows: i32 = leading.iter().product();
-    (k == inputs && x.dtype() == Dtype::Bfloat16 && (1..=ROWS).contains(&rows)).then_some(rows)
+    let most = super::product_stable_qmm::stable_rows().max(ROWS);
+    (k == inputs && x.dtype() == Dtype::Bfloat16 && (1..=most).contains(&rows)).then_some(rows)
 }
 
 pub(crate) fn project_on(
@@ -162,7 +169,7 @@ pub(crate) fn project_first_on(
     .template_int("NOUT", outputs)
     .template_int("K", tiles.inputs)
     .template_int("SK", slices)
-    .grid((outputs + 31) / 32 * 32 * slices, 1, 1)
+    .grid((outputs + 31) / 32 * 32 * slices, blocks(rows), 1)
     .threadgroup(32 * slices, 1, 1)
     .stream(t)
     .dispatch()?;

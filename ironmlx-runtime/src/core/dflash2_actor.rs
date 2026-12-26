@@ -1163,6 +1163,8 @@ where
         ..Default::default()
     };
     let worker_ragged_linear = ragged_linear.clone();
+    // Requests whose target verifies their draft trees in one shared window.
+    let shared_windows = b_max >= 2;
     // Batched one-token windows: from this many ragged rows on, rows decode
     // one token each per window (every row's B1 ordinary decode arithmetic);
     // every `ragged_probe_interval` such windows the next one drafts.
@@ -1374,6 +1376,7 @@ where
         let mut active = Vec::<ActiveDFlash2Request<'_, M>>::with_capacity(b_max);
         let mut paused_background = VecDeque::<ActiveDFlash2Request<'_, M>>::with_capacity(b_max);
         let mut tensor_groups = Vec::<DFlash2TensorGroup>::with_capacity(b_max / 2);
+        let mut shared_widths = super::dflash2_budget::SharedWidthPolicy::default();
         let mut ragged_group = None::<DFlash2RaggedGroup>;
         let mut token_id_diagnostic =
             crate::core::dflash2_token_diagnostic::DFlash2TokenIdDiagnostic::from_env();
@@ -2093,7 +2096,8 @@ where
             // publishes its whole committed window so rows reach window
             // boundaries together. A lone row keeps the original one token
             // per step.
-            let publish_whole_windows = ragged_linear_enabled && active.len() >= 2;
+            let publish_whole_windows =
+                (ragged_linear_enabled || shared_windows) && active.len() >= 2;
             let mut outcomes = (0..active.len())
                 .map(|_| DFlash2StepOutcome::default())
                 .collect::<Vec<_>>();
@@ -2617,6 +2621,52 @@ where
             }
 
             DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ragged");
+            let shareable: Vec<usize> = (0..active.len())
+                .filter(|&index| {
+                    !claimed[index]
+                        && !outcomes[index].finished
+                        && active[index].stream.shared_tree_rows() > 0
+                })
+                .collect();
+            if shared_windows && shareable.len() >= 2 {
+                // Groups as even as the count allows: a request left alone
+                // would take a whole pass for its own rows.
+                let groups = shareable
+                    .len()
+                    .div_ceil(super::dflash2_budget::SharedWidthPolicy::MAX_REQUESTS);
+                let mut rest = &shareable[..];
+                for group in 0..groups {
+                    let size = rest.len().div_ceil(groups - group);
+                    let (indices, tail) = rest.split_at(size);
+                    rest = tail;
+                    let results =
+                        tensor_group_streams_mut(&mut active, indices).map(|mut streams| {
+                            DFlash2TextGenerationStream::fill_shared_row_tree_windows(
+                                &mut streams,
+                                &mut shared_widths,
+                            )
+                        });
+                    let results = results.unwrap_or_else(|error| {
+                        let error = format!("{error:#}");
+                        indices
+                            .iter()
+                            .map(|_| Err(anyhow::anyhow!("{error}")))
+                            .collect()
+                    });
+                    DFlash2StepDiagnostic::note(
+                        &mut step_diagnostic,
+                        "shared_window_rows",
+                        indices.len() as u64,
+                    );
+                    for (&index, result) in indices.iter().zip(results) {
+                        claimed[index] = true;
+                        if let Err(error) = result {
+                            outcomes[index].finished = true;
+                            outcomes[index].failure = Some(GenerationError::from_error(&error));
+                        }
+                    }
+                }
+            }
             let mut ready = BTreeMap::new();
             for (index, key) in keys.iter().enumerate() {
                 if !claimed[index] && !outcomes[index].finished {

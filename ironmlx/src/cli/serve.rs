@@ -1551,13 +1551,6 @@ fn load_dflash2_router(
 ) -> Result<axum::Router> {
     startup.enter_stage(LoadStage::ReadingWeights)?;
     let observer = startup.observer();
-    // The uniform Qwen4 target currently certifies B1 verification.
-    if family == DFlash2TargetFamily::Qwen4Affine4 {
-        ironmlx_runtime::core::scheduler_resolution::limit_scheduler_b_max(
-            &mut resolved_scheduler,
-            1,
-        );
-    }
     let flash_plan = flash_load_plan(
         args,
         model_dir,
@@ -2170,7 +2163,7 @@ fn dflash2_default_max_cache_cap(
 ) -> usize {
     let mut options = SchedulerResolutionOptions::from(args);
     if family == Some(DFlash2TargetFamily::Qwen4Affine4) {
-        // The load serves one request at a time, see `load_dflash2_router`.
+        // Concurrency only takes room that one request's context leaves.
         options.b_max = Some(1);
     }
     let cap = ironmlx_runtime::core::scheduler_resolution::model_default_max_cache_cap(

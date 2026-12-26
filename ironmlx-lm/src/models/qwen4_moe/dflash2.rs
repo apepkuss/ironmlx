@@ -10,6 +10,83 @@ use crate::{
 use anyhow::{Context, Result};
 use mlx::{Array, StreamOrDevice};
 
+/// Requests that may decode together in shared verification windows.
+pub(super) const SHARED_WINDOW_REQUESTS: usize = 4;
+
+impl Qwen4TextModel {
+    /// Shared windows of every row count, each followed by a window that
+    /// replays the kept rows. Requests attend on their own, with the kernels
+    /// of their own windows, so one context is enough.
+    fn prewarm_shared_windows(&self, captures: &[usize], target: StreamOrDevice) -> Result<()> {
+        let started = std::time::Instant::now();
+        let ids = |n: usize| Array::try_from((vec![1000u32; n].as_slice(), [1, n as i32]));
+        let rows = self.dflash2_shared_window_rows();
+        let context = 16usize;
+        let mut caches = Vec::new();
+        for _ in 0..2 {
+            let mut cache = self.make_cache(1, 4096, mlx::Dtype::Bfloat16)?;
+            self.dflash2_forward_target_on(
+                &ids(context)?,
+                &self.dflash2_prefill_positions(0, context as i32)?,
+                Some(&mut cache),
+                captures,
+                DFlash2TargetForwardMode::Prefill,
+                target,
+            )?;
+            caches.push(cache);
+        }
+        let parents = [-1, 0, 0, 1, 2, 3, 4, 5];
+        for total in 4..=rows {
+            let widths = [total.div_ceil(2), total / 2];
+            let mut first = Vec::new();
+            // The second window of a request replays what its first kept.
+            for (round, start) in [context, context + 2].into_iter().enumerate() {
+                let mut lanes = Vec::new();
+                let mut bases = Vec::new();
+                for (cache, width) in caches.iter_mut().zip(widths) {
+                    bases.push(
+                        cache
+                            .iter()
+                            .map(LayerCache::dflash2_transaction_snapshot)
+                            .collect::<Result<Vec<_>>>()?,
+                    );
+                    for layer in cache.iter_mut() {
+                        layer.begin_speculative_prefix_capture()?;
+                    }
+                    lanes.push(DFlash2WindowLane {
+                        started: None,
+                        ids: ids(width)?,
+                        parents: &parents[..width],
+                        start: start as i32,
+                        cache,
+                    });
+                }
+                let out = self.dflash2_forward_shared_window_on(&mut lanes, captures, target)?;
+                drop(lanes);
+                let logits = self.dflash2_project_hidden_on(&out.hidden, target)?;
+                mlx::transforms::eval(&[&logits, &out.context_hidden])?;
+                let kept: &[i32] = if round == 0 { &[0, 1] } else { &[0] };
+                for (cache, base) in caches.iter_mut().zip(&bases) {
+                    self.dflash2_commit_tree_on(cache, base, kept, target)?;
+                }
+                if round == 0 {
+                    first = bases;
+                }
+            }
+            for (cache, base) in caches.iter_mut().zip(&first) {
+                for (layer, base) in cache.iter_mut().zip(base) {
+                    layer.restore(base)?;
+                }
+            }
+        }
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Qwen4 shared verification windows prewarmed"
+        );
+        Ok(())
+    }
+}
+
 impl DFlash2Target for Qwen4TextModel {
     fn dflash2_m1_paged(&self) -> Option<&dyn M1PagedVerify> {
         Some(self)
@@ -179,6 +256,9 @@ impl DFlash2Target for Qwen4TextModel {
             } else {
                 self.dflash2_restore_target_prefix_on(&mut cache, &base, 0, t)?;
             }
+        }
+        if self.dflash2_shared_window_rows() > 0 {
+            self.prewarm_shared_windows(&captures, t)?;
         }
         // A prompt's length picks among MLX's product and sort kernels: one
         // per row count up to eight, as a turn after a cached prefix has, and
@@ -509,6 +589,23 @@ impl DFlash2Target for Qwen4TextModel {
         )
     }
 
+    fn dflash2_shared_window_rows(&self) -> usize {
+        if self.dflash2_window_tree_rows() > 0 {
+            Self::SHARED_WINDOW_ROWS
+        } else {
+            0
+        }
+    }
+
+    fn dflash2_forward_shared_window_on(
+        &self,
+        lanes: &mut [DFlash2WindowLane<'_>],
+        captures: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        self.forward_shared_window_on(lanes, captures, target)
+    }
+
     fn dflash2_commit_tree_on(
         &self,
         cache: &mut [LayerCache],
@@ -699,6 +796,9 @@ impl DFlash2Target for Qwen4TextModel {
     }
     fn dflash2_project_hidden_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
         let _window = self.qwen4_m5.window_scope();
+        // Only a pass that requests share gives more rows than one window's.
+        let _shared = (hidden.shape_at(1) <= Self::SHARED_WINDOW_ROWS as i32)
+            .then(crate::nn::product_stable_qmm::shared_scope);
         if self.qwen4_m5.is_enabled() && self.dflash_instance.is_some() {
             if let Some(tiles) = self.head.window_tiles() {
                 if let Some(y) = crate::nn::m5_window::project_on(hidden, tiles, target)? {
@@ -1011,6 +1111,157 @@ mod tests {
                         kept == reference,
                         "context {context} tree {which}: the window after path {path:?} differs"
                     );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every request's rows of a shared window have the bits of its own
+    /// window, and so has the next shared window after each kept a path.
+    #[test]
+    #[ignore = "requires IRONMLX_QWEN4_AFFINE4 and an Apple GPU"]
+    fn qwen4_shared_window_matches_each_requests_own() -> Result<()> {
+        type Trees = &'static [&'static [i32]];
+        let model = test_model()?;
+        let t = StreamOrDevice::Default;
+        let captures = [19, 23, 27, 31, 35];
+        let snapshots = |cache: &[LayerCache]| {
+            cache
+                .iter()
+                .map(LayerCache::dflash2_transaction_snapshot)
+                .collect::<Result<Vec<_>>>()
+        };
+        let prefill = |lane: usize, context: i32| -> Result<Vec<LayerCache>> {
+            let ids: Vec<u32> = (0..context as u32)
+                .map(|i| 1000 + (i + 7 * lane as u32) * 37 % 5000)
+                .collect();
+            let mut cache = model.make_cache(1, 34_816, Dtype::Bfloat16)?;
+            for (i, chunk) in ids.chunks(2048).enumerate() {
+                let out = model.dflash2_forward_target_on(
+                    &Array::try_from((chunk, [1, chunk.len() as i32]))?,
+                    &model.dflash2_prefill_positions(i as i32 * 2048, chunk.len() as i32)?,
+                    Some(&mut cache),
+                    &captures,
+                    Prefill,
+                    t,
+                )?;
+                mlx::transforms::eval(&[&out.hidden])?;
+            }
+            Ok(cache)
+        };
+        let ids = |lane: usize, round: usize, rows: usize| -> Result<Array> {
+            let ids: Vec<u32> = (0..rows)
+                .map(|row| (10562 + 977 * lane + 389 * round + 61 * row) as u32)
+                .collect();
+            Ok(Array::try_from((ids.as_slice(), [1, rows as i32]))?)
+        };
+        let start = |cache: &mut [LayerCache]| -> Result<()> {
+            cache
+                .iter_mut()
+                .try_for_each(|layer| layer.begin_speculative_prefix_capture())
+        };
+        let parents =
+            |tree: &[i32]| -> Result<Array> { Ok(Array::try_from((tree, [tree.len() as i32]))?) };
+        // Lengths on both sides of the frozen history, the dense limit and
+        // the radix selection's range.
+        let contexts = [63, 2047, 2101, 33_001];
+        let groups: [Trees; 7] = [
+            &[&[-1, 0, 0, 1, 2, 3, 4, 5], &[-1, 0, 1, 2, 3, 4, 5, 6]],
+            &[&[-1, 0, 0, 1, 2], &[-1, 0, 1, 2, 3, 1, 2]],
+            &[
+                &[-1, 0, 0, 1],
+                &[-1, 0, 1, 2],
+                &[-1, 0, 0, 0],
+                &[-1, 0, 1, 1],
+            ],
+            &[&[-1, 0, 0, 1], &[-1, 0, 1, 2]],
+            &[&[-1, 0, 0, 1, 2, 4], &[-1, 0]],
+            &[&[-1, 0], &[-1, 0, 0], &[-1, 0, 1]],
+            &[&[-1, 0], &[-1, 0], &[-1, 0], &[-1, 0]],
+        ];
+        for (which, trees) in groups.iter().enumerate() {
+            let mut own = Vec::new();
+            let mut shared = Vec::new();
+            let mut offsets = Vec::new();
+            for lane in 0..trees.len() {
+                let context = contexts[(lane + which) % contexts.len()];
+                let cache = prefill(lane, context)?;
+                shared.push(prefill(lane, context)?);
+                own.push(cache);
+                offsets.push(context);
+            }
+            for round in 0..3 {
+                let mut expected = [Vec::new(), Vec::new(), Vec::new()];
+                for (lane, tree) in trees.iter().enumerate() {
+                    let cache = &mut own[lane];
+                    let base = snapshots(cache)?;
+                    start(cache)?;
+                    let ids = ids(lane, round, tree.len())?;
+                    let started = model.dflash2_start_verify_on(&ids, &parents(tree)?, cache, t)?;
+                    let out = model.dflash2_forward_window_on(
+                        started,
+                        &ids,
+                        tree,
+                        offsets[lane],
+                        cache,
+                        &captures,
+                        t,
+                    )?;
+                    let logits = model.dflash2_project_hidden_on(&out.hidden, t)?;
+                    for (all, part) in
+                        expected
+                            .iter_mut()
+                            .zip([&out.hidden, &out.context_hidden, &logits])
+                    {
+                        all.extend(bits(part)?);
+                    }
+                    let path = window_tree::WindowTree::new(tree)?.path(tree.len() - 1 - round % 2);
+                    model.dflash2_commit_tree_on(cache, &base, &path, t)?;
+                }
+                let bases = shared
+                    .iter()
+                    .map(|cache| snapshots(cache))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut lanes = Vec::new();
+                for (lane, cache) in shared.iter_mut().enumerate() {
+                    start(cache)?;
+                    let ids = ids(lane, round, trees[lane].len())?;
+                    let started = if round == 1 {
+                        model.dflash2_start_verify_on(&ids, &parents(trees[lane])?, cache, t)?
+                    } else {
+                        None
+                    };
+                    lanes.push(DFlash2WindowLane {
+                        started,
+                        ids,
+                        parents: trees[lane],
+                        start: offsets[lane],
+                        cache,
+                    });
+                }
+                let out = model.dflash2_forward_shared_window_on(&mut lanes, &captures, t)?;
+                drop(lanes);
+                let logits = model.dflash2_project_hidden_on(&out.hidden, t)?;
+                for ((part, expected), name) in [&out.hidden, &out.context_hidden, &logits]
+                    .into_iter()
+                    .zip(&expected)
+                    .zip(["hidden", "draft features", "logits"])
+                {
+                    let differing = bits(part)?
+                        .iter()
+                        .zip(expected)
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    anyhow::ensure!(
+                        differing == 0,
+                        "group {which} round {round} {name}: {differing} differ"
+                    );
+                }
+                for (lane, tree) in trees.iter().enumerate() {
+                    let path = window_tree::WindowTree::new(tree)?.path(tree.len() - 1 - round % 2);
+                    model.dflash2_commit_tree_on(&mut shared[lane], &bases[lane], &path, t)?;
+                    offsets[lane] += path.len() as i32;
                 }
             }
         }

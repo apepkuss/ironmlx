@@ -666,6 +666,48 @@ impl QsaAttention {
         position_stable(|| self.out.forward_on(&gated, target))
     }
 
+    /// Verification windows of several requests, `input` holding each one's
+    /// rows in turn. The projections take all rows as one window; attention
+    /// runs per request on its own tree, state and positions. Each row's
+    /// output is that of its own window.
+    pub(super) fn forward_shared_window_on(
+        &self,
+        input: &Array,
+        lanes: &mut [(
+            &mut QsaState,
+            &std::rc::Rc<super::window_tree::WindowTree>,
+            &Array,
+        )],
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        let projected = self.project_on(input, target)?;
+        let mut gated = Vec::with_capacity(lanes.len());
+        let mut first = 0;
+        for (cache, tree, positions) in lanes.iter_mut() {
+            let next = first + tree.rows() as i32;
+            let own = projected
+                .iter()
+                .map(|a| {
+                    let width = a.shape().as_slice()[2];
+                    a.slice(&[0, first, 0][..], &[1, next, width][..])
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            first = next;
+            let _tree = super::window_tree::arm_shared(tree);
+            gated.push(
+                self.attend_window_on(
+                    [&own[0], &own[1], &own[2], &own[3]],
+                    cache,
+                    positions,
+                    target,
+                )?
+                .context("a shared Qwen4 window needs the one-pass attention")?,
+            );
+        }
+        let gated = concatenate_on(&gated.iter().collect::<Vec<_>>(), 1, target)?;
+        self.out.forward_on(&gated, target)
+    }
+
     /// Query (with gate), key, value and index projections of `[1, S, hidden]`.
     fn project_on(&self, input: &Array, target: StreamOrDevice) -> Result<[Array; 4]> {
         let seq = input.shape().as_slice()[1];

@@ -11,7 +11,7 @@ use crate::core::{
     Model,
 };
 use crate::models::dflash2::{DFlash2TargetForwardMode, DFlash2TargetOutput};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use mlx::{Array, Dtype, StreamOrDevice};
 use std::sync::Arc;
 
@@ -145,6 +145,101 @@ impl Qwen4TextModel {
             }
         }
         result
+    }
+
+    /// See [`crate::models::dflash2::DFlash2Target::dflash2_forward_shared_window_on`].
+    pub(super) fn forward_shared_window_on(
+        &self,
+        lanes: &mut [crate::models::dflash2::DFlash2WindowLane<'_>],
+        capture_layers: &[usize],
+        target: StreamOrDevice,
+    ) -> Result<DFlash2TargetOutput> {
+        self.restore_experts()?;
+        self.bind_weight_residency(target);
+        let mut shared = Vec::with_capacity(lanes.len());
+        for lane in lanes.iter() {
+            let rows = lane.parents.len();
+            let tree = std::rc::Rc::new(window_tree::WindowTree::new(lane.parents)?);
+            let last = tree.depths().iter().max().copied().unwrap_or(0);
+            ensure!(
+                lane.ids.shape().as_slice() == [1, rows as i32]
+                    && lane.start >= 0
+                    && lane
+                        .start
+                        .checked_add(last)
+                        .is_some_and(|end| (end as u32) < self.config.max_position_embeddings),
+                "invalid shared Qwen4 window lane"
+            );
+            ensure!(
+                lane.cache.len() == self.config.num_hidden_layers,
+                "Flash cache layer count mismatch"
+            );
+            let mut at = None;
+            for (index, layer) in lane.cache.iter().enumerate() {
+                let LayerCache::Flash(layer) = layer else {
+                    anyhow::bail!("Flash received a foreign architecture cache");
+                };
+                ensure!(
+                    layer.layer == index
+                        && Arc::ptr_eq(&layer.instance, &self.instance)
+                        && layer.rows.len() == 1
+                        && at.is_none_or(|at| at == (layer.offsets()[0], layer.cap())),
+                    "Flash cache instance/layer/row mismatch"
+                );
+                at = Some((layer.offsets()[0], layer.cap()));
+            }
+            let (position, cap) = at.context("empty Flash cache")?;
+            let positions: Vec<i32> = (0..3)
+                .flat_map(|_| tree.depths().iter().map(|depth| lane.start + depth))
+                .collect();
+            shared.push(super::text_model::SharedLane {
+                ids: lane.ids.clone(),
+                started: None,
+                positions: Array::try_from((positions.as_slice(), [3, 1, rows as i32]))?,
+                tree,
+                cache: FlashCache {
+                    layers: Vec::with_capacity(lane.cache.len()),
+                    position,
+                    cap,
+                    instance: Arc::clone(&self.instance),
+                },
+            });
+        }
+        for (lane, own) in lanes.iter_mut().zip(&mut shared) {
+            own.started = lane.started.take().map(|started| started.0);
+            for layer in lane.cache.iter_mut() {
+                if let LayerCache::Flash(layer) = layer {
+                    own.cache.layers.append(&mut layer.rows);
+                }
+            }
+        }
+        let result = self.verify_shared_window_on(&mut shared, capture_layers, target);
+        for (lane, own) in lanes.iter_mut().zip(shared) {
+            for (layer, state) in lane.cache.iter_mut().zip(own.cache.layers) {
+                if let LayerCache::Flash(layer) = layer {
+                    layer.rows.push(state);
+                    layer.refresh_offsets();
+                    layer.prefixes.clear();
+                }
+            }
+        }
+        let (output, prefixes) = result?;
+        for (index, layer) in prefixes.into_iter().enumerate() {
+            for (lane, prefix) in lanes.iter_mut().zip(layer) {
+                if let LayerCache::Flash(layer) = &mut lane.cache[index] {
+                    layer.prefixes = vec![prefix];
+                }
+            }
+        }
+        let context_hidden = mlx::ops::shape::concatenate_on(
+            &output.captures.iter().collect::<Vec<_>>(),
+            -1,
+            target,
+        )?;
+        Ok(DFlash2TargetOutput {
+            hidden: output.hidden,
+            context_hidden,
+        })
     }
 
     /// Decode one token for each row with a nonzero length, in balanced
