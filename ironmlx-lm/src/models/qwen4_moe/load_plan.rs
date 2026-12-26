@@ -522,8 +522,12 @@ impl Qwen4LoadPlan {
         // Paged experts prefill in layer-major windows: plan one whole
         // window, or the scheduler shrinks each against the expert cache.
         // Where it does not fit, the plan keeps the chunk and windows shrink.
+        // With request K/V on the SSD every chunk runs in one pass
+        // (`Qwen4TextModel::layer_major_rows`): room for a window would only
+        // come out of the expert cache.
         let layer_major_rows = if residency.mode == ExpertResidency::Ssd
             && request.prefill_chunk_size != 0
+            && !tiered
         {
             let window = temporary_for(chunk, chunk * super::text_model::LAYER_MAJOR_CHUNKS)?;
             let plan_with = |temporary: u64| {
@@ -1510,6 +1514,47 @@ mod tests {
             );
         }
         assert!(over_budget.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn request_kv_on_the_ssd_leaves_the_window_room_to_the_experts() -> Result<()> {
+        let root = planned_checkpoint(18 * GIB, 0)?;
+        let plan = |usable: u64, kv: KvPrecision| {
+            let mut request = Qwen4LoadRequest::new(usable, 1, 524_288, 2048, 0);
+            request.expert_residency = ExpertResidency::Ssd;
+            request.kv_precision = Some(kv);
+            request.active_pages = Some(crate::core::active_pages::ActivePagesConfig::for_memory(
+                root.join("pages"),
+                128 * GIB,
+            ));
+            Qwen4LoadPlan::inspect(&root, &request)
+        };
+        // From the least such a load runs in, across the budgets where a
+        // layer-major window it never runs would only just fit.
+        let least = (1..=64 * 8)
+            .map(|step| step * GIB / 8)
+            .find(|&usable| plan(usable, KvPrecision::Bf16).is_ok())
+            .context("no budget fits")?;
+        for step in 0..64 {
+            let usable = least + step * 64 * MIB;
+            let wide = plan(usable, KvPrecision::Bf16)?;
+            let packed = plan(usable, KvPrecision::Int8)?;
+            let cache = |plan: &Qwen4LoadPlan| plan.residency.resident_expert_bytes;
+            assert!(
+                cache(&packed) >= cache(&wide),
+                "{} MiB: {} < {}",
+                usable / MIB,
+                cache(&packed),
+                cache(&wide)
+            );
+            // Every byte of a larger budget goes to the experts.
+            assert_eq!(
+                cache(&wide),
+                cache(&plan(least, KvPrecision::Bf16)?) + step * 64 * MIB
+            );
+        }
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
