@@ -19096,6 +19096,13 @@
     return number === null ? STATUS_DASH : (Math.max(0, number) / STATUS_BYTES_PER_GB).toFixed(1);
   }
 
+  // "8-bit" for the formats the user picks by precision, else the format's name.
+  function kvFormatLabel(format, lang) {
+    if (typeof format !== 'string' || !format) return '';
+    return format === 'bf16' || format === 'int8'
+      ? statusText('kv_precision_' + format, lang) : format.toUpperCase();
+  }
+
   function formatStatusClock(unixMs, withSeconds) {
     const number = statusNumber(unixMs);
     if (number === null) return STATUS_DASH;
@@ -19663,9 +19670,10 @@
         parts.push(statusText('mtp_memory_badge', lang));
       }
       if (statusNumber(model.weight_bytes) !== null) {
+        const format = kvFormatLabel(model.kv_format, lang);
         parts.push(statusText('status_model_memory', lang, {
           weights: formatStatusGB(model.weight_bytes) + ' GB',
-          kv: formatStatusGB(statusNumber(model.kv_cache_bytes) || 0) + ' GB',
+          kv: (format ? format + ' ' : '') + formatStatusGB(statusNumber(model.kv_cache_bytes) || 0) + ' GB',
         }));
       }
       if (active > 0 || queued > 0) {
@@ -20646,7 +20654,9 @@
     const parts = [];
     if (view && statusNumber(view.weight_bytes) !== null) {
       parts.push(statusText('model_row_weight', lang, { gb: formatStatusGB(view.weight_bytes) }));
-      parts.push(statusText('model_row_kv', lang, { gb: formatStatusGB(statusNumber(view.kv_cache_bytes) || 0) }));
+      const format = kvFormatLabel(view.kv_format, lang);
+      const gb = (format ? format + ' ' : '') + formatStatusGB(statusNumber(view.kv_cache_bytes) || 0);
+      parts.push(statusText('model_row_kv', lang, { gb }));
     }
     return parts;
   }

@@ -39,6 +39,7 @@
       "live_decode_tokens_per_second": 42.8,
       "weight_bytes": 20000000000,
       "kv_cache_bytes": 10300000000,
+      "kv_format": "int8",
       "idle_unload_unix_ms": null
     },
     {

@@ -350,6 +350,8 @@ test('row_generating', () => {
   assert.match(r.detail, /\b2 queued\b/);
   assert.match(r.detail, /Weights 19\.8 GB/);
   assert.match(r.detail, /KV 2\.1 GB/);
+  const packed = p.modelRowPresentation(mdl({ loaded: true }), ctxOf(null, { ...view, kv_format: 'int8' }), 'en', 0);
+  assert.match(packed.detail, /KV 8-bit 2\.1 GB/);
   assert.equal(r.primary.kind, 'unload');
   assert.equal(r.pinned, false);
 });

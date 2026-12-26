@@ -122,6 +122,10 @@ pub struct ModelView {
     /// Weight bytes of a loaded model; `null` otherwise.
     pub weight_bytes: Option<u64>,
     pub kv_cache_bytes: u64,
+    /// How a loaded model stores its keys and values, where the load decides
+    /// it: `bf16` or `int8`, or a TurboQuant format such as `k3v4`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_format: Option<String>,
     /// When the idle-unload timer (`model_ttl`) unloads this model if no
     /// request arrives: set only for a loaded model with nothing in flight
     /// or queued.
@@ -219,6 +223,7 @@ pub(crate) struct HubEntryView<'a> {
     pub last_error: Option<&'a str>,
     pub reading: Option<&'a ModelMetricsReading>,
     pub weight_bytes: Option<u64>,
+    pub kv_format: Option<&'a str>,
     /// Last use plus the idle-unload timeout, when both are known.
     pub idle_unload_deadline_unix_ms: Option<u64>,
 }
@@ -341,6 +346,7 @@ pub(crate) fn build_snapshot(
             live_decode_tokens_per_second: live,
             weight_bytes: entry.weight_bytes.filter(|_| loaded),
             kv_cache_bytes: entry.reading.map_or(0, |r| r.kv_cache_bytes),
+            kv_format: entry.kv_format.filter(|_| loaded).map(str::to_string),
             idle_unload_unix_ms: entry
                 .idle_unload_deadline_unix_ms
                 .filter(|_| loaded && model_active == 0 && model_queued == 0),
@@ -497,6 +503,7 @@ struct HubEntry {
     /// Last reading `source` returned, used when the engine is already gone.
     last_reading: Option<ModelMetricsReading>,
     weight_bytes: Option<u64>,
+    kv_format: Option<String>,
 }
 
 impl HubEntry {
@@ -509,6 +516,7 @@ impl HubEntry {
             source: None,
             last_reading: None,
             weight_bytes: None,
+            kv_format: None,
         }
     }
 
@@ -610,6 +618,7 @@ impl Registry {
                 last_error: entry.last_error.as_deref(),
                 reading: reading.as_ref(),
                 weight_bytes: entry.weight_bytes,
+                kv_format: entry.kv_format.as_deref(),
                 idle_unload_deadline_unix_ms: ttl_ms
                     .filter(|_| self.ttl_unloadable.get(id) == Some(&true))
                     .and_then(|ttl| {
@@ -808,12 +817,14 @@ impl RuntimeMetricsHub {
         mode: Option<ModelMode>,
         source: Arc<dyn ModelMetricsSource>,
         weight_bytes: Option<u64>,
+        kv_format: Option<String>,
     ) {
         source.attach_request_waker(&self.signals.waker);
         source.attach_activity(&self.activity, id);
         let mut entry = HubEntry::new(kind, ModelState::Loaded, mode);
         entry.source = Some(source);
         entry.weight_bytes = weight_bytes;
+        entry.kv_format = kv_format;
         self.registry().replace(id, entry);
         self.wake();
     }
@@ -1077,6 +1088,7 @@ mod tests {
             last_error: None,
             reading,
             weight_bytes: None,
+            kv_format: None,
             idle_unload_deadline_unix_ms: None,
         }
     }
@@ -1476,6 +1488,7 @@ mod tests {
                     live_decode_tokens_per_second: Some(42.8),
                     weight_bytes: Some(20_000_000_000),
                     kv_cache_bytes: 10_300_000_000,
+                    kv_format: Some("int8".into()),
                     idle_unload_unix_ms: None,
                     last_error: None,
                 },
@@ -1492,6 +1505,7 @@ mod tests {
                     live_decode_tokens_per_second: None,
                     weight_bytes: None,
                     kv_cache_bytes: 0,
+                    kv_format: None,
                     idle_unload_unix_ms: None,
                     last_error: Some("boom".into()),
                 },
@@ -1608,7 +1622,14 @@ mod hub_tests {
     fn loaded_hub(reading: ModelMetricsReading) -> (Arc<RuntimeMetricsHub>, Arc<FakeSource>) {
         let hub = test_hub(MemorySampling::Cached);
         let source = FakeSource::new(reading);
-        hub.set_loaded("m", "causal", Some(ModelMode::Normal), source.clone(), None);
+        hub.set_loaded(
+            "m",
+            "causal",
+            Some(ModelMode::Normal),
+            source.clone(),
+            None,
+            None,
+        );
         (hub, source)
     }
 
@@ -1640,6 +1661,7 @@ mod hub_tests {
             "causal",
             Some(ModelMode::Normal),
             FakeSource::new(idle_reading()),
+            None,
             None,
         );
         let snap = hub.snapshot_now();
@@ -1681,6 +1703,7 @@ mod hub_tests {
             "causal",
             Some(ModelMode::Normal),
             FakeSource::new(prefix_reading(1, 2)),
+            None,
             None,
         );
         assert_eq!(hub.snapshot_now().prefix_cache, expected(8, 11));
@@ -1876,6 +1899,7 @@ mod hub_tests {
             Some(ModelMode::Normal),
             Arc::new(UsageSource(first.clone())),
             Some(1),
+            None,
         );
         run_request(&first, 4);
         hub.activity().close_bucket(0, ActivitySample::default());
@@ -1888,6 +1912,7 @@ mod hub_tests {
             Some(ModelMode::Normal),
             Arc::new(UsageSource(second.clone())),
             Some(1),
+            None,
         );
         run_request(&second, 6);
         hub.activity().close_bucket(5000, ActivitySample::default());
@@ -1919,6 +1944,7 @@ mod hub_tests {
             Some(ModelMode::Normal),
             source.clone(),
             Some(5_000),
+            Some("int8".into()),
         );
         hub.set_last_used("m", 1000);
         // Not yet known to be unloadable by the timer: no countdown.
@@ -1927,6 +1953,7 @@ mod hub_tests {
         let model = hub.snapshot_now().models[0].clone();
         assert_eq!(model.weight_bytes, Some(5_000));
         assert_eq!(model.kv_cache_bytes, 77);
+        assert_eq!(model.kv_format.as_deref(), Some("int8"));
         assert_eq!(model.idle_unload_unix_ms, Some(1000 + 1_800_000));
 
         source.set(active_reading());
@@ -1954,6 +1981,7 @@ mod hub_tests {
         hub.set_loading("m", "causal", Some(ModelMode::Normal));
         let loading = hub.snapshot_now().models[0].clone();
         assert_eq!(loading.weight_bytes, None);
+        assert_eq!(loading.kv_format, None);
         assert_eq!(loading.idle_unload_unix_ms, None);
         let json = serde_json::to_value(&loading).unwrap();
         assert!(json["weight_bytes"].is_null());

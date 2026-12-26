@@ -3190,12 +3190,19 @@ impl EngineSlot {
                 } else {
                     mode
                 };
+                let kv_precision = *self
+                    .kv_precision
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.metrics.set_loaded(
                     id,
                     kind,
                     mode,
                     metrics_source.clone(),
                     Some(engine.model_weight_bytes() as u64),
+                    kv_precision
+                        .map(|report| report.mode.as_str().to_string())
+                        .or_else(|| engine.turboquant_format()),
                 );
                 self.metrics
                     .set_last_used(id, self.idle_since(*last_used_unix_ms));
@@ -4344,6 +4351,25 @@ impl EngineVariant {
             #[cfg(any(test, feature = "test-support"))]
             Self::Test(_) => "test",
         }
+    }
+
+    /// The TurboQuant format of the caches this engine makes, such as `k3v4`.
+    fn turboquant_format(&self) -> Option<String> {
+        let bits = match self {
+            Self::Qwen35(state) => state.kv_cache_turboquant_bits,
+            Self::Qwen35Moe(state) => state.kv_cache_turboquant_bits,
+            Self::Qwen36Moe(state) => state.kv_cache_turboquant_bits,
+            Self::Qwen38FlashNext(state) => state.kv_cache_turboquant_bits,
+            Self::Qwen4Moe(state) => state.kv_cache_turboquant_bits,
+            Self::Gemma4(state) => state.kv_cache_turboquant_bits,
+            Self::Gemma4Drafter(state) => state.base.kv_cache_turboquant_bits,
+            Self::Glm4MoeLite(state) => state.kv_cache_turboquant_bits,
+            Self::Llama(state) => state.kv_cache_turboquant_bits,
+            Self::Inkling2(state) => state.kv_cache_turboquant_bits,
+            Self::MiniCpmV46(state) => state.kv_cache_turboquant_bits,
+            _ => None,
+        };
+        bits.map(|bits| bits.to_string().to_lowercase())
     }
 
     fn model_weight_bytes(&self) -> usize {

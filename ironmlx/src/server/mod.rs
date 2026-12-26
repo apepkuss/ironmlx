@@ -358,6 +358,7 @@ where
             state.runtime_usage.clone(),
         )),
         Some(state.model_weight_bytes as u64),
+        kv_precision.map(|report| report.mode.as_str().to_string()),
     );
     dflash2_router(
         state,
