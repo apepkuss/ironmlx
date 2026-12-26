@@ -1156,6 +1156,8 @@ pub struct MtpAdmitMidHandle {
     pub(crate) image_pad_consumed: usize,
     pub(crate) mtp_prev_hidden: Option<Array>,
     pub(crate) last_prompt_hidden: Option<Array>,
+    /// The prompt did not fit its first chunk.
+    splits_into_chunks: bool,
     pub(crate) stats: MtpSpeculativeStats,
 }
 
@@ -9467,6 +9469,36 @@ impl<M: Model> Scheduler<M> {
             .unwrap_or(0)
     }
 
+    /// Rows the next windows verify in one pass: the greedy ones. Where a
+    /// model verifies sampling rows one at a time, each of those is its own
+    /// pass; beside one, greedy rows too many for a common pass take their
+    /// own as well, see [`Self::fill_mtp_windows_batched`].
+    fn exact_verify_batch_width(
+        &self,
+        model: &M,
+        rows: &[usize],
+        joining: Option<&GenerateRequest>,
+    ) -> usize
+    where
+        M: MtpSpeculativeModel,
+    {
+        let samplers = rows
+            .iter()
+            .filter_map(|&row| self.slots[row].as_ref())
+            .map(|slot| slot.sampler)
+            .chain(joining.map(|request| request.sampler));
+        let rowwise = model.supports_rowwise_mtp_sampling();
+        let (greedy, sampled): (Vec<_>, Vec<_>) =
+            samplers.partition(|sampler| sampler.is_pipelinable());
+        if !rowwise {
+            greedy.len() + sampled.len()
+        } else if sampled.is_empty() {
+            greedy.len().max(1)
+        } else {
+            1
+        }
+    }
+
     pub(crate) fn native_mtp_fresh_exact_verify_eligible(
         &self,
         model: &M,
@@ -9502,7 +9534,7 @@ impl<M: Model> Scheduler<M> {
         Ok(self.native_mtp_exact_verify_eligible_for_shape(
             model,
             cfg,
-            active_rows.len(),
+            self.exact_verify_batch_width(model, &active_rows, None),
             context_tokens,
             remaining_tokens,
             kv_bits,
@@ -9553,7 +9585,7 @@ impl<M: Model> Scheduler<M> {
         Ok(self.native_mtp_exact_verify_eligible_for_shape(
             model,
             mtp_state.cfg,
-            active_rows.len(),
+            self.exact_verify_batch_width(model, &active_rows, None),
             context_tokens,
             remaining_tokens,
             kv_bits,
@@ -9623,7 +9655,7 @@ impl<M: Model> Scheduler<M> {
         Ok(self.native_mtp_exact_verify_eligible_for_shape(
             model,
             cfg,
-            active_rows.len().saturating_add(1),
+            self.exact_verify_batch_width(model, &active_rows, Some(request)),
             context_tokens,
             remaining_tokens,
             kv_bits,
@@ -15010,6 +15042,9 @@ impl<M: Model> Scheduler<M> {
         slot.finished = temp_slot.finished;
         slot.finish_reason = temp_slot.finish_reason;
         slot.constraint = temp_slot.constraint.clone();
+        // The window drew from the row's generator; its next one goes on from
+        // there instead of drawing the same numbers again.
+        self.write_row_prng_host(row_idx, temp.prng_key_for_row(0)?)?;
 
         let mut mtp_state = temp
             .mtp_state
@@ -15058,6 +15093,8 @@ impl<M: Model> Scheduler<M> {
         )?;
         temp.cache = Some(temp_cache);
         temp.cache_rows = vec![0];
+        // A new temporary row starts from the request's seed.
+        temp.write_row_prng_host(0, self.prng_key_for_row(row_idx)?)?;
         temp.phase = Phase::Decoding;
         temp.mtp_state = Some(SchedulerMtpState {
             cfg,
@@ -15562,15 +15599,36 @@ impl<M: Model> Scheduler<M> {
         // request must instead verify against its own target distribution,
         // with its own history, constraint and PRNG position.
         let mut greedy_rows = Vec::new();
+        let greedy = |slots: &[Option<RequestState>], row: usize| {
+            slots[row]
+                .as_ref()
+                .is_some_and(|slot| slot.sampler.is_pipelinable())
+        };
         let rows_to_fill = if model.supports_rowwise_mtp_sampling()
-            && rows_to_fill.iter().any(|&row| {
-                self.slots[row]
-                    .as_ref()
-                    .is_some_and(|s| !s.sampler.is_pipelinable())
-            }) {
+            && rows_to_fill.iter().any(|&row| !greedy(&self.slots, row))
+        {
+            let together: Vec<usize> = rows_to_fill
+                .iter()
+                .copied()
+                .filter(|&row| greedy(&self.slots, row))
+                .collect();
+            let context_tokens = together
+                .iter()
+                .filter_map(|&row| self.slots[row].as_ref())
+                .map(|slot| slot.real_len.max(0) as usize)
+                .max()
+                .unwrap_or(0);
+            let one_pass = !together.is_empty()
+                && self.native_mtp_exact_verify_eligible_for_shape(
+                    model,
+                    cfg,
+                    together.len(),
+                    context_tokens,
+                    cfg.max_draft_tokens,
+                    self.kv_cache_turboquant_bits_for_rows(&together)?,
+                );
             for &row_idx in rows_to_fill {
-                let slot = self.slots[row_idx].as_ref().context("MTP slot absent")?;
-                if slot.sampler.is_pipelinable() {
+                if one_pass && greedy(&self.slots, row_idx) {
                     greedy_rows.push(row_idx);
                     continue;
                 }
@@ -19967,6 +20025,15 @@ impl<M: Model> Scheduler<M> {
             if handle.chunk_start < split && chunk_end > split {
                 chunk_end = split;
             }
+        } else if self.paged_prefix_cache.is_none()
+            && !model.prefers_unsplit_b1_prefill()
+            && handle.chunk_start == 0
+            && chunk_end == handle.prompt_len
+            && handle.prompt_len > 1
+        {
+            // A prompt of one chunk forwards its last token apart when it
+            // starts the batch; joining one must not change what it computes.
+            chunk_end -= 1;
         }
         let is_last = chunk_end == handle.prompt_len;
         let chunk_len = chunk_end - handle.chunk_start;
@@ -20600,6 +20667,7 @@ impl<M: Model> Scheduler<M> {
             image_pad_consumed,
             mtp_prev_hidden,
             last_prompt_hidden,
+            splits_into_chunks: false,
             stats: MtpSpeculativeStats::default(),
         })
     }
@@ -20667,7 +20735,12 @@ impl<M: Model> Scheduler<M> {
                 }));
             }
         }
-        if self.paged_prefix_cache.is_some() {
+        // The same chunks as a request that starts the batch, so joining one
+        // does not change what the prompt computes.
+        if handle.chunk_start == 0 && chunk_end < handle.prompt_len {
+            handle.splits_into_chunks = true;
+        }
+        if self.paged_prefix_cache.is_some() || !handle.splits_into_chunks {
             let split = prefix_split_point(
                 self.paged_prefix_cache.as_ref(),
                 &handle.prompt_ids,
@@ -20812,6 +20885,10 @@ impl<M: Model> Scheduler<M> {
         }
         drop(prefill_plan);
         handle.chunk_start = chunk_end;
+        if handle.prompt_len - chunk_end == 1 {
+            // One token is not worth another round of the running requests.
+            return self.admit_mid_chunk_mtp(handle, model, mtp);
+        }
         Ok(is_last)
     }
 
@@ -20897,7 +20974,7 @@ impl<M: Model> Scheduler<M> {
         add_mtp_stats(&mut mtp_state.stats, stats);
         if finish_reason.is_none() {
             let draft_policy = QwenMtpDraftPolicyState::new(mtp_state.cfg.max_draft_tokens)
-                .with_parallel_verifier(self.b_max == 1 && model.has_parallel_mtp_verifier());
+                .with_parallel_verifier(model.has_parallel_mtp_verifier());
             let row_state = SchedulerMtpRowState {
                 prepared_first: None,
                 mtp_cache,
@@ -35315,8 +35392,8 @@ mod tests {
         assert_eq!(*model.hidden_seq_lens.lock().unwrap(), [2, 2]);
 
         // A lazy encode runs with the first chunk that slices it, which
-        // takes the whole image, and here the tail after it, and
-        // keeps the reservation.
+        // takes the whole image and keeps the reservation; the prompt's last
+        // token goes apart.
         let model = StepDecodeMaskModel::default();
         let (mut scheduler, handle) = admit_mid_image(&model, 4 << 30);
         let mut handle = handle.expect("admit_mid_begin");
@@ -35324,7 +35401,7 @@ mod tests {
         scheduler
             .admit_mid_chunk(&mut handle, &model)
             .expect("chunk");
-        assert_eq!(handle.chunk_start, 6);
+        assert_eq!(handle.chunk_start, 5);
     }
 
     #[test]
@@ -35682,9 +35759,7 @@ mod tests {
             .admit_mid_begin(mid_req, &model)
             .expect("admit_mid_begin should reuse stale slot row");
         assert_eq!(handle.row_idx, 1);
-        assert!(s
-            .admit_mid_chunk(&mut handle, &model)
-            .expect("single chunk"));
+        while !s.admit_mid_chunk(&mut handle, &model).expect("chunk") {}
         let (_id, event) = s
             .admit_mid_finalize(handle, &model)
             .expect("finalize should replace stale cache row");
@@ -35755,9 +35830,10 @@ mod tests {
         let mut handle = s.admit_mid_begin(mid_req, &model).expect("admit_mid_begin");
 
         assert_eq!(handle.chunk_size, handle.prompt_len);
-        assert!(s
-            .admit_mid_chunk(&mut handle, &model)
-            .expect("0 disables chunking, so first chunk is last"));
+        // One chunk, its last token apart as when a request starts the batch.
+        assert!(!s.admit_mid_chunk(&mut handle, &model).expect("prefix"));
+        assert_eq!(handle.chunk_start, handle.prompt_len - 1);
+        assert!(s.admit_mid_chunk(&mut handle, &model).expect("last token"));
     }
 
     #[test]

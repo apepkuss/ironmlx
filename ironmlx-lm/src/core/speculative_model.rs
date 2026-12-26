@@ -61,6 +61,13 @@ pub trait MtpSpeculativeModel: Model {
     /// supports a wider batch. The configured scheduler capacity still applies.
     const MTP_ADMISSION_BATCH_LIMIT: Option<usize> = None;
 
+    /// Decode steps the running requests take between two prefill chunks of a
+    /// request that joins them. The joining request keeps its own chunk size,
+    /// so it computes what it would alone, and prompts longer than a chunk
+    /// are read one request at a time. `None` shortens the chunks instead,
+    /// and long prompts wait for the running requests to finish.
+    const MTP_JOIN_DECODE_STEPS: Option<usize> = None;
+
     /// Allow independent exact sampling windows for multiple requests.
     /// Requires a row-isolated target cache and single-row verification
     /// equivalent to the model's normal batched decode.

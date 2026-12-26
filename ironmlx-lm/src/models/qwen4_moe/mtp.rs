@@ -106,6 +106,7 @@ impl Qwen4TextModel {
 impl MtpSpeculativeModel for Qwen4TextModel {
     type MtpHead = Qwen4Mtp;
     const MTP_ADMISSION_BATCH_LIMIT: Option<usize> = Some(4);
+    const MTP_JOIN_DECODE_STEPS: Option<usize> = Some(16);
 
     fn mtp_prefix_state_format(&self, _mtp: &Qwen4Mtp, cache: &MtpCache) -> Option<String> {
         cache.qsa_rows().ok()?;
@@ -234,7 +235,7 @@ impl MtpSpeculativeModel for Qwen4TextModel {
     }
 
     fn supports_rowwise_mtp_sampling(&self) -> bool {
-        !self.qwen4_m5.is_enabled() && !self.native_paged_batching_enabled()
+        !self.native_paged_batching_enabled()
     }
 
     fn has_parallel_mtp_verifier(&self) -> bool {

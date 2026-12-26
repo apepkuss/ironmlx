@@ -686,6 +686,12 @@ where
         true
     }
 
+    /// Decode steps between two whole prefill chunks of a joining request;
+    /// `None` shortens its chunks to the decode cadence instead.
+    fn join_decode_steps(&self) -> Option<usize> {
+        None
+    }
+
     fn can_start_rolling_mid_admit(&self, _sched: &Scheduler<M>) -> bool {
         true
     }
@@ -1635,6 +1641,10 @@ where
     M: Model + DenseVlMethods + MtpSpeculativeModel,
 {
     type MidAdmitHandle = SchedulerActorMtpMidAdmitHandle;
+
+    fn join_decode_steps(&self) -> Option<usize> {
+        M::MTP_JOIN_DECODE_STEPS
+    }
 
     fn can_start_rolling_mid_admit(&self, sched: &Scheduler<M>) -> bool {
         sched.mtp_stats().is_none() || sched.mtp_at_batch_window_boundary()
@@ -3070,7 +3080,8 @@ where
         meta,
         paged_prefix_cache,
         prefix_lru_cache,
-        AdaptiveAdmissionPolicy::qwen_mtp_with_batch_limit(M::MTP_ADMISSION_BATCH_LIMIT),
+        AdaptiveAdmissionPolicy::qwen_mtp_with_batch_limit(M::MTP_ADMISSION_BATCH_LIMIT)
+            .with_rolling_long_prefill(M::MTP_JOIN_DECODE_STEPS.is_some()),
         ActiveKvOffloadConfig::disabled(),
     )?)
 }
@@ -4893,11 +4904,16 @@ where
     let active_count_before_chunk = sched.active_count();
     let requested_chunk_size = A::mid_admit_chunk_size(&handle);
     let chunk_start_before = A::mid_admit_chunk_start(&handle);
-    let effective_chunk_size = cadence_protected_mid_chunk_size(
-        requested_chunk_size,
-        active_count_before_chunk,
-        A::mid_admit_decode_cadence_mid_chunk_cap(&handle),
-    );
+    let join_decode_steps = mtp_mode.join_decode_steps();
+    let effective_chunk_size = if join_decode_steps.is_some() {
+        requested_chunk_size
+    } else {
+        cadence_protected_mid_chunk_size(
+            requested_chunk_size,
+            active_count_before_chunk,
+            A::mid_admit_decode_cadence_mid_chunk_cap(&handle),
+        )
+    };
     debug_assert!(decode_cadence_mid_chunk_cap > 0);
     A::set_mid_admit_chunk_size(&mut handle, effective_chunk_size);
     let chunk_profile = rolling_profile_enabled().then(|| {
@@ -4947,8 +4963,9 @@ where
     let completed_chunk_tokens =
         usize::try_from(A::mid_admit_chunk_start(&handle).saturating_sub(chunk_start_before))
             .unwrap_or(0);
-    let decode_steps =
-        decode_steps_after_mid_admit_chunk(completed_chunk_tokens, decode_cadence_mid_chunk_cap);
+    let decode_steps = join_decode_steps.unwrap_or_else(|| {
+        decode_steps_after_mid_admit_chunk(completed_chunk_tokens, decode_cadence_mid_chunk_cap)
+    });
     if let Some((chunk_start, prompt_len, chunk_size, active_count, chunk_timer)) = chunk_profile {
         let chunk_end_time = Instant::now();
         let chunk_end = A::mid_admit_chunk_start(&handle);

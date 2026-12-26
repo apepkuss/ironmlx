@@ -1267,6 +1267,15 @@ fn configured_distributions(
         samplers.len() == b && histories.len() == b,
         "configured distribution rows do not match batch {b}"
     );
+    // Plain greedy rows take the token an all-greedy batch gives them: of
+    // equal logits the first, whoever shares the batch.
+    let greedy = if samplers.iter().any(|sampler| sampler.is_pipelinable()) {
+        let ids = reduction::argmax(logits, -1, false)?;
+        mlx::transforms::async_eval(&[&ids])?;
+        Some(ids)
+    } else {
+        None
+    };
     let configs = collect_per_row_configs(samplers, vocab_i32)?;
     let history_count = if configs.need_history {
         Some(build_history_count(histories, vocab)?)
@@ -1291,9 +1300,13 @@ fn configured_distributions(
         .map(|sampler| sampler.min_p.unwrap_or(0.0))
         .collect::<Vec<_>>();
     let probs_flat: Vec<f32> = probs_gpu.to_vec()?;
+    let greedy = greedy.map(|ids| ids.to_vec::<u32>()).transpose()?;
 
     (0..b)
         .map(|row| {
+            if let Some(ids) = greedy.as_ref().filter(|_| samplers[row].is_pipelinable()) {
+                return SamplingDistribution::point_mass(vocab, ids[row]);
+            }
             let probs = &probs_flat[row * vocab..(row + 1) * vocab];
             if samplers[row].temperature <= 0.0 {
                 let token = probs
@@ -2157,6 +2170,28 @@ mod tests {
         let tokens = sample_batch(&[&greedy, &sampled], &logits, &[&[], &[]], &mut prng).unwrap();
 
         assert_eq!(tokens[0], 2);
+    }
+
+    #[test]
+    fn greedy_rows_break_ties_alike_in_any_batch() {
+        let greedy = Sampler::greedy();
+        let raw = [1.0_f32, 7.0, 0.5, 7.0, 7.0, 2.0];
+        let row: Array = (&raw[..], &[1_i32, 6][..]).try_into().unwrap();
+        let pair = mlx::ops::shape::concatenate(&[&row, &row], 0).unwrap();
+        let mut key = mlx::random::key(1)
+            .unwrap()
+            .reshape(&[1_i32, 2][..])
+            .unwrap();
+        let alone = sample_batch(&[&greedy], &row, &[&[]], &mut key).unwrap();
+        for other in [
+            Sampler::greedy().with_temperature(0.8),
+            Sampler::greedy().with_temperature(0.8).with_top_p(0.9),
+            Sampler::greedy().with_repetition_penalty(1.1),
+        ] {
+            let mut keys = mlx::ops::shape::concatenate(&[&key, &key], 0).unwrap();
+            let mixed = sample_batch(&[&greedy, &other], &pair, &[&[], &[2]], &mut keys).unwrap();
+            assert_eq!(mixed[0], alone[0], "{other:?}");
+        }
     }
 
     #[test]

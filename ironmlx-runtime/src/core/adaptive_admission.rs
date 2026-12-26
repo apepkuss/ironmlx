@@ -38,7 +38,10 @@ enum AdaptiveAdmissionMode {
     Disabled,
     Gemma4Drafter,
     PromptLookup,
-    QwenMtp { batch_limit: usize },
+    QwenMtp {
+        batch_limit: usize,
+        rolls_long_prefill: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +70,20 @@ impl AdaptiveAdmissionPolicy {
         Self {
             mode: AdaptiveAdmissionMode::QwenMtp {
                 batch_limit: batch_limit.unwrap_or(ADAPTIVE_LATENCY_BATCH_LIMIT).max(1),
+                rolls_long_prefill: false,
             },
         }
+    }
+
+    /// Read long prompts one request at a time beside the running decode.
+    pub(crate) fn with_rolling_long_prefill(mut self, enabled: bool) -> Self {
+        if let AdaptiveAdmissionMode::QwenMtp {
+            rolls_long_prefill, ..
+        } = &mut self.mode
+        {
+            *rolls_long_prefill = enabled;
+        }
+        self
     }
 
     pub(crate) fn prompt_lookup() -> Self {
@@ -95,8 +110,13 @@ impl AdaptiveAdmissionPolicy {
                         .clamp(1, b_max.max(1))
                 }
             }
-            AdaptiveAdmissionMode::QwenMtp { batch_limit } => {
-                if request.uses_multi_chunk_prefill() && !request.speculative_pipelinable {
+            AdaptiveAdmissionMode::QwenMtp {
+                batch_limit,
+                rolls_long_prefill,
+            } => {
+                if request.uses_multi_chunk_prefill()
+                    && (rolls_long_prefill || !request.speculative_pipelinable)
+                {
                     1
                 } else {
                     model_limit.min(batch_limit)
@@ -149,8 +169,12 @@ impl AdaptiveAdmissionPolicy {
             {
                 true
             }
-            AdaptiveAdmissionMode::QwenMtp { batch_limit } => {
-                !request.uses_multi_chunk_prefill() && active_count < model_limit.min(batch_limit)
+            AdaptiveAdmissionMode::QwenMtp {
+                batch_limit,
+                rolls_long_prefill,
+            } => {
+                (rolls_long_prefill || !request.uses_multi_chunk_prefill())
+                    && active_count < model_limit.min(batch_limit)
             }
             AdaptiveAdmissionMode::Gemma4Drafter | AdaptiveAdmissionMode::PromptLookup => {
                 active_count < model_limit.min(ADAPTIVE_LATENCY_BATCH_LIMIT)
