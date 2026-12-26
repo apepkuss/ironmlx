@@ -5997,11 +5997,11 @@
       </div>
       <div class="settings-row">
         <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="mem_limit_total">Total memory limit</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="mem_limit_total_desc">Limits total memory used by the backend service, including models, KV Cache, and runtime overhead. Set 0 for auto.</div></div>
-        <div class="settings-row-right"><label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" checked style="accent-color:var(--ds-blue);" id="cfg-mem-total-auto"> <span data-i18n="auto">Auto</span></label><div class="slider-row"><input type="range" min="0" max="128" value="24" id="cfg-mem-total"><span class="slider-value" data-i18n="auto">Auto</span></div></div>
+        <div class="settings-row-right"><label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" checked style="accent-color:var(--ds-blue);" id="cfg-mem-total-auto"> <span data-i18n="auto">Auto</span></label><div class="slider-row"><input type="range" min="0" max="128" value="24" id="cfg-mem-total"><span class="slider-value">Auto</span></div></div>
       </div>
       <div class="settings-row">
         <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="mem_limit_model">Model memory limit</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="mem_limit_model_desc">Limits total memory used by loaded model weights. Set 0 for no limit.</div></div>
-        <div class="settings-row-right"><label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" checked style="accent-color:var(--ds-blue);" id="cfg-mem-model-auto"> <span data-i18n="auto">Auto</span></label><div class="slider-row"><input type="range" min="0" max="128" value="22" id="cfg-mem-model"><span class="slider-value" data-i18n="auto">Auto</span></div></div>
+        <div class="settings-row-right"><label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" checked style="accent-color:var(--ds-blue);" id="cfg-mem-model-auto"> <span data-i18n="auto">Auto</span></label><div class="slider-row"><input type="range" min="0" max="128" value="22" id="cfg-mem-model"><span class="slider-value">Auto</span></div></div>
       </div>
       <div class="settings-row">
         <div class="settings-row-left"><div class="settings-row-label" data-i18n="verify_model_on_load">Full SHA-256 verification on load</div><div class="settings-row-desc" data-i18n="verify_model_on_load_desc">Recompute every snapshot file checksum immediately before each actual model load. Disabled by default.</div></div>
@@ -6030,7 +6030,7 @@
           <div class="settings-row-desc" id="hot-cache-desc" data-i18n="hot_cache_desc">In-memory prefix cache for frequent requests.</div>
           <div class="settings-row-desc" id="cache-requires-prefix" data-i18n="cache_requires_prefix" hidden>Turn on Prefix cache first.</div>
         </div>
-        <div class="settings-row-right"><div class="settings-control-column"><div class="settings-control-main"><label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" checked style="accent-color:var(--ds-blue);" id="cfg-hot-cache-auto"> <span data-i18n="auto">Auto</span></label><div class="slider-row"><input type="range" min="0" max="64" value="8" id="cfg-hot-cache"><span class="slider-value" data-i18n="auto">Auto</span></div></div><div class="settings-inline-hint" id="cfg-hot-cache-auto-hint">Current auto estimate: {value} GB</div></div></div>
+        <div class="settings-row-right"><div class="settings-control-column"><div class="settings-control-main"><label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" checked style="accent-color:var(--ds-blue);" id="cfg-hot-cache-auto"> <span data-i18n="auto">Auto</span></label><div class="slider-row"><input type="range" min="0" max="64" value="8" id="cfg-hot-cache"><span class="slider-value">Auto</span></div></div><div class="settings-inline-hint" id="cfg-hot-cache-auto-hint">Current auto estimate: {value} GB</div></div></div>
       </div>
       <div class="settings-row ds-sub-row" id="cache-dir-row">
         <div class="settings-row-left"><div class="settings-row-label"><span data-i18n="ssd_cache_dir">SSD cache directory</span> <span class="ds-restart-tag" data-i18n="settings_restart_tag">Restart required</span></div><div class="settings-row-desc" data-i18n="ssd_cache_dir_desc">Leave empty to keep the prefix cache in memory only.</div></div>
@@ -11419,7 +11419,7 @@
     const i18nLang = LANG_MAP[configLang] || configLang;
     currentLang = i18nLang;
     applyI18n(i18nLang);
-    // The auto estimate carries a value, so applyI18n leaves it to its slider.
+    // The slider labels carry a value, so applyI18n leaves them to their slider.
     (typeof memSliderUpdaters !== 'undefined' ? memSliderUpdaters : []).forEach(relabel => relabel());
     // Keep the onboarding and Settings language controls in sync.
     ['lang-select', 'onboarding-lang-select'].forEach(function(id) {

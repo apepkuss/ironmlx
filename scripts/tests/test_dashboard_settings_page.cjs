@@ -318,6 +318,16 @@ function itemCounter() {
   return ids => JSON.parse(JSON.stringify(context.count(ids)));
 }
 
+// Dialogs re-run applyI18n on the whole page: a translated label would replace "24 GB" with "Auto".
+test('slider_values_survive_a_page_wide_translation', () => {
+  for (const id of ['cfg-mem-total', 'cfg-mem-model', 'cfg-hot-cache']) {
+    const row = settingsPage.slice(settingsPage.indexOf(`id="${id}"`));
+    const label = row.match(/<span class="slider-value"[^>]*>/);
+    assert.ok(label, `${id} has a value label`);
+    assert.ok(!label[0].includes('data-i18n'), `${id}: its slider owns the label`);
+  }
+});
+
 test('items_dedupe_auto_and_slider', () => {
   assert.deepEqual(itemCounter()(['cfg-mem-total-auto', 'cfg-mem-total']),
     { count: 1, clusterCount: 0, restart: true });
