@@ -1180,7 +1180,8 @@ public struct LocalModelScanner: Sendable {
             case .dflash2Draft:
                 type = "dflash2_drafter"
             }
-            var runtimeCapabilities = kind == .base ? capabilities : nil
+            var runtimeCapabilities = kind == .base && !["audio_separation", "unknown"].contains(type)
+                ? capabilities : nil
             if dflash2Signature?.targetFamily == "qwen4_affine4" {
                 runtimeCapabilities?.supportsSpeculativeDecoding = true
             }
@@ -1414,6 +1415,7 @@ public struct LocalModelScanner: Sendable {
         if config["model_type"] as? String == "nemotron_diarization" { return "diarization" }
         let signals = modelCapabilitySignals(config: config)
         let modelType = normalizedString(config["model_type"]) ?? ""
+        if ModelConfigDiscovery.isSeparation(modelType) { return "audio_separation" }
         if modelType == "laya-multilingual-mlx" {
             return "decision"
         }
@@ -1606,6 +1608,8 @@ public struct LocalModelScanner: Sendable {
             return "Embedding models are detected for metadata display, but ironmlx-app serving currently loads LLM/VLM generation models only."
         case "reranker":
             return "Reranker models are detected for metadata display, but ironmlx-app serving currently loads LLM/VLM generation models only."
+        case "audio_separation":
+            return "Audio separation is not supported by the native audio runtime."
         case "diarization":
             return "This diarization checkpoint profile is not supported by the native audio runtime."
         case "alignment":
@@ -2258,18 +2262,43 @@ public struct LocalModelScanner: Sendable {
         expectedProvider: ModelRepositoryProvider? = nil,
         expectedRepoID: String? = nil
     ) -> SnapshotInspection? {
-        let hasConfig = FileManager.default.isReadableFile(atPath: url.appendingPathComponent("config.json").path)
-            || FileManager.default.isReadableFile(atPath: url.appendingPathComponent("mlx_config.json").path)
-            || FileManager.default.isReadableFile(atPath: url.appendingPathComponent("model_index.json").path)
-        guard hasConfig,
-              let files = try? FileManager.default.contentsOfDirectory(
-                at: url,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-              ),
-              let configJSON = configJSON(in: url)
-        else {
-            return nil
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) else { return nil }
+        let verification = Result {
+            try ModelSnapshotVerifier().verifyStructure(
+                snapshot: url,
+                expectedProvider: expectedProvider,
+                expectedRepoID: expectedRepoID,
+                requireCommitDirectory: expectedProvider != nil
+            )
+        }
+        let configJSON: [String: Any]
+        let verified = try? verification.get()
+        let standard = verified?.usesCustomConfiguration == true ? nil : self.configJSON(in: url)
+        if let standard {
+            configJSON = ModelConfigDiscovery.normalized(standard)
+        } else {
+            // Nonstandard layouts can be inventoried, never enabled by guessing.
+            guard let manifest = verified ?? (try? ModelSnapshotVerifier().loadManifest(at: url)) else { return nil }
+            let paths = Set(manifest.files.map(\.path))
+            let candidates = ModelConfigDiscovery.candidates(in: url, inventory: paths, bindings: manifest.modelFiles)
+            guard manifest.compatibility.downloadOnly == true || !candidates.isEmpty else { return nil }
+            if candidates.count == 1 {
+                configJSON = candidates[0].config
+            } else {
+                var type = ModelConfigDiscovery.commonType(candidates)
+                if candidates.isEmpty {
+                    let weights = paths.filter { $0.hasSuffix(".safetensors") }
+                    if weights.count == 1, let weight = weights.first,
+                       let header = safetensorsHeader(url.appendingPathComponent(weight)),
+                       let metadata = header["__metadata__"] as? [String: String] {
+                        type = metadata["model_type"] ?? type
+                    }
+                    if type == "unknown" { type = manifest.compatibility.modelType }
+                }
+                configJSON = ["model_type": type]
+            }
         }
         var missingFiles = normalizedString(configJSON["model_type"]) == "qwen-image-2-1"
             ? qwenImageRequiredFilesMissing(in: url)
@@ -2299,12 +2328,7 @@ public struct LocalModelScanner: Sendable {
         let readiness: LocalModelReadiness
         let manifest: ModelSnapshotManifest
         do {
-            manifest = try ModelSnapshotVerifier().verifyStructure(
-                snapshot: url,
-                expectedProvider: expectedProvider,
-                expectedRepoID: expectedRepoID,
-                requireCommitDirectory: expectedProvider != nil
-            )
+            manifest = try verification.get()
         } catch let error as ModelSnapshotVerificationError {
             let status: String
             let reasonCode: String
@@ -2373,9 +2397,14 @@ public struct LocalModelScanner: Sendable {
         // Draft-only repositories are omitted from the base model promotion scan.
         let supportedQwen4Draft = manifest.compatibility.artifactRole == ModelArtifactRole.dflash2Drafter
             && dflash2CompatibilitySignature(configJSON, kind: .dflash2Draft)?.qwen4DraftRecipe == true
-        if manifest.compatibility.downloadOnly == true && !supportedQwen4Draft && !supportedEmbedding && !supportedASR && !supportedDiarization && !supportedBreeze
-            && !isSupportedInklingSnapshot(configJSON, manifest: manifest) && !supportedFlashNext
+        let canPromote = standard != nil && (supportedQwen4Draft || supportedEmbedding || supportedASR
+            || supportedDiarization || supportedBreeze || isSupportedInklingSnapshot(configJSON, manifest: manifest)
+            || supportedFlashNext)
+        if standard == nil || (manifest.compatibility.downloadOnly == true && !canPromote)
         {
+            if capabilityType == "llm" && (standard == nil || configJSON["model_type"] == nil || configJSON["model_type"] as? String == "unknown") {
+                capabilityType = "unknown"
+            }
             readiness = LocalModelReadiness(
                 status: "unsupported", reasonCode: "download_only_model",
                 message: manifest.compatibility.runtimeSupportError ?? "Downloaded for file use only; this model cannot run in IronMLX."

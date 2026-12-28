@@ -263,3 +263,52 @@ func fileOnlyAudioImportsUseTheSameRequiredMetadataAsDownloads(modelType: String
     #expect(result.alreadyPresent == false)
     #expect(try await service.importModel(preview).alreadyPresent == true)
 }
+
+@Test(arguments: ["htdemucs_config.json", "custom-description.json", "config.json"])
+func separationImportsKeepUpstreamNamesAndStayFileOnly(configPath: String) async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("original")
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+    let bandit = configPath == "config.json"
+    let weight = bandit ? "model.safetensors" : "htdemucs.safetensors"
+    let json = bandit ? #"{"model_type":"bandit_v2","stems":["speech","music","sfx"]}"#
+        : #"{"model_name":"htdemucs","model_class":"BagOfModelsMLX","sub_model_class":"HTDemucsMLX","kwargs":{"sources":["vocals","other"]}}"#
+    try Data(json.utf8).write(to: source.appendingPathComponent(configPath))
+    try Data("weights".utf8).write(to: source.appendingPathComponent(weight))
+    let managed = root.appendingPathComponent("managed")
+    let service = ModelImportService(rootURL: managed, preflight: ImportPreflight())
+    let preview = try await service.inspect(source)
+    #expect(preview.downloadOnly)
+    let result = try await service.importModel(preview, allowUnsupported: true)
+    let snapshot = result.snapshot
+    var manifest = try ModelSnapshotVerifier().verify(snapshot: snapshot)
+    #expect(manifest.modelFiles == [.init(config: configPath, weights: [weight])])
+    #expect(manifest.files.count == 2)
+    let scanner = LocalModelScanner(rootURL: managed)
+    let row = try #require(scanner.scan().first)
+    #expect(row.type == "audio_separation")
+    #expect(row.readiness?.isLoadable == false)
+    #expect(scanner.resolveModelPath(for: result.repoID) == nil)
+    #expect(try await ModelIntegrityVerificationService(rootURL: managed).verify(repoID: result.repoID).state == "verified")
+    let store = ModelDownloadStore(rootURL: managed)
+    manifest.modelFiles = nil
+    try store.writeManifest(manifest, to: snapshot)
+    #expect(scanner.scan().first?.type == "audio_separation")
+    manifest.modelFiles = [.init(config: configPath, weights: ["other.safetensors"])]
+    try store.writeManifest(manifest, to: snapshot)
+    #expect(throws: ModelSnapshotVerificationError.self) { try ModelSnapshotVerifier().verify(snapshot: snapshot) }
+}
+
+@Test func importDoesNotTreatAuxiliaryConfigOrUnrelatedWeightsAsAModel() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("original")
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+    for path in ["tokenizer_config.json", "generation_config.json", "preprocessor_config.json", "wrong_config.json"] {
+        try Data(#"{"model_type":"htdemucs"}"#.utf8).write(to: source.appendingPathComponent(path))
+    }
+    try Data("weights".utf8).write(to: source.appendingPathComponent("other.safetensors"))
+    let service = ModelImportService(rootURL: root.appendingPathComponent("managed"), preflight: ImportPreflight())
+    await #expect(throws: ModelImportError.self) { try await service.inspect(source) }
+}

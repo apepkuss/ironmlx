@@ -14,7 +14,7 @@ function page(lang = 'zh-Hans') {
   function element(id) {
     if (!elements.has(id)) {
       const el = { style: {}, textContent: '', value: '', buttons: [], focus() {},
-        querySelectorAll() { return this.buttons; } };
+        querySelectorAll(selector) { return selector === '.download-task-action' ? this.buttons : []; } };
       let content = '';
       Object.defineProperty(el, 'innerHTML', {
         get: () => content,
@@ -24,6 +24,7 @@ function page(lang = 'zh-Hans') {
             .map(match => ({ dataset: { downloadAction: match[1],
               provider: match[0].match(/data-provider="([^"]+)"/)[1],
               repoId: match[0].match(/data-repo-id="([^"]+)"/)[1] },
+              closest() { return { querySelector: () => null }; },
               addEventListener(_, callback) { this.click = callback; } }));
         }
       });

@@ -2904,3 +2904,41 @@ private actor ProgressRecorder {
     #expect(snapshot.tasks.isEmpty)
     #expect(snapshot.recoveryReminders.isEmpty)
 }
+
+@Test func downloadOnlySelectsOneDemucsVariantAndReusesItsVerifiedSnapshot() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let repoID = "org/separators"
+    let client = FakeModelDownloadHTTPClient()
+    var files: [(path: String, data: Data, sha256: String?)] = []
+    for variant in ["htdemucs", "htdemucs_ft"] {
+        let config = #"{"model_name":"\#(variant)","sub_model_class":"HTDemucsMLX","kwargs":{"sources":["vocals","other"]}}"#
+        let weights = Data(variant.utf8)
+        files.append((variant + "_config.json", Data(config.utf8), nil))
+        files.append((variant + ".safetensors", weights, sha256(weights)))
+    }
+    configureHuggingFace(client, repoID: repoID, files: files)
+    client.dataResponses["https://huggingface.co/api/models/\(repoID)/revision/\(testCommit)?blobs=true"] =
+        client.dataResponses["https://huggingface.co/api/models/\(repoID)?blobs=true"]
+    let service = ModelDownloadService(rootURL: root, httpClient: client,
+        metadataPreflight: AcceptingMetadataPreflight(),
+        fileDownloader: ResumableFileDownloader(httpClient: client), telemetryLogger: { _ in })
+    #expect(!(await service.downloadHuggingFace(repoID: repoID, token: nil)).success)
+    #expect(await service.downloadStatuses().first?.variantConfigs == ["htdemucs_config.json", "htdemucs_ft_config.json"])
+    #expect(!(await service.resumeDownload(provider: .huggingFace, repoID: repoID, downloadOnly: true)).success)
+    #expect(client.streamRequests.isEmpty)
+    #expect(await service.resumeDownload(provider: .huggingFace, repoID: repoID, downloadOnly: true,
+                                         selectedConfig: "htdemucs_ft_config.json").success)
+    try await waitForDownloadCondition { await service.downloadStatuses().first?.status == "completed" }
+    let snapshot = try ModelDownloadStore(rootURL: root).snapshotURL(provider: .huggingFace, repoID: repoID, commitSHA: testCommit)
+    let manifest = try ModelSnapshotVerifier().verify(snapshot: snapshot)
+    #expect(manifest.files.map(\.path) == ["htdemucs_ft.safetensors", "htdemucs_ft_config.json"])
+    #expect(manifest.modelFiles == [.init(config: "htdemucs_ft_config.json", weights: ["htdemucs_ft.safetensors"])])
+    #expect(manifest.compatibility.modelType == "htdemucs")
+    #expect(await service.downloadHuggingFace(repoID: repoID, token: nil).downloadOnly == true)
+    #expect(client.streamRequests.count == 1)
+    let model = try #require(LocalModelScanner(rootURL: root).scan().first)
+    #expect(model.type == "audio_separation")
+    #expect(model.readiness?.reasonCode == "download_only_model")
+    #expect(model.capabilities == nil)
+}

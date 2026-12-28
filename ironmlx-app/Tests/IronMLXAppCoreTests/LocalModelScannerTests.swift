@@ -1416,3 +1416,35 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     let existing = try #require(models.first { $0.id == mixedID })
     #expect(existing.dflash2 == nil)
 }
+
+@Test func explicitFileBindingTakesPrecedenceAndCannotEnableInference() throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let snapshot = try writeVerifiedTestSnapshot(root: root, repoID: "org/paired", files: [
+        "config.json": Data(#"{"model_type":"llama"}"#.utf8),
+        "separator_config.json": Data(#"{"model_type":"bandit_v2"}"#.utf8),
+        "separator.safetensors": Data("weights".utf8)
+    ])
+    var manifest = try ModelSnapshotVerifier().loadManifest(at: snapshot)
+    manifest.modelFiles = [.init(config: "separator_config.json", weights: ["separator.safetensors"])]
+    try ModelDownloadStore(rootURL: root).writeManifest(manifest, to: snapshot)
+    let row = try #require(LocalModelScanner(rootURL: root).scan().first)
+    #expect(row.type == "audio_separation")
+    #expect(row.readiness?.isLoadable == false)
+    #expect(row.capabilities == nil)
+}
+
+@Test func fileOnlyWeightsUseSafetensorsMetadataWithoutGuessingTextGeneration() throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let header = Data(#"{"__metadata__":{"model_type":"htdemucs"},"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#.utf8)
+    let bytes = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) } + header + Data(count: 4)
+    let snapshot = try writeVerifiedTestSnapshot(root: root, repoID: "org/weights", files: ["model.safetensors": bytes])
+    var manifest = try ModelSnapshotVerifier().loadManifest(at: snapshot)
+    manifest.compatibility = .init(modelType: "unknown", artifactRole: "download_only", downloadOnly: true)
+    try ModelDownloadStore(rootURL: root).writeManifest(manifest, to: snapshot)
+    let row = try #require(LocalModelScanner(rootURL: root).scan().first)
+    #expect(row.type == "audio_separation")
+    #expect(row.readiness?.reasonCode == "download_only_model")
+    #expect(row.capabilities == nil)
+}

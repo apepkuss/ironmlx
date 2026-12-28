@@ -91,11 +91,15 @@ In **Download tasks**, **Pause** retains downloaded data and remains paused afte
 
 Independent model components are downloaded alongside the main weight set, using each component's own index. Breeze and Qwen3-TTS downloads require their audio codec weights even for file-only storage; a file-only download does not by itself enable inference support. Optional MTP files declared by the repository are included when available. Older snapshots missing required components are marked incomplete; re-download the same revision to repair them. Matching main weights are verified and reused on filesystems that support cloning, and the old snapshot is retained until the repair is verified. `Verified` describes the selected files and component checks, not runtime support.
 
+When IronMLX detects several independent configurations and matching weights, select a variant in the download queue before choosing **Download anyway**. For example, selecting `htdemucs_config.json` downloads the corresponding `htdemucs.safetensors` under its original name. HTDemucs and Bandit v2 Multi appear under **My models → Audio** as **Audio separation**. Both currently support file management only.
+
 ## Import a model already on this Mac
 
 In Dashboard, open **Models → My models** and select **Import local model**
-at the upper right. Choose the model directory containing `config.json`, weights,
-and a tokenizer. For a Hugging Face cache, choose the `snapshots/<commit>`
+at the upper right. Choose the directory containing the model configuration, weights,
+and any required tokenizer. For audio separation models, keep the original
+configuration and matching weights. No extra `config.json` is necessary.
+For a Hugging Face cache, choose the `snapshots/<commit>`
 directory rather than its parent cache directory. Review the source, destination,
 and copy size before starting. IronMLX copies and verifies the snapshot, then adds
 it to the model list. The original directory remains untouched.

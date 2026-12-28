@@ -85,6 +85,11 @@ public struct ModelSnapshotManifest: Codable, Equatable, Sendable {
     public var files: [ModelSnapshotFile]
     public var compatibility: ModelSnapshotCompatibility
     public var resources: ModelSnapshotResources
+    public var modelFiles: [ModelFileBinding]?
+    var usesCustomConfiguration: Bool {
+        modelFiles?.contains { $0.config != "config.json" } == true
+    }
+
     public var displayName: String?
     public var publishedAt: Date
 
@@ -96,6 +101,7 @@ public struct ModelSnapshotManifest: Codable, Equatable, Sendable {
         files: [ModelSnapshotFile],
         compatibility: ModelSnapshotCompatibility,
         resources: ModelSnapshotResources,
+        modelFiles: [ModelFileBinding]? = nil,
         displayName: String? = nil,
         publishedAt: Date = Date()
     ) {
@@ -107,6 +113,7 @@ public struct ModelSnapshotManifest: Codable, Equatable, Sendable {
         self.files = files.sorted { $0.path < $1.path }
         self.compatibility = compatibility
         self.resources = resources
+        self.modelFiles = modelFiles
         self.displayName = displayName
         self.publishedAt = publishedAt
     }
@@ -120,6 +127,7 @@ public struct ModelSnapshotManifest: Codable, Equatable, Sendable {
         case files
         case compatibility
         case resources
+        case modelFiles = "model_files"
         case displayName = "display_name"
         case publishedAt = "published_at"
     }
@@ -559,6 +567,13 @@ public struct ModelSnapshotVerifier: Sendable {
             )
         }
         let expected = Set(manifest.files.map(\.path))
+        if let bindings = manifest.modelFiles {
+            let matches = ModelConfigDiscovery.candidates(in: snapshot, inventory: expected, bindings: bindings)
+            guard !bindings.isEmpty, Set(bindings.map(\.config)).count == bindings.count,
+                  matches.map(\.files) == bindings else {
+                throw ModelSnapshotVerificationError.manifestInvalid("Configuration and weight paths do not match the snapshot.")
+            }
+        }
         _ = try ModelWeightSelection(directory: snapshot, inventory: expected)
         for case let url as URL in enumerator {
             let values = try url.resourceValues(forKeys: [.isDirectoryKey])

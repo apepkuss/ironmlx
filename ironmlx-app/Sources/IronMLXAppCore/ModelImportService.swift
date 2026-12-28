@@ -34,6 +34,7 @@ public struct ModelImportPreview: Sendable {
     public let runtimeSupportError: String?
     public var downloadOnly: Bool { runtimeSupportError != nil }
     public let externalResources: [String]?
+    public let modelFiles: [ModelFileBinding]?
     fileprivate let files: [InputFile]
     fileprivate let existingManifest: ModelSnapshotManifest?
 }
@@ -87,9 +88,6 @@ public struct ModelImportService: Sendable {
         guard try source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
             throw ModelImportError.invalidSource("Choose a model snapshot or model folder.")
         }
-        guard FileManager.default.isReadableFile(atPath: source.appendingPathComponent("config.json").path) else {
-            throw ModelImportError.invalidSource("config.json is missing. Select the snapshot directory, not its cache parent.")
-        }
         let verifier = ModelSnapshotVerifier()
         let manifestURL = source.appendingPathComponent(ModelSnapshotManifest.filename)
         let manifest = FileManager.default.fileExists(atPath: manifestURL.path)
@@ -103,10 +101,22 @@ public struct ModelImportService: Sendable {
         let remoteFiles = files.map { file in
             RemoteModelFile(path: file.path, size: file.identity.size, sha256: nil, blobID: nil, etag: nil)
         }
-        let ttsProfile = try TTSModelDownloadProfile.inspect(directory: source, files: remoteFiles)
+        let paths = Set(files.map(\.path))
+        let hasStandard = paths.contains("config.json")
+        let candidates = ModelConfigDiscovery.candidates(in: source, inventory: paths, bindings: manifest?.modelFiles)
+        guard hasStandard || !candidates.isEmpty else {
+            throw ModelImportError.invalidSource("No model configuration with matching weights was found. Select the snapshot directory.")
+        }
+        let discoveredType = ModelConfigDiscovery.commonType(candidates)
+        let fileOnly = !hasStandard || manifest?.usesCustomConfiguration == true
+            || ModelConfigDiscovery.isSeparation(discoveredType)
+        let ttsProfile = fileOnly ? nil : try TTSModelDownloadProfile.inspect(directory: source, files: remoteFiles)
         let compatibility: ModelMetadataPreflightResult
         var runtimeSupportError: String?
-        if let ttsProfile {
+        if fileOnly {
+            compatibility = ModelMetadataPreflightResult(modelType: discoveredType, artifactRole: "download_only", quantization: nil)
+            runtimeSupportError = "This model layout is supported for file storage only."
+        } else if let ttsProfile {
             compatibility = ttsProfile.compatibility
         } else {
             do {
@@ -132,8 +142,7 @@ public struct ModelImportService: Sendable {
         guard !files.isEmpty, files.contains(where: { $0.path.hasSuffix(".safetensors") }) else {
             throw ModelImportError.invalidSource("No safetensors model weights were found.")
         }
-        let paths = Set(files.map(\.path))
-        if ttsProfile == nil {
+        if ttsProfile == nil && !fileOnly {
             for path in compatibility.requiredMetadataPaths(availablePaths: paths) where !paths.contains(path) {
                 throw ModelImportError.invalidSource("\(path) is missing.")
             }
@@ -184,6 +193,7 @@ public struct ModelImportService: Sendable {
             compatibility: compatibility,
             runtimeSupportError: runtimeSupportError,
             externalResources: ttsProfile?.externalResources ?? native?.compatibility.externalResources,
+            modelFiles: fileOnly ? candidates.map(\.files) : manifest?.modelFiles,
             files: files,
             existingManifest: native
         )
@@ -306,6 +316,7 @@ public struct ModelImportService: Sendable {
                 weightBytes: weightBytes,
                 estimatedPeakMemoryBytes: weightBytes + max(512 * 1_024 * 1_024, weightBytes / 10)
             ),
+            modelFiles: preview.modelFiles,
             displayName: preview.provider == .standalone ? preview.displayName : preview.existingManifest?.displayName
         )
         try store.writeManifest(manifest, to: staging)
@@ -399,7 +410,7 @@ public struct ModelImportService: Sendable {
         let metadata = ModelMetadataPreflightResult(modelType: manifest.compatibility.modelType,
             artifactRole: manifest.compatibility.artifactRole, quantization: nil)
         let paths = Set(files.map(\.path))
-        if metadata.artifactRole != "tts" {
+        if metadata.artifactRole != "tts" && !(manifest.compatibility.downloadOnly == true && manifest.modelFiles != nil) {
             for path in metadata.requiredMetadataPaths(availablePaths: paths) where !paths.contains(path) {
                 throw ModelImportError.invalidSource("\(path) is missing.")
             }

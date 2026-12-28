@@ -201,7 +201,7 @@ const mdl = (o = {}) => Object.assign({ id: 'm', display_name: 'M', type: 'llm',
 test('category_mapping', () => {
   const p = page();
   const want = { llm: 'text', vlm: 'vision', block_diffusion_vlm: 'vision', image_generation: 'image',
-    asr: 'audio', tts: 'audio', alignment: 'audio', diarization: 'audio', embedding: 'embedding',
+    asr: 'audio', tts: 'audio', alignment: 'audio', diarization: 'audio', audio_separation: 'audio', embedding: 'embedding',
     reranker: 'embedding', decision: 'decision', mtp: 'other', weird: 'other' };
   for (const [type, cat] of Object.entries(want)) assert.equal(p.modelCategory(type), cat, type);
 });

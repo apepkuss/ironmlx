@@ -39,6 +39,8 @@ public struct ModelDownloadJournal: Codable, Equatable, Sendable {
     public var error: String?
     public var errorCode: String?
     public var downloadOnly: Bool? = nil
+    public var variantConfigs: [String]?
+    public var selectedConfig: String?
     public var updatedAt: Date
 
     public init(
@@ -81,6 +83,8 @@ public struct ModelDownloadJournal: Codable, Equatable, Sendable {
         case error
         case errorCode = "error_code"
         case downloadOnly = "download_only"
+        case variantConfigs = "variant_configs"
+        case selectedConfig = "selected_config"
         case updatedAt = "updated_at"
     }
 }
@@ -509,6 +513,7 @@ public struct ModelDownloadStore: Sendable {
                   existing.files == manifest.files,
                   existing.compatibility == manifest.compatibility,
                   existing.resources == manifest.resources,
+                  existing.modelFiles == manifest.modelFiles,
                   existing.displayName == manifest.displayName
             else {
                 throw ModelSnapshotVerificationError.identityMismatch(

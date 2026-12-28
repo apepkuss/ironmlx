@@ -4338,9 +4338,10 @@
   .ds-dl-form-body { min-width: 0; }
   .ds-dl-form .dl-field label { color: var(--ds-text-2); }
   .ds-dl-form input[type="text"],
-  .ds-dl-form select { box-sizing: border-box; padding: 6px 10px; border: 0.5px solid var(--ds-border-strong); border-radius: var(--ds-radius-control); background: var(--ds-surface-1); color: var(--ds-text-1); font: inherit; font-size: 13px; }
+  .download-variant { max-width: 100%; margin-top: 6px; }
+  .download-variant, .ds-dl-form select { box-sizing: border-box; padding: 6px 10px; border: 0.5px solid var(--ds-border-strong); border-radius: var(--ds-radius-control); background: var(--ds-surface-1); color: var(--ds-text-1); font: inherit; font-size: 13px; }
   .ds-dl-form input[type="text"]:focus-visible,
-  .ds-dl-form select:focus-visible { outline: 2px solid var(--ds-blue); outline-offset: 0; }
+  .download-variant:focus-visible, .ds-dl-form select:focus-visible { outline: 2px solid var(--ds-blue); outline-offset: 0; }
   /* Tuning tab: a form card, then a progress / result card while a run exists. */
   .ds-tuning, .ds-tuning-run { margin-bottom: 12px; }
   .ds-tuning .ds-card-title { justify-content: flex-start; gap: 8px; }
@@ -7622,6 +7623,7 @@
       model_category_vision: "Vision",
       model_category_image: "Image generation",
       model_category_audio: "Audio",
+      model_type_separation: "Audio separation", download_variant: "Choose a variant", model_category_other: "Other",
       model_category_embedding: "Embedding & rerank",
       model_category_decision: "Decision",
       model_row_generating: "Generating · {tps} tok/s",
@@ -8542,6 +8544,7 @@
       model_category_vision: "视觉",
       model_category_image: "图像生成",
       model_category_audio: "语音",
+      model_type_separation: "音源分离", download_variant: "选择模型变体", model_category_other: "其他",
       model_category_embedding: "嵌入与重排",
       model_category_decision: "决策",
       model_row_generating: "生成中 · {tps} tok/s",
@@ -9465,6 +9468,7 @@
       model_category_vision: "視覺",
       model_category_image: "圖像生成",
       model_category_audio: "語音",
+      model_type_separation: "音源分離", download_variant: "選擇模型變體", model_category_other: "其他",
       model_category_embedding: "嵌入與重排",
       model_category_decision: "決策",
       model_row_generating: "生成中 · {tps} tok/s",
@@ -10388,6 +10392,7 @@
       model_category_vision: "ビジョン",
       model_category_image: "画像生成",
       model_category_audio: "音声",
+      model_type_separation: "音源分離", download_variant: "モデルの種類を選択", model_category_other: "その他",
       model_category_embedding: "埋め込みとリランク",
       model_category_decision: "デシジョン",
       model_row_generating: "生成中 · {tps} tok/s",
@@ -11311,6 +11316,7 @@
       model_category_vision: "비전",
       model_category_image: "이미지 생성",
       model_category_audio: "음성",
+      model_type_separation: "음원 분리", download_variant: "모델 변형 선택", model_category_other: "기타",
       model_category_embedding: "임베딩 및 리랭크",
       model_category_decision: "결정",
       model_row_generating: "생성 중 · {tps} tok/s",
@@ -14238,6 +14244,11 @@
       };
       const unsupportedArchitecture = task.status === 'rejected' && unsupportedDownloadModelType(task);
       const canContinue = task.status === 'rejected' && task.can_continue_download === true;
+      const choices = canContinue && Array.isArray(task.variant_configs) ? task.variant_configs : [];
+      const variant = choices.length ? '<select class="download-variant" aria-label="' + escapeAttr(t('download_variant')) + '">'
+        + '<option value="">' + escapeAttr(t('download_variant')) + '</option>'
+        + choices.map(path => '<option value="' + escapeAttr(path) + '">' + escapeAttr(path) + '</option>').join('')
+        + '</select>' : '';
       const actions = active
         ? actionButton('pause', t(task.status === 'pausing' ? 'download_status_pausing' : 'download_pause'))
         : task.status === 'completed' ? actionButton('delete', t('download_clear_record'))
@@ -14267,6 +14278,7 @@
         + (detail ? '<span class="download-task-detail">' + escapeAttr(detail) + '</span>' : '')
         + '</div>'
         + (failureReason ? '<div class="download-task-error">' + escapeAttr(failureReason) + '</div>' : '')
+        + variant
         + (continuationNote ? '<div class="download-task-error">' + escapeAttr(continuationNote) + '</div>' : '')
         + (preparing ? '<span class="ds-progress is-indeterminate" role="progressbar" aria-busy="true">'
           + '<span class="ds-progress-track"><i class="ds-progress-fill"></i></span></span>'
@@ -14280,8 +14292,21 @@
     // Redrawing identical markup on every poll would restart the sliding
     // progress animation and re-announce the list to assistive technology.
     if (list.renderedMarkup !== markup) {
+      const selected = new Map();
+      list.querySelectorAll('.download-variant').forEach(select => {
+        const task = select.closest('.download-task').querySelector('[data-download-action="continue"]').dataset;
+        selected.set(task.provider + ':' + task.repoId, select.value);
+      });
       list.renderedMarkup = markup;
       list.innerHTML = markup;
+      list.querySelectorAll('.download-variant').forEach(select => {
+        const button = select.closest('.download-task').querySelector('[data-download-action="continue"]');
+        const key = button.dataset.provider + ':' + button.dataset.repoId;
+        select.value = selected.get(key) || '';
+        const sync = () => { button.disabled = !select.value || downloadTaskActionsPending.has(key); };
+        select.onchange = sync;
+        sync();
+      });
       list.querySelectorAll('.download-task-action').forEach(function(button) {
         button.addEventListener('click', function() {
           const provider = button.dataset.provider;
@@ -14289,7 +14314,7 @@
           const action = button.dataset.downloadAction;
           if (action === 'catalog') switchDlSource('catalog');
           else if (action === 'delete') deleteDownloadTask(provider, repoId);
-          else performDownloadTaskAction(provider, repoId, action);
+          else performDownloadTaskAction(provider, repoId, action, button.closest('.download-task').querySelector('.download-variant')?.value);
         });
       });
     }
@@ -14347,14 +14372,20 @@
     setTimeout(refreshDownloadQueue, 150);
   }
 
-  function performDownloadTaskAction(provider, repoId, action) {
+  function performDownloadTaskAction(provider, repoId, action, selectedConfig) {
     const key = provider + ':' + repoId;
     if (downloadTaskActionsPending.has(key) || !['pause', 'resume', 'delete', 'continue'].includes(action)) return;
     const task = downloadTask(provider, repoId);
     if (!task) return;
     if (action === 'continue' && task.can_continue_download !== true) return;
     const body = { provider: provider, repo_id: repoId };
-    if (action === 'continue') body.download_only = true;
+    if (action === 'continue') {
+      body.download_only = true;
+      if (task.variant_configs?.length) {
+        if (!task.variant_configs.includes(selectedConfig)) return;
+        body.selected_config = selectedConfig;
+      }
+    }
     if (['resume', 'continue'].includes(action) && downloadResumeCredentialTarget === key) {
       body.token = document.getElementById('search-hf-token').value.trim() || null;
     }
@@ -16628,6 +16659,8 @@
       asr: 'ASR',
       alignment: 'Alignment',
       diarization: 'Diarization',
+      audio_separation: t('model_type_separation'),
+      unknown: t('model_category_other'),
       tts: 'TTS',
       decision: 'DECISION',
       image_generation: t('model_type_image_generation')
@@ -20578,6 +20611,7 @@
       case 'asr':
       case 'tts':
       case 'alignment':
+      case 'audio_separation':
       case 'diarization': return 'audio';
       case 'embedding':
       case 'reranker': return 'embedding';
@@ -20748,7 +20782,7 @@
   function modelsDefaultMenuState(model) {
     if (window.__DEFAULT_MODEL__ === model.id) return 'current';
     if (!isModelLoadable(model)) return 'hidden';
-    if (['embedding', 'asr', 'alignment', 'diarization'].includes(model.type)) return 'hidden';
+    if (['embedding', 'asr', 'alignment', 'diarization', 'audio_separation', 'unknown'].includes(model.type)) return 'hidden';
     return 'available';
   }
 
@@ -20757,7 +20791,7 @@
   // progress, runtime snapshots) and never replaces a row element.
   // The filter and search last for the page session; they are not saved.
   const modelsPageView = { category: 'all', query: '', rendered: null };
-  const MODELS_PAGE_CATEGORIES = ['text', 'vision', 'image', 'audio', 'embedding', 'decision'];
+  const MODELS_PAGE_CATEGORIES = ['text', 'vision', 'image', 'audio', 'embedding', 'decision', 'other'];
   const MODELS_SOURCE_ICONS = {
     ms: '<svg height="14" viewBox="0 0 24 24" width="14" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle;opacity:0.7;" aria-hidden="true"><path d="M0 7.967h2.667v2.667H0zM8 10.633h2.667V13.3H8z" fill="#36CED0"></path><path d="M0 10.633h2.667V13.3H0zM2.667 13.3h2.666v2.667H8v2.666H2.667V13.3zM2.667 5.3H8v2.667H5.333v2.666H2.667V5.3zM10.667 13.3h2.667v2.667h-2.667z" fill="#624AFF"></path><path d="M24 7.967h-2.667v2.667H24zM16 10.633h-2.667V13.3H16z" fill="#36CED0"></path><path d="M24 10.633h-2.667V13.3H24zM21.333 13.3h-2.666v2.667H16v2.666h5.333V13.3zM21.333 5.3H16v2.667h2.667v2.666h2.666V5.3z" fill="#624AFF"></path></svg>',
     hf: '<svg height="14" width="14" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle;opacity:0.8;" aria-hidden="true"><path d="M2.25 11.535c0-3.407 1.847-6.554 4.844-8.258a9.822 9.822 0 019.687 0c2.997 1.704 4.844 4.851 4.844 8.258 0 5.266-4.337 9.535-9.687 9.535S2.25 16.8 2.25 11.535z" fill="#FF9D0B"/><path d="M11.938 20.086c4.797 0 8.687-3.829 8.687-8.551 0-4.722-3.89-8.55-8.687-8.55-4.798 0-8.688 3.828-8.688 8.55 0 4.722 3.89 8.55 8.688 8.55z" fill="#FFD21E"/><path d="M14.76 9.21c.32.108.445.753.767.585.447-.233.707-.708.659-1.204a1.235 1.235 0 00-.879-1.059 1.262 1.262 0 00-1.33.394c-.322.384-.377.92-.14 1.36.153.283.638-.177.925-.079zm-5.887 0c-.32.108-.448.753-.768.585a1.226 1.226 0 01-.658-1.204c.048-.495.395-.913.878-1.059a1.262 1.262 0 011.33.394c.322.384.377.92.14 1.36-.152.283-.64-.177-.925-.079z" fill="#3A3B45"/></svg>',
@@ -20857,7 +20891,8 @@
         + escapeAttr(dict.mtp_badge_enabled || 'MTP') + '</span>');
     }
     const category = modelCategory(model.type || 'llm');
-    const kind = category === 'other' ? modelTypeLabel(model) : t('model_category_' + category);
+    const kind = model.type === 'audio_separation' ? t('model_category_audio') + ' · ' + modelTypeLabel(model)
+      : category === 'other' ? modelTypeLabel(model) : t('model_category_' + category);
     const quant = model.quantization || null;
     const quantHTML = quant && (quant.kind || quant.label || quant.bits)
       ? ' · <span class="ds-model-quant" tabindex="0" data-quant-tooltip="' + escapeAttr(modelQuantTooltip(model)) + '"'
@@ -20918,9 +20953,11 @@
         + modelColumnTooltipAttributes(pinTooltip(m.pinned, dflash2Active))
         + ' onclick="event.stopPropagation();togglePin(this.dataset.model, this)">' + MODELS_PIN_ICON + '</button>';
     }
-    const params = escapeAttr(dict.model_param_settings);
-    html += '<button type="button" class="ds-icon-btn" data-model-params data-model="' + escaped + '"'
-      + ' title="' + params + '" aria-label="' + params + '" onclick="openParamsModal(this.dataset.model)">' + MODELS_PARAMS_ICON + '</button>';
+    if (!['audio_separation', 'unknown'].includes(m.type)) {
+      const params = escapeAttr(dict.model_param_settings);
+      html += '<button type="button" class="ds-icon-btn" data-model-params data-model="' + escaped + '"'
+        + ' title="' + params + '" aria-label="' + params + '" onclick="openParamsModal(this.dataset.model)">' + MODELS_PARAMS_ICON + '</button>';
+    }
     html += '<span class="ds-model-primary">' + modelsPrimaryHTML(m, presentation, ctx) + '</span>';
     return html + renderModelMoreActions(m);
   }

@@ -327,6 +327,8 @@ public struct ModelDownloadStatus: Codable, Equatable, Sendable {
     public var errorCode: String?
     public var downloadOnly: Bool? = nil
     public var canContinueDownload: Bool? = nil
+    public var variantConfigs: [String]?
+    public var selectedConfig: String?
     public var queuePosition: Int? = nil
     public var totalBytes: Int64? = nil
     public var remainingBytes: Int64? = nil
@@ -345,6 +347,8 @@ public struct ModelDownloadStatus: Codable, Equatable, Sendable {
         case errorCode = "error_code"
         case downloadOnly = "download_only"
         case canContinueDownload = "can_continue_download"
+        case variantConfigs = "variant_configs"
+        case selectedConfig = "selected_config"
         case queuePosition = "queue_position"
         case totalBytes = "total_bytes"
         case remainingBytes = "remaining_bytes"
@@ -413,6 +417,7 @@ private struct PinnedDownloadIdentity: Sendable {
 private struct QueuedModelDownload: Sendable {
     var useHfMirror: Bool
     var downloadOnly: Bool
+    var selectedConfig: String?
     var provider: ModelRepositoryProvider
     var repoID: String
     var token: String?
@@ -789,7 +794,7 @@ public actor ModelDownloadService {
 
     public func resumeDownload(
         provider: ModelRepositoryProvider, repoID: String, token: String? = nil,
-        downloadOnly: Bool = false, mirrorTokenConfirmed: Bool = false
+        downloadOnly: Bool = false, selectedConfig: String? = nil, mirrorTokenConfirmed: Bool = false
     ) -> ModelDownloadStartResponse {
         let key = Self.taskKey(provider: provider, repoID: repoID)
         guard let status = statuses[key], !Self.isActiveStatus(status.status),
@@ -807,6 +812,10 @@ public actor ModelDownloadService {
                 code: "download_only_not_allowed"
             )
         }
+        if let choices = status.variantConfigs, !choices.contains(selectedConfig ?? status.selectedConfig ?? "") {
+            return ModelDownloadStartResponse(success: false, status: "error", repoID: repoID,
+                error: "Choose a model variant.", code: "variant_required")
+        }
         let credential = token?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveToken = credential?.isEmpty == false ? credential : downloadTokens[key]
         if status.usedCredential == true, effectiveToken == nil {
@@ -820,6 +829,7 @@ public actor ModelDownloadService {
                                useHfMirror: status.useHfMirror == true,
                                mirrorTokenConfirmed: mirrorTokenConfirmed || (credential?.isEmpty != false && downloadTokens[key] != nil),
                                downloadOnly: downloadOnly || status.downloadOnly == true,
+                               selectedConfig: selectedConfig ?? status.selectedConfig,
                                pinned: pinnedDownloads[key], progress: { _ in })
     }
 
@@ -1016,6 +1026,7 @@ public actor ModelDownloadService {
         useHfMirror: Bool = false,
         mirrorTokenConfirmed: Bool = false,
         downloadOnly: Bool = false,
+        selectedConfig: String? = nil,
         pinned requestedPins: PinnedDownloadIdentity? = nil,
         progress: @escaping @Sendable (ModelDownloadProgress) async -> Void
     ) -> ModelDownloadStartResponse {
@@ -1089,6 +1100,7 @@ public actor ModelDownloadService {
         let request = QueuedModelDownload(
             useHfMirror: source,
             downloadOnly: downloadOnly || (statuses[key]?.status == ModelDownloadPhase.paused.rawValue && statuses[key]?.downloadOnly == true),
+            selectedConfig: selectedConfig ?? (statuses[key]?.status == "paused" ? statuses[key]?.selectedConfig : nil),
             provider: provider,
             repoID: repoID,
             token: credential?.isEmpty == false ? credential : nil,
@@ -1110,6 +1122,7 @@ public actor ModelDownloadService {
             enqueuedAt: request.enqueuedAt,
             downloadOnly: request.downloadOnly
         )
+        statuses[key]?.selectedConfig = request.selectedConfig
         statuses[key]?.useHfMirror = source
         currentReminders[key] = ModelDownloadRecoveryReminder(
             provider: provider,
@@ -1373,6 +1386,7 @@ public actor ModelDownloadService {
                     token: request.token,
                     useHfMirror: request.useHfMirror,
                     downloadOnly: request.downloadOnly,
+                    selectedConfig: request.selectedConfig,
                     pinned: request.pinned,
                     progress: request.progress
                 )
@@ -1591,6 +1605,7 @@ public actor ModelDownloadService {
         token: String?,
         useHfMirror: Bool,
         downloadOnly: Bool,
+        selectedConfig: String?,
         pinned requestedPins: PinnedDownloadIdentity?,
         progress: @escaping @Sendable (ModelDownloadProgress) async -> Void
     ) async -> ModelDownloadCompletion {
@@ -1651,6 +1666,7 @@ public actor ModelDownloadService {
                     // current backend's metadata preflight accepts it; the
                     // manifest is then rewritten from that result.
                     if manifest.compatibility.downloadOnly == true,
+                       !manifest.usesCustomConfiguration,
                        let compatibility = try? await metadataPreflight.validate(metadataDirectory: finalSnapshot),
                        compatibility.modelType == manifest.compatibility.modelType,
                        ["embedding_gemma2", "qwen3_asr", "nemotron_diarization", "inkling2", "inkling2_loop", "breeze_tts"].contains(manifest.compatibility.modelType)
@@ -1694,8 +1710,12 @@ public actor ModelDownloadService {
                 phase: .preflighting
             )
             journal?.downloadOnly = downloadOnly
+            journal?.selectedConfig = selectedConfig
             try store.writeJournal(journal!)
 
+            let inventory = Set(repository.files.map(\.path))
+            let customLayout = inventory.isDisjoint(with: ["config.json", "model_index.json", "mlx_config.json"])
+                && repoID != "aac6fef/laya-multilingual-mlx" && repoID != "mlx-community/Qwen-Image-2.1-MLX-4bit"
             await telemetry.beginNetwork()
             let metadataResult = try await acquireMetadata(
                 repository: repository,
@@ -1703,10 +1723,36 @@ public actor ModelDownloadService {
                 staging: staging,
                 telemetry: telemetry,
                 pinnedSHA256: pinned?.sha256ByPath,
-                requireRuntimeMetadata: !downloadOnly
+                requireRuntimeMetadata: !downloadOnly && !customLayout
             )
             var metadata = metadataResult.files
             var validations = metadataResult.validations
+            let candidates = ModelConfigDiscovery.candidates(in: staging, inventory: inventory)
+            let variant: ModelConfigDiscovery.Candidate?
+            if customLayout && !candidates.isEmpty {
+                if candidates.count > 1 { journal?.variantConfigs = candidates.map(\.files.config) }
+                variant = candidates.first { $0.files.config == selectedConfig }
+                    ?? (candidates.count == 1 && selectedConfig == nil ? candidates[0] : nil)
+                guard downloadOnly, let variant else {
+                    throw DownloadFailure(repoID: repoID, code: "unsupported_model_metadata",
+                        message: "This repository contains model files that IronMLX cannot run.")
+                }
+                journal?.selectedConfig = variant.files.config
+                // Keep the provider's original names. Do not publish the other
+                // variants' configs alongside a single variant's weights.
+                let skipped = Set(candidates.map(\.files.config)).subtracting([variant.files.config])
+                for path in skipped {
+                    try FileManager.default.removeItem(at: ModelSnapshotVerifier.safeFileURL(path: path, beneath: staging))
+                }
+                metadata.removeAll { skipped.contains($0.path) }
+                validations.removeAll { skipped.contains($0.path) }
+            } else {
+                variant = nil
+                if customLayout && !downloadOnly {
+                    throw DownloadFailure(repoID: repoID, code: "repo_missing_metadata",
+                        message: "Repository \(repoID) is missing config.json.")
+                }
+            }
             // Why IronMLX cannot run this model. Without a file-only request
             // each such finding rejects the download; with one it is recorded
             // and the files are fetched all the same.
@@ -1739,7 +1785,7 @@ public actor ModelDownloadService {
                 weights = repository.files.filter { ttsProfile.weightPaths.contains($0.path) }
                     .sorted { $0.path < $1.path }
             } else {
-                weights = try selectedWeightFiles(repository: repository, staging: staging)
+                weights = try selectedWeightFiles(repository: repository, staging: staging, selectedModel: variant?.files)
             }
             guard !weights.isEmpty else {
                 throw DownloadFailure(
@@ -1763,7 +1809,10 @@ public actor ModelDownloadService {
 
             let compatibility: ModelMetadataPreflightResult
             do {
-                if let ttsProfile {
+                if let variant {
+                    compatibility = ModelMetadataPreflightResult(modelType: variant.modelType, artifactRole: "download_only", quantization: nil)
+                    runtimeSupportError = "This model layout is supported for file storage only."
+                } else if let ttsProfile {
                     compatibility = ttsProfile.compatibility
                 } else {
                     compatibility = try await metadataPreflight.validate(metadataDirectory: staging)
@@ -1968,7 +2017,10 @@ public actor ModelDownloadService {
                 resources: ModelSnapshotResources(
                     weightBytes: weightBytes,
                     estimatedPeakMemoryBytes: resources.estimatedPeakMemoryBytes
-                )
+                ),
+                modelFiles: variant.map { [$0.files] } ?? (candidates.count == 1
+                    && ModelConfigDiscovery.isSeparation(compatibility.modelType) ? candidates.map(\.files) : nil),
+                displayName: variant?.config["model_name"] as? String
             )
             try store.writeManifest(manifest, to: staging)
             try ModelSnapshotVerifier().verifyForPublish(
@@ -2428,10 +2480,12 @@ public actor ModelDownloadService {
 
     private func selectedWeightFiles(
         repository: ResolvedModelRepository,
-        staging: URL
+        staging: URL,
+        selectedModel: ModelFileBinding? = nil
     ) throws -> [RemoteModelFile] {
         do {
-            let selection = try ModelWeightSelection(directory: staging, inventory: Set(repository.files.map(\.path)))
+            let selection = try ModelWeightSelection(directory: staging, inventory: Set(repository.files.map(\.path)),
+                                                     selectedModel: selectedModel)
             let byPath = Dictionary(uniqueKeysWithValues: repository.files.map { ($0.path, $0) })
             return selection.paths.sorted().compactMap { byPath[$0] }
         } catch {
@@ -2456,7 +2510,8 @@ public actor ModelDownloadService {
     private func snapshotContainsRepositoryWeights(
         _ manifest: ModelSnapshotManifest, repository: ResolvedModelRepository, snapshot: URL
     ) -> Bool {
-        guard let weights = try? selectedWeightFiles(repository: repository, staging: snapshot) else { return false }
+        let binding = manifest.modelFiles?.count == 1 ? manifest.modelFiles?.first : nil
+        guard let weights = try? selectedWeightFiles(repository: repository, staging: snapshot, selectedModel: binding) else { return false }
         let existing = Dictionary(uniqueKeysWithValues: manifest.files.map { ($0.path, $0) })
         return weights.allSatisfy { weight in
             guard let file = existing[weight.path] else { return false }
@@ -2602,6 +2657,7 @@ public actor ModelDownloadService {
             error: nil,
             errorCode: nil,
             downloadOnly: downloadOnly ?? existing?.downloadOnly,
+            selectedConfig: existing?.selectedConfig,
             queuePosition: queuePosition ?? existing?.queuePosition,
             totalBytes: totalBytes ?? existing?.totalBytes,
             remainingBytes: remainingBytes ?? existing?.remainingBytes,
@@ -2637,6 +2693,8 @@ public actor ModelDownloadService {
             errorCode: code,
             downloadOnly: existing?.downloadOnly,
             canContinueDownload: code.map(Self.fileOnlyContinuableCodes.contains) ?? false,
+            variantConfigs: journal?.variantConfigs,
+            selectedConfig: journal?.selectedConfig ?? existing?.selectedConfig,
             queuePosition: nil,
             totalBytes: journal?.totalBytes ?? existing?.totalBytes,
             remainingBytes: existing?.remainingBytes,
@@ -2717,6 +2775,8 @@ public actor ModelDownloadService {
             errorCode: journal.errorCode,
             downloadOnly: journal.downloadOnly,
             canContinueDownload: journal.errorCode.map(fileOnlyContinuableCodes.contains) ?? false,
+            variantConfigs: journal.variantConfigs,
+            selectedConfig: journal.selectedConfig,
             queuePosition: nil,
             totalBytes: journal.totalBytes,
             remainingBytes: max(0, journal.totalBytes - journal.progressBytes),

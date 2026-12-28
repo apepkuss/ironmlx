@@ -9,7 +9,18 @@ struct ModelWeightSelection {
 
     var paths: Set<String> { requiredPaths.union(optionalPaths) }
 
-    init(directory: URL, inventory: Set<String>) throws {
+    init(directory: URL, inventory: Set<String>, selectedModel: ModelFileBinding? = nil) throws {
+        if let selectedModel {
+            let matches = ModelConfigDiscovery.candidates(in: directory, inventory: inventory, bindings: [selectedModel])
+            guard matches.first?.files == selectedModel else {
+                throw ModelSnapshotVerificationError.manifestInvalid("Selected model has no matching configuration and weights.")
+            }
+            requiredPaths = Set(selectedModel.weights)
+            optionalPaths = []
+            requiredMetadataPaths = [selectedModel.config]
+            return
+        }
+
         func safe(_ path: String) throws -> URL {
             try ModelSnapshotVerifier.safeFileURL(path: path, beneath: directory)
         }

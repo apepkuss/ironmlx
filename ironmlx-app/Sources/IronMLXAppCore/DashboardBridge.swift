@@ -861,6 +861,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                     let result = await downloadService.resumeDownload(
                         provider: provider, repoID: repoID, token: payload.body["token"]?.stringValue,
                         downloadOnly: payload.body["download_only"]?.boolValue == true,
+                        selectedConfig: payload.body["selected_config"]?.stringValue,
                         mirrorTokenConfirmed: payload.body["mirror_token_confirmed"]?.boolValue == true
                     )
                     json = (try? Self.jsonString(result)) ?? #"{"success":false}"#

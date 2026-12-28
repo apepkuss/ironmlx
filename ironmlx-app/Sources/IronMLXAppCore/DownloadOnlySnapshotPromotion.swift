@@ -15,6 +15,7 @@ enum DownloadOnlySnapshotPromotion {
     ) async throws -> Bool {
         let verifier = ModelSnapshotVerifier()
         guard var manifest = try? verifier.loadManifest(at: directory),
+              !manifest.usesCustomConfiguration,
               manifest.compatibility.downloadOnly == true
         else { return false }
         _ = try verifier.verifyStructure(snapshot: directory)

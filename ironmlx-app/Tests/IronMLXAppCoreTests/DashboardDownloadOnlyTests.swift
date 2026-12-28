@@ -54,6 +54,21 @@ import WebKit
       const files = [...document.querySelectorAll('.model-more-menu button')].find(button => button.textContent === '查看模型文件');
       check(!!files, 'file access remains available');
       files.click(); check(requests.at(-1).path === '/admin/api/models/reveal', 'reveal request');
+      const choice = {...task, repo_id:'org/demucs', variant_configs:['a_config.json','b_config.json']};
+      renderDownloadQueue({tasks:[choice]});
+      const button = document.querySelector('[data-download-action="continue"]');
+      const picker = document.querySelector('.download-variant');
+      check(button.disabled && picker.value === '', 'no guessed variant');
+      picker.value = 'b_config.json';
+      picker.dispatchEvent(new Event('change'));
+      button.click();
+      check(requests.at(-1).body.selected_config === 'b_config.json', 'submit only the chosen variant');
+      const audio = ['htdemucs','bandit_v2'].map(id => ({...model,id,type:'audio_separation'}));
+      onLocalModelsScanned(JSON.stringify([...audio,{...model,id:'other',type:'llm'}]));
+      document.querySelector('[data-category="audio"]').click();
+      const rows = [...document.querySelectorAll('#models-list .ds-model-row')];
+      check(rows.length === 2 && rows.every(r => r.textContent.includes('音源分离')), 'audio separation filter');
+      check(rows.every(r => r.querySelector('[data-model-primary]').dataset.kind === 'unavailable'), 'storage only');
       return true;
     })()
     """)
