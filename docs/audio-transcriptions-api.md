@@ -2,6 +2,8 @@
 
 [简体中文](zh-CN/audio-transcriptions-api.md)
 
+Transcription, alignment and diarization accept `file_ref` in place of the binary `file` on loopback. LAN clients keep uploading audio. See [Local file references](audio-file-jobs.md).
+
 IronMLX exposes OpenAI-compatible `POST /v1/audio/transcriptions` on both the
 managed App backend and the model-pool server. Recognition runs locally through
 the native Rust/MLX audio engine. Supported checkpoints are
@@ -35,7 +37,7 @@ same `id`, `path`, and `load_policy` fields as other managed models.
 
 ## Request and response
 
-Use `multipart/form-data` with required `model` and binary `file` fields.
+Use `multipart/form-data` with `model` and either `file` or `file_ref`.
 Optional fields are `language` (language code or supported language name),
 `prompt` (context), and `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt` or `diarized_json`, default `json`).
 Omitting `language` enables language detection. For standalone ASR use `json` or
@@ -147,7 +149,7 @@ model-pool server can evict an idle unpinned model even with one loaded-model sl
 
 ## Independent forced alignment (IronMLX extension)
 
-`POST /v1/audio/alignments` accepts multipart fields `model`, `file`, `text`, and
+`POST /v1/audio/alignments` accepts multipart fields `model`, `file` (or `file_ref`), `text`, and
 `language`; all four are required. `model` identifies the registered ForcedAligner
 checkpoint. This performs alignment only and does not run an ASR model.
 `response_format` accepts `json` (default), `srt` or `vtt`. Sampling, prompts, streaming and timestamp

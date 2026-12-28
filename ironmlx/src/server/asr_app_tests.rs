@@ -2099,3 +2099,111 @@ async fn realtime_meeting_speaker_labels_cover_rolling_windows() {
     }
     server.abort();
 }
+
+#[tokio::test]
+#[serial_test::serial(mlx_metal)]
+async fn separation_rejects_bad_fields_before_model_resolution() {
+    let args = super::tests::serve_args();
+    let manager = ModelManager::new(
+        crate::cli::serve::engine_runtime_config(&args).unwrap(),
+        Some(1),
+        SchedulerResolutionOptions::from(&args),
+    )
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let app = app_router(
+        manager,
+        crate::server::voices::VoiceStore::open(root.path().to_owned()).unwrap(),
+    );
+    for fields in [
+        vec![("stems", "vocals")],
+        vec![("stems[]", "speech"), ("stems[]", "speech")],
+        vec![("response_format", "mp3")],
+        vec![("language", "en")],
+        vec![("stream", "true")],
+    ] {
+        let (status, body) =
+            audio_request(&app, "/v1/audio/separations", "missing", b"audio", &fields).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"].is_string());
+    }
+    let (status, _) = audio_request(
+        &app,
+        "/v1/audio/separations",
+        "missing",
+        b"audio",
+        &[("stems[]", "music"), ("stems[]", "sfx")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[serial_test::serial(mlx_metal)]
+#[ignore = "requires a local Bandit v2 Multi snapshot and Metal"]
+async fn bandit_app_registration_inference_and_unload() {
+    let root = std::env::var("MLX_DIR").unwrap();
+    mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib")).unwrap();
+    let args = super::tests::serve_args();
+    let manager = ModelManager::new(
+        crate::cli::serve::engine_runtime_config(&args).unwrap(),
+        Some(1),
+        SchedulerResolutionOptions::from(&args),
+    )
+    .unwrap();
+    let pool = manager.pool.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_router(
+        manager,
+        crate::server::voices::VoiceStore::open(dir.path().to_owned()).unwrap(),
+    );
+    let model = "wangzi6224/bandit-v2-multi-mlx";
+    json_request(
+        &app,
+        "/admin/api/models/register",
+        json!({"model":model,"model_dir":std::env::var("IRONMLX_BANDIT_DIR").unwrap()}),
+    )
+    .await;
+    assert!(pool.is_separation_model(model).await.unwrap());
+    assert!(pool.set_default_model(model).await.is_err());
+    let (status, _) = audio_request(&app, "/v1/audio/separations", model, b"bad", &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!pool.is_model_loaded(model).await);
+    let mut audio = Vec::new();
+    ironmlx_audio::io::write_wav(
+        &ironmlx_audio::PcmBuffer {
+            format: ironmlx_audio::PcmFormat {
+                sample_rate: 16000,
+                channels: 1,
+            },
+            samples: (0..16001).map(|i| 0.1 * (i as f32 * 0.2).sin()).collect(),
+        },
+        &mut audio,
+    )
+    .unwrap();
+    let (status, body) = transcribe(&app, model, &audio, &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "model_task_mismatch"
+    );
+    let (status, body) = audio_request(
+        &app,
+        "/v1/audio/separations",
+        model,
+        &audio,
+        &[("stems", "speech")],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&body[..body.len().min(256)])
+    );
+    assert_eq!(&body[..4], b"RIFF");
+    assert_eq!(body.len(), 44 + 16001 * 3 * 2);
+    assert!(pool.is_model_loaded(model).await);
+    json_request(&app, "/admin/api/models/unload", json!({"model":model})).await;
+    assert!(!pool.is_model_loaded(model).await);
+}

@@ -1,5 +1,14 @@
 # Source and resource notices
 
+- The Bandit v2 Multi architecture profile in `src/bandit/profile.json` records
+  the inference settings and frequency bands of the external
+  [MLX conversion](https://huggingface.co/wangzi6224/bandit-v2-multi-mlx/tree/3e950cf9823139fd8aa5e89a3576189c4c4f9ffc)
+  of the [Bandit v2 checkpoint](https://zenodo.org/records/12701995) from
+  [Bandit v2](https://github.com/kwatcharasupat/bandit-v2/tree/d5563d9).
+  The source configuration identifies the checkpoint
+  as [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+  IronMLX ships no checkpoint weights. Its offline window hop is four seconds.
+
 - The IndexTTS text frontend, character replacement policy and reference-conditioning networks are adapted from
   `vanch007/mlx-indextts2` at `a7666367b8551656a2029ad75f259cb5e4936b3b`.
   Copyright (c) 2026 Didi. MIT license: `licenses/mlx-indextts2-MIT.txt`.

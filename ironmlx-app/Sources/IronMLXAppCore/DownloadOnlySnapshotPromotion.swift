@@ -50,6 +50,10 @@ enum DownloadOnlySnapshotPromotion {
         as compatibility: ModelMetadataPreflightResult,
         physicalMemoryBytes: Int64 = Int64(clamping: ProcessInfo.processInfo.physicalMemory)
     ) -> Bool {
+        if compatibility.modelType == "bandit_v2" {
+            guard compatibility.artifactRole == "audio_separation",
+                  BanditModelSupport.hasSupportedWeights(manifest) else { return false }
+        }
         let paths = Set(manifest.files.map(\.path))
         guard compatibility.requiredMetadataPaths(availablePaths: paths).allSatisfy(paths.contains) else { return false }
         let resources = ModelResourcePreflight(

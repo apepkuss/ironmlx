@@ -764,6 +764,12 @@ fn model_routes(manager: ModelManager, voices: super::voices::VoiceStore) -> Rou
             )),
         )
         .route(
+            "/v1/audio/separations",
+            post(app_transcriptions_handler).layer(axum::extract::DefaultBodyLimit::max(
+                super::transcriptions::MAX_ASR_REQUEST_BYTES,
+            )),
+        )
+        .route(
             "/v1/audio/diarizations",
             post(app_transcriptions_handler).layer(axum::extract::DefaultBodyLimit::max(
                 super::transcriptions::MAX_ASR_REQUEST_BYTES,
@@ -2085,7 +2091,7 @@ mod tests {
                 .unwrap_err();
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
-        for model_type in ["qwen3_asr", "nemotron_diarization"] {
+        for model_type in ["qwen3_asr", "nemotron_diarization", "bandit_v2"] {
             write_config(
                 root.path(),
                 &serde_json::json!({"model_type":model_type}).to_string(),
@@ -2094,7 +2100,9 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(
-                error.to_string().contains("ASR models do not accept TTS"),
+                error
+                    .to_string()
+                    .contains("Audio input models do not accept TTS"),
                 "{error}"
             );
             let error =
@@ -2106,7 +2114,9 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(
-                error.to_string().contains("ASR models do not accept TTS"),
+                error
+                    .to_string()
+                    .contains("Audio input models do not accept TTS"),
                 "{error}"
             );
         }

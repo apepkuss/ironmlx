@@ -150,6 +150,7 @@ impl EngineVariantHttpAdapter for EngineVariant {
         match self {
             Self::Asr(_)
             | Self::Alignment(_)
+            | Self::Separation(_)
             | Self::Diarization(_)
             | Self::Audio(_)
             | Self::Decision(_)
@@ -190,6 +191,7 @@ impl EngineVariantHttpAdapter for EngineVariant {
         match self {
             Self::Asr(_)
             | Self::Alignment(_)
+            | Self::Separation(_)
             | Self::Diarization(_)
             | Self::Audio(_)
             | Self::Decision(_)
@@ -239,6 +241,7 @@ impl EngineVariantHttpAdapter for EngineVariant {
         match self {
             Self::Asr(_)
             | Self::Alignment(_)
+            | Self::Separation(_)
             | Self::Diarization(_)
             | Self::Audio(_)
             | Self::Decision(_)
@@ -424,6 +427,12 @@ pub(crate) fn engine_pool_router() -> Router<EnginePoolState> {
         )
         .route(
             "/v1/audio/alignments",
+            post(super::transcriptions::transcriptions).layer(
+                axum::extract::DefaultBodyLimit::max(super::transcriptions::MAX_ASR_REQUEST_BYTES),
+            ),
+        )
+        .route(
+            "/v1/audio/separations",
             post(super::transcriptions::transcriptions).layer(
                 axum::extract::DefaultBodyLimit::max(super::transcriptions::MAX_ASR_REQUEST_BYTES),
             ),

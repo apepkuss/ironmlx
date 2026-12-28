@@ -307,6 +307,9 @@ public enum LocalModelBackendRegistrar {
                     try await BreezeTTSModelSupport.upgradeDownloadOnlySnapshot(at: modelDir)
                     try await Qwen3ASRModelSupport.upgradeDownloadOnlySnapshot(at: modelDir)
                     try await NemotronDiarizationModelSupport.upgradeDownloadOnlySnapshot(at: modelDir)
+                    if model.capabilities?.runtimeKind == "audio_separation" {
+                        try await BanditModelSupport.upgradeDownloadOnlySnapshot(at: modelDir)
+                    }
                     ledger?.recordComputation(of: model.id)
                     computedCount += 1
                     let computed = try self.registration(
@@ -468,7 +471,7 @@ public enum LocalModelBackendRegistrar {
         let parameters = parameterStore.parameters(for: model.id)
         let registration = LocalModelRegistration(
             modelDir: modelDir,
-            setDefault: model.id == defaultModel && !["embedding", "asr", "alignment", "diarization"].contains(capabilities?.runtimeKind ?? ""),
+            setDefault: model.id == defaultModel && !["embedding", "asr", "alignment", "diarization", "audio_separation"].contains(capabilities?.runtimeKind ?? ""),
             maxCacheCap: capabilities?.supportsKvCache != false
                 ? ModelLoadParameters.maxCacheCap(
                     for: model.id,

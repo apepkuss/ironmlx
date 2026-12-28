@@ -65,7 +65,7 @@ runtime 的应用必须在首次调用 MLX 前设置这一进程级精度策略�
 | --- | --- |
 | `GET /v1/audio/voices` | 为兼容客户端列出已启用声音 |
 | `GET /admin/api/audio/voices` | 列出全部声音，包括已禁用配置 |
-| `POST /v1/audio/voices` | 使用 `id`、`name`、可选的 `language`/`enabled` 和 Base64 `ref_audio` 创建声音 |
+| `POST /v1/audio/voices` | 使用 `id`、`name`、可选的 `language`/`enabled` 和 `ref_audio` 创建声音 |
 | `PATCH /v1/audio/voices/{id}` | 更新元数据、启用状态或替换 `ref_audio` |
 | `DELETE /v1/audio/voices/{id}` | 删除声音配置及其受管参考文件 |
 | `GET /v1/audio/voices/{id}/preview` | 返回已保存的参考录音供试听 |
@@ -117,7 +117,9 @@ PCM 流：
 `response_format` 默认为 `wav`，`stream` 默认为 `false`。支持上面列出的两种输出
 组合。未知字段、重复字段和显式 `null` 均会被拒绝。
 
-`ref_audio` 使用带 padding、无空白字符的标准规范 Base64。应将完整音频文件编码
+通过[本机文件引用](audio-file-jobs.md)，合成请求和声音档案创建、更新请求的 `ref_audio` 也可传入 `{"file_ref":"voice.wav"}`。非流式合成支持 `"output":"file"`，返回 JSON 文件清单。省略 `output` 或指定 `bytes` 时沿用音频响应。
+
+字符串形式的 `ref_audio` 使用带 padding、无空白字符的标准规范 Base64。应将完整音频文件编码
 为该字符串；不接受文件路径、URL 或 data URL。音频格式从解码后的字节中识别。
 输入支持 WAV（PCM 16/24/32 或 IEEE float32）、FLAC 和 MP3。服务先验证完整输入
 文件。IndexTTS 截取开头 15 秒作为参考；Breeze 完整使用最长 60 秒的参考录音，

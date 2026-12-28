@@ -48,17 +48,38 @@ pub(super) async fn transcriptions_with_pool(pool: EnginePoolState, request: Req
     response
 }
 async fn execute(pool: EnginePoolState, request: Request) -> Result<Response, ApiError> {
+    let separation_only = request.uri().path() == "/v1/audio/separations";
     let alignment_only = request.uri().path() == "/v1/audio/alignments";
     let diarization_only = request.uri().path() == "/v1/audio/diarizations";
     let mut diarization_options = ironmlx_audio::diarization::Options::default();
     let slot = input_slots().try_acquire_owned().map_err(|_| {
-        ApiError::service_unavailable("asr_input_queue_full", "ASR input queue is full")
+        if separation_only {
+            ApiError::service_unavailable(
+                "separation_input_queue_full",
+                "Audio input queue is full",
+            )
+        } else {
+            ApiError::service_unavailable("asr_input_queue_full", "ASR input queue is full")
+        }
     })?;
     let governor = global_process_memory_governor();
     governor.sample_process();
     let input_memory = governor
-        .try_reserve(1536 * 1024 * 1024, "ASR input")
-        .map_err(|e| ApiError::service_unavailable("asr_memory_unavailable", e.to_string()))?;
+        .try_reserve(1536 * 1024 * 1024, "Audio input")
+        .map_err(|e| {
+            ApiError::service_unavailable(
+                if separation_only {
+                    "separation_memory_unavailable"
+                } else {
+                    "asr_memory_unavailable"
+                },
+                e.to_string(),
+            )
+        })?;
+    let job = request
+        .extensions()
+        .get::<super::audio_files::Job>()
+        .cloned();
     let (parts, body) = request.into_parts();
     let bytes = tokio::time::timeout(
         Duration::from_secs(60),
@@ -68,7 +89,11 @@ async fn execute(pool: EnginePoolState, request: Request) -> Result<Response, Ap
     .map_err(|_| {
         ApiError::from_status(
             StatusCode::REQUEST_TIMEOUT,
-            "asr_input_timeout",
+            if separation_only {
+                "separation_input_timeout"
+            } else {
+                "asr_input_timeout"
+            },
             "Audio upload timed out",
         )
     })?
@@ -85,10 +110,13 @@ async fn execute(pool: EnginePoolState, request: Request) -> Result<Response, Ap
         .map_err(|e| ApiError::invalid_request("invalid_multipart", e.to_string()))?;
     let mut seen = HashSet::new();
     let mut file = None;
+    let mut file_ref = None;
+    let mut output = "bytes".to_owned();
     let mut model = None;
     let mut language = None;
     let mut prompt = None;
-    let mut format = "json".to_string();
+    let mut format = if separation_only { "wav" } else { "json" }.to_string();
+    let mut stems = Vec::new();
     let mut stream = false;
     let mut text = None;
     let mut granularities = HashSet::new();
@@ -103,7 +131,9 @@ async fn execute(pool: EnginePoolState, request: Request) -> Result<Response, Ap
                 ApiError::invalid_request("invalid_multipart", "Multipart field must have a name")
             })?
             .to_string();
-        if name != "timestamp_granularities[]" && !seen.insert(name.clone()) {
+        if !(name == "timestamp_granularities[]" || (separation_only && name == "stems[]"))
+            && !seen.insert(name.clone())
+        {
             return Err(ApiError::invalid_request(
                 "duplicate_parameter",
                 format!("Duplicate field: {name}"),
@@ -138,6 +168,26 @@ async fn execute(pool: EnginePoolState, request: Request) -> Result<Response, Ap
                 ApiError::invalid_request("invalid_value", format!("Field {name} is not UTF-8"))
             })?
             .to_owned();
+        if name == "file_ref" {
+            file_ref = Some(value);
+            continue;
+        }
+        if separation_only {
+            match name.as_str() {
+                "model" => model = Some(value),
+                "response_format" => format = value,
+                "output" => output = value,
+                "stems" | "stems[]" => super::separations::parse_stems(&value, &mut stems)?,
+                _ => {
+                    return Err(ApiError::invalid_request(
+                        "unsupported_parameter",
+                        format!("Unsupported separation parameter: {name}"),
+                    )
+                    .with_param(Some(name)))
+                }
+            }
+            continue;
+        }
         match name.as_str() {
             "text" if alignment_only => text = Some(value),
             "timestamp_granularities[]"
@@ -181,6 +231,43 @@ async fn execute(pool: EnginePoolState, request: Request) -> Result<Response, Ap
             }
         }
     }
+    let model = model.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        ApiError::invalid_request("missing_required_parameter", "model is required")
+    })?;
+    let destination = super::audio_files::Job::output(job.clone(), &output)?;
+    let file = match (file, file_ref) {
+        (Some(bytes), None) => bytes,
+        (None, Some(name)) => super::audio_files::Job::input(job, name, 128 * 1024 * 1024)
+            .await?
+            .into(),
+        (None, None) => {
+            return Err(ApiError::invalid_request(
+                "missing_required_parameter",
+                "file or file_ref is required",
+            ))
+        }
+        _ => {
+            return Err(ApiError::invalid_request(
+                "invalid_audio_input",
+                "file and file_ref are mutually exclusive",
+            ))
+        }
+    };
+    if separation_only {
+        return super::separations::execute(
+            pool,
+            model,
+            file,
+            stems,
+            format,
+            destination,
+            super::diarizations::InputReservation {
+                memory: Arc::new(input_memory),
+                slot: Arc::new(slot),
+            },
+        )
+        .await;
+    }
     let subtitle_format = match format.as_str() {
         "srt" => Some(SubtitleFormat::Srt),
         "vtt" => Some(SubtitleFormat::Vtt),
@@ -211,12 +298,6 @@ async fn execute(pool: EnginePoolState, request: Request) -> Result<Response, Ap
             "timestamp_granularities[] requires response_format=verbose_json",
         ));
     }
-    let model = model.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-        ApiError::invalid_request("missing_required_parameter", "model is required")
-    })?;
-    let file = file.ok_or_else(|| {
-        ApiError::invalid_request("missing_required_parameter", "file is required")
-    })?;
     if language.as_ref().is_some_and(|s| s.is_empty()) {
         return Err(ApiError::invalid_request(
             "invalid_value",

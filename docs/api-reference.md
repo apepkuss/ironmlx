@@ -11,8 +11,10 @@ Choose an API topic by capability or look up a specific route in the endpoint in
 | [Service and management API](service-api.md) | Shared access conventions, health, model discovery and management |
 | [Text and vision API](text-vision-api.md) | Responses, Chat Completions and Messages; text and image understanding, reasoning, tools and structured outputs |
 | [Embedding API](text-embeddings.md) | Text, image, audio and combined inputs; output dimensions and encoding |
+| [Local file references](audio-file-jobs.md) | Local audio files, LAN fallback and cleanup |
 | [Speech synthesis API](audio-speech-api.md) | IndexTTS / Breeze speech output, voice design, voice profiles and reference transcripts |
 | [Speech recognition and alignment API](audio-transcriptions-api.md) | Standalone transcription, forced alignment, timestamps and SRT/WebVTT subtitles |
+| [Source separation API](audio-separations-api.md) | Extract speech, music and effects, individually or together |
 | [Image generation API](image-generation-api.md) | Text-to-image generation and single-image conditional editing |
 | [System One API](laya-systemone-api.md) | Laya choice, score and true/false probability requests |
 | [OpenAI Decisions API](openai-decisions-api.md) | Laya predicate, choice and score answers through the official OpenAI SDK |
@@ -30,11 +32,13 @@ Availability depends on the serving mode and configured compatible models. This 
 | `POST` | `/v1/chat/completions` | Chat Completions inference | App / EnginePool / CLI; compatible model | [Text and vision API](text-vision-api.md#openai-chat-completions) |
 | `POST` | `/v1/messages` | Messages inference | App / EnginePool / CLI; compatible model | [Text and vision API](text-vision-api.md#anthropic-messages) |
 | `POST` | `/v1/embeddings` | Text, image, audio and combined vectors | App / EnginePool; EmbeddingGemma 2 | [Embedding API](text-embeddings.md#api) |
+| `GET` / `POST` / `DELETE` | `/v1/audio/file-jobs` | Probe, create and release audio jobs | App / EnginePool, loopback only | [Local file references](audio-file-jobs.md) |
 | `POST` | `/v1/audio/speech` | Speech synthesis | App / EnginePool; audio model | [Speech synthesis API](audio-speech-api.md#request) |
 | `GET` | `/v1/text-to-speech/{voice_id}/stream-input` | Speak text while it is written; ElevenLabs WebSocket protocol | App / EnginePool; audio model | [Speech synthesis API](audio-speech-api.md#speak-text-while-it-is-written) |
 | `POST` | `/v1/audio/transcriptions` | Speech recognition; aligned timestamps or SRT/WebVTT output | App / EnginePool; ASR model | [Speech recognition API](audio-transcriptions-api.md) |
 | `POST` | `/v1/audio/alignments` | Align supplied text with audio; JSON or SRT/WebVTT (IronMLX extension) | App / EnginePool; ForcedAligner model | [Independent forced alignment](audio-transcriptions-api.md#independent-forced-alignment-ironmlx-extension) |
 | `POST` | `/v1/audio/diarizations` | Speaker activity; JSON, RTTM or file SSE (IronMLX extension) | App / EnginePool; Nemotron 3 Diarization | [API](audio-transcriptions-api.md) |
+| `POST` | `/v1/audio/separations` | Source separation with selected stems (IronMLX extension) | App / EnginePool · Bandit v2 Multi | [API](audio-separations-api.md) |
 | `GET` | `/v1/realtime` | Realtime transcription with optional aligned speaker labels | App / EnginePool; ASR WebSocket sessions | [Realtime](audio-transcriptions-api.md) |
 | `POST` | `/v1/realtime/calls` | Establish WebRTC audio and DataChannel transport; optional speaker labels | App / EnginePool; ASR sessions | [Realtime API](audio-transcriptions-api.md) |
 | `POST` | `/v1/realtime/calls/{call_id}/hangup` | Close and cancel a WebRTC call | App / EnginePool | [Realtime API](audio-transcriptions-api.md) |

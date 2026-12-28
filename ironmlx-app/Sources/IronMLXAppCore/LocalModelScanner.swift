@@ -1180,7 +1180,8 @@ public struct LocalModelScanner: Sendable {
             case .dflash2Draft:
                 type = "dflash2_drafter"
             }
-            var runtimeCapabilities = kind == .base && !["audio_separation", "unknown"].contains(type)
+            var runtimeCapabilities = kind == .base && type != "unknown"
+                && (type != "audio_separation" || (inspection.readiness.isLoadable && capabilities.runtimeKind == "audio_separation"))
                 ? capabilities : nil
             if dflash2Signature?.targetFamily == "qwen4_affine4" {
                 runtimeCapabilities?.supportsSpeculativeDecoding = true
@@ -1454,6 +1455,12 @@ public struct LocalModelScanner: Sendable {
 
     private func runtimeCapabilities(config: [String: Any]) -> BackendModelCapabilities {
         let modelType = normalizedString(config["model_type"]) ?? ""
+        if modelType == "bandit-v2" {
+            return BackendModelCapabilities(runtimeKind: "audio_separation", supportsStreaming: false,
+                supportsVision: false, supportsAudio: true, supportsMtp: false,
+                supportsPromptLookup: false, supportsSpeculativeDecoding: false,
+                supportsKvCache: false, supportedSamplingParameters: [])
+        }
         if modelType == "nemotron-diarization" {
             return BackendModelCapabilities(runtimeKind: "diarization", supportsStreaming: true,
                 supportsVision: false, supportsAudio: true, supportsMtp: false,
@@ -1609,7 +1616,7 @@ public struct LocalModelScanner: Sendable {
         case "reranker":
             return "Reranker models are detected for metadata display, but ironmlx-app serving currently loads LLM/VLM generation models only."
         case "audio_separation":
-            return "Audio separation is not supported by the native audio runtime."
+            return "This audio separation checkpoint is not supported by the native audio runtime."
         case "diarization":
             return "This diarization checkpoint profile is not supported by the native audio runtime."
         case "alignment":
@@ -2378,6 +2385,7 @@ public struct LocalModelScanner: Sendable {
         }
         let supportedEmbedding = isSupportedEmbeddingConfig(configJSON)
         let supportedASR = Qwen3ASRModelSupport.isSupported(configJSON)
+        let supportedBandit = standard != nil && BanditModelSupport.isSupported(configJSON, manifest: manifest)
         let supportedDiarization = NemotronDiarizationModelSupport.isSupported(configJSON)
         let supportedBreeze = BreezeTTSModelSupport.isSupported(configJSON)
         if supportedBreeze {
@@ -2398,7 +2406,7 @@ public struct LocalModelScanner: Sendable {
         let supportedQwen4Draft = manifest.compatibility.artifactRole == ModelArtifactRole.dflash2Drafter
             && dflash2CompatibilitySignature(configJSON, kind: .dflash2Draft)?.qwen4DraftRecipe == true
         let canPromote = standard != nil && (supportedQwen4Draft || supportedEmbedding || supportedASR
-            || supportedDiarization || supportedBreeze || isSupportedInklingSnapshot(configJSON, manifest: manifest)
+            || supportedDiarization || supportedBandit || supportedBreeze || isSupportedInklingSnapshot(configJSON, manifest: manifest)
             || supportedFlashNext)
         if standard == nil || (manifest.compatibility.downloadOnly == true && !canPromote)
         {
@@ -2417,7 +2425,7 @@ public struct LocalModelScanner: Sendable {
             )
         } else if capabilityType == "tts", manifest.compatibility.modelType == "indextts2_5", missingFiles.isEmpty {
             readiness = audioReadiness(manifest: manifest)
-        } else if !supportedEmbedding && !supportedASR && !supportedDiarization && !supportedBreeze, let unsupportedReason = unsupportedModelTypeReason(for: capabilityType) {
+        } else if !supportedEmbedding && !supportedASR && !supportedDiarization && !supportedBandit && !supportedBreeze, let unsupportedReason = unsupportedModelTypeReason(for: capabilityType) {
             readiness = LocalModelReadiness(
                 status: "unsupported",
                 reasonCode: "unsupported_model_type",

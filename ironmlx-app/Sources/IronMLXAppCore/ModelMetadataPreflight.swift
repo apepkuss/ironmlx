@@ -37,7 +37,7 @@ public struct ModelMetadataPreflightResult: Decodable, Equatable, Sendable {
                 return [uniform && !availablePaths.contains("tiktoken.model") ? "tokenizer.json" : "tiktoken.model",
                         "tokenizer_config.json"]
             }
-            if modelType == "nemotron_diarization" { return ["config.json"] }
+            if ["nemotron_diarization", "bandit_v2"].contains(modelType) { return ["config.json"] }
             if ["qwen3_asr", "qwen3_tts"].contains(modelType) {
                 let tokenizerPaths = availablePaths.contains("tokenizer.json")
                     ? ["tokenizer.json"] : ["vocab.json", "merges.txt"]

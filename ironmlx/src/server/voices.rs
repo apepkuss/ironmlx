@@ -1,6 +1,7 @@
 //! Persistent voice profiles used by OpenAI-compatible speech requests.
 
 use super::api_error::{ApiError, ApiProtocol};
+use super::audio_files::{Job, Reference};
 use axum::{
     body::Body,
     extract::{Extension, Path},
@@ -141,7 +142,7 @@ struct CreateVoiceRequest {
     language: Option<String>,
     #[serde(default = "enabled_by_default")]
     enabled: bool,
-    ref_audio: String,
+    ref_audio: Reference,
     #[serde(default)]
     ref_text: Option<String>,
 }
@@ -156,7 +157,7 @@ struct UpdateVoiceRequest {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
-    ref_audio: Option<String>,
+    ref_audio: Option<Reference>,
     #[serde(default)]
     ref_text: Option<String>,
 }
@@ -654,16 +655,27 @@ fn validate_language(value: Option<String>) -> Result<Option<String>, VoiceStore
         .transpose()
 }
 
-async fn validate_reference(value: String) -> Result<ValidatedReference, VoiceStoreError> {
+async fn validate_reference(value: Reference) -> Result<ValidatedReference, VoiceStoreError> {
     tokio::task::spawn_blocking(move || {
-        let bytes = STANDARD.decode(&value).map_err(|_| {
-            VoiceStoreError::Invalid("ref_audio must be canonical standard Base64".into())
-        })?;
-        if STANDARD.encode(&bytes) != value {
-            return Err(VoiceStoreError::Invalid(
-                "ref_audio must be canonical standard Base64".into(),
-            ));
-        }
+        let bytes = match value {
+            Reference::Loaded(data) => data,
+            Reference::Local { .. } => {
+                return Err(VoiceStoreError::Invalid(
+                    "Local audio reference unavailable".into(),
+                ))
+            }
+            Reference::Base64(value) => {
+                let bytes = STANDARD.decode(&value).map_err(|_| {
+                    VoiceStoreError::Invalid("ref_audio must be canonical standard Base64".into())
+                })?;
+                if STANDARD.encode(&bytes) != value {
+                    return Err(VoiceStoreError::Invalid(
+                        "ref_audio must be canonical standard Base64".into(),
+                    ));
+                }
+                bytes
+            }
+        };
         let format = reference_format(&bytes).ok_or_else(|| {
             VoiceStoreError::Invalid("ref_audio must contain WAV, FLAC or MP3 audio".into())
         })?;
@@ -742,8 +754,13 @@ async fn list_all_voices(Extension(store): Extension<VoiceStore>) -> Json<AdminV
 
 async fn create_voice(
     Extension(store): Extension<VoiceStore>,
-    Json(request): Json<CreateVoiceRequest>,
+    job: Option<Extension<Job>>,
+    Json(mut request): Json<CreateVoiceRequest>,
 ) -> Response {
+    request.ref_audio = match request.ref_audio.load(job.map(|j| j.0)).await {
+        Ok(source) => source,
+        Err(error) => return error.into_response(ApiProtocol::OpenAi),
+    };
     match store.create(request).await {
         Ok(profile) => (StatusCode::CREATED, Json(profile)).into_response(),
         Err(error) => api_error_response(error),
@@ -753,8 +770,15 @@ async fn create_voice(
 async fn update_voice(
     Extension(store): Extension<VoiceStore>,
     Path(id): Path<String>,
-    Json(request): Json<UpdateVoiceRequest>,
+    job: Option<Extension<Job>>,
+    Json(mut request): Json<UpdateVoiceRequest>,
 ) -> Response {
+    if let Some(source) = request.ref_audio.take() {
+        request.ref_audio = match source.load(job.map(|j| j.0)).await {
+            Ok(source) => Some(source),
+            Err(error) => return error.into_response(ApiProtocol::OpenAi),
+        };
+    }
     match store.update(&id, request).await {
         Ok(profile) => Json(profile).into_response(),
         Err(error) => api_error_response(error),
@@ -802,6 +826,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     Router::new()
+        .merge(super::audio_files::router())
         .route("/v1/audio/voices", get(list_voices).post(create_voice))
         .route("/admin/api/audio/voices", get(list_all_voices))
         .route(
@@ -943,7 +968,7 @@ mod tests {
                     name: "Speaker A".into(),
                     language: None,
                     enabled: true,
-                    ref_audio: STANDARD.encode(&wav),
+                    ref_audio: Reference::Base64(STANDARD.encode(&wav)),
                     ref_text: None,
                 })
                 .await;
@@ -988,7 +1013,7 @@ mod tests {
                 name: "Speaker A".into(),
                 language: Some("zh-CN".into()),
                 enabled: true,
-                ref_audio: encoded,
+                ref_audio: Reference::Base64(encoded),
                 ref_text: Some("Reference words".into()),
             })
             .await
@@ -1019,7 +1044,7 @@ mod tests {
                     name: None,
                     language: None,
                     enabled: None,
-                    ref_audio: Some(STANDARD.encode(&wav)),
+                    ref_audio: Some(Reference::Base64(STANDARD.encode(&wav))),
                     ref_text: None,
                 },
             )

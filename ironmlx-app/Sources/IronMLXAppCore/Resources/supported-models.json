@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-15",
+  "updatedAt": "2026-12-28",
   "starter": {
     "tiers": [
       {
@@ -1983,6 +1983,30 @@
       "evidence": [
         "docs/audio-transcriptions-api.md",
         "ironmlx-audio/src/diarization/model.rs"
+      ]
+    },
+    {
+      "id": "bandit-v2-multi-fp32",
+      "modelId": "bandit-v2-multi",
+      "name": "Bandit v2 Multi",
+      "parameters": "37M",
+      "weightFormat": "FP32",
+      "variantLabel": "FP32",
+      "weightBytes": 148327072,
+      "downloadBytes": 148329522,
+      "category": "audio_separation",
+      "capabilities": [
+        "audio_separation"
+      ],
+      "status": "verified",
+      "noteKey": null,
+      "hfRepo": "wangzi6224/bandit-v2-multi-mlx",
+      "msRepo": null,
+      "metadataRevision": "3e950cf9823139fd8aa5e89a3576189c4c4f9ffc",
+      "msMetadataRevision": null,
+      "evidence": [
+        "docs/audio-separations-api.md",
+        "ironmlx-audio/src/bandit/model.rs"
       ]
     },
     {

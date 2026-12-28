@@ -311,6 +311,15 @@ swift test -c release --package-path ironmlx-app --filter audioAppLoadsAndRestor
 
 原生 Qwen3-ForcedAligner affine 8-bit 推理复用音频／文字骨干，使用独立时间戳分类头。`Qwen3Asr::align` 接收音频和已有文字。服务端同时提供独立对齐和固定 ASR 加对齐流程；语言单元、限制与时间戳精度见[转写接口契约](../docs/zh-CN/audio-transcriptions-api.md)。
 
+## Bandit v2 Multi 音源分离
+
+`bandit::Bandit::load` 在工作线程上加载经 SHA-256 校验的 FP32 快照。
+`separate` 接受交错的 `PcmBuffer`、非空且不重复的 `Stem` 列表和
+`SessionControl`，按请求顺序返回 48 kHz 的独立音轨。每个 8 秒窗口共享
+64 个频带投影和 16 层双向 GRU，只运行指定轨道的复数掩码和逆变换。
+检查点中的频谱帧移是 512 个采样点，离线分块步长为 4 秒。
+见[音源分离 API](../docs/zh-CN/audio-separations-api.md)。
+
 ## Nemotron 3 说话人分离
 
 `diarization::NemotronDiarization` 加载已发布的 Nemotron 3 BF16 MLX 快照，

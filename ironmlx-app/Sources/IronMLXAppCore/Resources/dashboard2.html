@@ -6819,6 +6819,7 @@
       catalog_tts: "Speech synthesis",
       catalog_stt: "Speech recognition",
       catalog_alignment: "Forced alignment",
+      catalog_audio_separation: "Audio separation",
       catalog_diarization: "Speaker diarization",
       asr_settings_applied: "Settings saved. New requests and realtime sessions use these values.",
       asr_max_duration: "MAX AUDIO DURATION (SECONDS)",
@@ -7740,6 +7741,7 @@
       catalog_tts: "语音合成",
       catalog_stt: "语音识别",
       catalog_alignment: "强制对齐",
+      catalog_audio_separation: "音源分离",
       catalog_diarization: "说话人分离",
       asr_settings_applied: "参数已保存，将用于新请求和新实时会话。",
       asr_max_duration: "最大音频时长（秒）",
@@ -8661,6 +8663,7 @@
       catalog_tts: "語音合成",
       catalog_stt: "語音辨識",
       catalog_alignment: "強制對齊",
+      catalog_audio_separation: "音源分離",
       catalog_diarization: "說話人分離",
       asr_settings_applied: "參數已儲存，將用於新請求和新即時工作階段。",
       asr_max_duration: "最長音訊時間（秒）",
@@ -9585,6 +9588,7 @@
       catalog_tts: "音声合成",
       catalog_stt: "音声認識",
       catalog_alignment: "強制アライメント",
+      catalog_audio_separation: "音源分離",
       catalog_diarization: "話者ダイアライゼーション",
       asr_settings_applied: "設定を保存しました。新しいリクエストとリアルタイムセッションに適用されます。",
       asr_max_duration: "最大音声時間（秒）",
@@ -10509,6 +10513,7 @@
       catalog_tts: "음성 합성",
       catalog_stt: "음성 인식",
       catalog_alignment: "강제 정렬",
+      catalog_audio_separation: "음원 분리",
       catalog_diarization: "화자 분리",
       asr_settings_applied: "설정이 저장되었습니다. 새 요청과 새 실시간 세션에 적용됩니다.",
       asr_max_duration: "최대 오디오 길이(초)",
@@ -13575,9 +13580,9 @@
       capabilities.supports_kv_cache === false ? 'none' : '';
     ['modal-max-tokens', 'modal-max-output-tokens', 'modal-temperature'].forEach(id => {
       document.getElementById(id).closest('.modal-field').style.display =
-        ['embedding', 'asr', 'alignment', 'diarization'].includes(capabilities.runtime_kind) ? 'none' : '';
+        ['embedding', 'asr', 'alignment', 'diarization', 'audio_separation'].includes(capabilities.runtime_kind) ? 'none' : '';
     });
-    const nonCausal = ['embedding', 'asr', 'alignment', 'diarization'].includes(capabilities.runtime_kind);
+    const nonCausal = ['embedding', 'asr', 'alignment', 'diarization', 'audio_separation'].includes(capabilities.runtime_kind);
     document.getElementById('modal-causal-sampling-row').style.display = nonCausal ? 'none' : '';
     document.querySelectorAll('#modal-causal-sampling-row [data-causal-sampling]').forEach(field => {
       field.style.display = isBlockDiffusion ? 'none' : '';
@@ -13918,7 +13923,7 @@
       const modelDefault = input.dataset?.modelDefault ?? '';
       return value && modelDefault && Number(value) === Number(modelDefault) ? '' : value;
     };
-    if (['embedding', 'asr', 'alignment', 'diarization'].includes(capabilities.runtime_kind)) {
+    if (['embedding', 'asr', 'alignment', 'diarization', 'audio_separation'].includes(capabilities.runtime_kind)) {
       const params = { model_id: modelId, alias: document.getElementById('modal-alias-input').value };
       if (capabilities.runtime_kind === 'asr') {
         const defaults = local.asr_defaults || {};
@@ -14546,7 +14551,7 @@
   let catalogSelectedType = 'all';
   const CATALOG_TYPES = [
     { id: 'llm', label: 'LLM / VLM', categories: ['text', 'vision'] },
-    { id: 'audio', label: 'Audio', categories: ['tts', 'audio', 'stt', 'alignment', 'diarization'] },
+    { id: 'audio', label: 'Audio', categories: ['tts', 'audio', 'stt', 'alignment', 'diarization', 'audio_separation'] },
     { id: 'image', label: 'Image', categories: ['image'] },
     { id: 'embedding', categories: ['embedding'] },
     { id: 'decision', label: 'Decision', categories: ['decision'] },
@@ -16853,7 +16858,7 @@
     const current = profileSelect.value;
     profileSelect.innerHTML = '<option value="">' + (dict.select_model || 'Select a model...') + '</option>';
     models.filter(m => isModelLoadable(m)
-      && !['block_diffusion', 'decision', 'embedding', 'asr', 'alignment', 'diarization'].includes(m.capabilities?.runtime_kind)).forEach(m => {
+      && !['block_diffusion', 'decision', 'embedding', 'asr', 'alignment', 'diarization', 'audio_separation'].includes(m.capabilities?.runtime_kind)).forEach(m => {
       const opt = document.createElement('option');
       opt.value = m.id;
       opt.textContent = profileOptionText(m.id);

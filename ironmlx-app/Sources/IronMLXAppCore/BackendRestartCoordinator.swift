@@ -209,7 +209,7 @@ public struct BackendRestartCoordinator: Sendable {
         // The DFlash2 target stays the default while it runs.
         let defaultCandidates = besideDFlash2 ? [] : recoveryModels.filter { model in
             let capabilities = model.capabilities ?? localModels.first(where: { $0.id == model.id })?.capabilities
-            return !["embedding", "asr", "alignment", "diarization"].contains(capabilities?.runtimeKind ?? "")
+            return !["embedding", "asr", "alignment", "diarization", "audio_separation"].contains(capabilities?.runtimeKind ?? "")
         }
         let defaultModelID = defaultCandidates.first(where: \.isDefault)?.id ?? defaultCandidates.first?.id
 

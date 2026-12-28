@@ -50,6 +50,7 @@ pub(crate) mod transcriptions;
 mod webrtc;
 mod webrtc_audio;
 use ironmlx_runtime::core::runtime_health as health;
+mod audio_files;
 mod diarizations;
 mod generation_options;
 pub mod model_manager;
@@ -58,6 +59,7 @@ pub(crate) mod responses;
 #[cfg(test)]
 mod scheduler_disconnect_tests;
 pub mod security;
+mod separations;
 pub mod startup_status;
 pub(crate) mod structured_output;
 mod subtitles;

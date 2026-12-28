@@ -2119,7 +2119,7 @@ fn run_app_daemon(args: ServeArgs) -> Result<()> {
     })
 }
 
-/// Serve one ASR, diarization, Breeze TTS or IndexTTS checkpoint through the
+/// Serve one ASR, separation, diarization, Breeze TTS or IndexTTS checkpoint through the
 /// engine pool, which owns their non-causal runtimes. IndexTTS uses the
 /// resources the App prepared under the data root.
 fn run_audio_server(args: ServeArgs, model_dir: PathBuf, indextts: bool) -> Result<()> {
@@ -2236,7 +2236,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
     }
     if matches!(
         read_model_type(&model_dir)?.as_str(),
-        "qwen3_asr" | "nemotron_diarization" | "breeze_tts"
+        "qwen3_asr" | "nemotron_diarization" | "bandit_v2" | "breeze_tts"
     ) {
         return run_audio_server(args, model_dir, false);
     }

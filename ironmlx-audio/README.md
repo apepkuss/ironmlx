@@ -365,6 +365,16 @@ swift test -c release --package-path ironmlx-app --filter audioAppLoadsAndRestor
 
 Native Qwen3-ForcedAligner affine 8-bit inference uses the shared audio/text backbone and a separate timestamp classification head. `Qwen3Asr::align` accepts audio plus supplied text. The server exposes independent alignment and fixed ASR-plus-alignment workflows; see the same API contract for language units, limits and timestamp precision.
 
+## Bandit v2 Multi source separation
+
+`bandit::Bandit::load` opens the SHA-256-verified FP32 checkpoint on its worker.
+`separate` accepts an interleaved `PcmBuffer`, a nonempty list of distinct
+`Stem` values and a `SessionControl`. It returns 48 kHz tracks in request order.
+All stems share the 64 band projections and 16 bidirectional GRU layers per
+eight-second window. Only selected complex mask heads and inverse transforms
+run. The spectral frame hop is 512 samples and the offline window hop is four
+seconds. See the [source separation API](../docs/audio-separations-api.md).
+
 ## Nemotron 3 speaker diarization
 
 `diarization::NemotronDiarization` loads the published Nemotron 3 BF16 MLX

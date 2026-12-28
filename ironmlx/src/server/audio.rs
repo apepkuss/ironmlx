@@ -2,6 +2,7 @@
 pub(super) mod elevenlabs;
 
 use super::api_error::{ApiError, ApiProtocol};
+use super::audio_files::{Job, Reference};
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{Extension, Request, State},
@@ -35,7 +36,9 @@ struct SpeechRequest {
     model: String,
     input: String,
     #[serde(default)]
-    ref_audio: Option<String>,
+    ref_audio: Option<Reference>,
+    #[serde(default)]
+    output: Option<String>,
     #[serde(default)]
     voice: Option<VoiceSelector>,
     #[serde(default = "wav_format")]
@@ -87,6 +90,12 @@ impl SpeechRequest {
             )));
         }
         self.validate_voice()?;
+        if self.stream && self.output.as_deref().is_some_and(|s| s != "bytes") {
+            return Err(Box::new(ApiError::invalid_request(
+                "invalid_audio_output",
+                "Streaming requires byte output",
+            )));
+        }
         if self.input.len() > 65536 {
             return Err(Box::new(ApiError::from_status(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -268,6 +277,7 @@ async fn execute(
     voices: super::voices::VoiceStore,
     request: Request,
 ) -> Result<Response, ApiError> {
+    let job = request.extensions().get::<Job>().cloned();
     let admission = admit().map_err(|error| *error)?;
     if !request
         .headers()
@@ -303,7 +313,8 @@ async fn execute(
         input_memory,
         request,
         stream,
-    } = prepare(pool, voices, admission, move || {
+        destination,
+    } = prepare(pool, voices, admission, job, move || {
         let req: SpeechRequest = serde_json::from_slice(&bytes)
             .map_err(|e| ApiError::invalid_request("invalid_json", e.to_string()))?;
         req.validate()?;
@@ -362,11 +373,12 @@ async fn execute(
             granularity,
         ))
     } else {
-        collect_wav(output, format).await
+        collect_wav(output, format, destination).await
     }
 }
 
 struct Prepared {
+    destination: Option<Job>,
     runtime: AudioRuntime,
     lease: EngineLease,
     input_memory: MemoryReservation,
@@ -379,6 +391,7 @@ async fn prepare(
     pool: EnginePoolState,
     voices: super::voices::VoiceStore,
     Admission { slot, input_memory }: Admission,
+    job: Option<Job>,
     parse: impl FnOnce() -> Result<SpeechRequest, Box<ApiError>> + Send + 'static,
 ) -> Result<Prepared, ApiError> {
     let permit = tokio::time::timeout(Duration::from_secs(60), input_execution().acquire_owned())
@@ -393,12 +406,19 @@ async fn prepare(
     .await
     .map_err(|_| ApiError::internal("audio_input_failed", "Input worker failed"))?
     .map_err(|error| *error)?;
+    let destination = Job::output(job.clone(), req.output.as_deref().unwrap_or("bytes"))?;
     let mut profile_text = None;
-    let (reference, slot, permit, input_memory) = if let Some(encoded) = req.ref_audio {
+    let (reference, slot, permit, input_memory) = if let Some(reference) = req.ref_audio {
+        let source = reference.load(job).await?;
         tokio::task::spawn_blocking(move || {
-            NativeAudioIo
-                .decode_base64(&encoded, &DecodeLimits::default())
-                .map(|reference| (reference, slot, permit, input_memory))
+            match source {
+                Reference::Base64(encoded) => {
+                    NativeAudioIo.decode_base64(&encoded, &DecodeLimits::default())
+                }
+                Reference::Loaded(bytes) => NativeAudioIo.decode(&bytes, &DecodeLimits::default()),
+                Reference::Local { .. } => unreachable!("reference resolved above"),
+            }
+            .map(|reference| (reference, slot, permit, input_memory))
         })
         .await
         .map_err(|_| ApiError::internal("audio_input_failed", "Input worker failed"))?
@@ -479,6 +499,7 @@ async fn prepare(
         ));
     }
     Ok(Prepared {
+        destination,
         runtime,
         lease,
         input_memory,
@@ -546,7 +567,11 @@ fn encode_chunk(output: AudioOutputChunk) -> ironmlx_audio::Result<Bytes> {
         _memory: output.reservation,
     }))
 }
-async fn collect_wav(mut output: AudioResponse, format: PcmFormat) -> Result<Response, ApiError> {
+async fn collect_wav(
+    mut output: AudioResponse,
+    format: PcmFormat,
+    destination: Option<Job>,
+) -> Result<Response, ApiError> {
     let max_output_frames = format.sample_rate as usize * 600;
     let governor = global_process_memory_governor();
     governor.sample_process();
@@ -578,6 +603,9 @@ async fn collect_wav(mut output: AudioResponse, format: PcmFormat) -> Result<Res
                 ))
             }
         }
+    }
+    if let Some(job) = destination {
+        return super::audio_files::publish(job, vec![("speech", pcm)], true, memory).await;
     }
     let mut bytes = Vec::with_capacity(pcm.samples.len() * 2 + 44);
     write_wav(&pcm, &mut bytes).map_err(model_error)?;
@@ -684,7 +712,8 @@ mod tests {
             let req = SpeechRequest {
                 model: "m".into(),
                 input: "x".into(),
-                ref_audio: Some("a".into()),
+                ref_audio: Some(Reference::Base64("a".into())),
+                output: None,
                 voice: None,
                 stream,
                 response_format: format.into(),

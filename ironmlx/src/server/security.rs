@@ -245,7 +245,10 @@ async fn enforce_request_body_limit(request: Request, next: Next) -> Response {
         super::webrtc::MAX_REQUEST_BYTES
     } else if matches!(
         request.uri().path(),
-        "/v1/audio/transcriptions" | "/v1/audio/alignments" | "/v1/audio/diarizations"
+        "/v1/audio/transcriptions"
+            | "/v1/audio/alignments"
+            | "/v1/audio/diarizations"
+            | "/v1/audio/separations"
     ) {
         super::transcriptions::MAX_ASR_REQUEST_BYTES
     } else {
@@ -274,6 +277,7 @@ async fn enforce_request_body_limit(request: Request, next: Next) -> Response {
             | "/v1/audio/transcriptions"
             | "/v1/audio/alignments"
             | "/v1/audio/diarizations"
+            | "/v1/audio/separations"
     ) {
         return next.run(request).await;
     }
@@ -298,6 +302,7 @@ async fn enforce_request_body_limit(request: Request, next: Next) -> Response {
 
 fn bounded_router(router: Router) -> Router {
     router
+        .layer(middleware::from_fn(super::audio_files::authorize))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(middleware::from_fn(enforce_request_body_limit))
 }
@@ -308,8 +313,9 @@ pub(super) fn lan_api_router(router: Router, key_digest: [u8; 32]) -> Router {
         .layer(middleware::from_fn(super::webrtc::cors))
 }
 
-fn local_management_router(router: Router) -> Router {
+pub(super) fn local_management_router(router: Router) -> Router {
     bounded_router(router.merge(crate::logging::router()))
+        .layer(axum::Extension(super::audio_files::Registry::default()))
         .layer(middleware::from_fn(super::webrtc::cors))
 }
 

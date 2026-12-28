@@ -2,6 +2,8 @@
 
 [English](../audio-transcriptions-api.md)
 
+转写、强制对齐和说话人分离均可用 [本机文件引用](audio-file-jobs.md) 的 `file_ref` 替代上传字段 `file`。LAN 客户端继续上传音频。
+
 IronMLX 的 App 后端和模型池服务均提供 OpenAI 兼容的
 `POST /v1/audio/transcriptions`，使用原生 Rust/MLX 在本地推理，支持：
 
@@ -19,7 +21,7 @@ ASR 模型不能设为默认聊天生成模型。
 
 ## API
 
-请求使用 `multipart/form-data`，必需字段为 `model` 和二进制文件 `file`。
+请求使用 `multipart/form-data`，需要 `model` 以及 `file` 或 `file_ref`。
 可选字段为 `language`、`prompt`、`response_format` 和 `timestamp_granularities[]`。
 省略 `language` 时自动识别。`response_format` 支持六个值：
 
@@ -137,7 +139,7 @@ curl http://127.0.0.1:9068/v1/audio/transcriptions \
 
 ## 独立强制对齐（IronMLX 扩展）
 
-`POST /v1/audio/alignments` 使用 multipart，必须提供 `model`、`file`、`text`、
+`POST /v1/audio/alignments` 使用 multipart，必须提供 `model`、音频（`file` 或 `file_ref`）、`text`、
 `language`。`model` 指定已注册的 ForcedAligner；此接口仅对齐，不运行 ASR。
 `response_format` 支持 `json`（默认）、`srt` 或 `vtt`。
 不接受采样参数、提示词、流式输出或时间戳粒度参数。

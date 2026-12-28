@@ -32,6 +32,8 @@ PAGES = (
     ("text-embeddings.md", "Embedding API", "Embedding API", "Create text, image, audio, and combined vectors with EmbeddingGemma 2.", "通过 EmbeddingGemma 2 生成文本、图片、音频与组合向量。"),
     ("audio-speech-api.md", "Speech synthesis API", "语音合成 API", "Generate speech and manage voices through the local API.", "通过本地 API 合成语音与管理声音配置。"),
     ("audio-transcriptions-api.md", "Speech recognition, alignment and diarization API", "语音识别、对齐与说话人分离 API", "Transcribe files or realtime audio, align text, generate subtitles, and add speaker labels.", "转写文件或实时音频、对齐文字、生成字幕，并添加说话人标签。"),
+    ("audio-file-jobs.md", "Local audio file references", "音频 API 本机文件引用", "Reuse local audio across inference requests.", "在多个推理请求间复用本机音频。"),
+    ("audio-separations-api.md", "Source separation API", "音源分离 API", "Extract speech, music and sound effects from audio.", "从音频中分离对白、音乐和音效。"),
     ("image-generation-api.md", "Image generation API", "图片生成 API", "Generate images and edit a reference image through the local API.", "通过本地 API 生成图片与编辑参考图片。"),
     ("laya-systemone-api.md", "System One API", "System One API", "Send choice, score, and true/false probability requests to Laya.", "通过 Laya 处理选择、评分与真假概率请求。"),
     ("openai-decisions-api.md", "OpenAI Decisions API", "OpenAI Decisions API", "Call Laya with the official OpenAI SDK Decisions API.", "通过官方 OpenAI SDK 的 Decisions API 调用 Laya。"),
@@ -65,12 +67,12 @@ PAGES = (
 GROUPS = (
     ("start", "Getting started", "开始使用", "Everything you need for your first local inference.", "从安装到首次请求，开始本地推理。", PAGES[:3]),
     ("benchmarks", "Benchmarks", "性能对比", "Measured comparisons with other local inference applications on the same Mac, and IronMLX long-context measurements.", "在同一台 Mac 上与其他本地推理应用的实测对比，以及 IronMLX 长上下文实测。", PAGES[3:13]),
-    ("api", "Development & API", "开发与 API", "Integrate APIs, build from source, and contribute to IronMLX.", "接入 API、从源码构建与参与 IronMLX 开发。", PAGES[13:25]),
-    ("agents", "Supported agents", "支持的 Agents", "Configure supported agent applications to use local IronMLX inference.", "配置受支持的 Agent 应用，连接 IronMLX 本地推理服务。", PAGES[25:29]),
-    ("inference", "CLI & advanced configuration", "CLI 与高级配置", "Configure CLI serving, acceleration, and optional offline calibration.", "配置 CLI 服务、生成加速与可选的离线性能校准。", PAGES[29:33]),
-    ("maintenance", "Maintenance & troubleshooting", "维护与排障", "Keep the app running and investigate problems.", "维护应用运行，诊断与处理问题。", PAGES[33:39]),
-    ("releases", "Releases", "发布", "Review versions, release channels, and release notes.", "查看版本信息、发布渠道与发布说明。", PAGES[39:44]),
-    ("security", "Security & licensing", "安全与许可", "Understand privacy, access, and model usage boundaries.", "了解隐私、访问权限与模型使用边界。", PAGES[44:]),
+    ("api", "Development & API", "开发与 API", "Integrate APIs, build from source, and contribute to IronMLX.", "接入 API、从源码构建与参与 IronMLX 开发。", PAGES[13:26]),
+    ("agents", "Supported agents", "支持的 Agents", "Configure supported agent applications to use local IronMLX inference.", "配置受支持的 Agent 应用，连接 IronMLX 本地推理服务。", PAGES[26:30]),
+    ("inference", "CLI & advanced configuration", "CLI 与高级配置", "Configure CLI serving, acceleration, and optional offline calibration.", "配置 CLI 服务、生成加速与可选的离线性能校准。", PAGES[30:34]),
+    ("maintenance", "Maintenance & troubleshooting", "维护与排障", "Keep the app running and investigate problems.", "维护应用运行，诊断与处理问题。", PAGES[34:40]),
+    ("releases", "Releases", "发布", "Review versions, release channels, and release notes.", "查看版本信息、发布渠道与发布说明。", PAGES[40:45]),
+    ("security", "Security & licensing", "安全与许可", "Understand privacy, access, and model usage boundaries.", "了解隐私、访问权限与模型使用边界。", PAGES[45:]),
 )
 PAGE_MAP = {entry[0]: entry for entry in PAGES}
 GROUP_MAP = {entry[0]: group for group in GROUPS for entry in group[5]}
@@ -94,7 +96,7 @@ def group_sections(group):
     return sections
 PAGE_PARENT = {filename: "api-reference.md" for filename in (
     "service-api.md", "text-vision-api.md", "text-embeddings.md", "audio-speech-api.md", "audio-transcriptions-api.md",
-    "image-generation-api.md", "laya-systemone-api.md", "openai-decisions-api.md",
+    "audio-file-jobs.md", "audio-separations-api.md", "image-generation-api.md", "laya-systemone-api.md", "openai-decisions-api.md",
 )}
 CHILD_PAGES = {"api-reference.md": tuple(PAGE_MAP[filename] for filename in PAGE_PARENT)}
 

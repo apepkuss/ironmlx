@@ -1954,7 +1954,7 @@ public final class DashboardBridge: NSObject, WKScriptMessageHandler {
                         }
                     )
                     let loadedModels = try await client.fetchLoadedModels()
-                    let setDefault = !besideDFlash2 && !["embedding", "asr", "alignment", "diarization"].contains(capabilities?.runtimeKind ?? "") && Self.shouldSetDefaultWhenLoadingModel(
+                    let setDefault = !besideDFlash2 && !["embedding", "asr", "alignment", "diarization", "audio_separation"].contains(capabilities?.runtimeKind ?? "") && Self.shouldSetDefaultWhenLoadingModel(
                         model,
                         config: config,
                         currentLoadedModelCount: loadedModels.count

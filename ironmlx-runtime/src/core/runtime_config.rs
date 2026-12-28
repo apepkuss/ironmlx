@@ -449,6 +449,13 @@ pub struct EngineModelCapabilities {
 }
 
 impl EngineModelCapabilities {
+    pub fn separation() -> Self {
+        Self {
+            runtime_kind: "audio_separation",
+            ..Self::alignment()
+        }
+    }
+
     pub fn diarization() -> Self {
         Self {
             runtime_kind: "diarization",
@@ -611,7 +618,7 @@ impl EnginePoolConfig {
             validate_engine_model_config(model)?;
             if matches!(
                 model.capabilities.runtime_kind,
-                "embedding" | "asr" | "alignment" | "diarization"
+                "embedding" | "asr" | "alignment" | "diarization" | "audio_separation"
             ) && self.default_model.as_deref() == Some(model.id.as_str())
             {
                 bail!(
@@ -627,17 +634,21 @@ impl EnginePoolConfig {
 pub(crate) fn validate_engine_model_config(model: &EngineModelConfig) -> Result<()> {
     if matches!(
         model.capabilities.runtime_kind,
-        "asr" | "alignment" | "diarization"
+        "asr" | "alignment" | "diarization" | "audio_separation"
     ) {
         if model.load_policy == EngineLoadPolicy::Disabled {
             return Ok(());
         }
-        let role = if model.capabilities.runtime_kind == "diarization" {
+        let role = if model.capabilities.runtime_kind == "audio_separation" {
+            ironmlx_audio::bandit::preflight_model_metadata(&model.path)?.artifact_role
+        } else if model.capabilities.runtime_kind == "diarization" {
             ironmlx_audio::diarization::preflight_model_metadata(&model.path)?.artifact_role
         } else {
             ironmlx_audio::qwen3_asr::preflight_model_metadata(&model.path)?.artifact_role
         };
-        let expected = if role == "diarization" {
+        let expected = if role == "audio_separation" {
+            EngineModelCapabilities::separation()
+        } else if role == "diarization" {
             EngineModelCapabilities::diarization()
         } else if role == "alignment" {
             EngineModelCapabilities::alignment()
@@ -654,7 +665,7 @@ pub(crate) fn validate_engine_model_config(model: &EngineModelConfig) -> Result<
             || model.default_max_output_tokens.is_some()
             || model.sampling_defaults != SamplingDefaults::default()
         {
-            bail!("ASR models do not accept TTS, decision or generation settings");
+            bail!("Audio input models do not accept TTS, decision or generation settings");
         }
         return Ok(());
     }

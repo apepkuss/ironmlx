@@ -109,7 +109,9 @@ public struct ModelImportService: Sendable {
         }
         let discoveredType = ModelConfigDiscovery.commonType(candidates)
         let fileOnly = !hasStandard || manifest?.usesCustomConfiguration == true
-            || ModelConfigDiscovery.isSeparation(discoveredType)
+            || (ModelConfigDiscovery.isSeparation(discoveredType)
+                && !(discoveredType == "bandit_v2" && paths.contains("model.safetensors")
+                    && candidates.first?.config["checkpoint"] as? String == "checkpoint-multi"))
         let ttsProfile = fileOnly ? nil : try TTSModelDownloadProfile.inspect(directory: source, files: remoteFiles)
         let compatibility: ModelMetadataPreflightResult
         var runtimeSupportError: String?

@@ -295,6 +295,7 @@ impl Session {
             model: self.model.clone(),
             input: String::new(),
             ref_audio: None,
+            output: None,
             voice: Some(VoiceSelector::Name(self.voice.clone())),
             response_format: "pcm".into(),
             stream: true,
@@ -311,6 +312,7 @@ impl Session {
             self.pool.clone(),
             self.voices.clone(),
             admit()?,
+            None,
             move || {
                 request.validate_voice()?;
                 Ok(request)

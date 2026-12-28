@@ -242,7 +242,13 @@ impl PrimaryModel {
     fn admits(&self, model: &EngineModelConfig) -> Result<()> {
         let admitted = matches!(
             model.capabilities.runtime_kind,
-            "tts" | "asr" | "alignment" | "diarization" | "embedding" | "decision"
+            "tts"
+                | "asr"
+                | "alignment"
+                | "diarization"
+                | "audio_separation"
+                | "embedding"
+                | "decision"
         ) && model.id != self.id;
         if admitted {
             return Ok(());
@@ -919,6 +925,7 @@ struct EngineSlotRuntimeSnapshot {
 pub enum EngineVariant {
     Asr(super::asr_execution::AsrRuntime),
     Alignment(super::alignment_execution::AlignmentRuntime),
+    Separation(super::separation_execution::SeparationRuntime),
     Diarization(super::diarization_execution::DiarizationRuntime),
     Embedding(super::embedding_execution::EmbeddingRuntime),
     Decision(super::decision_execution::DecisionRuntime),
@@ -1352,9 +1359,26 @@ impl EnginePoolState {
             slot.model.audio.is_some()
                 || matches!(
                     slot.model.capabilities.runtime_kind,
-                    "asr" | "alignment" | "diarization"
+                    "asr" | "alignment" | "diarization" | "audio_separation"
                 )
         }))
+    }
+
+    pub async fn is_separation_model(&self, id: &str) -> Result<bool> {
+        let id = self
+            .inner
+            .registry
+            .lock()
+            .await
+            .resolve_model_id(Some(id))?
+            .to_owned();
+        Ok(self
+            .inner
+            .slots
+            .lock()
+            .await
+            .get(&id)
+            .is_some_and(|slot| slot.model.capabilities.runtime_kind == "audio_separation"))
     }
 
     pub async fn is_diarization_model(&self, id: &str) -> Result<bool> {
@@ -1718,7 +1742,7 @@ impl EnginePoolState {
         if set_default
             && matches!(
                 model.capabilities.runtime_kind,
-                "embedding" | "asr" | "alignment" | "diarization"
+                "embedding" | "asr" | "alignment" | "diarization" | "audio_separation"
             )
         {
             bail!("embedding and ASR models cannot be the default generation model");
@@ -1802,7 +1826,7 @@ impl EnginePoolState {
                     if previous_default.is_none()
                         && matches!(
                             model.capabilities.runtime_kind,
-                            "embedding" | "asr" | "alignment" | "diarization"
+                            "embedding" | "asr" | "alignment" | "diarization" | "audio_separation"
                         )
                     {
                         registry.restore_default_model(None)?;
@@ -1916,7 +1940,7 @@ impl EnginePoolState {
         if set_default
             && matches!(
                 model.capabilities.runtime_kind,
-                "embedding" | "asr" | "alignment" | "diarization"
+                "embedding" | "asr" | "alignment" | "diarization" | "audio_separation"
             )
         {
             bail!("embedding and ASR models cannot be the default generation model");
@@ -2035,6 +2059,7 @@ impl EnginePoolState {
             || self.is_asr_model(requested).await?
             || self.is_alignment_model(requested).await?
             || self.is_diarization_model(requested).await?
+            || self.is_separation_model(requested).await?
         {
             bail!("embedding, ASR and alignment models cannot be the default generation model");
         }
@@ -4303,6 +4328,7 @@ impl EngineVariant {
             | Self::Audio(_)
             | Self::Asr(_)
             | Self::Alignment(_)
+            | Self::Separation(_)
             | Self::Diarization(_)
             | Self::Decision(_)
             | Self::Embedding(_) => return None,
@@ -4338,6 +4364,7 @@ impl EngineVariant {
             | Self::Audio(_)
             | Self::Asr(_)
             | Self::Alignment(_)
+            | Self::Separation(_)
             | Self::Diarization(_)
             | Self::Decision(_)
             | Self::Embedding(_) => Ok(0),
@@ -4348,6 +4375,15 @@ impl EngineVariant {
 
     fn loaded_health(&self) -> LoadedEngineHealth {
         match self {
+            Self::Separation(state) => {
+                let (active_requests, queued_requests) = state.active_and_queued();
+                LoadedEngineHealth::Audio {
+                    scheduler: "serial_separation",
+                    active_requests,
+                    queued_requests,
+                    queue_capacity: super::separation_execution::SEPARATION_QUEUE_CAPACITY,
+                }
+            }
             Self::Diarization(state) => {
                 let (active_requests, queued_requests) = state.active_and_queued();
                 LoadedEngineHealth::Audio {
@@ -4485,6 +4521,7 @@ impl EngineVariant {
             | Self::Audio(_)
             | Self::Asr(_)
             | Self::Alignment(_)
+            | Self::Separation(_)
             | Self::Diarization(_)
             | Self::Decision(_)
             | Self::Embedding(_) => None,
@@ -4511,6 +4548,7 @@ impl EngineVariant {
             Self::Audio(runtime) => runtime.architecture(),
             Self::Asr(_) => "qwen3_asr",
             Self::Alignment(_) => "qwen3_forced_aligner",
+            Self::Separation(_) => "bandit_v2",
             Self::Diarization(_) => "nemotron_diarization",
             Self::Decision(_) => "laya_multilingual_mlx",
             Self::Embedding(_) => "embedding_gemma2",
@@ -4556,6 +4594,7 @@ impl EngineVariant {
             Self::Audio(state) => state.model_weight_bytes(),
             Self::Asr(state) => state.model_weight_bytes(),
             Self::Alignment(state) => state.model_weight_bytes(),
+            Self::Separation(state) => state.model_weight_bytes(),
             Self::Diarization(state) => state.model_weight_bytes(),
             Self::Decision(state) => state.model_weight_bytes(),
             Self::Embedding(state) => state.model_weight_bytes(),
@@ -4566,6 +4605,10 @@ impl EngineVariant {
 
     fn pending_requests(&self) -> usize {
         match self {
+            Self::Separation(state) => {
+                let (active, queued) = state.active_and_queued();
+                active + queued
+            }
             Self::Diarization(state) => {
                 let (active, queued) = state.active_and_queued();
                 active + queued
@@ -4632,6 +4675,7 @@ impl EngineVariant {
             Self::Audio(_) => Default::default(),
             Self::Asr(state) => state.usage(),
             Self::Alignment(state) => state.usage(),
+            Self::Separation(state) => state.usage(),
             Self::Diarization(state) => state.usage(),
             Self::Decision(state) => state.usage(),
             Self::Embedding(state) => state.usage(),
@@ -4681,6 +4725,10 @@ impl EngineVariant {
             Self::MiniCpmV46(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Qwen38FlashNext(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Qwen4Moe(state) => causal(&state.health_collector, &state.runtime_usage),
+            Self::Separation(state) => queue(
+                Box::new(state.queue_counter()),
+                super::separation_execution::SEPARATION_QUEUE_CAPACITY,
+            ),
             Self::Diarization(state) => queue(
                 Box::new(state.queue_counter()),
                 super::diarization_execution::DIARIZATION_QUEUE_CAPACITY,
@@ -4962,6 +5010,11 @@ async fn load_engine_variant(
     };
     #[cfg(test)]
     run_load_section(|| tests::hold_load(&model.path));
+    if model.capabilities.runtime_kind == "audio_separation" {
+        return Ok(EngineVariant::Separation(
+            super::separation_execution::SeparationRuntime::load(model.path.clone()).await?,
+        ));
+    }
     if model.capabilities.runtime_kind == "diarization" {
         return Ok(EngineVariant::Diarization(
             super::diarization_execution::DiarizationRuntime::load(model.path.clone()).await?,

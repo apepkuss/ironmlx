@@ -322,7 +322,7 @@ pub fn build_engine_model_config(
     if model_dir.join("config.json").is_file()
         && matches!(
             read_model_type_if_present(model_dir)?.as_deref(),
-            Some("qwen3_asr" | "nemotron_diarization")
+            Some("qwen3_asr" | "nemotron_diarization" | "bandit_v2")
         )
     {
         if audio.is_some()
@@ -334,21 +334,11 @@ pub fn build_engine_model_config(
             || prompt_lookup.is_some()
             || sampling_defaults_override != SamplingDefaults::default()
         {
-            bail!("ASR models do not accept TTS, decision or generation settings");
+            bail!("Audio input models do not accept TTS, decision or generation settings");
         }
-        let role = if read_model_type(model_dir)? == "nemotron_diarization" {
-            ironmlx_audio::diarization::preflight_model_metadata(model_dir)?.artifact_role
-        } else {
-            ironmlx_audio::qwen3_asr::preflight_model_metadata(model_dir)?.artifact_role
-        };
+        let capabilities = audio_input_capabilities(model_dir)?;
         let mut config = decision_model_config(model_id, model_dir.to_path_buf(), pinned);
-        config.capabilities = if role == "diarization" {
-            EngineModelCapabilities::diarization()
-        } else if role == "alignment" {
-            EngineModelCapabilities::alignment()
-        } else {
-            EngineModelCapabilities::asr()
-        };
+        config.capabilities = capabilities;
         return Ok(EngineModelLoad {
             config,
             warning: None,
@@ -1163,7 +1153,7 @@ pub fn build_engine_model_config_for_pool(
         && model.path.join("config.json").is_file()
         && matches!(
             read_model_type_if_present(&model.path)?.as_deref(),
-            Some("qwen3_asr" | "nemotron_diarization")
+            Some("qwen3_asr" | "nemotron_diarization" | "bandit_v2")
         )
     {
         if model.audio.is_some()
@@ -1173,21 +1163,11 @@ pub fn build_engine_model_config_for_pool(
             || model.mtp_draft_tokens.is_some()
             || model.prompt_lookup.is_some()
         {
-            bail!("ASR models do not accept TTS, decision or generation settings");
+            bail!("Audio input models do not accept TTS, decision or generation settings");
         }
-        let role = if read_model_type(&model.path)? == "nemotron_diarization" {
-            ironmlx_audio::diarization::preflight_model_metadata(&model.path)?.artifact_role
-        } else {
-            ironmlx_audio::qwen3_asr::preflight_model_metadata(&model.path)?.artifact_role
-        };
+        let capabilities = audio_input_capabilities(&model.path)?;
         let mut config = decision_model_config(model.id, model.path, false);
-        config.capabilities = if role == "diarization" {
-            EngineModelCapabilities::diarization()
-        } else if role == "alignment" {
-            EngineModelCapabilities::alignment()
-        } else {
-            EngineModelCapabilities::asr()
-        };
+        config.capabilities = capabilities;
         config.default = model.default;
         config.load_policy = model.load_policy;
         super::runtime_config::validate_engine_model_config(&config)?;
@@ -1435,6 +1415,28 @@ pub fn build_engine_model_config_for_pool(
         sampling_defaults,
         default_max_output_tokens: None,
         capabilities,
+    })
+}
+
+fn audio_input_capabilities(path: &std::path::Path) -> anyhow::Result<EngineModelCapabilities> {
+    Ok(match read_model_type(path)?.as_str() {
+        "bandit_v2" => {
+            ironmlx_audio::bandit::preflight_model_metadata(path)?;
+            EngineModelCapabilities::separation()
+        }
+        "nemotron_diarization" => {
+            ironmlx_audio::diarization::preflight_model_metadata(path)?;
+            EngineModelCapabilities::diarization()
+        }
+        _ => {
+            if ironmlx_audio::qwen3_asr::preflight_model_metadata(path)?.artifact_role
+                == "alignment"
+            {
+                EngineModelCapabilities::alignment()
+            } else {
+                EngineModelCapabilities::asr()
+            }
+        }
     })
 }
 

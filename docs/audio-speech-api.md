@@ -75,7 +75,7 @@ and relative managed filenames. Reference audio is stored separately under `file
 | --- | --- |
 | `GET /v1/audio/voices` | List enabled voices for compatible clients |
 | `GET /admin/api/audio/voices` | List all voices, including disabled profiles |
-| `POST /v1/audio/voices` | Create a voice from `id`, `name`, optional `language`/`enabled`, and Base64 `ref_audio` |
+| `POST /v1/audio/voices` | Create a voice from `id`, `name`, optional `language`/`enabled`, and `ref_audio` |
 | `PATCH /v1/audio/voices/{id}` | Update metadata, enabled state, or replace `ref_audio` |
 | `DELETE /v1/audio/voices/{id}` | Delete the profile and its managed reference file |
 | `GET /v1/audio/voices/{id}/preview` | Return the stored reference recording for playback |
@@ -131,7 +131,9 @@ PCM stream:
 combinations above are supported. Unknown fields, duplicate fields and explicit
 nulls are rejected.
 
-`ref_audio` contains canonical standard Base64 with padding and no whitespace.
+With [Local file references](audio-file-jobs.md), synthesis and voice profile create/update requests can supply `{"file_ref":"voice.wav"}` as `ref_audio`. Complete speech requests accept `"output":"file"` for a JSON manifest. Omit `output` or use `bytes` for existing audio responses.
+
+A string `ref_audio` contains canonical standard Base64 with padding and no whitespace.
 Encode the complete audio file into that string; file paths, URLs and data URLs
 are not accepted. Audio format is identified from decoded bytes. Supported inputs
 are WAV (PCM 16/24/32 or IEEE float32), FLAC and MP3. The entire input file is

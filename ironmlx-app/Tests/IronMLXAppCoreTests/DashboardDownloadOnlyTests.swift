@@ -69,6 +69,14 @@ import WebKit
       const rows = [...document.querySelectorAll('#models-list .ds-model-row')];
       check(rows.length === 2 && rows.every(r => r.textContent.includes('音源分离')), 'audio separation filter');
       check(rows.every(r => r.querySelector('[data-model-primary]').dataset.kind === 'unavailable'), 'storage only');
+      const bandit = {...audio[1], readiness:{status:'ready'}, capabilities:{runtime_kind:'audio_separation'}};
+      onLocalModelsScanned(JSON.stringify([audio[0],bandit]));
+      const action = id => document.querySelector('#models-list [data-model-primary][data-model="' + id + '"]');
+      check(action('htdemucs').dataset.kind === 'unavailable', 'unqualified Demucs stays file-only');
+      check(action('bandit_v2').dataset.kind === 'load', 'qualified Bandit offers loading');
+      check(!document.querySelector('#models-list [data-model-params][data-model="bandit_v2"]'), 'no chat sampling controls');
+      onLocalModelsScanned(JSON.stringify([audio[0],{...bandit,loaded:true}]));
+      check(action('bandit_v2').dataset.kind === 'unload', 'loaded Bandit offers unloading');
       return true;
     })()
     """)

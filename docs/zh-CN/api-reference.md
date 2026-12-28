@@ -11,8 +11,10 @@
 | [服务与管理 API](service-api.md) | 公共访问约定、健康检查、模型发现与管理接口 |
 | [文本与视觉 API](text-vision-api.md) | Responses、Chat Completions、Messages；文本与图片理解、思考、工具、结构化输出 |
 | [Embedding API](text-embeddings.md) | 文本、图片、音频与组合输入；输出维度与编码 |
+| [本机文件引用](audio-file-jobs.md) | 同机音频文件交换、跨设备回退与临时文件清理 |
 | [语音合成 API](audio-speech-api.md) | IndexTTS / Breeze 语音输出、音色设计、声音配置与参考文字稿 |
 | [语音识别与对齐 API](audio-transcriptions-api.md) | 独立转写、强制对齐、时间戳与 SRT/WebVTT 字幕 |
+| [音源分离 API](audio-separations-api.md) | 分离对白、音乐和音效，可选择输出轨道 |
 | [图片生成 API](image-generation-api.md) | 文生图与单图条件编辑 |
 | [System One API](laya-systemone-api.md) | Laya 的选择、评分与真假概率请求 |
 | [OpenAI Decisions API](openai-decisions-api.md) | 通过官方 OpenAI SDK 获取 Laya 的 predicate、choice 与 score 答案 |
@@ -30,11 +32,13 @@
 | `POST` | `/v1/chat/completions` | Chat Completions 推理 | App / EnginePool / CLI; 兼容模型 | [文本与视觉 API](text-vision-api.md#openai-chat-completions) |
 | `POST` | `/v1/messages` | Messages 推理 | App / EnginePool / CLI; 兼容模型 | [文本与视觉 API](text-vision-api.md#anthropic-messages) |
 | `POST` | `/v1/embeddings` | 文本、图片、音频与组合向量 | App / EnginePool; EmbeddingGemma 2 | [Embedding API](text-embeddings.md#调用) |
+| `GET` / `POST` / `DELETE` | `/v1/audio/file-jobs` | 探测、创建及释放本机任务 | App / EnginePool，仅回环地址 | [本机文件引用](audio-file-jobs.md) |
 | `POST` | `/v1/audio/speech` | 语音合成 | App / EnginePool; 音频模型 | [语音合成 API](audio-speech-api.md#请求) |
 | `GET` | `/v1/text-to-speech/{voice_id}/stream-input` | 边写边读；ElevenLabs WebSocket 协议 | App / EnginePool；音频模型 | [语音合成 API](audio-speech-api.md#边写边读) |
 | `POST` | `/v1/audio/transcriptions` | 语音识别；对齐时间戳或 SRT/WebVTT 字幕 | App / EnginePool；ASR 模型 | [语音识别 API](audio-transcriptions-api.md) |
 | `POST` | `/v1/audio/alignments` | 已有文字与音频对齐；JSON 或 SRT/WebVTT（IronMLX 扩展） | App / EnginePool；ForcedAligner 模型 | [独立强制对齐](audio-transcriptions-api.md#独立强制对齐ironmlx-扩展) |
 | `POST` | `/v1/audio/diarizations` | 说话人时间段；JSON、RTTM 或文件 SSE（IronMLX 扩展） | App / EnginePool; Nemotron 3 Diarization | [API](audio-transcriptions-api.md) |
+| `POST` | `/v1/audio/separations` | 音源分离，单轨或多轨输出（IronMLX 扩展） | App / EnginePool · Bandit v2 Multi | [API](audio-separations-api.md) |
 | `GET` | `/v1/realtime` | 实时转写，可选说话人标注及对齐时间戳 | App / EnginePool; ASR WebSocket 会话 | [Realtime](audio-transcriptions-api.md) |
 | `POST` | `/v1/realtime/calls` | 建立 WebRTC 音频及 DataChannel 连接，可选说话人标注 | App / EnginePool；ASR 会话 | [实时 API](audio-transcriptions-api.md) |
 | `POST` | `/v1/realtime/calls/{call_id}/hangup` | 关闭并取消 WebRTC 连接 | App / EnginePool | [实时 API](audio-transcriptions-api.md) |
