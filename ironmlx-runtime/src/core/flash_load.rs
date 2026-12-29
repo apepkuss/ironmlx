@@ -302,7 +302,7 @@ fn device_ceiling(physical: usize, memory: &mlx::memory::MemorySnapshot) -> usiz
 /// What this machine admits to a Flash load whatever else runs now: the
 /// reservation target without the host's share and with nothing occupied.
 /// A choice made against it is the same on every load.
-fn machine_budget(total_limit: Option<usize>) -> usize {
+pub(super) fn machine_budget(total_limit: Option<usize>) -> usize {
     let physical = super::memory_budget::system_total_ram_bytes();
     let governor = super::process_memory::global_process_memory_governor();
     let telemetry = governor.refresh_process();
@@ -463,7 +463,11 @@ impl FlashPlanRequest<'_> {
         self.inspect_under(available, self.weight_limit)
     }
 
-    fn inspect_under(&self, available: usize, weight_limit: Option<usize>) -> Result<FlashPlan> {
+    pub(super) fn inspect_under(
+        &self,
+        available: usize,
+        weight_limit: Option<usize>,
+    ) -> Result<FlashPlan> {
         inspect_offload_on_demand(
             self.active.enabled,
             || ActivePagesConfig::for_memory(self.active.root.join("flash"), available as u64),

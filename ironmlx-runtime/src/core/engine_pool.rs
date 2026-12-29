@@ -2473,6 +2473,78 @@ impl EnginePoolInner {
         loaded
     }
 
+    async fn plan_flash(
+        &self,
+        request: &super::flash_load::FlashPlanRequest<'_>,
+        tracker: &LoadTracker,
+    ) -> Result<super::flash_load::FlashPlan> {
+        #[cfg(test)]
+        if let Some(bytes) = self
+            .test_load_hook()
+            .and_then(|hook| hook.flash_budget_bytes.get().copied())
+        {
+            return request.inspect(bytes.saturating_sub(request.minimum_occupied));
+        }
+        let mut admission = request.admission();
+        loop {
+            match admission.poll() {
+                super::flash_load::AdmissionStep::Done(plan) => return *plan,
+                super::flash_load::AdmissionStep::Wait(delay) => {
+                    tracker.checkpoint()?;
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+
+    /// Optimistic bound for deciding whether eviction is useful. Never use
+    /// this estimate to admit a load; recompute from telemetry after release.
+    async fn budget_after_idle_reclaim(
+        &self,
+        target_id: &str,
+        planned_occupied: usize,
+    ) -> Option<(usize, Option<usize>)> {
+        let mut reclaimable = 0usize;
+        let mut protected_weights = self
+            .primary
+            .as_ref()
+            .map_or(0, |primary| primary.weight_bytes);
+        let slots = self.slots.lock().await.clone();
+        for (id, slot) in slots {
+            if id == target_id {
+                continue;
+            }
+            let state = slot.state.lock().await;
+            if let EngineSlotState::Loaded { engine, .. } = &*state {
+                if slot.can_evict(engine) {
+                    reclaimable = reclaimable.saturating_add(
+                        slot.flash_peak_bytes(engine)
+                            .unwrap_or_else(|| engine.model_weight_bytes()),
+                    );
+                } else {
+                    protected_weights = protected_weights.saturating_add(slot.weight_bytes(engine));
+                }
+            }
+        }
+        if reclaimable == 0 {
+            return None;
+        }
+        let limits = self.runtime.memory_limits;
+        let occupied = planned_occupied.saturating_sub(reclaimable);
+        let budget = super::flash_load::machine_budget(limits.total_memory_limit_bytes);
+        #[cfg(test)]
+        let budget = self
+            .test_load_hook()
+            .and_then(|hook| hook.flash_budget_bytes.get().copied())
+            .unwrap_or(budget);
+        Some((
+            budget.saturating_sub(occupied),
+            limits
+                .model_memory_limit_bytes
+                .map(|n| n.saturating_sub(protected_weights)),
+        ))
+    }
+
     async fn ensure_capacity_for(
         &self,
         model: &EngineModelConfig,
@@ -2483,19 +2555,20 @@ impl EnginePoolInner {
     )> {
         let target_id = model.id.as_str();
         run_load_section(settle_released_memory);
-        let (pool_has_flash, planned_occupied) =
+        let (pool_has_flash, mut planned_occupied) =
             self.planned_memory_envelope_excluding(target_id).await;
         let (model_limit, total_limit) = self.flash_plan_limits(target_id).await;
         // Why no plan was found under the launch's limits; the checks below
         // then refuse by the limit that `flash_plan` exceeds.
         let mut over_limits = None;
-        let flash_plan = if super::flash_load::is_flash(&model.path).unwrap_or(false) {
+        let mut flash_request = None;
+        let mut flash_plan = if super::flash_load::is_flash(&model.path).unwrap_or(false) {
             let cfg = model
                 .scheduler_runtime_profile
                 .as_ref()
                 .context("Flash scheduler profile missing")?
                 .config;
-            let request = super::flash_load::FlashPlanRequest {
+            let mut request = super::flash_load::FlashPlanRequest {
                 path: &model.path,
                 batch: cfg.b_max,
                 cap: cfg.max_cache_cap,
@@ -2507,28 +2580,42 @@ impl EnginePoolInner {
                 active: &self.runtime.active_kv_offload,
                 storage: model.storage(),
             };
-            // A synthetic load can exercise the real planner with a fixed budget
-            // without reserving the plan's GiBs against the test host's Metal limit.
-            #[cfg(test)]
-            if let Some(bytes) = self
-                .test_load_hook()
-                .and_then(|hook| hook.flash_budget_bytes.get().copied())
-            {
-                return Ok((None, Some(request.inspect(bytes)?)));
-            }
-            let mut admission = request.admission();
-            // The load shows as preparing memory while host memory recovers;
-            // a cancel ends the wait.
             let planned = loop {
-                match admission.poll() {
-                    super::flash_load::AdmissionStep::Done(plan) => break *plan,
-                    super::flash_load::AdmissionStep::Wait(delay) => {
-                        tracker.checkpoint()?;
-                        tokio::time::sleep(delay).await;
-                    }
+                tracker.checkpoint()?;
+                let result = self.plan_flash(&request, tracker).await;
+                let Err(error) = &result else { break result };
+                // Planning runs before the governor can reclaim idle engines.
+                // Do not displace a model for malformed weights or a target
+                // that still cannot fit after reclaiming every eligible slot.
+                if !error.is::<ironmlx_lm::core::residency::InsufficientMemory>() {
+                    break result;
                 }
+                let Some((budget, weights)) = self
+                    .budget_after_idle_reclaim(target_id, planned_occupied)
+                    .await
+                else {
+                    break result;
+                };
+                if request.inspect_under(budget, weights).is_err() {
+                    break result;
+                }
+                tracker.checkpoint()?;
+                if !self.evict_lru_idle_engine(target_id).await? {
+                    break result;
+                }
+                // The load gate serializes loads. Each pass removes one slot.
+                (_, planned_occupied) = self.planned_memory_envelope_excluding(target_id).await;
+                request.minimum_occupied = planned_occupied;
+                (request.weight_limit, _) = self.flash_plan_limits(target_id).await;
             };
-            Some(match planned {
+            #[cfg(test)]
+            if self
+                .test_load_hook()
+                .is_some_and(|hook| hook.flash_budget_bytes.get().is_some())
+            {
+                return Ok((None, Some(planned?)));
+            }
+            let plan = match planned {
                 Ok(plan) => plan,
                 // No plan fits under the launch's limits, with request KV on
                 // the SSD or without: the load is refused below by the limit
@@ -2543,13 +2630,15 @@ impl EnginePoolInner {
                     }
                 }
                 Err(error) => return Err(error),
-            })
+            };
+            flash_request = Some(request);
+            Some(plan)
         } else {
             None
         };
         // The model limit counts weights, everything else the whole load. Only
         // a Flash plan knows its request state ahead of time.
-        let (limited_weight_bytes, estimated_bytes) = match &flash_plan {
+        let (mut limited_weight_bytes, mut estimated_bytes) = match &flash_plan {
             Some(plan) => {
                 let planned = PlannedMemory::of(plan);
                 (planned.weight_bytes, planned.peak_bytes)
@@ -2566,13 +2655,26 @@ impl EnginePoolInner {
         let total_in_use = if planned_occupied > 0
             && (over_limits.is_some() || (pool_has_flash && !adaptive))
         {
-            let beside = super::flash_load::memory_beside(planned_occupied)?;
-            if !adaptive && estimated_bytes > beside.machine_room {
-                return Err(ironmlx_lm::core::residency::InsufficientMemory(format!(
-                    "model load `{target_id}` does not fit beside the loaded models: needed={estimated_bytes}, available={}, occupied={}",
-                    beside.machine_room, beside.occupied
-                ))
-                .into());
+            let mut beside = super::flash_load::memory_beside(planned_occupied)?;
+            // Also allow the reverse switch: a fixed-size engine may need
+            // space promised to a previous Flash engine's expert cache.
+            while !adaptive && estimated_bytes > beside.machine_room {
+                tracker.checkpoint()?;
+                let fits = self
+                    .budget_after_idle_reclaim(target_id, planned_occupied)
+                    .await
+                    .is_some_and(|(room, weights)| {
+                        estimated_bytes <= room
+                            && weights.is_none_or(|limit| estimated_bytes <= limit)
+                    });
+                if !fits || !self.evict_lru_idle_engine(target_id).await? {
+                    return Err(ironmlx_lm::core::residency::InsufficientMemory(format!(
+                        "model load `{target_id}` does not fit beside the loaded models: needed={estimated_bytes}, available={}, occupied={}",
+                        beside.machine_room, beside.occupied
+                    )).into());
+                }
+                (_, planned_occupied) = self.planned_memory_envelope_excluding(target_id).await;
+                beside = super::flash_load::memory_beside(planned_occupied)?;
             }
             beside.occupied
         } else {
@@ -2616,7 +2718,7 @@ impl EnginePoolInner {
         }
         let governor = global_process_memory_governor();
         let first_snapshot = governor.sample_process();
-        let first_reservation = if first_snapshot.pressure_level == PressureLevel::Normal {
+        let mut first_reservation = if first_snapshot.pressure_level == PressureLevel::Normal {
             governor.try_reserve_model_load(estimated_bytes)
         } else {
             Err(
@@ -2626,6 +2728,34 @@ impl EnginePoolInner {
                 },
             )
         };
+        // An expert cache can fill the budget to the byte. Reserve first on
+        // retry, so inspecting the checkpoint again cannot race the budget.
+        if let (
+            Some(request),
+            Err(super::process_memory::MemoryReservationError::InsufficientHeadroom { .. }),
+        ) = (flash_request, &first_reservation)
+        {
+            tracker.checkpoint()?;
+            if let Some(reservation) = governor.reserve_model_load_up_to(estimated_bytes) {
+                if let Ok(smaller) = request.inspect(reservation.bytes()) {
+                    let planned = PlannedMemory::of(&smaller);
+                    anyhow::ensure!(
+                        planned.peak_bytes <= reservation.bytes(),
+                        "Flash plan exceeds its reservation"
+                    );
+                    tracing::info!(
+                        model = target_id,
+                        original = estimated_bytes,
+                        revised = planned.peak_bytes,
+                        "replanned Flash cache for reservation headroom"
+                    );
+                    first_reservation = Ok(reservation);
+                    limited_weight_bytes = planned.weight_bytes;
+                    estimated_bytes = planned.peak_bytes;
+                    flash_plan = Some(smaller);
+                }
+            }
+        }
         let memory_reservation = match first_reservation {
             Ok(reservation) => Some(reservation),
             Err(first_error) => {
@@ -2863,10 +2993,7 @@ impl EnginePoolInner {
         let mut candidates = Vec::new();
         let slots_snapshot = self.slots.lock().await.clone();
         for (id, slot) in &slots_snapshot {
-            if id == target_id
-                || slot.model.load_policy == EngineLoadPolicy::Preload
-                || slot.is_pinned()
-            {
+            if id == target_id {
                 continue;
             }
             let guard = slot.state.lock().await;
@@ -2878,7 +3005,7 @@ impl EnginePoolInner {
             else {
                 continue;
             };
-            if slot.active_requests.load(Ordering::SeqCst) == 0 && Arc::strong_count(engine) == 1 {
+            if slot.can_evict(engine) {
                 candidates.push(EvictionCandidate {
                     id: id.clone(),
                     last_used_unix_ms: slot.idle_since(*last_used_unix_ms),
@@ -2897,10 +3024,7 @@ impl EnginePoolInner {
         let EngineSlotState::Loaded { engine, .. } = &*guard else {
             return Ok(false);
         };
-        if slot.is_pinned()
-            || slot.active_requests.load(Ordering::SeqCst) != 0
-            || Arc::strong_count(engine) != 1
-        {
+        if !slot.can_evict(engine) {
             return Ok(false);
         }
         tracing::info!(
@@ -2911,20 +3035,24 @@ impl EnginePoolInner {
             pinned = slot.is_pinned(),
             "memory eviction candidate rechecked under slot lock"
         );
-        *guard = EngineSlotState::Unloaded {
-            reason: EngineUnloadReason::Evicted,
-            last_error: None,
-            changed_unix_ms: unix_time_ms(),
-            load_attempts,
-        };
+        let previous = std::mem::replace(
+            &mut *guard,
+            EngineSlotState::Unloaded {
+                reason: EngineUnloadReason::Evicted,
+                last_error: None,
+                changed_unix_ms: unix_time_ms(),
+                load_attempts,
+            },
+        );
         slot.publish_metrics_state(&guard);
-        crate::core::cache::cancel_process_async_prefix_store_model(&evict_id);
+        drop(guard);
+        slot.notify.notify_waiters();
+        release_engine(previous, evict_id.clone()).await;
         tracing::info!(
             "ironmlx EnginePool evicted idle model id={} for target={}",
             evict_id,
             target_id
         );
-        slot.notify.notify_waiters();
         Ok(true)
     }
 }
@@ -2945,6 +3073,13 @@ async fn release_engine(loaded: EngineSlotState, model_id: String) {
 }
 
 impl EngineSlot {
+    fn can_evict(&self, engine: &Arc<EngineVariant>) -> bool {
+        self.model.load_policy != EngineLoadPolicy::Preload
+            && !self.is_pinned()
+            && self.active_requests.load(Ordering::SeqCst) == 0
+            && Arc::strong_count(engine) == 1
+    }
+
     fn planned_memory(&self) -> Option<PlannedMemory> {
         *self
             .planned_memory
@@ -7466,6 +7601,73 @@ mod tests {
                 .register_dynamic_model(fixture.config.clone(), false, None)
                 .await?;
             Ok(fixture)
+        }
+
+        async fn switch_fixture(budget_gib: usize) -> anyhow::Result<Fixture> {
+            let mut fixture = qwen4_fixture(budget_gib).await?;
+            let pool = &fixture.pool;
+            let dir = write_minimal_model_config("qwen3_5");
+            fixture.dirs.push(dir.clone());
+            std::fs::write(dir.join("model.safetensors"), vec![0_u8; 1024])?;
+            pool.register_dynamic_model(
+                model_config("previous", &dir, EngineLoadPolicy::Lazy),
+                false,
+                None,
+            )
+            .await?;
+            pool.load_model("previous").await?;
+            let old = pool.inner.slots.lock().await["previous"].clone();
+            *old.planned_memory.lock().unwrap() = Some(super::super::PlannedMemory {
+                weight_bytes: 4 << 30,
+                peak_bytes: 6 << 30,
+            });
+            Ok(fixture)
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(model_load_governor)]
+        async fn impossible_flash_switch_does_not_evict() -> anyhow::Result<()> {
+            let fixture = switch_fixture(0).await?;
+            assert!(fixture.pool.load_model("alpha").await.is_err());
+            assert!(fixture.pool.is_model_loaded("previous").await);
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(model_load_governor)]
+        async fn flash_switch_replans_only_after_an_idle_engine_is_released() -> anyhow::Result<()>
+        {
+            let fixture = switch_fixture(6).await?;
+            let pool = &fixture.pool;
+            let old = pool.inner.slots.lock().await["previous"].clone();
+            pool.set_model_pinned("previous", true).await?;
+            assert!(pool.load_model("alpha").await.is_err());
+            assert!(old.is_loaded().await);
+            pool.set_model_pinned("previous", false).await?;
+            let lease = pool.resolve_engine(Some("previous")).await?;
+            assert!(pool.load_model("alpha").await.is_err());
+            assert!(old.is_loaded().await);
+            drop(lease);
+            pool.load_model("alpha").await?;
+            assert_eq!(
+                old.health_snapshot().await.unload_reason,
+                Some(EngineUnloadReason::Evicted)
+            );
+            assert!(pool.is_model_loaded("alpha").await);
+            // A fixed-size engine must also be able to return when the
+            // Flash engine is idle but its planned cache occupies all RAM.
+            let flash = pool.inner.slots.lock().await["alpha"].clone();
+            flash
+                .planned_memory
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .peak_bytes = usize::MAX;
+            pool.load_model("previous").await?;
+            assert!(old.is_loaded().await);
+            assert!(!flash.is_loaded().await);
+            Ok(())
         }
 
         #[tokio::test]

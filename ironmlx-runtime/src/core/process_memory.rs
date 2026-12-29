@@ -963,6 +963,28 @@ impl ProcessMemoryGovernor {
         self.reservation_target_for(&self.snapshot())
     }
 
+    /// Reserve the current headroom before replanning an elastic model.
+    /// The ordinary reservation check still applies if telemetry changes
+    /// or another request acquires capacity after this snapshot.
+    pub(super) fn reserve_model_load_up_to(
+        self: &Arc<Self>,
+        maximum: usize,
+    ) -> Option<MemoryReservation> {
+        let snapshot = self.snapshot();
+        if snapshot.pressure_level != PressureLevel::Normal {
+            return None;
+        }
+        let room = self
+            .reservation_target_for(&snapshot)
+            .saturating_sub(snapshot.current_usage_bytes)
+            .saturating_sub(snapshot.reserved_bytes);
+        let bytes = room.min(maximum);
+        if bytes == 0 {
+            return None;
+        }
+        self.try_reserve_model_load(bytes).ok()
+    }
+
     pub fn try_reserve_model_load(
         self: &Arc<Self>,
         bytes: usize,
@@ -2324,6 +2346,28 @@ mod tests {
         governor.update(telemetry(gib(8)));
         governor.update(telemetry(gib(8)));
         assert_eq!(governor.snapshot().pressure_level, PressureLevel::Hard);
+    }
+
+    #[test]
+    fn elastic_load_respects_page_drift_and_competing_reservations() {
+        let governor = Arc::new(ProcessMemoryGovernor::new(config()).unwrap());
+        let snapshot = governor.update(telemetry(gib(4)));
+        let available = governor.reservation_target_for(&snapshot) - snapshot.current_usage_bytes;
+        let other = governor.try_reserve(16384, "other").unwrap();
+        assert!(matches!(
+            governor.try_reserve_model_load(available),
+            Err(MemoryReservationError::InsufficientHeadroom { .. })
+        ));
+        let load = governor.reserve_model_load_up_to(available).unwrap();
+        assert_eq!(load.bytes(), available - other.bytes());
+        assert!(governor.reserve_model_load_up_to(1).is_none());
+        drop(load);
+        assert_eq!(governor.snapshot().reserved_bytes, other.bytes());
+        assert_eq!(governor.snapshot().model_load_reserved_bytes, 0);
+        assert_eq!(
+            governor.reserve_model_load_up_to(1024).unwrap().bytes(),
+            1024
+        );
     }
 
     #[test]
