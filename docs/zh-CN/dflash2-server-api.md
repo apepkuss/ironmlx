@@ -25,7 +25,7 @@ DFlash2 当前通过独立执行路径提供三类入口：
 
 支持文本与图片请求，不支持视频。Target 在首个图片请求时加载视觉编码器；DFlash2 draft
 不能作为普通 base model 加载。Qwen3.8 27B Dense target 必须使用 affine 4-bit 或 affine 8-bit；Qwen3.6 35B A3B
-target 的限制见 [Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)。Flash 使用[独立配方](#qwen38-flash-next)。Qwen4 的单请求组合见 [Qwen4 35B A3B](#qwen4-35b-a3b)。其他量化格式和
+target 的限制见 [Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)。Flash 使用[独立配方](#qwen38-flash-next)。Qwen4 的组合与限制见 [Qwen4 35B A3B](#qwen4-35b-a3b)。其他量化格式和
 非量化 target 不会被 App 标记为 DFlash2 兼容。
 
 ## 启动示例
@@ -147,17 +147,33 @@ M5 tensor-unit affine4 投影与专家 kernel、tiled 预填充 GEMM、符合条
 ## Qwen4 35B A3B
 
 将 `mlx-community/Qwen4-35B-A3B-4bit`（统一 Affine 4-bit，分组大小 64）
-与 `incoai/Qwen4-35B-A3B-DFlash2`（BF16）配对。服务一次处理一个活跃请求，
-使用线性验证，默认块宽为 8。BF16 草稿默认在加载时量化为 affine 4-bit
+与 `incoai/Qwen4-35B-A3B-DFlash2`（BF16）配对。默认块宽为 8。BF16 草稿默认在加载时量化为 affine 4-bit
 （`--dflash2-draft-bits 4`）；`0` 保持 BF16，`8` 会被拒绝。App 提供 4-bit（默认）
-和 BF16。请保持树验证和按位置采样关闭。
+和 BF16。`--dflash2-tree-max-nodes` 大于 0 或启用 `--dflash2-position-keyed-sampling` 时，启动会被拒绝。
 `Qwen4-35B-A3B-oQ4e-mtp` 继续使用内置 MTP，无法与此草稿配对。
 
 ```bash
 ironmlx serve --model /path/to/Qwen4-35B-A3B-4bit \
   --dflash2-model-dir /path/to/Qwen4-35B-A3B-DFlash2 \
-  --dflash2-draft-bits 4 --max-sequences 1
+  --dflash2-draft-bits 4 --max-sequences 4
 ```
+
+`--max-sequences` 设定最多有几个活动请求；上下文很长时，可用内存可能让同时运行的请求更少。
+走 M5 路径且 KV 缓存在内存中时，最多 4 个活动请求合并为一次验证，更多的请求另组一次；其他情况下各活动请求轮流验证。
+新请求在运行中请求的解码步之间加入；长提示词分块读取，块与块之间继续解码。
+
+### N-gram 表
+
+Qwen4 检查点带有一张 n-gram 嵌入表，4-bit 版本约 11.5 GB，oQ4e 版本约 12.8 GB。
+`--ngram-table` 决定它放在哪里，普通、MTP 和 DFlash2 服务都适用：
+
+| 取值 | 行为 |
+| --- | --- |
+| `stream` | 按需从 SSD 上的检查点读取请求用到的行，省下整张表的内存。M5 上速度基本不变 |
+| `resident` | 整张表常驻内存。其他芯片上处理提示词可能更快。如果放不下，本次加载改为从磁盘读取，并在日志中给出警告 |
+
+省略该参数时，走 M5 路径的模型使用 `stream`；其他情况下，表不超过本机内存的五分之一时使用
+`resident`，否则使用 `stream`。在 App 中，模型参数窗口提供同样的选项。
 
 ## Qwen3.8 Flash-Next
 
@@ -201,7 +217,7 @@ DFlash2 server 使用独立 actor，不进入普通 Scheduler、MTP 或 Prompt L
 当 `--max-sequences=1` 时，actor 只推进一个请求；当值大于 1 时，actor 最多维护
 对应数量的活动请求。对 Qwen3.8 target，执行 key 相同的就绪请求会在 Tensor Batch 上限内组成一个
 `B=N` MLX tensor group（Qwen3.6 MoE target 改为 ragged 行合批，见
-[Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)）；超出上限的请求组成后续 group，并由 actor 轮转推进。
+[Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)；[Qwen4](#qwen4-35b-a3b) 在 M5 上合并验证）；超出上限的请求组成后续 group，并由 actor 轮转推进。
 不同约束、采样形态或 cache 状态的请求保持独立；组内接受长度分歧时拆回请求级 cache，
 后续满足条件时可重新建组。`batch>1` 的实际收益仍取决于硬件、请求形态和接受率。
 

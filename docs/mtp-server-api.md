@@ -29,12 +29,14 @@ It also accepts the DSpark drafter shipped inside an Inkling 2 Mini checkpoint t
 For Qwen4 35B A3B oQ4e, enable **MTP acceleration** in the App's model
 settings. For the CLI, pass the same checkpoint directory to `--model`
 and `--mtp-model-dir`. `--mtp-draft-tokens` defaults to 3 and accepts 1 to
-3. With `--max-sequences 1` (the App's concurrent request limit set to 1), the
-M5 profile verifies the drafts together and uses a fixed two drafts per step.
-With a larger limit, each request starts at the configured count and adjusts
-between one and that count from its acceptance rate and verification cost. At
-most four MTP requests decode together; with a limit above 4, the server logs a
-warning at startup and further requests wait in the admission queue. Persistent
+3. On the M5 path with the KV cache in memory, each request uses at most two
+drafts per step, and the requests that decode together are verified in one pass.
+Otherwise, each request starts at the configured count and adjusts it from its
+acceptance rate and verification cost. At most four MTP requests decode
+together; with `--max-sequences` above 4 (the App's concurrent request limit),
+the server logs a warning at startup and further requests wait in the admission
+queue. The [n-gram table option](dflash2-server-api.md#n-gram-table) also
+applies here. Persistent
 prefix reuse also works with Qwen4 MTP: a saved prefix keeps the MTP head's QSA
 history and draft context, so a restored request drafts exactly as if it had
 prefilled the whole prompt.
@@ -51,7 +53,8 @@ prefilled the whole prompt.
 - Server MTP supports eligible greedy requests, including Qwen VL requests
   after vision prefill produces the text-backbone state. An eligible sampled
   request running alone can use exact MTP sampling when the scheduler enters
-  its performance trial or has qualified that request shape. Other sampled
+  its performance trial or has qualified that request shape. With Qwen4,
+  sampled requests can also use it while decoding together. Other sampled
   requests use ordinary decoding.
 - Qwen3-family models can combine `--paged-prefix-cache-dir` with `--mtp-model-dir`; repeated
   eligible text or Qwen VL prompts restore both the main paged prefix cache and

@@ -23,7 +23,7 @@ Recorded validation covers:
 | Target (Flash) | `mlx-community/Qwen3.8-Flash-Next-4bit` |
 | Draft (Flash) | `incoai/Qwen3.8-Flash-Next-DFlash2` (BF16) |
 
-Text and image requests are served; video is not. The target loads its vision encoder on the first image request, and the draft cannot be loaded as a normal base model. Qwen3.8 27B Dense targets must use affine 4-bit or 8-bit; Qwen3.6 35B A3B targets have their own limits, described in [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe). Flash has its own [qualified recipe](#qwen38-flash-next). See [Qwen4 35B A3B](#qwen4-35b-a3b) for the single-request pair. Other quantized or unquantized targets are not marked compatible by the App.
+Text and image requests are served; video is not. The target loads its vision encoder on the first image request, and the draft cannot be loaded as a normal base model. Qwen3.8 27B Dense targets must use affine 4-bit or 8-bit; Qwen3.6 35B A3B targets have their own limits, described in [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe). Flash has its own [qualified recipe](#qwen38-flash-next). Qwen4 has its own [pair and limits](#qwen4-35b-a3b). Other quantized or unquantized targets are not marked compatible by the App.
 
 ## Startup example
 
@@ -101,18 +101,40 @@ The M5 profile (`--m5-dflash2-profile`) uses its own MoE table and never inherit
 ## Qwen4 35B A3B
 
 Pair `mlx-community/Qwen4-35B-A3B-4bit` (uniform affine 4-bit, group size 64)
-with `incoai/Qwen4-35B-A3B-DFlash2` (BF16). The server runs one active request
-at a time with linear verification and a default block size of 8. The BF16
+with `incoai/Qwen4-35B-A3B-DFlash2` (BF16). The default block size is 8. The BF16
 draft is quantized at load to affine 4-bit by default (`--dflash2-draft-bits 4`);
 `0` keeps it in BF16 and `8` is rejected. The App offers 4-bit (default) and
-BF16. Leave tree verification and position-keyed sampling off.
+BF16. `--dflash2-tree-max-nodes` above 0 and `--dflash2-position-keyed-sampling`
+are rejected at startup.
 `Qwen4-35B-A3B-oQ4e-mtp` retains its embedded MTP and cannot use this draft.
 
 ```bash
 ironmlx serve --model /path/to/Qwen4-35B-A3B-4bit \
   --dflash2-model-dir /path/to/Qwen4-35B-A3B-DFlash2 \
-  --dflash2-draft-bits 4 --max-sequences 1
+  --dflash2-draft-bits 4 --max-sequences 4
 ```
+
+`--max-sequences` sets how many requests can be active; available memory can
+lower the number that run together at long contexts. On the M5 path with the
+KV cache in memory, up to four active requests are verified in one pass and
+further ones form another pass. Otherwise each active request is verified in
+turn. A new request joins between the decode steps of the running ones, and a
+long prompt is read in chunks with decode steps in between.
+
+### N-gram table
+
+Qwen4 checkpoints include an n-gram embedding table of about 11.5 GB (4-bit) or
+12.8 GB (oQ4e). `--ngram-table` chooses where it is held, for ordinary, MTP and
+DFlash2 serving alike:
+
+| Value | Behavior |
+| --- | --- |
+| `stream` | Reads the rows a request needs from the checkpoint on SSD, which saves the table's memory. On M5 the speed stays about the same |
+| `resident` | Keeps the table in memory. On other chips this can process prompts faster. If the table does not fit beside the rest of the model, that load streams it and logs a warning |
+
+When the option is omitted, a model on the M5 path uses `stream`. Elsewhere the
+table is `resident` if it takes at most a fifth of the machine's memory, and
+`stream` otherwise. In the App, the same choice is in the model's parameters.
 
 ## Qwen3.8 Flash-Next
 
@@ -159,7 +181,7 @@ is not exposed by the current HTTP image contract.
 ## Execution and concurrency
 
 The separate actor does not use ordinary Scheduler, MTP or Prompt Lookup execution. Each request owns target/draft caches, a sampler and PRNG state.
-With one max sequence, one request advances; larger limits permit that many active requests. For Qwen3.8 27B Dense targets, ready requests with identical execution keys form bounded MLX tensor groups (the Qwen3.6 MoE and Flash targets batch as ragged rows instead; see [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe)). Excess requests form subsequent groups and advance in rotation. Different constraints, sampling shapes or cache states remain separate; differing accepted lengths split caches back into requests, which can regroup later. Benefits depend on hardware, workload and acceptance rate.
+With one max sequence, one request advances; larger limits permit that many active requests. For Qwen3.8 27B Dense targets, ready requests with identical execution keys form bounded MLX tensor groups (the Qwen3.6 MoE and Flash targets batch as ragged rows instead; see [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe). [Qwen4](#qwen4-35b-a3b) shares verification passes on M5). Excess requests form subsequent groups and advance in rotation. Different constraints, sampling shapes or cache states remain separate; differing accepted lengths split caches back into requests, which can regroup later. Benefits depend on hardware, workload and acceptance rate.
 
 The optional tree builds a best-first candidate lattice capped at 15 nodes, batches at most eight root-to-leaf paths into one target verify forward, and commits only the accepted row's transactional cache state. For Qwen3.8 27B Dense it is limited to affine-4, unconstrained B1 execution, and enabling it sets the effective cross-request tensor width to one because its batch lanes are reserved for tree paths. The Qwen3.6 MoE flat tree verifies its nodes in one forward at every qualified bit width. `tree_windows` and `tree_drafted_nodes` expose actual use rather than merely configured eligibility.
 

@@ -1,9 +1,9 @@
-# Known issues and limitations — 0.3.0
+# Known issues and limitations
 
 [简体中文](zh-CN/known-issues.md)
 
 This page lists usage limitations. It is not a record of completed or pending release tests.
-For changes in this release line, see the [0.3.0 release notes](release-notes/0.3.0.md).
+For recent changes, see the [0.8.0 release notes](release-notes/0.8.0.md).
 
 ## Model and API limitations
 
