@@ -86,7 +86,7 @@ Tensor Batch 上限。block size 只读显示，取所选 checkpoint 宽度并�
 `4`；填写正整数时作为高级安全护栏下发。App 帮助信息同步说明该值与全局
 Max Sequences 的最小值关系。
 DFlash2 与 MTP、Prompt Lookup 严格互斥。启用后 target 成为默认且唯一的对话模型，App 重启
-后端并以固定 target/draft actor 提供服务，已加载的语音、向量和决策模型随后在旁边重新加载；禁用或修改 DFlash2 参数同样通过受控重启
+后端并以固定 target/draft actor 提供服务，随后重新加载此前已加载的语音、音源分离、向量和决策模型；禁用或修改 DFlash2 参数同样通过受控重启
 生效。配置校验、启动或恢复失败时，App 恢复此前的配置与模型参数，再重启原执行路径。
 
 `GET /v1/models` 与 `/healthz` 先列出 target，再列出[与它同时运行的模型](#与-target-同时运行的模型)。
@@ -101,7 +101,7 @@ Dashboard 运行态展示 target/draft、block size、draft 精度、TPS、接�
 
 ## 与 target 同时运行的模型
 
-DFlash2 服务可以在同一进程里运行语音合成、语音识别、对齐、说话人分离、向量和决策模型。
+DFlash2 服务可以在同一进程里运行语音合成、语音识别、对齐、说话人分离、音源分离、向量和决策模型。
 加载、卸载、固定和注册使用与普通 App 后端相同的 `/admin/api/models` 路由，推理使用各自原有的接口。
 例如服务在 8080 端口时：
 
@@ -286,10 +286,11 @@ HTTP transport、严格字段校验、错误 envelope 与断连语义见
 
 - MTP；
 - Prompt Lookup；
-- KV quantization；
+- TurboQuant（`turbo3`、`turbo4`、`k3v4`）；
 - 普通 paged KV 前缀缓存；
-- active KV offload；
 - Scheduler profile 与 Scheduler autotune report。
+
+Qwen4 支持 `--kv-quant int8`（默认）和 `--kv-quant bf16`。搭配 DFlash2 时，只有 Flash-Next 接受 `--active-kv-offload`。
 
 独立路径的前缀缓存使用 dense K/V。通过 `--prefix-lru-cache-max-bytes` 设置内存预算；
 可另加 `--paged-prefix-cache-dir`，在独立的 DFlash2 存储中持久化兼容条目，供重启后

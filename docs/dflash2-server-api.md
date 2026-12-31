@@ -60,7 +60,7 @@ The recorded `z-lab/Qwen3.8-27B-DFlash2` checkpoint declares block size 8, so au
 The scanner identifies `DFlash2DraftModel` as an auxiliary artifact. A draft appears in the selector only if it satisfies backend constraints and matches the target's hidden size, vocabulary, context length, layer count, RMS epsilon and RoPE theta. FFN widths are not compared because the draft has its own FFN, and the number of target taps is independent of the draft's depth. Flash's intentional RoPE-theta difference is checked against its author pair contract below. Incomplete or incompatible artifacts are rejected.
 
 Dashboard exposes the DFlash2 switch, compatible draft, draft precision and Tensor Batch limit. Block size is shown read-only: it is the selected checkpoint width capped at Q8, and a value saved by an earlier App version is ignored. Wider explicit blocks remain a CLI option. An empty tensor batch limit uses the backend default of 4. The effective tensor batch width is also bounded by Max Sequences.
-Enabling DFlash2 makes the target the default and only chat model and restarts the backend into the fixed target/draft actor; loaded speech, embedding and decision models load again beside it. Disabling or changing its settings also requires a controlled restart. Validation, startup or recovery failure restores the prior configuration and model parameters, then restarts the previous path.
+Enabling DFlash2 makes the target the default and only chat model and restarts the backend into the fixed target/draft actor; loaded speech, source separation, embedding and decision models load again beside it. Disabling or changing its settings also requires a controlled restart. Validation, startup or recovery failure restores the prior configuration and model parameters, then restarts the previous path.
 
 `GET /v1/models` and `/healthz` list the target first, followed by the [models that run beside it](#models-beside-the-target). Dashboard and menu bar recover target/draft state from health and saved settings without exposing the draft as an ordinary model.
 The loaded DFlash2 target can be pinned from the model list. The DFlash2 server never unloads its target automatically, so the pin is kept in the App configuration without a backend call; when DFlash2 is turned off, the target reloads through the engine pool with the pin and stays exempt from TTL auto-unload and automatic release.
@@ -68,7 +68,7 @@ Dashboard shows target/draft, block size, precision, TPS, acceptance rate, windo
 
 ## Models beside the target
 
-A DFlash2 server also runs speech synthesis, speech recognition, alignment, diarization, embedding and decision models in the same process. Load, unload, pin and register them with the same `/admin/api/models` routes as the ordinary App backend, and call them with their usual inference routes. For example, with the server on port 8080:
+A DFlash2 server also runs speech synthesis, speech recognition, alignment, diarization, source separation, embedding and decision models in the same process. Load, unload, pin and register them with the same `/admin/api/models` routes as the ordinary App backend, and call them with their usual inference routes. For example, with the server on port 8080:
 
 ```bash
 curl -s http://127.0.0.1:8080/admin/api/models/load -H 'Content-Type: application/json' -d '{"model":"tts","model_dir":"/path/to/Breeze-TTS-2-mlx"}'
@@ -234,7 +234,7 @@ See the [Text and vision API](text-vision-api.md) for strict fields, errors and 
 
 ## Incompatible combinations
 
-The path rejects MTP, Prompt Lookup, KV quantization, ordinary paged KV prefix caching, Active KV offload, Scheduler profiles and Scheduler autotune reports. It does not silently switch to another speculative path.
+The path rejects MTP, Prompt Lookup, TurboQuant (`turbo3`, `turbo4`, `k3v4`), ordinary paged KV prefix caching, Scheduler profiles and Scheduler autotune reports. Qwen4 supports `--kv-quant int8` (default) and `--kv-quant bf16`. Only Flash-Next accepts `--active-kv-offload` with DFlash2. It does not silently switch to another speculative path.
 
 Its own prefix cache uses dense K/V. Set `--prefix-lru-cache-max-bytes` for an
 in-memory budget; optionally add `--paged-prefix-cache-dir` to persist compatible
