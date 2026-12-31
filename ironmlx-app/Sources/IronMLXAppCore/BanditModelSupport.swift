@@ -4,10 +4,17 @@ enum BanditModelSupport {
     // Same FP32 checkpoint as the native loader. Check the verified manifest
     // during scans and let the worker hash the actual bytes on every load.
     static let digest = "fd20ca0c9bb2d3358449a4027d2a4fdb1dea79252080673ff5d1eb4c17701c39"
+    static let unsupportedWeightsMessage = "This audio separation checkpoint is not supported by the native audio runtime."
+
+    /// The digest is only computed for a file of the expected size.
+    static func isSupportedWeight(path: String, size: Int64, sha256: @autoclosure () throws -> String?) rethrows -> Bool {
+        guard path == "model.safetensors", size == 148_327_072 else { return false }
+        return try sha256()?.lowercased() == digest
+    }
 
     static func hasSupportedWeights(_ manifest: ModelSnapshotManifest) -> Bool {
         !manifest.usesCustomConfiguration && manifest.files.contains {
-            $0.path == "model.safetensors" && $0.size == 148_327_072 && $0.sha256.lowercased() == digest
+            isSupportedWeight(path: $0.path, size: $0.size, sha256: $0.sha256)
         }
     }
 

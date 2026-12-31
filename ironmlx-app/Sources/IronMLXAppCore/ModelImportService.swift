@@ -122,7 +122,16 @@ public struct ModelImportService: Sendable {
             compatibility = ttsProfile.compatibility
         } else {
             do {
-                compatibility = try await preflight.validate(metadataDirectory: source)
+                let accepted = try await preflight.validate(metadataDirectory: source)
+                // The configuration does not identify the weights. Say so
+                // here instead of rejecting the model after copying it.
+                if accepted.modelType == "bandit_v2", try !files.contains(where: {
+                    try BanditModelSupport.isSupportedWeight(path: $0.path, size: $0.identity.size,
+                                                             sha256: ModelSnapshotVerifier.sha256(of: $0.url))
+                }) {
+                    runtimeSupportError = BanditModelSupport.unsupportedWeightsMessage
+                }
+                compatibility = accepted
             } catch {
                 guard (error as? ModelMetadataPreflightError)?.isModelRejection == true else { throw error }
                 let data = try Data(contentsOf: source.appendingPathComponent("config.json"))

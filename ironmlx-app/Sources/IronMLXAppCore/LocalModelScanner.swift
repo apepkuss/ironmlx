@@ -1616,7 +1616,7 @@ public struct LocalModelScanner: Sendable {
         case "reranker":
             return "Reranker models are detected for metadata display, but ironmlx-app serving currently loads LLM/VLM generation models only."
         case "audio_separation":
-            return "This audio separation checkpoint is not supported by the native audio runtime."
+            return BanditModelSupport.unsupportedWeightsMessage
         case "diarization":
             return "This diarization checkpoint profile is not supported by the native audio runtime."
         case "alignment":

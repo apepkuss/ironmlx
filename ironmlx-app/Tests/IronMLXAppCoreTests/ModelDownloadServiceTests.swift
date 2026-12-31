@@ -825,6 +825,32 @@ func nemotronDiarizationDownloadOnlyDoesNotRequireTextTokenizer(corruptWeights: 
     #expect(model.readiness?.isLoadable == true)
 }
 
+@Test func banditWithOtherWeightsIsReportedBeforeTheWeightsAreFetched() async throws {
+    struct BanditPreflight: ModelMetadataPreflighting {
+        func validate(metadataDirectory _: URL) async throws -> ModelMetadataPreflightResult {
+            ModelMetadataPreflightResult(modelType: "bandit_v2", artifactRole: "audio_separation")
+        }
+    }
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let repoID = "org/other-bandit-weights"
+    let client = FakeModelDownloadHTTPClient()
+    configureDownloadOnlyFixture(client, repoID: repoID, tokenizer: false,
+        config: Data(#"{"model_type":"bandit_v2","checkpoint":"checkpoint-multi","stems":["speech","music","sfx"]}"#.utf8))
+    let service = ModelDownloadService(rootURL: root, httpClient: client, metadataPreflight: BanditPreflight(),
+        fileDownloader: ResumableFileDownloader(httpClient: client), telemetryLogger: { _ in })
+    #expect(!(await service.downloadHuggingFace(repoID: repoID, token: nil)).success)
+    let rejected = try #require(await service.downloadStatuses().first)
+    #expect(rejected.errorCode == "unsupported_model_metadata")
+    #expect(rejected.canContinueDownload == true)
+    #expect(client.streamRequests.isEmpty)
+    #expect(await service.resumeDownload(provider: .huggingFace, repoID: repoID, downloadOnly: true).success)
+    try await waitForDownloadCondition { await service.downloadStatuses().first?.status == "completed" }
+    let model = try #require(LocalModelScanner(rootURL: root).model(for: repoID))
+    #expect(model.type == "audio_separation")
+    #expect(model.readiness?.reasonCode == "download_only_model")
+}
+
 @Test func downloadOnlyDFlash2DraftCompletesWithoutItsOwnTokenizer() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

@@ -1815,7 +1815,13 @@ public actor ModelDownloadService {
                 } else if let ttsProfile {
                     compatibility = ttsProfile.compatibility
                 } else {
-                    compatibility = try await metadataPreflight.validate(metadataDirectory: staging)
+                    let accepted = try await metadataPreflight.validate(metadataDirectory: staging)
+                    if accepted.modelType == "bandit_v2", !weights.contains(where: {
+                        BanditModelSupport.isSupportedWeight(path: $0.path, size: $0.size, sha256: $0.sha256)
+                    }) {
+                        throw ModelMetadataPreflightError.rejected(BanditModelSupport.unsupportedWeightsMessage)
+                    }
+                    compatibility = accepted
                 }
             } catch {
                 guard (error as? ModelMetadataPreflightError)?.isModelRejection == true else {

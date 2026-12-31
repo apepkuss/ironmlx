@@ -300,6 +300,29 @@ func separationImportsKeepUpstreamNamesAndStayFileOnly(configPath: String) async
     #expect(throws: ModelSnapshotVerificationError.self) { try ModelSnapshotVerifier().verify(snapshot: snapshot) }
 }
 
+// The configuration alone cannot tell a supported Bandit checkpoint from other
+// weights, so the preview has to say so before anything is copied.
+@Test func banditImportWithOtherWeightsAsksFirstAndStaysFileOnly() async throws {
+    struct BanditPreflight: ModelMetadataPreflighting {
+        func validate(metadataDirectory _: URL) async throws -> ModelMetadataPreflightResult {
+            ModelMetadataPreflightResult(modelType: "bandit_v2", artifactRole: "audio_separation")
+        }
+    }
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = try writeImportSource(in: root, config: #"{"model_type":"bandit_v2","checkpoint":"checkpoint-multi","stems":["speech","music","sfx"]}"#)
+    let managed = root.appendingPathComponent("managed")
+    let service = ModelImportService(rootURL: managed, preflight: BanditPreflight())
+    let preview = try await service.inspect(source)
+    #expect(preview.downloadOnly)
+    let result = try await service.importModel(preview, allowUnsupported: true)
+    #expect(try service.interruptedImports().isEmpty)
+    let row = try #require(LocalModelScanner(rootURL: managed).scan().first)
+    #expect(row.id == result.repoID)
+    #expect(row.type == "audio_separation")
+    #expect(row.readiness?.reasonCode == "download_only_model")
+}
+
 @Test func importDoesNotTreatAuxiliaryConfigOrUnrelatedWeightsAsAModel() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
