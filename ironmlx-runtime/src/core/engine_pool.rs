@@ -2556,18 +2556,39 @@ impl EnginePoolInner {
         }
         let limits = self.runtime.memory_limits;
         let occupied = planned_occupied.saturating_sub(reclaimable);
-        let budget = super::flash_load::machine_budget(limits.total_memory_limit_bytes);
-        #[cfg(test)]
-        let budget = self
-            .test_load_hook()
-            .and_then(|hook| hook.flash_budget_bytes.get().copied())
-            .unwrap_or(budget);
         Some((
-            budget.saturating_sub(occupied),
+            self.machine_budget().saturating_sub(occupied),
             limits
                 .model_memory_limit_bytes
                 .map(|n| n.saturating_sub(protected_weights)),
         ))
+    }
+
+    /// What this machine and the launch's total limit admit with nothing
+    /// occupied.
+    fn machine_budget(&self) -> usize {
+        #[cfg(test)]
+        if let Some(bytes) = self
+            .test_load_hook()
+            .and_then(|hook| hook.flash_budget_bytes.get().copied())
+        {
+            return bytes;
+        }
+        super::flash_load::machine_budget(self.runtime.memory_limits.total_memory_limit_bytes)
+    }
+
+    fn memory_beside(&self, planned_occupied: usize) -> Result<super::flash_load::MemoryBeside> {
+        #[cfg(test)]
+        if let Some(machine_room) = self
+            .test_load_hook()
+            .and_then(|hook| hook.machine_rooms.lock().unwrap().pop_front())
+        {
+            return Ok(super::flash_load::MemoryBeside {
+                occupied: planned_occupied,
+                machine_room,
+            });
+        }
+        super::flash_load::memory_beside(planned_occupied)
     }
 
     async fn ensure_capacity_for(
@@ -2675,12 +2696,14 @@ impl EnginePoolInner {
         };
         let limits = &self.runtime.memory_limits;
         let adaptive = flash_plan.is_some();
+        // Set once an idle engine was unloaded for this fixed-size load.
+        let mut recovery: Option<super::flash_load::RecoveryWait> = None;
         // What a refused Flash load is up against: it could run in less, so
         // what the others hold is part of the reason.
         let total_in_use = if planned_occupied > 0
             && (over_limits.is_some() || (pool_has_flash && !adaptive))
         {
-            let mut beside = super::flash_load::memory_beside(planned_occupied)?;
+            let mut beside = self.memory_beside(planned_occupied)?;
             // Also allow the reverse switch: a fixed-size engine may need
             // space promised to a previous Flash engine's expert cache, on
             // the machine or under the launch's limits.
@@ -2701,6 +2724,28 @@ impl EnginePoolInner {
                         break;
                     }
                     tracker.checkpoint()?;
+                    // The system takes a second or so to take back what an
+                    // unloaded engine held. While that would be enough, wait
+                    // for it instead of refusing or unloading another engine.
+                    if let Some(wait) = recovery.as_mut().filter(|_| !over_weights) {
+                        let room = beside.machine_room.min(
+                            limits
+                                .total_memory_limit_bytes
+                                .unwrap_or(usize::MAX)
+                                .saturating_sub(beside.occupied),
+                        );
+                        if estimated_bytes <= self.machine_budget().saturating_sub(planned_occupied)
+                            && wait.observe(
+                                room,
+                                super::flash_load::ADMISSION_PATIENCE_REJECTED,
+                                std::time::Instant::now(),
+                            ) == super::flash_load::WaitVerdict::Continue
+                        {
+                            tokio::time::sleep(super::flash_load::ADMISSION_POLL).await;
+                            beside = self.memory_beside(planned_occupied)?;
+                            continue;
+                        }
+                    }
                     let fits = self
                         .budget_after_idle_reclaim(target_id, planned_occupied)
                         .await
@@ -2719,7 +2764,11 @@ impl EnginePoolInner {
                     )).into());
                     }
                     (_, planned_occupied) = self.planned_memory_envelope_excluding(target_id).await;
-                    beside = super::flash_load::memory_beside(planned_occupied)?;
+                    beside = self.memory_beside(planned_occupied)?;
+                    recovery = Some(super::flash_load::RecoveryWait::new(
+                        0,
+                        std::time::Instant::now(),
+                    ));
                 }
             }
             beside.occupied
@@ -2837,7 +2886,7 @@ impl EnginePoolInner {
                         "hot prefix cache made room for a model load"
                     );
                 }
-                let _ = self.evict_lru_idle_engine(target_id).await?;
+                let evicted = self.evict_lru_idle_engine(target_id).await?;
                 let retry_snapshot = governor.refresh_process();
                 if retry_snapshot.pressure_level != PressureLevel::Normal {
                     bail!(
@@ -2850,7 +2899,10 @@ impl EnginePoolInner {
                         .effective_ceiling_bytes
                         .saturating_sub(snapshot.current_usage_bytes)
                 };
-                let mut wait = flash_plan.is_some().then(|| {
+                // A just-unloaded engine's footprint keeps falling for a
+                // moment after its buffers are released.
+                let waits = flash_plan.is_some() || evicted || recovery.is_some();
+                let mut wait = waits.then(|| {
                     super::flash_load::RecoveryWait::new(
                         room(&retry_snapshot),
                         std::time::Instant::now(),
@@ -2861,14 +2913,12 @@ impl EnginePoolInner {
                         Ok(reservation) => break Some(reservation),
                         Err(error) => error,
                     };
-                    // A just-unloaded Flash model's footprint keeps falling for
-                    // a moment after its buffers are released.
                     let Some(wait) = wait.as_mut() else {
                         bail!(
                             "process memory governor rejected model load `{target_id}` after one reclaim retry: first={first_error}; retry={retry_error}"
                         )
                     };
-                    tracing::debug!(%retry_error, "Flash load waiting for its memory reservation");
+                    tracing::debug!(%retry_error, "model load waiting for its memory reservation");
                     tracker.checkpoint()?;
                     tokio::time::sleep(super::flash_load::ADMISSION_POLL).await;
                     let snapshot = governor.refresh_process();
@@ -6026,6 +6076,10 @@ pub enum TestLoadPause {
 pub struct TestLoadHook {
     #[cfg(test)]
     flash_budget_bytes: std::sync::OnceLock<usize>,
+    /// Machine room to report to the next loads beside a Flash engine, one
+    /// sample after another; real samples follow once they are used up.
+    #[cfg(test)]
+    machine_rooms: std::sync::Mutex<std::collections::VecDeque<usize>>,
     pause_at: std::sync::Mutex<Option<TestLoadPause>>,
     reached_sender: tokio::sync::mpsc::UnboundedSender<TestLoadPause>,
     reached: Mutex<tokio::sync::mpsc::UnboundedReceiver<TestLoadPause>>,
@@ -6042,6 +6096,8 @@ impl TestLoadHook {
         Self {
             #[cfg(test)]
             flash_budget_bytes: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            machine_rooms: Default::default(),
             pause_at: std::sync::Mutex::new(None),
             reached_sender,
             reached: Mutex::new(reached),
@@ -7767,6 +7823,23 @@ mod tests {
             pool.load_model("previous").await?;
             assert!(old.is_loaded().await);
             assert!(!flash.is_loaded().await);
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(model_load_governor)]
+        async fn a_switch_back_from_flash_waits_for_the_released_memory() -> anyhow::Result<()> {
+            let fixture = switch_fixture(6).await?;
+            let pool = &fixture.pool;
+            pool.load_model("alpha").await?;
+            let flash = pool.inner.slots.lock().await["alpha"].clone();
+            // Too little beside the Flash engine, and still too little in the
+            // first samples after its release.
+            *fixture.hook.machine_rooms.lock().unwrap() = [0, 0, 512, 1 << 30].into();
+            pool.load_model("previous").await?;
+            assert!(pool.is_model_loaded("previous").await);
+            assert!(!flash.is_loaded().await);
+            assert!(fixture.hook.machine_rooms.lock().unwrap().is_empty());
             Ok(())
         }
 
