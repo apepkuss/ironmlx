@@ -479,6 +479,38 @@ impl DFlash2TargetCacheCost {
     }
 }
 
+thread_local! {
+    static CHUNK_WAIT_LEFT_TO_CALLER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// While this lives, a prefill chunk's forward on this thread may return with
+/// its last work submitted and not yet finished. Whoever holds it evaluates
+/// what it keeps of the chunk before reading it, takes no boundary of the
+/// chunk meanwhile, and has nothing else waiting for the GPU's time. A target
+/// that waits all the same is correct.
+pub struct ChunkWaitLeftToCaller(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl ChunkWaitLeftToCaller {
+    pub fn enter() -> Self {
+        Self(
+            CHUNK_WAIT_LEFT_TO_CALLER.with(|flag| flag.replace(true)),
+            std::marker::PhantomData,
+        )
+    }
+
+    /// Whether the forward under way may leave its wait to its caller.
+    pub fn held() -> bool {
+        CHUNK_WAIT_LEFT_TO_CALLER.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for ChunkWaitLeftToCaller {
+    fn drop(&mut self) {
+        CHUNK_WAIT_LEFT_TO_CALLER.with(|flag| flag.set(self.0));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DFlash2TargetForwardMode {
     /// Prompt ingestion; no speculative verify routing is active. Nothing
@@ -618,6 +650,19 @@ pub trait DFlash2Target: crate::core::Model {
         _target: StreamOrDevice,
     ) -> Result<Option<DFlash2VerifyStart>> {
         Ok(None)
+    }
+
+    /// [`Self::dflash2_start_verify_on`] for the windows (`ids`, `parents`
+    /// and `cache`) of requests whose verify may share a pass.
+    fn dflash2_start_shared_verify_on(
+        &self,
+        windows: &[(&Array, &Array, &[LayerCache])],
+        target: StreamOrDevice,
+    ) -> Result<Vec<Option<DFlash2VerifyStart>>> {
+        windows
+            .iter()
+            .map(|(ids, parents, cache)| self.dflash2_start_verify_on(ids, parents, cache, target))
+            .collect()
     }
 
     /// [`Self::dflash2_forward_target_on`] for the first tokens of a started

@@ -441,10 +441,12 @@ impl Default for MemoryGovernorConfig {
 /// long-prefill attention score buffers (3.2 GB at 32K) can be reused between
 /// layers, or lowered (not below the 512 MiB cold ceiling) to cut resident
 /// memory. Pressure levels, headroom and the ratio budget still apply.
+/// Without the variable and a profile value, a model family outside the
+/// profile may carry its own ceiling.
 fn experimental_mlx_cache_max_bytes() -> Option<usize> {
     static VALUE: OnceLock<Option<usize>> = OnceLock::new();
     *VALUE.get_or_init(|| {
-        let mib = ironmlx_core::m5_profile::setting(
+        let mib = ironmlx_core::m5_profile::setting_or_family_default(
             ironmlx_core::m5_profile::settings::MLX_CACHE_MAX_MIB,
         )?
         .parse::<usize>()

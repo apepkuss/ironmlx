@@ -1,6 +1,6 @@
 // The total of qwen4_m5_tensor_down.metal's PARTS sums in input order, and the
 // activations of its low-rank outputs and injection gates.
-const int n = thread_position_in_grid.x * 4, row = thread_position_in_grid.y;
+const int M = sums_shape[1], n = thread_position_in_grid.x * 4, row = thread_position_in_grid.y;
 const device float *from = sums + row * NPAD + n;
 float4 total = *reinterpret_cast<const device float4 *>(from);
 for (int run = 1; run < PARTS; ++run)

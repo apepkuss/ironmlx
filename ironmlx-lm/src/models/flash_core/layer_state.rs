@@ -7,7 +7,7 @@ use super::{
 };
 use crate::core::cache::{gated_delta::GatedDeltaCacheSnapshot, GatedDeltaCache};
 use anyhow::{ensure, Result};
-use mlx::Array;
+use mlx::{Array, StreamOrDevice};
 use std::sync::Arc;
 
 // Kept inline as before the split: boxing the QSA state would add an
@@ -116,6 +116,19 @@ enum LayerRollback {
 impl FlashCache {
     pub(crate) fn rollback_point(&self) -> FlashRollback {
         self.rollback_point_for(false)
+    }
+
+    /// Moves every layer's resident prefix back into its histories, as a
+    /// forward that only appends would itself. Done before that forward's
+    /// rollback point, the point holds no history ([`QsaState::rollback_point_for`])
+    /// and the forward's appends run in place.
+    pub(crate) fn thaw_resident_on(&mut self, target: StreamOrDevice) -> Result<()> {
+        for state in &mut self.layers {
+            if let LayerState::Sparse(state) = state {
+                state.thaw_resident_on(target)?;
+            }
+        }
+        Ok(())
     }
 
     /// See [`QsaState::rollback_point_for`].

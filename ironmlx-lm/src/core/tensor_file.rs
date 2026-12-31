@@ -8,7 +8,10 @@ use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, OnceLock,
+};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -337,6 +340,52 @@ pub struct ModelTensorFiles {
     tensors: BTreeMap<String, Arc<TensorFile>>,
 }
 
+/// The dimension-zero rows of one tensor. The caller validates the sources
+/// around its reads.
+pub(crate) struct RowColumn {
+    file: Arc<TensorFile>,
+    offset: u64,
+    stride: u64,
+    rows: u64,
+}
+
+impl RowColumn {
+    /// Reads every row once so that the system's file cache holds the pages,
+    /// a block at a time until `stop`. The pages belong to no process, and
+    /// macOS takes them back when it needs the memory.
+    pub(crate) fn fill_file_cache(&self, block: &mut [u8], stop: &AtomicBool) -> Result<()> {
+        if !self.file.cached {
+            return Ok(());
+        }
+        let end = self.offset + self.rows * self.stride;
+        let mut at = self.offset;
+        while at < end && !stop.load(Ordering::Relaxed) {
+            let bytes = usize::try_from(end - at)
+                .unwrap_or(usize::MAX)
+                .min(block.len());
+            self.file.file.read_exact_at(&mut block[..bytes], at)?;
+            at += bytes as u64;
+        }
+        Ok(())
+    }
+
+    /// Whether reads go through the system's file cache.
+    pub(crate) fn cached(&self) -> bool {
+        self.file.cached
+    }
+
+    pub(crate) fn read_into(&self, row: u64, into: &mut [u8]) -> Result<()> {
+        ensure!(
+            row < self.rows && into.len() as u64 == self.stride,
+            "invalid tensor row read"
+        );
+        self.file
+            .file
+            .read_exact_at(into, self.offset + row * self.stride)?;
+        Ok(())
+    }
+}
+
 impl ModelTensorFiles {
     pub fn validate_sources(&self) -> Result<()> {
         for file in &self.sources {
@@ -422,6 +471,23 @@ impl ModelTensorFiles {
         self.tensors
             .iter()
             .map(|(name, file)| (name.as_str(), &file.tensors[name]))
+    }
+
+    /// Where one tensor's dimension-zero rows lie, for many single-row reads.
+    pub(crate) fn row_column(&self, name: &str) -> Result<RowColumn> {
+        let file = self.tensors.get(name).context("missing tensor")?;
+        let rows = *file.tensors[name].shape.first().context("scalar tensor")?;
+        let (offset, bytes) = file.row_range(name, 0, rows.min(1))?;
+        ensure!(bytes > 0, "tensor {name} has no rows");
+        Ok(RowColumn {
+            offset: file
+                .payload
+                .checked_add(offset)
+                .context("file offset overflow")?,
+            stride: bytes,
+            rows,
+            file: Arc::clone(file),
+        })
     }
 
     pub fn read_rows(

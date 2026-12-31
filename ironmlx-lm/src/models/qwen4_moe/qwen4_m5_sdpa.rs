@@ -177,9 +177,6 @@ pub(super) const WINDOW_PARTIALS: i32 = 128;
 /// Classes of positions (block % 32) a window sums packed keys in.
 const PACKED_CLASSES: i32 = 32;
 
-/// Longest history a prefill chunk reads from a BF16 copy of its packed rows.
-pub(super) const PACKED_COPY: i32 = 65536;
-
 /// Longest frozen history whose windows attend on the tensor units. Past it
 /// the pages a row selects lie too far apart for products over whole runs.
 const TENSOR_HISTORY: i32 = 8192;
@@ -190,6 +187,15 @@ pub(super) fn reads_packed_in_place(rows: i32) -> bool {
     rows > TENSOR_HISTORY
 }
 const TENSOR_HEADER: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
+
+/// Rows that fill the units' tiles and share a read of the history.
+const PAIR: i32 = 2;
+/// Where a request's histories lie, for the kernels of its own window.
+const LONE: &str = include_str!("qwen4_m5_window_lone.metal");
+/// The key or value row a thread of the tails kernel copies.
+const TAILS_AT: &str =
+    "const int c = thread_position_in_grid.x * 4, n = thread_position_in_grid.y;\n\
+     const int slot = n % 64, kv = n / 64 % 2, which = n / 128;\n";
 
 fn built<'a>(
     slot: &'a OnceLock<MetalKernel>,
@@ -337,6 +343,11 @@ pub(super) fn window_on(
         };
         let held = Shape::from([seq * runs + 1, 2, 64, d]);
         static TAILS: OnceLock<MetalKernel> = OnceLock::new();
+        let source = format!(
+            "constexpr int D = 256;\nconstexpr int request = 0, first = 0;\n{TAILS_AT}\
+             const int total = window_k_shape[2];\n{LONE}{}",
+            include_str!("qwen4_m5_window_tails.metal")
+        );
         let mut own = built(
             &TAILS,
             "ironmlx_qwen4_m5_window_tails",
@@ -346,7 +357,7 @@ pub(super) fn window_on(
             ],
             &["keys", "values"],
             "",
-            include_str!("qwen4_m5_window_tails.metal"),
+            &source,
         )?
         .dispatch_builder()
         .inputs(&[
@@ -354,16 +365,20 @@ pub(super) fn window_on(
         ])
         .output_shapes(&[held.clone(), held])
         .output_dtypes(&[Dtype::Bfloat16; 2])
-        .template_int("ROWS", seq)
         .template_int("RUNS", runs)
         .grid(d / 4, 128 * (seq * runs + 1), 1)
         .threadgroup(d / 4, 2, 1)
         .stream(target)
         .dispatch()?;
         let (own_k, own_v) = (own.take_at(0)?, own.take_at(0)?);
-        // Two rows fill the units' tiles and share a read of the history.
-        const PAIR: i32 = 2;
         static ROWS: OnceLock<MetalKernel> = OnceLock::new();
+        let source = format!(
+            "constexpr int D = 256, request = 0;\n\
+             const int kv = threadgroup_position_in_grid.z;\n\
+             const int first = threadgroup_position_in_grid.y * ROWS;\n\
+             const int count = min(ROWS, int(queries_shape[2]) - first);\n{LONE}{}",
+            include_str!("qwen4_m5_window_rows.metal")
+        );
         built(
             &ROWS,
             "ironmlx_qwen4_m5_window_rows",
@@ -373,7 +388,7 @@ pub(super) fn window_on(
             ],
             &["partials", "sums"],
             TENSOR_HEADER,
-            include_str!("qwen4_m5_window_rows.metal"),
+            &source,
         )?
         .dispatch_builder()
         .inputs(&[
@@ -452,8 +467,22 @@ pub(super) fn window_on(
         .stream(target)
         .dispatch()?
     };
-    static JOIN: OnceLock<MetalKernel> = OnceLock::new();
     let (partials, sums) = (parts.take_at(0)?, parts.take_at(0)?);
+    joined_on(&partials, &sums, gate, target)
+}
+
+/// The classes of each row and head added up, under the output gate.
+fn joined_on(
+    partials: &Array,
+    sums: &Array,
+    gate: &Array,
+    target: StreamOrDevice,
+) -> Result<Array> {
+    let shape = partials.shape();
+    let &[seq, heads, classes, d] = shape.as_slice() else {
+        anyhow::bail!("window attention classes layout");
+    };
+    static JOIN: OnceLock<MetalKernel> = OnceLock::new();
     let mut out = built(
         &JOIN,
         "ironmlx_qwen4_m5_window_join",
@@ -463,7 +492,7 @@ pub(super) fn window_on(
         include_str!("qwen4_m5_window_join.metal"),
     )?
     .dispatch_builder()
-    .inputs(&[&partials, &sums, gate])
+    .inputs(&[partials, sums, gate])
     .output_shapes(&[Shape::from([1, seq, heads * d])])
     .output_dtypes(&[Dtype::Bfloat16])
     .template_int("CLASSES", classes)
@@ -472,6 +501,203 @@ pub(super) fn window_on(
     .stream(target)
     .dispatch()?;
     Ok(out.take_at(0)?)
+}
+
+/// One request's part of a window several share.
+pub(super) struct SharedLane<'a> {
+    /// Packed keys and values before `base`: the frozen ones, or all.
+    pub prefix: (Array, Array),
+    /// Those since the frozen ones.
+    pub tail: Option<(Array, Array)>,
+    pub base: i32,
+    pub tree: &'a super::window_tree::WindowTree,
+}
+
+/// Whether [`shared_windows_on`] takes these requests.
+pub(super) fn shares_windows(lanes: &[SharedLane<'_>]) -> bool {
+    (2..=4).contains(&lanes.len())
+        && lanes.iter().all(|lane| {
+            kv_pack::is_packed(&lane.prefix.0) && lane.prefix.0.shape_at(2) <= TENSOR_HISTORY
+        })
+}
+
+/// [`window_on`] for the windows of two to four requests at once, `q`,
+/// `gate`, `flags` and `window`, what the rows' keys and values read back as,
+/// holding their rows in turn. Each request's rows read its own history, and
+/// have the bits its own window gives them.
+pub(super) fn shared_windows_on(
+    q: &Array,
+    gate: &Array,
+    window: (&Array, &Array),
+    flags: &Array,
+    lanes: &[SharedLane<'_>],
+    target: StreamOrDevice,
+) -> Result<Array> {
+    const PLAN: usize = 7;
+    let shape = q.shape();
+    let &[1, heads @ 16, seq, d @ 256] = shape.as_slice() else {
+        anyhow::bail!("window attention query layout");
+    };
+    anyhow::ensure!(shares_windows(lanes), "unsupported shared window attention");
+    // What each request reads that is not unpacked yet, in one array: the
+    // keys since its frozen prefix, or a history too short to have one.
+    let mut fresh = Vec::with_capacity(lanes.len());
+    let mut frozen = Vec::with_capacity(lanes.len());
+    for lane in lanes {
+        if lane.prefix.0.shape_at(2) >= FROZEN_ROWS {
+            frozen.push(Some((
+                unpacked_prefix_on(&lane.prefix.0, target)?,
+                unpacked_prefix_on(&lane.prefix.1, target)?,
+            )));
+            fresh.extend(lane.tail.clone());
+        } else {
+            anyhow::ensure!(lane.tail.is_none(), "a short history has no tail");
+            frozen.push(None);
+            fresh.push(lane.prefix.clone());
+        }
+    }
+    let live = if fresh.is_empty() {
+        (window.0.clone(), window.1.clone())
+    } else {
+        kv_pack::unpack_joined_on(&fresh, target)?
+    };
+    let live_rows = live.0.shape_at(2);
+    let (mut plan, mut pairs, mut slots) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut first, mut at, mut runs) = (0, 0, 1);
+    for (request, (lane, frozen)) in (0..).zip(lanes.iter().zip(&frozen)) {
+        let rows = lane.tree.rows() as i32;
+        let history = lane.prefix.0.shape_at(2);
+        let kept = if frozen.is_some() {
+            lane.tail.as_ref().map_or(0, |(k, _)| k.shape_at(2))
+        } else {
+            history
+        };
+        let (from, span) = if frozen.is_some() {
+            (0, history)
+        } else {
+            (at, live_rows)
+        };
+        plan.extend([first, lane.base, history, from, span, at, live_rows]);
+        at += kept;
+        for row in (0..rows).step_by(PAIR as usize) {
+            pairs.extend([request, first + row, (rows - row).min(PAIR)]);
+        }
+        for (row, depth) in lane.tree.depths().iter().enumerate() {
+            let end = slots.len() + 9;
+            slots.push(*depth);
+            slots.extend(lane.tree.path(row));
+            slots.resize(end, 0);
+        }
+        if lane.base % 64 + rows > 64 {
+            runs = 2;
+        }
+        first += rows;
+    }
+    anyhow::ensure!(first == seq, "shared window rows");
+    let groups = pairs.len() as i32 / 3;
+    // Eight elements or more keep one kernel for every number of rows.
+    pairs.resize(pairs.len().max(8), 0);
+    let ints = |v: &[i32]| Array::try_from((v, [v.len() as i32]));
+    let (plan, pairs, slots) = (ints(&plan)?, ints(&pairs)?, ints(&slots)?);
+    let q = mlx::ops::shape::contiguous_on(q, false, target)?;
+    let mut histories = Vec::with_capacity(2 * lanes.len() + 2);
+    for frozen in &frozen {
+        let (k, v) = frozen.as_ref().unwrap_or(&live);
+        histories.extend([k, v]);
+    }
+    histories.extend([&live.0, &live.1]);
+    let names: Vec<String> = (0..lanes.len())
+        .flat_map(|r| [format!("prefix_k{r}"), format!("prefix_v{r}")])
+        .chain(["live_k".into(), "live_v".into()])
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let list = |what: &str| {
+        (0..lanes.len())
+            .map(|r| format!("{what}{r}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let head = format!(
+        "constexpr int D = 256, PLAN = {PLAN};\n\
+         const device bfloat *prefix_ks[] = {{{}}}, *prefix_vs[] = {{{}}};\n",
+        list("prefix_k"),
+        list("prefix_v")
+    );
+    const JOINED: &str = include_str!("qwen4_m5_window_joined.metal");
+    static TAILS: [OnceLock<MetalKernel>; 3] = [const { OnceLock::new() }; 3];
+    static ROWS: [OnceLock<MetalKernel>; 3] = [const { OnceLock::new() }; 3];
+    let slot = lanes.len() - 2;
+    let count = lanes.len() as i32;
+    let source = format!(
+        "{head}{TAILS_AT}const int total = window_k_shape[2];\n\
+         int request = which - total * RUNS;\n\
+         if (request < 0)\n\
+           for (request = {count} - 1; plan[request * PLAN] > which / RUNS; --request) {{}}\n\
+         const int first = plan[request * PLAN];\n{JOINED}{}",
+        include_str!("qwen4_m5_window_tails.metal")
+    );
+    let held = Shape::from([seq * runs + count, 2, 64, d]);
+    let mut own = built(
+        &TAILS[slot],
+        &format!("ironmlx_qwen4_m5_window_tails_of_{count}"),
+        &[&names[..], &["window_k", "window_v", "plan", "slots"]].concat(),
+        &["keys", "values"],
+        "",
+        &source,
+    )?
+    .dispatch_builder()
+    .inputs(&[&histories[..], &[window.0, window.1, &plan, &slots]].concat())
+    .output_shapes(&[held.clone(), held])
+    .output_dtypes(&[Dtype::Bfloat16; 2])
+    .template_int("RUNS", runs)
+    .grid(d / 4, 128 * (seq * runs + count), 1)
+    .threadgroup(d / 4, 2, 1)
+    .stream(target)
+    .dispatch()?;
+    let (own_k, own_v) = (own.take_at(0)?, own.take_at(0)?);
+    let source = format!(
+        "{head}const int kv = threadgroup_position_in_grid.z;\n\
+         const device int *pair = pairs + threadgroup_position_in_grid.y * 3;\n\
+         const int request = pair[0], first = pair[1], count = pair[2];\n{JOINED}{}",
+        include_str!("qwen4_m5_window_rows.metal")
+    );
+    const CLASSES: i32 = 32;
+    let mut parts = built(
+        &ROWS[slot],
+        &format!("ironmlx_qwen4_m5_window_rows_of_{count}"),
+        &[
+            &["queries"],
+            &names[..],
+            &["own_k", "own_v", "flags", "plan", "pairs", "slots"],
+        ]
+        .concat(),
+        &["partials", "sums"],
+        TENSOR_HEADER,
+        &source,
+    )?
+    .dispatch_builder()
+    .inputs(
+        &[
+            &[&q],
+            &histories[..],
+            &[&own_k, &own_v, flags, &plan, &pairs, &slots],
+        ]
+        .concat(),
+    )
+    .output_shapes(&[
+        Shape::from([seq, heads, CLASSES, d]),
+        Shape::from([seq, heads, CLASSES]),
+    ])
+    .output_dtypes(&[Dtype::Bfloat16, Dtype::Float32])
+    .template_int("CLASSES", CLASSES)
+    .template_int("ROWS", PAIR)
+    .template_int("RUNS", runs)
+    .grid(128 * CLASSES, groups, 2)
+    .threadgroup(128, 1, 1)
+    .stream(target)
+    .dispatch()?;
+    let (partials, sums) = (parts.take_at(0)?, parts.take_at(0)?);
+    joined_on(&partials, &sums, gate, target)
 }
 
 /// Whether tensor-unit prefill attends adjacent query pairs over the union of
@@ -528,16 +754,6 @@ pub(super) fn prefill_on(
     };
     let ends = ends.astype_on(Dtype::Int32, target)?;
     if tensor_units && pair_prefill() {
-        // Up to PACKED_COPY rows, a chunk reads packed rows faster from one
-        // BF16 copy of the history than its tiles read them back one by one;
-        // the copy lives for this call. Both give the same bits.
-        if packed && len <= PACKED_COPY {
-            let head = |a: &Array| -> Result<Array> {
-                let rows = a.slice(&[0, 0, 0, 0][..], &[1, 2, len, kv_pack::PACKED_ROW][..])?;
-                kv_pack::unpack_on(&rows, target)
-            };
-            return prefill_pair_on(q, &head(k)?, &head(v)?, &pages, &ends, target).map(Some);
-        }
         return prefill_pair_on(q, k, v, &pages, &ends, target).map(Some);
     }
     // The vector kernel takes packed rows unpacked.
@@ -560,9 +776,10 @@ fn prefill_vector_on(
         .ok_or_else(|| anyhow::anyhow!("Qwen4 prefill layout outside the grouped kernel"))
 }
 
-/// Two adjacent queries and the eight query heads of one KV head form the
-/// 16 rows of each tensor-unit product, over the union of the two queries'
-/// page selections.
+/// Two adjacent queries and the eight query heads of one KV head attend the
+/// union of the two queries' page selections on the tensor units: over BF16
+/// rows as the 16 rows of each product, over packed rows as 16-bit codes in
+/// integer products, straight from the rows.
 const MPP: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
                    using namespace mpp::tensor_ops;\n";
 
@@ -681,6 +898,8 @@ fn prefill_pair_on(
     } = pair_inputs_on(q, pages, target)?;
     let scale = Array::try_from((&[1.0f32 / 16.0][..], [1]))?;
     let size = Array::try_from((&[k.shape().as_slice()[2]][..], [1]))?;
+    // Packed rows take a threadgroup of eight SIMD groups.
+    let lanes = if packed { 256 } else { 32 };
     let mut out = slot
         .get()
         .unwrap()
@@ -698,8 +917,8 @@ fn prefill_pair_on(
         ])
         .output_shapes(&[shape])
         .output_dtypes(&[q.dtype()])
-        .grid(32, 2 * pairs, 1)
-        .threadgroup(32, 1, 1)
+        .grid(lanes, 2 * pairs, 1)
+        .threadgroup(lanes, 1, 1)
         .stream(target)
         .dispatch()?;
     Ok(out.take_at(0)?)
@@ -1070,6 +1289,150 @@ mod tests {
             assert!(
                 worst <= 4e-3 && mean <= 5e-5,
                 "len {len}: max {worst}, mean {mean}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Over packed rows the pair kernel gives the attention over the values
+    /// the rows hold, within the rounding of its BF16 output: for an odd
+    /// chunk, a short history and one whose rows select different pages. A
+    /// query or a row that is not finite leaves the same outputs not finite
+    /// as over the BF16 rows read back.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn packed_pair_prefill_attends_the_packed_values() -> Result<()> {
+        if !(crate::nn::m5_affine4::tensor_unit_available() && mlx::metal::nax_available()?) {
+            return Ok(());
+        }
+        let target = StreamOrDevice::default();
+        for (len, seq) in [(1300, 96), (1301, 95), (6000, 64), (9, 9), (3000, 2)] {
+            let offset = len - seq;
+            let mut queries = noise(16 * seq as usize * 256, 1);
+            // Head 3 of the second query is not finite.
+            if seq > 2 {
+                queries[(3 * seq as usize + 1) * 256 + 7] = f32::NAN;
+            }
+            let q = bf16(queries, &[1, 16, seq, 256]);
+            let mut keys = noise(2 * len as usize * 256, 2);
+            // A key only the last query attends is not finite.
+            if len > 2000 {
+                keys[(len as usize - 1) * 256 + 9] = f32::INFINITY;
+            }
+            let k = bf16(keys, &[1, 2, len, 256]);
+            let v = bf16(noise(2 * len as usize * 256, 3), &[1, 2, len, 256]);
+            let mut pages = Vec::with_capacity(seq as usize * 512);
+            let mut ends = Vec::with_capacity(seq as usize);
+            for t in 0..seq {
+                let end = offset + t + 1;
+                ends.push(end);
+                let complete = end / 4;
+                // Odd queries start their selection one page later, so the
+                // two of a pair differ.
+                let step = (complete as f32 / 500.0).max(1.0);
+                let mut row: Vec<i32> = (0..500)
+                    .map(|i| (i as f32 * step) as i32 + t % 2)
+                    .filter(|&p| p < complete)
+                    .collect();
+                row.dedup();
+                row.resize(512, -1);
+                row.sort_unstable();
+                pages.extend(row);
+            }
+            let selected = Array::try_from((pages.as_slice(), [1, seq, 512]))?;
+            let ends_array = Array::try_from((ends.as_slice(), [1, seq]))?;
+            let (pk, pv) = (kv_pack::pack_on(&k, target)?, kv_pack::pack_on(&v, target)?);
+            let unpacked = prefill_pair_on(
+                &q,
+                &kv_pack::unpack_on(&pk, target)?,
+                &kv_pack::unpack_on(&pv, target)?,
+                &selected,
+                &ends_array,
+                target,
+            )?
+            .astype(Dtype::Float32)?
+            .to_vec::<f32>()?;
+            let packed = prefill_pair_on(&q, &pk, &pv, &selected, &ends_array, target)?
+                .astype(Dtype::Float32)?
+                .to_vec::<f32>()?;
+            for (at, (a, b)) in unpacked.iter().zip(&packed).enumerate() {
+                assert_eq!(
+                    a.is_finite(),
+                    b.is_finite(),
+                    "len {len} head {} query {}",
+                    at / 256 / seq as usize,
+                    at / 256 % seq as usize
+                );
+            }
+            // The attention over codes times scales, in f64, of some queries.
+            let queries = q.astype(Dtype::Float32)?.to_vec::<f32>()?;
+            let (key_rows, value_rows) = (pk.to_vec::<u8>()?, pv.to_vec::<u8>()?);
+            let row = |rows: &[u8], head: usize, pos: usize| -> (f64, Vec<f64>) {
+                let at = (head * len as usize + pos) * 264;
+                let scale = f32::from_le_bytes(rows[at + 256..at + 260].try_into().unwrap());
+                let codes = rows[at..at + 256]
+                    .iter()
+                    .map(|&c| f64::from(c as i8))
+                    .collect();
+                (f64::from(scale), codes)
+            };
+            let (mut worst, mut total, mut rows) = (0f64, 0f64, 0usize);
+            for query in (0..seq as usize).step_by(13).chain([seq as usize - 1]) {
+                let end = ends[query] as usize;
+                let mut positions: Vec<usize> = pages[query * 512..(query + 1) * 512]
+                    .iter()
+                    .filter(|&&p| p >= 0)
+                    .flat_map(|&p| (0..4).map(move |j| p as usize * 4 + j))
+                    .chain(end / 4 * 4..end)
+                    .filter(|&pos| pos < end)
+                    .collect();
+                positions.sort_unstable();
+                positions.dedup();
+                for head in 0..16 {
+                    let out = &packed[(head * seq as usize + query) * 256..][..256];
+                    if !out[0].is_finite() {
+                        continue;
+                    }
+                    let query_row = &queries[(head * seq as usize + query) * 256..][..256];
+                    let scores: Vec<f64> = positions
+                        .iter()
+                        .map(|&pos| {
+                            let (scale, codes) = row(&key_rows, head / 8, pos);
+                            let dot: f64 = codes
+                                .iter()
+                                .zip(query_row)
+                                .map(|(c, &x)| c * f64::from(x))
+                                .sum();
+                            dot * scale / 16.0
+                        })
+                        .collect();
+                    let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+                    let sum: f64 = weights.iter().sum();
+                    let mut expected = [0f64; 256];
+                    for (&pos, weight) in positions.iter().zip(&weights) {
+                        let (scale, codes) = row(&value_rows, head / 8, pos);
+                        for (e, c) in expected.iter_mut().zip(&codes) {
+                            *e += weight / sum * scale * c;
+                        }
+                    }
+                    let norm: f64 = expected.iter().map(|x| x * x).sum::<f64>().sqrt();
+                    let error: f64 = expected
+                        .iter()
+                        .zip(out)
+                        .map(|(e, &o)| (e - f64::from(o)).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    worst = worst.max(error / norm);
+                    total += error / norm;
+                    rows += 1;
+                }
+            }
+            // A BF16 output rounds by up to 1/256 of each element.
+            assert!(
+                rows > 16 && worst <= 3e-3 && total / rows as f64 <= 2e-3,
+                "len {len}: {rows} rows, relative error max {worst}, mean {}",
+                total / rows as f64
             );
         }
         Ok(())

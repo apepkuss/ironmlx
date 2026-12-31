@@ -372,7 +372,14 @@ impl NativeOutputParser {
         // alone is ambiguous. Delay just these replies until a delimiter
         // confirms the channel, or a clean end confirms ordinary text.
         if self.probe_qwen4_preamble {
-            if QWEN4_PREAMBLE.starts_with(&self.pending) {
+            // Others close the channel that the prompt already closed.
+            if let Some(reply) = self.pending.strip_prefix(THINK_CLOSE) {
+                self.pending = reply.to_owned();
+                self.trim_text_prefix = true;
+                self.probe_qwen4_preamble = false;
+                return self.advance(false);
+            }
+            if QWEN4_PREAMBLE.starts_with(&self.pending) || THINK_CLOSE.starts_with(&self.pending) {
                 return Ok(Vec::new());
             }
             if self.pending.starts_with(QWEN4_PREAMBLE) {
@@ -693,6 +700,34 @@ mod tests {
         assert!(!dialect
             .reasoning_enabled(Some(&serde_json::json!({"reasoning_effort": "off"})))
             .unwrap());
+    }
+
+    #[test]
+    fn disabled_qwen4_reply_drops_a_repeated_close() {
+        let text = |deltas: &[&str]| {
+            let mut decoder = NativeOutputParser::new(NativeOutputDecoderConfig {
+                dialect: NativeOutputDialect::Qwen4,
+                reasoning_enabled: false,
+            });
+            let mut events = Vec::new();
+            for delta in deltas {
+                events.extend(decoder.push(delta).unwrap());
+            }
+            events.extend(decoder.finish("stop").unwrap());
+            events
+                .into_iter()
+                .map(|event| match event {
+                    GeneratedOutputEvent::TextDelta(text) => text,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<String>()
+        };
+        assert_eq!(text(&["</think>", "\n\nTwo", " cats"]), "Two cats");
+        assert_eq!(text(&["</th", "ink>Two cats"]), "Two cats");
+        assert_eq!(text(&["</think>"]), "");
+        assert_eq!(text(&["<", "/b> closes bold"]), "</b> closes bold");
+        assert_eq!(text(&["<"]), "<");
+        assert_eq!(text(&["Two </think> cats"]), "Two </think> cats");
     }
 
     #[test]

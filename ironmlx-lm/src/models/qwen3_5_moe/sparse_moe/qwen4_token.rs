@@ -84,7 +84,7 @@ impl SparseMoeBlock {
         }
         let logits = router.forward_on(x, t)?.reshape_on([1, 256], t)?;
         let (scores, ids) =
-            router_topk_scores_and_indices(&logits, 8, 256, self.norm_topk_prob, t)?;
+            router_topk_scores_and_indices(&logits, 8, 256, self.norm_topk_prob, false, t)?;
         use mlx::{Dtype, MetalKernel, Shape};
         static KERNEL: std::sync::OnceLock<MetalKernel> = std::sync::OnceLock::new();
         if KERNEL.get().is_none() {

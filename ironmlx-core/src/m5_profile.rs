@@ -209,6 +209,10 @@ pub enum M5ProfileTarget {
     Qwen36Moe,
     /// Flash-Next: native affine4/g32 kernels and independent HC/PLE rows.
     Qwen38FlashNext,
+    /// Qwen4 affine4: its M5 kernels are the model's own, outside this
+    /// profile's qualification, so no profile setting applies; it carries
+    /// only [`Self::family_defaults`].
+    Qwen4Affine4,
     /// No qualified profile: every setting stays off.
     Unqualified,
 }
@@ -219,7 +223,25 @@ impl M5ProfileTarget {
             Self::Qwen35Dense => "qwen35-dense",
             Self::Qwen36Moe => "qwen36-moe",
             Self::Qwen38FlashNext => "qwen38-flash-next",
+            Self::Qwen4Affine4 => "qwen4-affine4",
             Self::Unqualified => "unqualified",
+        }
+    }
+
+    /// Whether the profile's settings tables cover this family.
+    pub fn qualified(self) -> bool {
+        !matches!(self, Self::Qwen4Affine4 | Self::Unqualified)
+    }
+
+    /// Process defaults of a family the profile does not cover, on the GPU
+    /// generation they were measured on. Qwen4's prefill and windows reuse
+    /// less than 1 GiB of buffers: with that ceiling instead of 2 GiB the
+    /// peak is 0.5 GiB lower at 4K and 1.0 GiB at 30K and 128K, one request
+    /// or four, at the same first token and decode speed (M5 Max, 128 GB).
+    fn family_defaults(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Qwen4Affine4 => &[(settings::MLX_CACHE_MAX_MIB, "1024")],
+            _ => &[],
         }
     }
 
@@ -228,7 +250,7 @@ impl M5ProfileTarget {
             Self::Qwen35Dense => PROFILE_VALUES,
             Self::Qwen36Moe => MOE_PROFILE_VALUES,
             Self::Qwen38FlashNext => FLASH_PROFILE_VALUES,
-            Self::Unqualified => &[],
+            Self::Qwen4Affine4 | Self::Unqualified => &[],
         }
     }
 }
@@ -769,6 +791,36 @@ pub fn setting(name: &str) -> Option<String> {
     setting_with(std::env::var(name).ok(), active_values, name)
 }
 
+/// [`setting`], or without one the default of an installed family the
+/// profile does not cover: on a GPU of generation [`MIN_GPU_GENERATION`] or
+/// newer, unless the profile mode is off.
+pub fn setting_or_family_default(name: &str) -> Option<String> {
+    setting(name).or_else(|| {
+        let profile = installed()?;
+        family_default_with(
+            profile.mode,
+            profile.target,
+            profile.architecture.as_deref(),
+            name,
+        )
+    })
+}
+
+fn family_default_with(
+    mode: M5ProfileMode,
+    target: M5ProfileTarget,
+    architecture: Option<&str>,
+    name: &str,
+) -> Option<String> {
+    let supported = architecture
+        .and_then(gpu_generation)
+        .is_some_and(|generation| generation >= MIN_GPU_GENERATION);
+    if mode == M5ProfileMode::Off || !supported {
+        return None;
+    }
+    setting_with(None, Some(target.family_defaults()), name)
+}
+
 /// Boolean profile setting (`"1"` = on).
 pub fn flag(name: &str) -> bool {
     setting(name).as_deref() == Some("1")
@@ -867,12 +919,7 @@ pub fn install_for_target_with_ane(
     crate::ane::install(ane);
     INSTALLED.get_or_init(|| {
         let architecture = current_architecture();
-        let status = resolve_for_target(
-            mode,
-            dflash2,
-            target != M5ProfileTarget::Unqualified,
-            architecture.as_deref(),
-        );
+        let status = resolve_for_target(mode, dflash2, target.qualified(), architecture.as_deref());
         // The prefill kernel libraries and masked softmax belong to the
         // dense lane qualification.
         let active = status == M5ProfileStatus::Active && target == M5ProfileTarget::Qwen35Dense;
@@ -1229,6 +1276,49 @@ mod tests {
             resolve_for_target(M5ProfileMode::Auto, true, true, Some("applegpu_g16s")),
             M5ProfileStatus::UnsupportedGpu
         );
+    }
+
+    #[test]
+    fn qwen4_keeps_the_profile_off_and_takes_its_family_default() {
+        let qwen4 = M5ProfileTarget::Qwen4Affine4;
+        assert!(!qwen4.qualified());
+        assert!(qwen4.values().is_empty());
+        assert_eq!(
+            resolve_for_target(
+                M5ProfileMode::Auto,
+                true,
+                qwen4.qualified(),
+                Some("applegpu_g17s")
+            ),
+            M5ProfileStatus::TargetNotQualified
+        );
+        let ceiling = |mode, target, architecture| {
+            family_default_with(mode, target, architecture, settings::MLX_CACHE_MAX_MIB)
+        };
+        assert_eq!(
+            ceiling(M5ProfileMode::Auto, qwen4, Some("applegpu_g17s")).as_deref(),
+            Some("1024")
+        );
+        assert_eq!(
+            ceiling(M5ProfileMode::Off, qwen4, Some("applegpu_g17s")),
+            None
+        );
+        assert_eq!(
+            ceiling(M5ProfileMode::Auto, qwen4, Some("applegpu_g16s")),
+            None
+        );
+        assert_eq!(ceiling(M5ProfileMode::Auto, qwen4, None), None);
+        for other in [
+            M5ProfileTarget::Qwen35Dense,
+            M5ProfileTarget::Qwen36Moe,
+            M5ProfileTarget::Qwen38FlashNext,
+            M5ProfileTarget::Unqualified,
+        ] {
+            assert_eq!(
+                ceiling(M5ProfileMode::Auto, other, Some("applegpu_g17s")),
+                None
+            );
+        }
     }
 
     #[test]

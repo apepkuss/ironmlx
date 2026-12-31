@@ -31,7 +31,7 @@ mlx::core::array isolated_qmm(
   auto ordinary = [&](const mx::array& input, const mx::array& weight,
                       const mx::array& scale, const std::optional<mx::array>& bias) {
     return mx::quantized_matmul(input, weight, scale, bias, transpose,
-                               group_size, bits, mode, s);
+                               group_size, bits, mode, std::nullopt, s);
   };
   if (x.ndim() < 2 || w.ndim() < 2 || scales.ndim() < 2 ||
       (biases && biases->ndim() < 2)) {
@@ -191,6 +191,7 @@ std::unique_ptr<MlxArray> quantized_matmul(
       opt_i(has_group_size, group_size),
       opt_i(has_bits, bits),
       std::string(mode),
+      std::nullopt,
       target));
 }
 
@@ -274,6 +275,7 @@ rust::Vec<double> quantized_matmul_bench_ms(
         maybe_group_size,
         maybe_bits,
         mode_string,
+        std::nullopt,
         target);
     mlx::core::eval(std::vector<mlx::core::array>{y});
     mlx::core::synchronize();
@@ -295,11 +297,15 @@ std::unique_ptr<MlxArray> qqmm(
     const MlxArray* global_scale_w,
     bool has_target, bool is_device_only, uint8_t device_type, int32_t stream_index) {
   auto target = decode_stream_or_device(has_target, is_device_only, device_type, stream_index);
+  // MLX takes the group size and bits from the mode, one for x and w alike.
+  (void)has_group_size;
+  (void)group_size;
+  (void)has_bits;
+  (void)bits;
   return std::make_unique<MlxArray>(mlx::core::qqmm(
       x, w, opt_arr(w_scales),
-      opt_i(has_group_size, group_size),
-      opt_i(has_bits, bits),
       std::string(mode),
+      std::nullopt,
       opt_arr(global_scale_x),
       opt_arr(global_scale_w),
       target));

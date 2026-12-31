@@ -7,19 +7,25 @@ const uint lane = thread_index_in_simdgroup;
 const int sg = simdgroup_index_in_threadgroup;
 const int tile = threadgroup_position_in_grid.x / PARTS,
           run = threadgroup_position_in_grid.x % PARTS;
-const int top = M > 8 ? int(threadgroup_position_in_grid.y) * 8 : 0;
 constexpr int STEP = 128 / (PARTS * SK);
-const int first = (run * SK + sg) * STEP;
-IronTile acc = iron_tile(x + top * 8192, 8192, M - top, w, sb, NPAD, tile, first, first + STEP, lane);
+const int M = x_ndim > 2 ? x_shape[0] * x_shape[1] : x_shape[0];
+const int top = int(threadgroup_position_in_grid.y) * R, first = (run * SK + sg) * STEP;
+IronTile<R> acc =
+    iron_tile<R>(x + top * 8192, 8192, M - top, w, sb, NPAD, tile, first, first + STEP, lane);
 threadgroup float4 part[SK * 64];
-for (int f = 0; f < 2; ++f)
-  part[(sg * 2 + f) * 32 + lane] = acc.v[f];
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const int row = top + iron_tile_row(lane), col = iron_tile_col(lane);
-if (sg == 0 && row < M)
-  for (int f = 0; f < 2; ++f) {
-    for (int s = 1; s < SK; ++s)
-      acc.v[f] += part[(s * 2 + f) * 32 + lane];
-    *reinterpret_cast<device float4 *>(
-        sums + (run * M + row) * NPAD + tile * 32 + f * 16 + col) = acc.v[f];
-  }
+const int col = iron_tile_col(lane);
+for (int e = 0; e < R / 8; ++e) {
+  if (e > 0)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int f = 0; f < 2; ++f)
+    part[(sg * 2 + f) * 32 + lane] = acc.v[e][f];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int row = top + 8 * e + iron_tile_row(lane);
+  if (sg == 0 && row < M)
+    for (int f = 0; f < 2; ++f) {
+      for (int s = 1; s < SK; ++s)
+        acc.v[e][f] += part[(s * 2 + f) * 32 + lane];
+      *reinterpret_cast<device float4 *>(
+          sums + (run * M + row) * NPAD + tile * 32 + f * 16 + col) = acc.v[e][f];
+    }
+}

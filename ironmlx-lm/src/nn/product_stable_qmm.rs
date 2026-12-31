@@ -177,19 +177,23 @@ pub(crate) fn window_armed() -> bool {
 }
 
 thread_local! {
-    static SHARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SHARED: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
-/// A window scope's pass over several requests' windows: the kernels whose
-/// rows are independent take two windows' rows, each with its own bits.
-pub(crate) struct SharedScope(bool);
+/// A window scope's pass over several requests' rows: the kernels whose rows
+/// are independent take that many, each with its own bits.
+pub(crate) struct SharedScope(i32);
 impl Drop for SharedScope {
     fn drop(&mut self) {
         SHARED.set(self.0);
     }
 }
 pub(crate) fn shared_scope() -> SharedScope {
-    SharedScope(SHARED.replace(true))
+    SharedScope(SHARED.replace(4 * super::m5_window::ROWS))
+}
+/// Four requests' proposal blocks.
+pub(crate) fn proposals_scope() -> SharedScope {
+    SharedScope(SHARED.replace(4 * super::m5_window::ROWS))
 }
 thread_local! {
     static CHUNK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -213,11 +217,7 @@ pub(crate) fn chunk_armed() -> bool {
 /// Most rows a position-stable pass takes in the current scope.
 pub(crate) fn stable_rows() -> i32 {
     if window_armed() {
-        if SHARED.get() {
-            2 * super::m5_window::ROWS
-        } else {
-            super::m5_window::ROWS
-        }
+        SHARED.get().max(super::m5_window::ROWS)
     } else {
         4
     }

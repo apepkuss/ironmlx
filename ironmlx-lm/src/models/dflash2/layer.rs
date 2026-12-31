@@ -4,7 +4,7 @@ use crate::core::Loader;
 use crate::nn::{Linear, Mlp, RmsNorm};
 use crate::Result;
 
-use super::attention::{DFlash2Attention, DFlash2KvCache};
+use super::attention::{AttentionLane, DFlash2Attention, DFlash2KvCache};
 use super::config::DFlash2Config;
 use super::conv::DFlash2GroupedConv;
 use super::load_linear;
@@ -97,6 +97,33 @@ impl DFlash2DecoderLayer {
         let attention = self
             .attention
             .forward_on(&normed, context, mask, cache, kept, target)?;
+        let hidden = self
+            .attention_conv
+            .finish_with_residual_on(&attention, &kernel, residual, target)?;
+
+        let residual = &hidden;
+        let normed = self.post_attention_layernorm.forward_on(&hidden, target)?;
+        let (normed, kernel) = self.mlp_conv.prepare_on(&normed, target)?;
+        let mlp = self.mlp.forward_on(&normed, target)?;
+        self.mlp_conv
+            .finish_with_residual_on(&mlp, &kernel, residual, target)
+    }
+
+    /// [`Self::forward_on`] for the proposal blocks `[B, L, H]` of `B`
+    /// requests: only their attention is computed one by one.
+    pub(super) fn forward_blocks_on(
+        &self,
+        hidden: &Array,
+        context: &Array,
+        lanes: &mut [AttentionLane<'_>],
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        let residual = hidden;
+        let normed = self.input_layernorm.forward_on(hidden, target)?;
+        let (normed, kernel) = self.attention_conv.prepare_on(&normed, target)?;
+        let attention = self
+            .attention
+            .forward_blocks_on(&normed, context, lanes, target)?;
         let hidden = self
             .attention_conv
             .finish_with_residual_on(&attention, &kernel, residual, target)?;

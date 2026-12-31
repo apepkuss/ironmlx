@@ -243,10 +243,7 @@ impl QsaAttention {
         let raw = projected
             .slice(&[0, 0, heads, 0][..], &[1, seq, heads + 1, hd][..])?
             .reshape_on([1, seq, hd], target)?;
-        let frozen = state
-            .raw_prefix
-            .as_ref()
-            .map_or(0, |a| a.shape().as_slice()[1]);
+        let frozen = state.raw_start();
         history::append_on(
             &mut state.raw_index_keys,
             &raw,

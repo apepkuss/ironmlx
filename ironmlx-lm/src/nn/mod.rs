@@ -30,6 +30,7 @@ pub(crate) mod m5_affine4;
 pub(crate) mod m5_attention;
 pub(crate) mod m5_tree_attention;
 pub(crate) mod m5_window;
+pub(crate) mod m5_window_gdn;
 pub mod mlp;
 pub(crate) mod moe_fast_path;
 pub mod moe_m5_experts;

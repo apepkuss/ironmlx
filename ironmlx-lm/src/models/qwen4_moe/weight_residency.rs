@@ -54,6 +54,11 @@ fn lendable_expert(key: &str, first: usize) -> bool {
             .is_some_and(|layer| layer >= first)
 }
 
+/// Whether `key` is a weight of a layer's routed or shared experts.
+fn expert_weight(key: &str) -> bool {
+    key.contains(".mlp.switch_mlp.") || key.contains(".mlp.shared_expert.")
+}
+
 /// Projections the layers fused into joint buffers at load. The model no
 /// longer reads the checkpoint tensors they were built from, so the lease
 /// holds the joint buffers instead: leasing the originals would keep
@@ -70,6 +75,9 @@ pub(super) struct FusedProjections {
     /// Every layer fused the down and injection projection of both of its
     /// hyper connections.
     pub(super) hyper_down: bool,
+    /// Every layer rearranges its experts once the loader is gone, which
+    /// [`lease_experts`] then leases.
+    pub(super) experts: bool,
 }
 
 impl FusedProjections {
@@ -104,9 +112,9 @@ pub(super) fn prepare(
         .keys()
         .filter(|key| text_weight(key) && !fused.replaced(key))
         .collect();
-    let (lendable, weights): (Vec<_>, Vec<_>) = weights
-        .into_iter()
-        .partition(|key| lendable_expert(key, first_lendable));
+    let (lendable, weights): (Vec<_>, Vec<_>) = weights.into_iter().partition(|key| {
+        lendable_expert(key, first_lendable) || (fused.experts && expert_weight(key))
+    });
     let weights: Vec<_> = weights
         .into_iter()
         .filter_map(|key| loader.tensor_opt(key))
@@ -126,7 +134,7 @@ pub(super) fn prepare(
     let lease_budget = bytes_of(&weights)
         .and_then(|bytes| bytes.checked_add(64 << 20))
         .context("Qwen4 weight residency size overflow")?;
-    // The decision covers the lendable experts' own leases too.
+    // The decision covers the experts' own leases too.
     let budget = bytes_of(&lendable)
         .and_then(|bytes| bytes.checked_add(lease_budget))
         .context("Qwen4 weight residency size overflow")?;
@@ -179,6 +187,25 @@ pub(super) fn prepare(
     }
 }
 
+/// The lease for the experts' rearranged weights, beside the text weights'.
+pub(super) fn lease_experts(weights: &[&mlx::Array]) -> Option<mlx::memory::WeightResidency> {
+    let bytes: usize = weights
+        .iter()
+        .map(|a| a.size() * a.dtype().byte_size())
+        .sum();
+    let lease = mlx::memory::WeightResidency::new(weights, bytes + (64 << 20)).and_then(|lease| {
+        lease.activate_on_current_queue()?;
+        Ok(lease)
+    });
+    match lease {
+        Ok(lease) => Some(lease),
+        Err(error) => {
+            tracing::warn!(%error, "Qwen4 expert GPU residency unavailable; using automatic Metal residency");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +242,19 @@ mod tests {
         assert!(!text_weight("draft.layers.0.weight"));
     }
     #[test]
+    fn rearranged_experts_leave_only_their_gates_to_the_text_lease() {
+        assert!(expert_weight(
+            "model.layers.3.mlp.switch_mlp.down_proj.biases"
+        ));
+        assert!(expert_weight(
+            "model.layers.3.mlp.shared_expert.up_proj.weight"
+        ));
+        assert!(!expert_weight(
+            "model.layers.3.mlp.shared_expert_gate.weight"
+        ));
+        assert!(!expert_weight("model.layers.3.mlp.gate.weight"));
+    }
+    #[test]
     fn only_the_last_layers_experts_have_leases_of_their_own() {
         let experts = |layer| format!("model.layers.{layer}.mlp.switch_mlp.up_proj.scales");
         assert!(!lendable_expert(&experts(23), 24));
@@ -231,6 +271,7 @@ mod tests {
             linear_inputs: true,
             sparse_inputs: true,
             hyper_down: true,
+            experts: false,
         };
         for key in [
             "model.layers.0.linear_attn.in_proj_qkv.weight",

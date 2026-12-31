@@ -283,6 +283,90 @@ pub fn unpack_pair_on(a: &Array, b: &Array, target: StreamOrDevice) -> Result<(A
     Ok((out.take_at(0)?, out.take_at(0)?))
 }
 
+/// [`unpack_on`] of the keys and values of one to four histories (each
+/// `[1, 2, rows, 264]`) in one dispatch, one history's rows after another's.
+pub fn unpack_joined_on(
+    histories: &[(Array, Array)],
+    target: StreamOrDevice,
+) -> Result<(Array, Array)> {
+    const MOST: usize = 4;
+    static SLOTS: [OnceLock<MetalKernel>; MOST] = [const { OnceLock::new() }; MOST];
+    let count = histories.len();
+    ensure!(
+        (1..=MOST).contains(&count)
+            && histories.iter().all(|(k, v)| {
+                matches!(k.shape().as_slice(), &[1, 2, _, PACKED_ROW])
+                    && v.shape() == k.shape()
+                    && k.dtype() == Dtype::Uint8
+                    && v.dtype() == Dtype::Uint8
+            }),
+        "packed QSA histories are bytes of two heads"
+    );
+    let slot = &SLOTS[count - 1];
+    let names: Vec<[String; 2]> = (0..count)
+        .map(|r| [format!("k{r}"), format!("v{r}")])
+        .collect();
+    if slot.get().is_none() {
+        let mut inputs: Vec<&str> = names.iter().flatten().map(String::as_str).collect();
+        inputs.push("starts");
+        let find: String = (0..count)
+            .map(|r| {
+                format!(
+                    "if (at >= starts[{r}])\n  in = second \
+                     ? v{r} + head * v{r}_strides[1] + (at - starts[{r}]) * v{r}_strides[2] \
+                     : k{r} + head * k{r}_strides[1] + (at - starts[{r}]) * k{r}_strides[2];\n"
+                )
+            })
+            .collect();
+        let source = format!(
+            r#"
+                const uint lane = thread_index_in_simdgroup, row = thread_position_in_grid.y;
+                const bool second = thread_position_in_grid.z == 1;
+                const int total = starts[{MOST}];
+                const int head = int(row) / total, at = int(row) % total;
+                const device uchar *in = nullptr;
+                {find}
+                const float scale = iron_kv_scale(in);
+                device bfloat *out = (second ? values : keys) + row * 256 + lane * 8;
+                for (uint j = 0; j < 2; ++j)
+                  *reinterpret_cast<device vec<bfloat, 4> *>(out + j * 4) =
+                      vec<bfloat, 4>(iron_kv_values(in, lane * 8 + j * 4, scale));
+            "#
+        );
+        let kernel = MetalKernel::builder(format!("ironmlx_qsa_kv_unpack_joined_{count}"))
+            .inputs(&inputs)
+            .outputs(&["keys", "values"])
+            .ensure_row_contiguous(false)
+            .header(READ)
+            .source(&source)
+            .build()?;
+        let _ = slot.set(kernel);
+    }
+    let mut starts = [0; 2 * MOST];
+    let mut total = 0;
+    for (start, (k, _)) in starts.iter_mut().zip(histories) {
+        *start = total;
+        total += k.shape_at(2);
+    }
+    starts[MOST] = total;
+    let starts = Array::try_from((&starts[..], [starts.len() as i32]))?;
+    let mut inputs: Vec<&Array> = histories.iter().flat_map(|(k, v)| [k, v]).collect();
+    inputs.push(&starts);
+    let joined = Shape::from([1, 2, total, ROW]);
+    let mut out = slot
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&inputs)
+        .output_shapes(&[joined.clone(), joined])
+        .output_dtypes(&[Dtype::Bfloat16; 2])
+        .grid(32, 2 * total, 2)
+        .threadgroup(32, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok((out.take_at(0)?, out.take_at(0)?))
+}
+
 /// Packed rows (`[..., 264]`, `Uint8`) as the BF16 values they read back as.
 pub fn unpack_on(x: &Array, target: StreamOrDevice) -> Result<Array> {
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();

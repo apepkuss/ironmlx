@@ -250,6 +250,24 @@ impl<T: Send + 'static> Compiled<T> {
 pub(super) struct Experts(Compiled<SparseMoeBlock>);
 
 impl Experts {
+    /// Whether the weights are rearranged once the loader is gone.
+    pub(super) fn rearranges(&self) -> Result<bool> {
+        Ok(self.0.weights()?.m5_store().is_some())
+    }
+
+    /// The rearranged weights, none where they stay as loaded.
+    pub(super) fn rearranged(&self) -> Result<Vec<Array>> {
+        let moe = self.0.weights()?;
+        let Some(store) = moe.m5_store() else {
+            return Ok(Vec::new());
+        };
+        Ok(store
+            .tiles(StreamOrDevice::Default)?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
     pub(super) fn new(weights: SparseMoeBlock, profile: Qwen4M5Profile) -> Result<Self> {
         Ok(Self(Compiled::new(weights, move |moe, inputs| {
             let _window = profile.window_scope();
@@ -388,10 +406,8 @@ impl Delta {
             StreamOrDevice::Default,
             0,
             (width > 1).then_some(&mut prefixes),
-            inputs.get(3).copied(),
-            inputs
-                .get(4..9)
-                .map(|kept| std::array::from_fn(|i| kept[i])),
+            None,
+            None,
         )?;
         let mut outputs = vec![y];
         if width == 1 {
@@ -400,37 +416,6 @@ impl Delta {
             outputs.extend(prefixes);
         }
         Ok(outputs)
-    }
-    /// A window's rows between the input and output projections: `inputs` are
-    /// [`Self::trace`]'s with the projected rows in place of the hidden ones,
-    /// and so are the outputs.
-    fn trace_projected(gdn: &GatedDeltaNet, inputs: &[&Array]) -> Result<Vec<Array>> {
-        let config = gdn.config();
-        let mut cache = GatedDeltaCache::new_with_cap(
-            1,
-            config.conv_kernel_size,
-            config.conv_dim(),
-            config.num_v_heads,
-            config.head_v_dim,
-            config.head_k_dim,
-            inputs[0].dtype(),
-            9,
-        )?;
-        cache.update_conv(inputs[1].clone());
-        cache.update_recurrent(inputs[2].clone());
-        cache.advance(&[1])?;
-        let mut prefixes = Vec::new();
-        let y = gdn.forward_projected_on(
-            inputs[0],
-            &mut cache,
-            StreamOrDevice::Default,
-            &mut prefixes,
-            inputs[3],
-            inputs
-                .get(4..9)
-                .map(|kept| std::array::from_fn(|i| kept[i])),
-        )?;
-        Ok(std::iter::once(y).chain(prefixes).collect())
     }
     /// One token for each of 2 to 4 requests, `x` `[B, 1, H]`, with the
     /// requests' states stacked on axis 0. Every row's arithmetic is its own
@@ -1230,10 +1215,22 @@ pub(crate) fn routed_on(
     Ok(Some(output.take_at(0)?))
 }
 
+/// The rows a request's recurrent state has yet to take in, then its
+/// convolution state, that recurrent state and what replays the rows.
+type Pending<'a> = (&'a [i32], [&'a Array; 3]);
+
 /// A resident linear-attention decoder block has no host dependencies once
 /// its recurrent and convolution states are inputs. Trace the entire residual
 /// branch so MLX can fuse the two hyper-connection boundaries.
-pub(super) struct LinearBlock(CompiledFn, bool);
+///
+/// One-pass windows may hold the rows of several requests: the mixers,
+/// projections and experts take them as one window, whose rows do not depend
+/// on one another, and the recurrence runs each request's on its own state.
+pub(super) struct LinearBlock {
+    graph: CompiledFn,
+    /// One-pass windows: what a request without pending rows holds.
+    nothing_held: Option<Array>,
+}
 
 impl LinearBlock {
     pub(super) fn new(
@@ -1252,6 +1249,14 @@ impl LinearBlock {
             .compiled_weights()
             .context("missing M5 attention mixer")?;
         let mlp = mlp.compiled_weights().context("missing M5 expert mixer")?;
+        let constants = if profile.window() {
+            let gdn = delta.lock().map_err(|_| anyhow::anyhow!("GDN poisoned"))?;
+            let constants = gdn.window_constants_on(StreamOrDevice::Default)?;
+            constants.eval()?;
+            Some(constants)
+        } else {
+            None
+        };
         let graph = compile(
             move |inputs| {
                 let execute = || -> Result<Vec<Array>> {
@@ -1264,10 +1269,24 @@ impl LinearBlock {
                         .lock()
                         .map_err(|_| anyhow::anyhow!("attention mixer poisoned"))?
                         .branch_on(inputs[0], target)?;
-                    let mut states = Delta::trace(
-                        &*delta.lock().map_err(|_| anyhow::anyhow!("GDN poisoned"))?,
-                        &[&[&branch.input], &inputs[1..]].concat(),
-                    )?;
+                    let delta = delta.lock().map_err(|_| anyhow::anyhow!("GDN poisoned"))?;
+                    let mut states = match (&constants, inputs) {
+                        (Some(constants), [_, parents, plan, requests @ ..])
+                            if !requests.is_empty() =>
+                        {
+                            let mut states = crate::nn::m5_window_gdn::window_on(
+                                &delta.project_rows_on(&branch.input, target)?,
+                                parents,
+                                plan,
+                                constants,
+                                requests,
+                                target,
+                            )?;
+                            states[0] = delta.output_rows_on(&states[0], target)?;
+                            states
+                        }
+                        _ => Delta::trace(&delta, &[&[&branch.input], &inputs[1..]].concat())?,
+                    };
                     let branch = mlp
                         .lock()
                         .map_err(|_| anyhow::anyhow!("expert mixer poisoned"))?
@@ -1282,7 +1301,19 @@ impl LinearBlock {
             },
             ShapeMode::Fixed,
         )?;
-        Ok(Self(graph, profile.window()))
+        Ok(Self {
+            graph,
+            nothing_held: profile
+                .window()
+                .then(crate::nn::m5_window_gdn::nothing_held)
+                .transpose()?,
+        })
+    }
+
+    /// Whether windows run every row in one pass, on the recurrence of
+    /// [`crate::nn::m5_window_gdn`].
+    pub(super) fn one_pass(&self) -> bool {
+        self.nothing_held.is_some()
     }
 
     pub(super) fn forward(
@@ -1292,56 +1323,194 @@ impl LinearBlock {
         tree: &super::window_tree::WindowTree,
         capture: Option<&mut Vec<super::text_model::LayerSnapshot>>,
     ) -> Result<Array> {
-        let outputs = self.run(input, cache, tree.array())?;
+        let outputs = self.run(input, cache, tree.parents())?;
         self.commit(&outputs, cache, tree, capture)?;
         Ok(outputs.into_iter().next().expect("checked outputs"))
     }
 
-    /// The streams after the layer, then the convolution state after each row
-    /// and what its recurrent state takes; `cache` is only read. `parents`
-    /// (`[rows]` i32) matters to the one-pass window alone, whose rows leave
-    /// the inputs of their replay and the state they start from, with the
-    /// cache's own pending replay taken in; other windows are chains that
-    /// leave each row's recurrent state beside its convolution.
+    /// One token of plain decode: the layer on the arithmetic of the layers
+    /// that decode through their own graphs and of [`BatchLinearBlock`], so a
+    /// request decodes the same alone and beside others.
+    pub(super) fn step(&self, input: &Array, cache: &mut GatedDeltaCache) -> Result<Array> {
+        let outputs =
+            self.graph
+                .invoke_metal_block(&[input, cache.conv_state(), cache.recurrent_state()])?;
+        let Ok([y, conv, state]) = <[Array; 3]>::try_from(outputs) else {
+            bail!("invalid Qwen4 linear block graph outputs")
+        };
+        cache.advance(&[1])?;
+        cache.update_conv(conv);
+        cache.update_recurrent(state);
+        Ok(y)
+    }
+
+    /// The streams after the layer, then what [`Self::commit`] takes; `cache`
+    /// is only read. `parents` is the row each of the window's rows follows.
+    /// The one-pass window's rows leave what replays them and the state they
+    /// start from, with the cache's own pending replay taken in; other
+    /// windows are chains that leave each row's recurrent state beside its
+    /// convolution.
     pub(super) fn run(
         &self,
         input: &Array,
         cache: &GatedDeltaCache,
-        parents: &Array,
+        parents: &[i32],
     ) -> Result<Vec<Array>> {
         let rows = input.shape().as_slice()[1] as usize;
-        let replays = self.1 && rows > 1;
-        let kept;
-        let mut inputs = vec![input, cache.conv_state()];
-        match cache.pending_replay().filter(|_| replays) {
-            Some((state, replay)) => {
-                kept = replay_rows(&replay.rows)?;
-                inputs.extend([state, parents]);
-                inputs.extend(&replay.inputs);
-                inputs.push(&kept);
-            }
-            None => {
-                inputs.push(cache.recurrent_state());
-                if replays {
-                    inputs.push(parents);
-                }
-            }
+        if self.nothing_held.is_some() {
+            anyhow::ensure!(
+                parents.len() == rows,
+                "Qwen4 window rows do not match its tree"
+            );
+            return self.run_requests(input, &[(cache, parents)]);
         }
-        let took = usize::from(inputs.len() > 4);
-        let mut outputs = self.0.invoke_metal_block(&inputs)?;
+        let outputs =
+            self.graph
+                .invoke_metal_block(&[input, cache.conv_state(), cache.recurrent_state()])?;
         anyhow::ensure!(
-            outputs.len()
-                == if replays {
-                    rows + 5 + took
-                } else {
-                    rows * 2 + 1
-                },
+            outputs.len() == rows * 2 + 1,
             "invalid Qwen4 linear block graph outputs"
         );
-        if replays && took == 0 {
-            outputs.push(cache.recurrent_state().clone());
-        }
         Ok(outputs)
+    }
+
+    /// [`Self::run`] for a one-pass window that holds each request's rows in
+    /// turn, each with its tree's parents (from 0).
+    fn run_requests(
+        &self,
+        input: &Array,
+        requests: &[(&GatedDeltaCache, &[i32])],
+    ) -> Result<Vec<Array>> {
+        let own = self.pending(requests.iter().map(|(cache, _)| *cache))?;
+        let plan = crate::nn::m5_window_gdn::plan(
+            &requests
+                .iter()
+                .zip(&own)
+                .map(|((_, parents), (kept, _))| (*parents, *kept))
+                .collect::<Vec<_>>(),
+        )?;
+        // One request's window, or the widest that several share.
+        let mut parents: Vec<i32> = requests
+            .iter()
+            .flat_map(|(_, parents)| parents.iter().copied())
+            .collect();
+        let width = if requests.len() == 1 {
+            super::window_tree::MAX_ROWS
+        } else {
+            super::text_model::Qwen4TextModel::SHARED_WINDOW_ROWS
+        };
+        anyhow::ensure!(parents.len() <= width, "Qwen4 window of too many rows");
+        parents.resize(width, 0);
+        let parents = Array::try_from((parents.as_slice(), [width as i32]))?;
+        self.run_planned(input, &parents, &plan, &own)
+    }
+
+    /// What each request's state has yet to take in.
+    fn pending<'a>(
+        &'a self,
+        caches: impl Iterator<Item = &'a GatedDeltaCache>,
+    ) -> Result<Vec<Pending<'a>>> {
+        let nothing = self.nothing_held.as_ref().context("not a window block")?;
+        Ok(caches
+            .map(|cache| {
+                let (state, held, kept) = match cache.pending_replay() {
+                    Some((state, replay)) => (state, &replay.held, replay.rows.as_slice()),
+                    None => (cache.recurrent_state(), nothing, &[][..]),
+                };
+                (kept, [cache.conv_state(), state, held])
+            })
+            .collect())
+    }
+
+    fn run_planned(
+        &self,
+        input: &Array,
+        parents: &Array,
+        plan: &Array,
+        own: &[Pending<'_>],
+    ) -> Result<Vec<Array>> {
+        let mut inputs = vec![input, parents, plan];
+        inputs.extend(own.iter().flat_map(|(_, states)| states));
+        let outputs = self.graph.invoke_metal_block(&inputs)?;
+        anyhow::ensure!(
+            outputs.len() == 2 + 2 * own.len(),
+            "invalid Qwen4 linear block graph outputs"
+        );
+        Ok(outputs)
+    }
+
+    /// [`Self::run_windows`] over trees the host has yet to read: `parents`
+    /// (i32, on the device) holds the row each row follows, every request's
+    /// rows in turn, each from 0.
+    pub(super) fn run_ahead(
+        &self,
+        input: &Array,
+        requests: &[(&GatedDeltaCache, usize)],
+        parents: &Array,
+    ) -> Result<Vec<Vec<Array>>> {
+        let own = self.pending(requests.iter().map(|(cache, _)| *cache))?;
+        let plan = crate::nn::m5_window_gdn::plan_on(
+            &requests
+                .iter()
+                .zip(&own)
+                .map(|((_, rows), (kept, _))| (*rows, *kept))
+                .collect::<Vec<_>>(),
+            parents,
+            StreamOrDevice::Default,
+        )?;
+        let outputs = self.run_planned(input, parents, &plan, &own)?;
+        // One request's convolution rows are all of them.
+        if requests.len() == 1 {
+            return Ok(vec![outputs]);
+        }
+        Self::split(&outputs, requests.iter().map(|(_, rows)| *rows))
+    }
+
+    /// Each request's outputs for [`Self::commit`] of a one-pass window's:
+    /// the streams of all rows, then its own.
+    fn split(outputs: &[Array], rows: impl Iterator<Item = usize>) -> Result<Vec<Vec<Array>>> {
+        let mut first = 0;
+        rows.zip(outputs[2..].as_chunks::<2>().0)
+            .map(|(rows, states)| {
+                let next = first + 3 * rows as i32;
+                let conv = outputs[1].slice(&[0, first, 0][..], &[1, next, 8192][..])?;
+                first = next;
+                Ok(vec![
+                    outputs[0].clone(),
+                    conv,
+                    states[0].clone(),
+                    states[1].clone(),
+                ])
+            })
+            .collect()
+    }
+
+    /// `input` holds each request's rows in turn. Returns the streams after
+    /// the layer and, for each request, outputs for [`Self::commit`]; the
+    /// caches are only read.
+    pub(super) fn run_shared(
+        &self,
+        input: &Array,
+        lanes: &[(&GatedDeltaCache, &super::window_tree::WindowTree)],
+    ) -> Result<(Array, Vec<Vec<Array>>)> {
+        let requests: Vec<_> = lanes
+            .iter()
+            .map(|(cache, tree)| (*cache, tree.parents()))
+            .collect();
+        let outputs = self.run_windows(input, &requests)?;
+        Ok((outputs[0][0].clone(), outputs))
+    }
+
+    /// [`Self::run`] for several requests at once, `input` holding each one's
+    /// rows in turn; the streams of each request's outputs are those of all
+    /// rows.
+    pub(super) fn run_windows(
+        &self,
+        input: &Array,
+        requests: &[(&GatedDeltaCache, &[i32])],
+    ) -> Result<Vec<Vec<Array>>> {
+        let outputs = self.run_requests(input, requests)?;
+        Self::split(&outputs, requests.iter().map(|(_, parents)| parents.len()))
     }
 
     /// Leave `cache` after the last of `tree`'s rows, recording a snapshot
@@ -1355,22 +1524,28 @@ impl LinearBlock {
         mut capture: Option<&mut Vec<super::text_model::LayerSnapshot>>,
     ) -> Result<()> {
         let rows = tree.rows();
-        // One row alone has its state, which nothing needs to replay.
-        let replays = self.1 && outputs.len() > 3;
+        // A one-pass window leaves what replays its rows; the others leave
+        // each row's state.
+        let window = match outputs {
+            [_, conv, state, held] if self.nothing_held.is_some() => Some((conv, state, held)),
+            _ => None,
+        };
         anyhow::ensure!(
-            outputs.len() > if replays { rows + 5 } else { rows * 2 },
+            window.map_or(outputs.len() > rows * 2, |(conv, ..)| {
+                conv.shape().as_slice()[1] >= 3 * rows as i32
+            }),
             "Qwen4 window states do not match its tree"
         );
         let base = cache.snapshot();
         for (row, depth) in tree.depths().iter().enumerate() {
             let last = row + 1 == rows;
-            let snapshot = if replays {
-                let tail = &outputs[outputs.len() - 5..];
+            let snapshot = if let Some((conv, state, held)) = window {
+                let first = 3 * row as i32;
                 cache.snapshot_after(
-                    outputs[1 + row].clone(),
-                    tail[4].clone(),
+                    conv.slice(&[0, first, 0][..], &[1, first + 3, 8192][..])?,
+                    state.clone(),
                     crate::core::cache::gated_delta::RecurrentReplay {
-                        inputs: std::array::from_fn(|i| tail[i].clone()),
+                        held: held.clone(),
                         rows: tree.path(row),
                     },
                 )?
@@ -1390,164 +1565,6 @@ impl LinearBlock {
         }
         Ok(())
     }
-}
-
-/// [`LinearBlock`] for one-pass windows of several requests at once. The
-/// mixers, projections and experts take every request's rows as one window,
-/// whose rows do not depend on one another; each request's recurrence runs on
-/// its own rows and state. Every row's arithmetic is that of its own window.
-pub(super) struct SharedLinearBlock {
-    /// Streams `[1, M, 8192]` to the GDN's projected rows and the branch's
-    /// injection gates.
-    enter: CompiledFn,
-    /// One request's projected rows and states to its gated rows and what
-    /// [`LinearBlock::commit`] takes.
-    recur: CompiledFn,
-    /// Streams, gates and all gated rows to the next streams.
-    leave: CompiledFn,
-}
-
-impl SharedLinearBlock {
-    pub(super) fn new(
-        attn: &super::hyper::HyperConnection,
-        delta: &Delta,
-        mlp: &super::hyper::HyperConnection,
-        experts: &Experts,
-        profile: Qwen4M5Profile,
-    ) -> Result<Self> {
-        let DeltaWeights::M5(delta) = &delta.weights else {
-            bail!("expected Qwen4 M5 GDN")
-        };
-        let t = StreamOrDevice::Default;
-        type Run = Box<dyn Fn(&[&Array]) -> Result<Vec<Array>> + Send>;
-        let part = |run: Run| {
-            compile(
-                move |inputs| {
-                    let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
-                    let _window = profile.window_scope();
-                    let _linear = crate::nn::position_stable_linear::scope();
-                    let _experts = moe_fast_path::scope();
-                    run(inputs).map_err(|e| mlx::Error::Mlx(e.to_string()))
-                },
-                ShapeMode::Fixed,
-            )
-        };
-        let poisoned = |what: &str| anyhow::anyhow!("{what} poisoned");
-        let attn = attn
-            .compiled_weights()
-            .context("missing M5 attention mixer")?;
-        let gdn = Arc::clone(&delta.weights);
-        let enter = part(Box::new(move |inputs| {
-            let branch = attn
-                .lock()
-                .map_err(|_| poisoned("attention mixer"))?
-                .branch_on(inputs[0], t)?;
-            let rows = gdn
-                .lock()
-                .map_err(|_| poisoned("GDN"))?
-                .project_rows_on(&branch.input, t)?;
-            Ok(vec![rows, branch.injection])
-        }))?;
-        let gdn = Arc::clone(&delta.weights);
-        let recur = part(Box::new(move |inputs| {
-            Delta::trace_projected(&*gdn.lock().map_err(|_| poisoned("GDN"))?, inputs)
-        }))?;
-        let gdn = Arc::clone(&delta.weights);
-        let mlp = mlp.compiled_weights().context("missing M5 expert mixer")?;
-        let experts = Arc::clone(&experts.0.weights);
-        let leave = part(Box::new(move |inputs| {
-            let y = gdn
-                .lock()
-                .map_err(|_| poisoned("GDN"))?
-                .output_rows_on(inputs[2], t)?;
-            let branch = super::hyper::HyperBranch {
-                input: y.clone(),
-                residual: inputs[0].clone(),
-                injection: inputs[1].clone(),
-            };
-            let branch = mlp
-                .lock()
-                .map_err(|_| poisoned("expert mixer"))?
-                .after_branch_on(&branch, &y, t)?;
-            Ok(vec![experts
-                .lock()
-                .map_err(|_| poisoned("experts"))?
-                .forward_qwen4_branch_on(&branch, t, 0)?])
-        }))?;
-        Ok(Self {
-            enter,
-            recur,
-            leave,
-        })
-    }
-
-    /// `input` holds each request's rows in turn. Returns the streams after
-    /// the layer and, for each request, outputs for [`LinearBlock::commit`];
-    /// the caches are only read.
-    pub(super) fn run(
-        &self,
-        input: &Array,
-        lanes: &[(&GatedDeltaCache, &super::window_tree::WindowTree)],
-    ) -> Result<(Array, Vec<Vec<Array>>)> {
-        let [rows, injection] = self
-            .enter
-            .invoke_metal_block(&[input])?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Qwen4 shared window projection arity"))?;
-        let width = rows.shape().as_slice()[2];
-        let mut first = 0;
-        let mut outputs = Vec::with_capacity(lanes.len());
-        for (cache, tree) in lanes {
-            let next = first + tree.rows() as i32;
-            let own = rows.slice(&[0, first, 0][..], &[1, next, width][..])?;
-            first = next;
-            let kept;
-            let mut inputs = vec![&own, cache.conv_state()];
-            match cache.pending_replay() {
-                Some((state, replay)) => {
-                    kept = replay_rows(&replay.rows)?;
-                    inputs.extend([state, tree.array()]);
-                    inputs.extend(&replay.inputs);
-                    inputs.push(&kept);
-                }
-                None => inputs.extend([cache.recurrent_state(), tree.array()]),
-            }
-            let took = usize::from(inputs.len() > 4);
-            let mut out = self.recur.invoke_metal_block(&inputs)?;
-            anyhow::ensure!(
-                out.len() == tree.rows() + 5 + took,
-                "invalid Qwen4 shared recurrence outputs"
-            );
-            if took == 0 {
-                out.push(cache.recurrent_state().clone());
-            }
-            outputs.push(out);
-        }
-        let gated = mlx::ops::shape::concatenate_on(
-            &outputs.iter().map(|out| &out[0]).collect::<Vec<_>>(),
-            1,
-            StreamOrDevice::Default,
-        )?;
-        let [y] = self
-            .leave
-            .invoke_metal_block(&[input, &injection, &gated])?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Qwen4 shared window output arity"))?;
-        Ok((y, outputs))
-    }
-}
-
-/// The rows a recurrent replay takes, as its kernel reads them: their count,
-/// then each.
-fn replay_rows(rows: &[i32]) -> Result<Array> {
-    let mut list = vec![0; crate::nn::m5_window::ROWS as usize + 1];
-    anyhow::ensure!(
-        rows.len() < list.len(),
-        "Qwen4 recurrent replay is longer than a window"
-    );
-    list[0] = rows.len() as i32;
-    list[1..=rows.len()].copy_from_slice(rows);
-    Ok(Array::try_from((list.as_slice(), [list.len() as i32]))?)
 }
 
 /// One decode token from each of 2 to 4 requests through a linear-attention
@@ -2182,6 +2199,31 @@ mod tests {
             .zip(&y)
             .filter(|(p, q)| p.to_bits() != q.to_bits())
             .count())
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn router_rank_matches_the_fused_router_on_a_chunk() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        let t = StreamOrDevice::Default;
+        for (rows, seed) in [(4096, 1), (4037, 2), (33, 3)] {
+            let fine = chunk_noise(&[rows, 256], seed, 3.0)?;
+            // Coarse logits make equal probabilities common.
+            let coarse = mlx::ops::unary::round(&(&fine * 2.0_f32), 0)?;
+            let coarse = (&coarse * 0.5_f32).astype(Dtype::Bfloat16)?;
+            for logits in [fine, coarse] {
+                for norm in [true, false] {
+                    let (scores, ids) = router_rank_on(&logits, norm, t)?;
+                    let (fused_scores, fused_ids) =
+                        mlx::quantization::router_topk_fused_on(&logits, 8, norm, t)?;
+                    assert_eq!(differing(&scores, &fused_scores)?, 0);
+                    assert_eq!(ids.to_vec::<u32>()?, fused_ids.to_vec::<u32>()?);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

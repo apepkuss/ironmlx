@@ -1846,7 +1846,17 @@ struct DFlash2PrefillContext<'a> {
     cold_single_prefill: bool,
     prefix_cache: Option<(&'a mut DFlash2PrefixCache, &'a str)>,
     is_cancelled: Option<&'a dyn Fn() -> bool>,
+    between_chunks: Option<&'a mut DFlash2BetweenChunks<'a>>,
 }
+
+/// What a prefill runs before each of its chunks: the owner's other work,
+/// such as the decode steps of the requests already generating. It gets the
+/// prefix cache the prefill holds, which is not in use between chunks, and
+/// returns whether such requests wait for the next chunk to end: the prefill
+/// then takes the chunk size it was configured with, not the larger one its
+/// target would run alone.
+pub(crate) type DFlash2BetweenChunks<'a> =
+    dyn FnMut(Option<&mut DFlash2PrefixCache>) -> Result<bool> + 'a;
 
 /// The loaded target/drafter pair for the budget policy memory; `None` for a
 /// target without a loaded-instance identity (its streams share nothing).
@@ -1968,6 +1978,8 @@ struct TreeDraft {
     /// The anchor and every proposal, `[1, rows]`.
     ids: Array,
     tree_parents: Array,
+    /// The row each row of `ids` follows.
+    device_parents: Array,
     confidence: Array,
     draws: Option<Array>,
     started: Option<DFlash2VerifyStart>,
@@ -2732,6 +2744,7 @@ where
                 cold_single_prefill: false,
                 prefix_cache: None,
                 is_cancelled: None,
+                between_chunks: None,
             },
         )
     }
@@ -2744,6 +2757,31 @@ where
         execution: DFlash2ExecutionOptions,
         prefix_cache: Option<(&mut DFlash2PrefixCache, &str)>,
         is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        Self::new_scheduler_b1_text_only_beside(
+            model,
+            draft,
+            tokenizer,
+            request,
+            execution,
+            prefix_cache,
+            is_cancelled,
+            None,
+        )
+    }
+
+    /// [`Self::new_scheduler_b1_text_only_with_cancellation`] that runs
+    /// `between_chunks` before each prefill chunk.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_scheduler_b1_text_only_beside<'a>(
+        model: &'m M,
+        draft: &'m DFlash2DraftModel,
+        tokenizer: &'m Tokenizer,
+        request: GenerateRequest,
+        execution: DFlash2ExecutionOptions,
+        prefix_cache: Option<(&'a mut DFlash2PrefixCache, &'a str)>,
+        is_cancelled: &'a dyn Fn() -> bool,
+        between_chunks: Option<&'a mut DFlash2BetweenChunks<'a>>,
     ) -> Result<Self> {
         let options = execution.p2.validate()?;
         // Single-graph prefill is qualified only with the M5 affine4 target
@@ -2783,6 +2821,7 @@ where
                 cold_single_prefill,
                 prefix_cache,
                 is_cancelled: Some(is_cancelled),
+                between_chunks,
             },
         )
     }
@@ -3056,6 +3095,7 @@ where
             cold_single_prefill,
             prefix_cache,
             is_cancelled,
+            mut between_chunks,
         } = prefill;
         Self::validate_request(model, draft, &request, block_size)?;
         ensure_dflash2_request_not_cancelled(is_cancelled)?;
@@ -3359,6 +3399,18 @@ where
                     prefix_cache_hit_tokens,
                 ));
             }
+            let beside = match between_chunks.as_deref_mut() {
+                Some(between_chunks) => between_chunks(prefix_cache.as_deref_mut())?,
+                None => false,
+            };
+            // A prompt of one chunk stays whole: split, its halves pay the
+            // chunk's fixed work twice for a wait that is short either way.
+            let prefill_chunk_size =
+                if beside && request.prefill_chunk_size > 0 && prompt_len > prefill_chunk_size {
+                    prefill_chunk_size.min(request.prefill_chunk_size)
+                } else {
+                    prefill_chunk_size
+                };
             let chunk_len = dflash2_next_prefill_chunk_len(
                 &request.prompt_ids,
                 position,
@@ -3393,10 +3445,51 @@ where
                     &prefill_chunk_shortfall,
                 );
             }
+            // Dense and linear target state is materially larger than an
+            // ordinary paged-KV prefix entry. Retain the exact full prompt and
+            // one shorter boundary instead of every cumulative prefill chunk:
+            // a chat prompt's turn boundary (what its next turn shares), else
+            // the last reusable chunk boundary. This preserves exact-repeat,
+            // follow-up-turn and appended-text reuse without multiplying
+            // resident memory by the chunk count.
+            let cache_this_boundary = match turn_boundary {
+                Some(boundary) => {
+                    let stop = position + chunk_len;
+                    stop == boundary || stop == prompt_len_i32
+                }
+                None => should_cache_dflash2_prefill_boundary(
+                    prompt_len_i32,
+                    position,
+                    chunk_len,
+                    prefill_chunk_size,
+                    prefill_execution,
+                ),
+            };
+            let stored_stretch = |len: i32| {
+                super::dflash2_prefix_store::stored_boundary_stretch(
+                    usize::try_from(len).unwrap_or(0),
+                    prompt_len,
+                )
+            };
+            let keeps_boundary = prefix_cache.as_deref().is_some_and(|cache| {
+                cache_this_boundary
+                    || (cache.stores_on_disk()
+                        && stored_stretch(stop as i32) != stored_stretch(stored_position))
+            });
             mlx::memory::begin_peak_window();
             let active_before_chunk = mlx::memory::snapshot().active_bytes;
             let input: Array =
                 (&request.prompt_ids[start..stop], &[1_i32, chunk_len][..]).try_into()?;
+            // With more chunks to follow, no boundary kept here and no request
+            // decoding beside the prompt, nothing needs this chunk finished
+            // before the next is submitted: the target may leave its last
+            // layers running while the host prepares that one.
+            let wait_left = (stop != prompt_len
+                && !keeps_boundary
+                && !beside
+                && m1_forward.is_none()
+                && vl.is_none())
+            .then(ironmlx_lm::models::dflash2::ChunkWaitLeftToCaller::enter);
             let output = match (m1_forward, vl.as_mut()) {
                 (Some(pair), None) => pair.forward_m1(
                     DFlash2TargetForwardMode::Prefill,
@@ -3422,6 +3515,7 @@ where
                     StreamOrDevice::default(),
                 )?,
             };
+            drop(wait_left);
             let target = StreamOrDevice::default();
             let chunk_last =
                 slice_sequence_position(&output.hidden, output.hidden.shape_at(1) - 1, target)?;
@@ -3464,7 +3558,15 @@ where
                 })
                 .collect();
             chunk_outputs.extend([retained, chunk_last_hidden]);
-            mlx::transforms::eval(&chunk_outputs)?;
+            // A chunk with more to follow and nothing to keep of its boundary
+            // does not wait for these tails: the GPU, idle by now, takes
+            // milliseconds to run them and report back, and the next chunk's
+            // first layers queue behind them either way.
+            if stop == prompt_len || keeps_boundary {
+                mlx::transforms::eval(&chunk_outputs)?;
+            } else {
+                mlx::transforms::async_eval(&chunk_outputs)?;
+            }
             if let Some(cache) = prefix_cache.as_deref_mut() {
                 cache.prefill_working_set.observe(
                     chunk_len as usize,
@@ -3476,26 +3578,6 @@ where
             }
             PrefillPhaseDiagnostic::mark(&mut phases, "chunk", chunk_len);
             memory_phase_diagnostic("prefill_chunk_evaluated", position + chunk_len, prompt_len);
-            // Dense and linear target state is materially larger than an
-            // ordinary paged-KV prefix entry. Retain the exact full prompt and
-            // one shorter boundary instead of every cumulative prefill chunk:
-            // a chat prompt's turn boundary (what its next turn shares), else
-            // the last reusable chunk boundary. This preserves exact-repeat,
-            // follow-up-turn and appended-text reuse without multiplying
-            // resident memory by the chunk count.
-            let cache_this_boundary = match turn_boundary {
-                Some(boundary) => {
-                    let stop = position + chunk_len;
-                    stop == boundary || stop == prompt_len_i32
-                }
-                None => should_cache_dflash2_prefill_boundary(
-                    prompt_len_i32,
-                    position,
-                    chunk_len,
-                    prefill_chunk_size,
-                    prefill_execution,
-                ),
-            };
             if let (true, Some(cache)) = (cache_this_boundary, prefix_cache.as_deref_mut()) {
                 let role = match turn_boundary {
                     Some(boundary) if stop as i32 != boundary => DFlash2PrefixRole::Prompt {
@@ -3544,11 +3626,7 @@ where
                 // The store alone gets the first chunk boundary of every
                 // stretch it keeps one for: a later prompt that rewinds into
                 // this one restores it and recomputes a stretch at most.
-                use super::dflash2_prefix_store::stored_boundary_stretch;
-                let stretch = |len: i32| {
-                    stored_boundary_stretch(usize::try_from(len).unwrap_or(0), prompt_len)
-                };
-                if stretch(stop as i32) != stretch(stored_position) {
+                if stored_stretch(stop as i32) != stored_stretch(stored_position) {
                     let save = DFlash2PrefixSave {
                         token_ids: &request.prompt_ids[..stop],
                         fingerprint: &prefix_key,
@@ -6190,7 +6268,9 @@ where
     /// The next tree is drafted behind the verify, on the context and anchor
     /// the device resolves.
     fn fill_row_tree_window(&mut self, current_token: u32) -> Result<()> {
-        let Some(drafted) = self.draft_row_tree(current_token)? else {
+        let mut drafted = [self.draft_row_tree(current_token)?];
+        Self::start_row_trees(&[self], &mut drafted)?;
+        let [Some(drafted)] = drafted else {
             return Ok(());
         };
         let mut window = self.plan_row_tree(drafted)?;
@@ -6266,6 +6346,14 @@ where
                 None
             }));
         }
+        if let Err(error) = Self::start_row_trees(streams, &mut drafted) {
+            let error = format!("{error:#}");
+            for (draft, result) in drafted.iter_mut().zip(&mut results) {
+                if draft.take().is_some() {
+                    *result = Err(anyhow!("shared DFlash2 window start: {error}"));
+                }
+            }
+        }
         let mut windows: Vec<(usize, TreeWindow)> = Vec::with_capacity(streams.len());
         for (index, draft) in drafted.into_iter().enumerate() {
             let Some(draft) = draft else { continue };
@@ -6326,6 +6414,28 @@ where
             policy.observe(requests, rows, after - before);
         }
         results
+    }
+
+    /// Submits the verify's first layer over every proposal of the drafted
+    /// windows, for the device to run while the host waits for the
+    /// probabilities and picks how many to verify.
+    fn start_row_trees(streams: &[&mut Self], drafted: &mut [Option<TreeDraft>]) -> Result<()> {
+        let mut windows = Vec::with_capacity(drafted.len());
+        let mut model = None;
+        for (stream, draft) in streams.iter().zip(drafted.iter()) {
+            if let Some(draft) = draft {
+                model = Some(stream.model);
+                windows.push((&draft.ids, &draft.device_parents, &stream.target_cache[..]));
+            }
+        }
+        let Some(model) = model else {
+            return Ok(());
+        };
+        let started = model.dflash2_start_shared_verify_on(&windows, StreamOrDevice::default())?;
+        for (draft, started) in drafted.iter_mut().flatten().zip(started) {
+            draft.started = started;
+        }
+        Ok(())
     }
 
     /// Each window's context features and logits.
@@ -6393,7 +6503,7 @@ where
             .collect()
     }
 
-    /// The window's proposal tree, and the verify's first layer over it.
+    /// The window's proposal tree.
     fn draft_row_tree(&mut self, current_token: u32) -> Result<Option<TreeDraft>> {
         let window_started = Instant::now();
         let remaining = self
@@ -6459,14 +6569,9 @@ where
             .counters
             .draft_build_us
             .saturating_add(elapsed_us(draft_started));
-        // The verify's first layer runs over every proposal while the host
-        // waits for the probabilities and picks how many to verify.
         let ids = mlx::ops::shape::concatenate_on(&[&current, &draft.tokens], 1, t)?;
         let root: Array = (&[-1_i32][..], &[1_i32][..]).try_into()?;
         let device_parents = mlx::ops::shape::concatenate_on(&[&root, &tree_parents], 0, t)?;
-        let started =
-            self.model
-                .dflash2_start_verify_on(&ids, &device_parents, &self.target_cache, t)?;
         Ok(Some(TreeDraft {
             window_started,
             stage_clock,
@@ -6476,9 +6581,10 @@ where
             rejecting,
             ids,
             tree_parents,
+            device_parents,
             confidence: draft.confidence,
             draws: draft.draws,
-            started,
+            started: None,
         }))
     }
 

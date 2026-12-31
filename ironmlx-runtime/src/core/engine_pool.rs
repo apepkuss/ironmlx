@@ -5059,9 +5059,8 @@ async fn load_engine_variant(
             let Some(super::flash_load::FlashPlan::Qwen4(plan)) = flash_plan.as_ref() else {
                 bail!("Qwen4 MoE load plan missing");
             };
-            let model_impl =
+            let mut model_impl =
                 run_load_section(|| plan.build_model(&loader, runtime.resident_weights))?;
-            record_flash_residency(&model.id, runtime, model_impl.weight_residency_report());
             // The Qwen4 loader already materialized the retained weights;
             // only the deferred vision tower remains cold.
             let mut estimate = StaticMemoryEstimate::from_allocated_weights(
@@ -5070,6 +5069,8 @@ async fn load_engine_variant(
             );
             estimate.allocated.vision = false;
             drop(loader);
+            run_load_section(|| model_impl.finish_load())?;
+            record_flash_residency(&model.id, runtime, model_impl.weight_residency_report());
             // Global App KV settings apply only to architectures whose
             // complete auxiliary state has qualified those storage formats.
             let mut qwen4_runtime = runtime.clone();

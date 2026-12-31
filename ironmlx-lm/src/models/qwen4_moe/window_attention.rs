@@ -9,6 +9,21 @@ use crate::models::flash_core::qsa_state::WindowRows;
 
 const RATIO: i32 = 4;
 
+/// One request's part of a window: its state, its rows as a tree and their
+/// positions `[3, 1, rows]`.
+pub(in super::super) struct WindowLane<'a> {
+    pub state: &'a mut QsaState,
+    pub tree: std::rc::Rc<window_tree::WindowTree>,
+    pub positions: &'a Array,
+}
+
+/// What a window's rows read of the history before it.
+enum Pages {
+    /// Every page up to a row's own position, the bitmap being this wide.
+    All(i32),
+    Of(Array),
+}
+
 impl QsaAttention {
     /// Add positions whose attention output nothing reads: their keys,
     /// values and index keys join the history and no query runs.
@@ -60,21 +75,13 @@ impl QsaAttention {
             .reshape_on([1, seq, width], target)?;
         let mut state = cache.clone();
         state.window = None;
-        if state.resident_prefix.is_some() {
-            let (keys, values) = state.resident_kv_on(target)?;
-            state.keys = Some(History::exact(keys, 2)?);
-            state.values = Some(History::exact(values, 2)?);
-            state.resident_prefix = None;
-        }
+        state.thaw_resident_on(target)?;
         // The chunk's last row froze this layer's index at the first chunk.
         if state.allows_resident_prefix() {
             state.extend_frozen_raw_on(RATIO, target)?;
         }
         state.append_positions_on(positions, false, RATIO, target)?;
-        let frozen = state
-            .raw_prefix
-            .as_ref()
-            .map_or(0, |a| a.shape().as_slice()[1]);
+        let frozen = state.raw_start();
         let cap = state.cap;
         history::append_on(&mut state.raw_index_keys, &raw, 1, cap - frozen, target)?;
         history::append_reserving_on(&mut state.keys, &k, 2, cap, target)?;
@@ -94,8 +101,35 @@ impl QsaAttention {
     /// chain and all of it is committed.
     pub(super) fn attend_window_on(
         &self,
-        [query, key, value, index]: [&Array; 4],
+        projected: [&Array; 4],
         cache: &mut QsaState,
+        positions: &Array,
+        target: StreamOrDevice,
+    ) -> Result<Option<Array>> {
+        let rows = projected[0].shape().as_slice()[1] as usize;
+        if rows > window_tree::MAX_ROWS {
+            return Ok(None);
+        }
+        let mut lanes = [WindowLane {
+            state: cache,
+            tree: window_tree::current(rows)?,
+            positions,
+        }];
+        let gated = self.attend_windows_on(projected, &mut lanes, positions, target)?;
+        if gated.is_some() && window_tree::armed().is_none() {
+            let all: Vec<i32> = (0..rows as i32).collect();
+            cache.commit_window_on(&all, RATIO, target)?;
+        }
+        Ok(gated)
+    }
+
+    /// [`Self::attend_window_on`] for the windows of one or more requests,
+    /// whose rows the projections and `positions` hold in turn. Each row's
+    /// output is that of its own request's window. The rows stay pending.
+    pub(super) fn attend_windows_on(
+        &self,
+        [query, key, value, index]: [&Array; 4],
+        lanes: &mut [WindowLane<'_>],
         positions: &Array,
         target: StreamOrDevice,
     ) -> Result<Option<Array>> {
@@ -109,9 +143,11 @@ impl QsaAttention {
         let picks = cfg.indexer_budget / RATIO;
         if !crate::nn::product_stable_qmm::window_armed()
             || !self.m5.window()
-            || seq > window_tree::MAX_ROWS as i32
-            || cache.offset == 0
-            || !cache.allows_resident_prefix()
+            || lanes.iter().any(|lane| {
+                lane.state.offset == 0
+                    || !lane.state.allows_resident_prefix()
+                    || lane.state.packed_kv() != lanes[0].state.packed_kv()
+            })
             || (heads, kv, hd) != (16, 2, 256)
             || (cfg.indexer_n_heads, cfg.indexer_head_dim, picks) != (4, 128, 512)
             || cfg.indexer_compress_ratio != RATIO
@@ -119,7 +155,6 @@ impl QsaAttention {
         {
             return Ok(None);
         }
-        let tree = window_tree::current(seq as usize)?;
         let q_gate = query.reshape_on([1, seq, heads, 2 * hd], target)?;
         let q = q_gate.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
         let gate = q_gate.slice(&[0, 0, 0, hd][..], &[1, seq, heads, 2 * hd][..])?;
@@ -138,15 +173,18 @@ impl QsaAttention {
             [0, 2, 1, 3],
             target,
         )?;
-        let (k, v, read) = if cache.packed_kv() {
-            // The history this window reads from: frozen rows, or all there
+        let (k, v, read) = if lanes[0].state.packed_kv() {
+            // The history a window reads from: frozen rows, or all there
             // is. Only the route that reads values unpacked needs the
             // window's own read back.
-            let history = cache
-                .resident_prefix
-                .as_ref()
-                .map_or(cache.offset, |(keys, _)| keys.shape_at(2));
-            let unpacks = !super::super::qwen4_m5_sdpa::reads_packed_in_place(history);
+            let unpacks = lanes.iter().any(|lane| {
+                let state = &lane.state;
+                let history = state
+                    .resident_prefix
+                    .as_ref()
+                    .map_or(state.offset, |(keys, _)| keys.shape_at(2));
+                !super::super::qwen4_m5_sdpa::reads_packed_in_place(history)
+            });
             let pair = kv_pack::pack_pair_on(&k, &v, unpacks, target)?;
             (pair.packed.0, pair.packed.1, pair.read)
         } else {
@@ -159,85 +197,143 @@ impl QsaAttention {
                 &[1, seq, cfg.indexer_n_heads + 1, 128][..],
             )?
             .reshape_on([1, seq, 128], target)?;
-
-        let mut state = cache.clone();
-        state.window = None;
-        if state.block_keys.is_some() {
-            state.freeze_positions_on(RATIO, target)?;
+        // The rows of one request along `axis`.
+        let own = |a: &Array, axis: usize, (first, end): (i32, i32)| -> Result<Array> {
+            if (first, end) == (0, seq) {
+                return Ok(a.clone());
+            }
+            let (mut start, mut stop) = (vec![0; a.ndim()], a.shape().as_slice().to_vec());
+            (start[axis], stop[axis]) = (first, end);
+            Ok(a.slice_on(start.as_slice(), stop.as_slice(), target)?)
+        };
+        let mut spans = Vec::with_capacity(lanes.len());
+        let mut states = Vec::with_capacity(lanes.len());
+        let mut pages = Vec::with_capacity(lanes.len());
+        let mut histories = Vec::with_capacity(lanes.len());
+        let mut end = 0;
+        for lane in lanes.iter() {
+            let tree = &*lane.tree;
+            let count = tree.rows() as i32;
+            let span = (end, end + count);
+            end += count;
+            ensure!(end <= seq, "QSA window rows");
+            let mut rows = WindowRows {
+                keys: own(&k, 2, span)?,
+                values: own(&v, 2, span)?,
+                raw: own(&raw, 1, span)?,
+                positions: lane.positions.clone(),
+                blocks: None,
+                completes: Vec::new(),
+            };
+            let mut state = lane.state.clone();
+            state.window = None;
+            if state.block_keys.is_some() {
+                state.freeze_positions_on(RATIO, target)?;
+            }
+            state.freeze_raw_on(RATIO, target)?;
+            let base = state.offset;
+            if state.resident_prefix.is_none() && base >= 2048 {
+                state.freeze_resident_on(false, target)?;
+            }
+            let ends: Vec<i32> = tree.depths().iter().map(|d| base + d + 1).collect();
+            let last = ends.iter().copied().max().unwrap_or(base);
+            pages.push(if last / RATIO <= picks {
+                Pages::All(super::super::qwen4_m5_sdpa::WINDOW_PARTIALS / RATIO)
+            } else {
+                // One position, or each row's own where they do not follow in
+                // order.
+                let starts = if tree.is_chain() {
+                    vec![base]
+                } else {
+                    ends.iter().map(|end| end - 1).collect()
+                };
+                let starts = Array::try_from((starts.as_slice(), [starts.len() as i32]))?;
+                self.extend_blocks_on(&mut state, base / RATIO, count, target)?;
+                Pages::Of(self.window_flags_on(
+                    &own(&index_query, 2, span)?,
+                    &state,
+                    tree,
+                    &starts,
+                    &ends,
+                    &mut rows,
+                    target,
+                )?)
+            });
+            let view = |history: &Option<History>| -> Result<Option<Array>> {
+                history
+                    .as_ref()
+                    .filter(|h| !h.is_empty())
+                    .map(|h| h.view_on(target))
+                    .transpose()
+            };
+            let tail = view(&state.keys)?.zip(view(&state.values)?);
+            histories.push(match &state.resident_prefix {
+                Some(prefix) => (prefix.clone(), tail),
+                None => (tail.context("missing QSA history")?, None),
+            });
+            spans.push(span);
+            states.push((state, rows));
         }
-        state.freeze_raw_on(RATIO, target)?;
-        let base = state.offset;
-        if state.resident_prefix.is_none() && base >= 2048 {
-            state.resident_prefix = Some(state.resident_kv_on(target)?);
-            state.keys = None;
-            state.values = None;
+        ensure!(end == seq, "QSA window rows");
+        let shared: Vec<_> = lanes
+            .iter()
+            .zip(&histories)
+            .map(
+                |(lane, (prefix, tail))| super::super::qwen4_m5_sdpa::SharedLane {
+                    prefix: prefix.clone(),
+                    tail: tail.clone(),
+                    base: lane.state.offset,
+                    tree: &lane.tree,
+                },
+            )
+            .collect();
+        let gated = match &read {
+            Some((read_k, read_v)) if super::super::qwen4_m5_sdpa::shares_windows(&shared) => {
+                super::super::qwen4_m5_sdpa::shared_windows_on(
+                    &q,
+                    &gate,
+                    (read_k, read_v),
+                    &window_pages(&pages, &spans, target)?,
+                    &shared,
+                    target,
+                )?
+            }
+            _ => {
+                let mut gated = Vec::with_capacity(lanes.len());
+                for ((((lane, span), (prefix, tail)), (_, rows)), pages) in lanes
+                    .iter()
+                    .zip(&spans)
+                    .zip(&histories)
+                    .zip(&states)
+                    .zip(&pages)
+                {
+                    let read = match &read {
+                        Some((k, v)) => Some((own(k, 2, *span)?, own(v, 2, *span)?)),
+                        None => None,
+                    };
+                    gated.push(super::super::qwen4_m5_sdpa::window_on(
+                        &own(&q, 2, *span)?,
+                        &own(&gate, 1, *span)?,
+                        prefix,
+                        tail.as_ref(),
+                        (&rows.keys, &rows.values),
+                        read.as_ref().map(|(k, v)| (k, v)),
+                        &window_pages(std::slice::from_ref(pages), &[*span], target)?,
+                        &lane.tree,
+                        lane.state.offset,
+                        target,
+                    )?);
+                }
+                match gated.as_slice() {
+                    [gated] => gated.clone(),
+                    all => concatenate_on(&all.iter().collect::<Vec<_>>(), 1, target)?,
+                }
+            }
+        };
+        for (lane, (mut state, rows)) in lanes.iter_mut().zip(states) {
+            state.window = Some(rows);
+            *lane.state = state;
         }
-        let ends: Vec<i32> = tree.depths().iter().map(|d| base + d + 1).collect();
-        let last = ends.iter().copied().max().unwrap_or(base);
-        // One position, or each row's own where they do not follow in order.
-        let starts = if tree.is_chain() {
-            vec![base]
-        } else {
-            ends.iter().map(|end| end - 1).collect()
-        };
-        let starts = Array::try_from((starts.as_slice(), [starts.len() as i32]))?;
-        let mut rows = WindowRows {
-            keys: k,
-            values: v,
-            raw,
-            positions: positions.clone(),
-            blocks: None,
-            completes: Vec::new(),
-        };
-        let flags = if last / RATIO <= picks {
-            // Every page up to the row's own position, all in one word.
-            let pages = super::super::qwen4_m5_sdpa::WINDOW_PARTIALS / RATIO;
-            Array::try_from((
-                vec![u32::MAX; (seq * pages) as usize].as_slice(),
-                [seq, 1, pages],
-            ))?
-        } else {
-            self.extend_blocks_on(&mut state, base / RATIO, seq, target)?;
-            self.window_flags_on(
-                &index_query,
-                &state,
-                &tree,
-                &starts,
-                &ends,
-                &mut rows,
-                target,
-            )?
-        };
-        let view = |history: &Option<History>| -> Result<Option<Array>> {
-            history
-                .as_ref()
-                .filter(|h| !h.is_empty())
-                .map(|h| h.view_on(target))
-                .transpose()
-        };
-        let tail = view(&state.keys)?.zip(view(&state.values)?);
-        let (prefix, tail) = match &state.resident_prefix {
-            Some(prefix) => (prefix.clone(), tail),
-            None => (tail.context("missing QSA history")?, None),
-        };
-        let gated = super::super::qwen4_m5_sdpa::window_on(
-            &q,
-            &gate,
-            &prefix,
-            tail.as_ref(),
-            (&rows.keys, &rows.values),
-            read.as_ref().map(|(k, v)| (k, v)),
-            &flags,
-            &tree,
-            base,
-            target,
-        )?;
-        state.window = Some(rows);
-        if window_tree::armed().is_none() {
-            let all: Vec<i32> = (0..seq).collect();
-            state.commit_window_on(&all, RATIO, target)?;
-        }
-        *cache = state;
         Ok(Some(gated))
     }
 
@@ -271,10 +367,7 @@ impl QsaAttention {
                     None => window.clone(),
                 })
             };
-            let frozen = state
-                .raw_prefix
-                .as_ref()
-                .map_or(0, |a| a.shape().as_slice()[1]);
+            let frozen = state.raw_start();
             let raw = (pending > 0)
                 .then(|| {
                     state
@@ -414,5 +507,49 @@ impl QsaAttention {
                 target,
             ),
         }
+    }
+}
+
+/// The page bitmaps `[rows, words, 32]` of requests that hold the rows
+/// `spans` in turn.
+fn window_pages(pages: &[Pages], spans: &[(i32, i32)], target: StreamOrDevice) -> Result<Array> {
+    let words = pages
+        .iter()
+        .map(|p| match p {
+            Pages::All(_) => 1,
+            Pages::Of(flags) => flags.shape_at(1),
+        })
+        .max()
+        .context("empty QSA window")?;
+    let all = |rows: i32, width: i32| -> Result<Array> {
+        Ok(Array::try_from((
+            vec![u32::MAX; (rows * words * width) as usize].as_slice(),
+            [rows, words, width],
+        ))?)
+    };
+    if let [Pages::All(width), rest @ ..] = pages {
+        if rest.iter().all(|p| matches!(p, Pages::All(_))) {
+            let rows = spans.iter().map(|(first, end)| end - first).sum();
+            return all(rows, *width);
+        }
+    }
+    let mut parts = Vec::with_capacity(pages.len());
+    for (p, (first, end)) in pages.iter().zip(spans) {
+        parts.push(match p {
+            Pages::All(width) => all(end - first, *width)?,
+            Pages::Of(flags) if flags.shape_at(1) == words => flags.clone(),
+            Pages::Of(flags) => {
+                let missing = [end - first, words - flags.shape_at(1), flags.shape_at(2)];
+                concatenate_on(
+                    &[flags, &Array::zeros_on(missing, flags.dtype(), target)?],
+                    1,
+                    target,
+                )?
+            }
+        });
+    }
+    match parts.as_slice() {
+        [one] => Ok(one.clone()),
+        all => Ok(concatenate_on(&all.iter().collect::<Vec<_>>(), 0, target)?),
     }
 }

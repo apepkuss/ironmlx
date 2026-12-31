@@ -524,11 +524,30 @@ impl DFlash2Command {
     }
 }
 
+/// Decode time the generating requests get for each unit of time a prefill
+/// beside them takes: a third of the GPU while both run.
+const PREFILL_DECODE_SHARE: f64 = 0.5;
+/// Longest run of decode steps between two prefill chunks.
+const PREFILL_DECODE_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a prompt prefills beside the requests already generating, which
+/// decode between its chunks, instead of stalling them until it ends.
+/// `IRONMLX_DFLASH2_PREFILL_BESIDE_DECODE=0` restores the stall.
+fn prefill_beside_decode() -> bool {
+    static BESIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BESIDE.get_or_init(|| {
+        std::env::var("IRONMLX_DFLASH2_PREFILL_BESIDE_DECODE").as_deref() != Ok("0")
+    })
+}
+
 /// Prompts of at least this many tokens wait for the decoding streams
 /// (bounded by [`LONG_ADMISSION_MAX_DEFER`]) before their prefill.
 const LONG_ADMISSION_PROMPT_TOKENS: usize = 8192;
 /// Longest wait of a long prompt for the decoding streams.
 const LONG_ADMISSION_MAX_DEFER: std::time::Duration = std::time::Duration::from_secs(3);
+/// Most output a decoding stream may have left for a long prompt to wait for
+/// it: about what [`LONG_ADMISSION_MAX_DEFER`] decodes.
+const LONG_ADMISSION_WAIT_TOKENS: usize = 768;
 
 /// M5 profile setting `DFLASH2_LONG_PREFILL_SINGLE`: long prompts of equal
 /// length are prefilled one at a time instead of as one B=N graph, so each
@@ -1387,6 +1406,797 @@ where
         // When the front long prompt's admission was first deferred.
         let mut long_deferred_since: Option<std::time::Instant> = None;
 
+        // One decode step of every generating request: publish what each has
+        // ready, run its next window, and complete the ones that ended. The
+        // worker loop runs it, and so does a prefill between its chunks.
+        let mut decode_step =
+            |active: &mut Vec<ActiveDFlash2Request<'_, M>>,
+             mut prefix_cache: Option<&mut DFlash2PrefixCache>,
+             tensor_groups: &mut Vec<DFlash2TensorGroup>,
+             ragged_group: &mut Option<DFlash2RaggedGroup>| {
+                crate::core::playback_priority::before_decode_step(&|| {
+                    active.iter().all(|request| request.event_tx.is_closed())
+                });
+                worker_batch_count.fetch_add(1, Ordering::Relaxed);
+                let batch_width = active.len();
+                DFlash2StepDiagnostic::begin(&mut step_diagnostic, batch_width);
+                // With two or more active rows and the switch on, every row
+                // publishes its whole committed window so rows reach window
+                // boundaries together. A lone row keeps the original one token
+                // per step.
+                let publish_whole_windows =
+                    (ragged_linear_enabled || shared_windows) && active.len() >= 2;
+                let mut outcomes = (0..active.len())
+                    .map(|_| DFlash2StepOutcome::default())
+                    .collect::<Vec<_>>();
+
+                for (index, request) in active.iter_mut().enumerate() {
+                    if let Some(error) = request.admission_failure.take() {
+                        outcomes[index].finished = true;
+                        outcomes[index].failure = Some(error);
+                        continue;
+                    }
+                    if request.event_tx.is_closed() {
+                        outcomes[index].cancelled = true;
+                        outcomes[index].finished = true;
+                        continue;
+                    }
+                    // A first token published at admission leaves nothing
+                    // pending; the row only needs its next window.
+                    if request.stream.pending_token_count() == 0 && !request.stream.is_finished() {
+                        continue;
+                    }
+                    loop {
+                        match request.stream.next_token_id_deferred() {
+                            Ok(Some(event)) => {
+                                outcomes[index].finished = event.finish_reason.is_some();
+                                outcomes[index].events.push(event);
+                            }
+                            Ok(None) => outcomes[index].finished = true,
+                            Err(error) => {
+                                outcomes[index].finished = true;
+                                outcomes[index].failure = Some(GenerationError::from_error(&error));
+                            }
+                        }
+                        if !publish_whole_windows
+                            || outcomes[index].finished
+                            || request.stream.pending_token_count() == 0
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "next_tokens");
+                // Charge each row's K/V growth before its window runs; the
+                // reservations cover the grows' transient copies for this step.
+                let kv_growth_governor =
+                    crate::core::process_memory::global_process_memory_governor();
+                let _kv_growth_reservations = active
+                    .iter_mut()
+                    .zip(&outcomes)
+                    .filter(|(_, outcome)| !outcome.finished && outcome.failure.is_none())
+                    .filter_map(|(request, _)| {
+                        extend_dflash2_kv_charge(
+                            request,
+                            cache_cost,
+                            &kv_growth_governor,
+                            prefix_cache.as_deref_mut(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                // The stream already owns a materialized token before any draft
+                // window is built. Publish it immediately so TTFT does not include
+                // the following speculative draft/verify cycle.
+                for (index, outcome) in outcomes.iter_mut().enumerate() {
+                    if outcome.failure.is_some() {
+                        continue;
+                    }
+                    for event in &outcome.events {
+                        if active[index]
+                            .event_tx
+                            .send(StepEvent {
+                                error: None,
+                                id: active[index].request_id,
+                                token: event.token,
+                                finish_reason: event.finish_reason,
+                            })
+                            .is_err()
+                        {
+                            outcome.cancelled = true;
+                            outcome.finished = true;
+                            break;
+                        }
+                    }
+                }
+
+                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "publish");
+                let mut keys = vec![None; active.len()];
+                for (index, request) in active.iter().enumerate() {
+                    if outcomes[index].finished || outcomes[index].failure.is_some() {
+                        continue;
+                    }
+                    match request.stream.tensor_batch_key() {
+                        Ok(key) => keys[index] = key,
+                        Err(error) => {
+                            outcomes[index].finished = true;
+                            outcomes[index].failure = Some(GenerationError::from_error(&error));
+                        }
+                    }
+                }
+
+                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "keys");
+                let mut claimed = vec![false; active.len()];
+                let mut group_index = 0_usize;
+                while group_index < tensor_groups.len() {
+                    let group = tensor_groups.remove(group_index);
+                    let Some(positions) = tensor_group_positions(active, &group.request_ids) else {
+                        continue;
+                    };
+                    if positions.iter().any(|&index| outcomes[index].finished) {
+                        let mut streams = match tensor_group_streams_mut(active, &positions) {
+                            Ok(streams) => streams,
+                            Err(error) => {
+                                let error = GenerationError::from_error(&error);
+                                for &index in &positions {
+                                    outcomes[index].finished = true;
+                                    outcomes[index].failure = Some(error.clone());
+                                }
+                                continue;
+                            }
+                        };
+                        if let Err(error) = group.cache.scatter_to_rows(&mut streams) {
+                            let error = GenerationError::from_error(&error);
+                            for &index in &positions {
+                                outcomes[index].finished = true;
+                                outcomes[index].failure = Some(error.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    let group_key = keys[positions[0]];
+                    if group_key.is_some_and(|key| key.is_ordinary_decode()) {
+                        let mut streams = match tensor_group_streams_mut(active, &positions) {
+                            Ok(streams) => streams,
+                            Err(error) => {
+                                let error = GenerationError::from_error(&error);
+                                for &index in &positions {
+                                    outcomes[index].finished = true;
+                                    outcomes[index].failure = Some(error.clone());
+                                }
+                                continue;
+                            }
+                        };
+                        if let Err(error) = group.cache.scatter_to_rows(&mut streams) {
+                            let error = GenerationError::from_error(&error);
+                            for &index in &positions {
+                                outcomes[index].finished = true;
+                                outcomes[index].failure = Some(error.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    if group_key.is_some_and(|key| key.supports_batch_width(positions.len()))
+                        && positions.iter().all(|&index| keys[index] == group_key)
+                    {
+                        for &index in &positions {
+                            claimed[index] = true;
+                        }
+                        let mut streams = match tensor_group_streams_mut(active, &positions) {
+                            Ok(streams) => streams,
+                            Err(error) => {
+                                let error = GenerationError::from_error(&error);
+                                for &index in &positions {
+                                    outcomes[index].finished = true;
+                                    outcomes[index].failure = Some(error.clone());
+                                }
+                                continue;
+                            }
+                        };
+                        worker_tensor_batch_windows.fetch_add(1, Ordering::Relaxed);
+                        worker_tensor_batch_max_width.fetch_max(positions.len(), Ordering::Relaxed);
+                        match DFlash2TextGenerationStream::fill_deferred_window_bn(
+                            &mut streams,
+                            Some(group.cache),
+                        ) {
+                            Ok(Some(cache)) => {
+                                tensor_groups.insert(
+                                    group_index,
+                                    DFlash2TensorGroup {
+                                        request_ids: group.request_ids,
+                                        cache,
+                                    },
+                                );
+                                group_index += 1;
+                            }
+                            Ok(None) => {
+                                worker_tensor_batch_divergent_splits
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(error) => {
+                                let error = GenerationError::from_error(&error);
+                                for &index in &positions {
+                                    outcomes[index].finished = true;
+                                    outcomes[index].failure = Some(error.clone());
+                                }
+                            }
+                        }
+                    } else if positions.iter().all(|&index| keys[index].is_some()) {
+                        let mut streams = match tensor_group_streams_mut(active, &positions) {
+                            Ok(streams) => streams,
+                            Err(error) => {
+                                let error = GenerationError::from_error(&error);
+                                for &index in &positions {
+                                    outcomes[index].finished = true;
+                                    outcomes[index].failure = Some(error.clone());
+                                }
+                                continue;
+                            }
+                        };
+                        if let Err(error) = group.cache.scatter_to_rows(&mut streams) {
+                            let error = GenerationError::from_error(&error);
+                            for &index in &positions {
+                                outcomes[index].finished = true;
+                                outcomes[index].failure = Some(error.clone());
+                            }
+                        }
+                    } else {
+                        for &index in &positions {
+                            claimed[index] = true;
+                        }
+                        tensor_groups.insert(group_index, group);
+                        group_index += 1;
+                    }
+                }
+
+                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "tensor_groups");
+                if ragged_linear_enabled && (active.len() >= 2 || ragged_group.is_some()) {
+                    let speculative_candidates = keys
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, key)| {
+                            key.as_ref()?;
+                            let stream = &active[index].stream;
+                            (!claimed[index]
+                                && !outcomes[index].finished
+                                && stream.ragged_linear_eligible())
+                            .then(|| {
+                                (
+                                    index,
+                                    stream.ragged_draft_budget().unwrap_or(0),
+                                    stream.ragged_supported_batch_widths(),
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let ordinary_widths = (2..=ragged_linear_max_width)
+                        .fold(0_u64, |mask, width| mask | (1_u64 << width));
+                    let ordinary_candidates = keys
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, key)| {
+                            key.as_ref()?;
+                            (!claimed[index]
+                                && !outcomes[index].finished
+                                && active[index].stream.ragged_ordinary_eligible())
+                            .then_some((index, 0, ordinary_widths))
+                        })
+                        .collect::<Vec<_>>();
+                    let probe_due = ragged_probe_interval > 0
+                        && ragged_ordinary_streak >= ragged_probe_interval
+                        && speculative_candidates.len() == ordinary_candidates.len();
+                    let mut ordinary_window =
+                        ordinary_candidates.len() >= ragged_ordinary_min_width && !probe_due;
+                    // Finish short tails as ordinary groups when drafting is no
+                    // longer eligible; fixed/manual policies keep their old path.
+                    if group_cost_enabled && speculative_candidates.len() < 2 {
+                        ordinary_window = true;
+                    }
+                    let ordinary_fallback_candidates = if group_cost_enabled {
+                        ordinary_candidates.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let candidates = if ordinary_window {
+                        ordinary_candidates
+                    } else {
+                        speculative_candidates
+                    };
+                    if candidates.len() == 1 && active.len() > 1 {
+                        worker_ragged_linear
+                            .single_eligible_steps
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    let current_positions = ragged_group
+                        .as_ref()
+                        .and_then(|group| tensor_group_positions(active, &group.request_ids))
+                        .unwrap_or_default();
+                    let mut selected = select_ragged_linear_rows(
+                        &candidates,
+                        &current_positions,
+                        ragged_linear_max_width,
+                    );
+                    let shape_fallback = if group_cost_enabled && !ordinary_window {
+                        let full = select_ragged_linear_rows(
+                            &ordinary_fallback_candidates,
+                            &current_positions,
+                            ragged_linear_max_width,
+                        );
+                        if full.len() > selected.len() && full.len() >= 2 {
+                            selected = full;
+                            ordinary_window = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let cost_choice =
+                        if group_cost_enabled && !ordinary_window && selected.len() >= 2 {
+                            let context = selected
+                                .iter()
+                                .map(|&i| active[i].stream.ragged_context_tokens())
+                                .max()
+                                .unwrap_or(0);
+                            let draft = active[selected[0]]
+                                .stream
+                                .ragged_draft_budget()
+                                .unwrap_or(0);
+                            let regime = crate::core::dflash2_group_cost::Regime::new(
+                                selected.len(),
+                                context,
+                                draft,
+                            );
+                            let now =
+                                u64::try_from(cost_epoch.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            let remaining = selected
+                                .iter()
+                                .map(|&i| active[i].stream.ragged_remaining_tokens())
+                                .min()
+                                .unwrap_or(0);
+                            let choice = group_cost.choose(regime, now, remaining);
+                            ordinary_window = choice.ordinary;
+                            Some((regime, choice))
+                        } else {
+                            None
+                        };
+                    let reuse = ragged_group.is_some() && selected == current_positions;
+                    if !reuse {
+                        let members = ragged_member_positions(active, ragged_group.as_ref());
+                        if let Err(error) =
+                            scatter_ragged_group(active, ragged_group, &worker_ragged_linear)
+                        {
+                            let error = GenerationError::from_error(&error);
+                            for &index in &members {
+                                outcomes[index].finished = true;
+                                outcomes[index].failure = Some(error.clone());
+                            }
+                        }
+                    }
+                    DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ragged_select_scatter");
+                    // A new group needs a KV budget charge (and process headroom)
+                    // for its batched cache before it is built; otherwise the
+                    // rows keep their original path this step.
+                    let mut reservation = None;
+                    if selected.len() >= 2
+                        && selected.iter().all(|&index| !outcomes[index].finished)
+                        && ragged_group.is_none()
+                    {
+                        // Charged like the rows' own caches: the tokens each row's
+                        // charge already covers, not its whole output budget.
+                        let cap_tokens = crate::core::dflash2::ragged_batch_cache_cap(
+                            selected.iter().map(|&index| {
+                                active[index]
+                                    .memory_charge
+                                    .tokens()
+                                    .min(active[index].stream.ragged_cache_tokens())
+                            }),
+                        );
+                        match reserve_ragged_group_memory(
+                            &budget_state,
+                            cache_cost,
+                            cap_tokens,
+                            selected.len(),
+                            ragged_budget_limit,
+                        ) {
+                            Ok(charge) => {
+                                match reserve_ragged_group_headroom(
+                                &crate::core::process_memory::global_process_memory_governor(),
+                                charge.bytes(),
+                                crate::core::process_memory::ProcessMemoryGovernor::sample_process,
+                            ) {
+                                Ok(governor) => reservation = Some((charge, governor)),
+                                Err(error) => {
+                                    tracing::debug!(%error, "DFlash2 ragged group: governor fallback");
+                                    worker_ragged_linear
+                                        .governor_fallbacks
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "DFlash2 ragged group: budget fallback");
+                                worker_ragged_linear
+                                    .budget_fallbacks
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ragged_reserve");
+                    let runnable = ragged_group.is_some() || reservation.is_some();
+                    if runnable
+                        && selected.len() >= 2
+                        && selected.iter().all(|&index| !outcomes[index].finished)
+                    {
+                        for &index in &selected {
+                            claimed[index] = true;
+                        }
+                        let request_ids = selected
+                            .iter()
+                            .map(|&index| active[index].request_id)
+                            .collect::<Vec<_>>();
+                        let (cache, memory_charge, governor) = match ragged_group.take() {
+                            Some(group) => (Some(group.cache), group.memory_charge, None),
+                            None => {
+                                let (charge, governor) =
+                                    reservation.take().expect("new ragged group is reserved");
+                                (None, charge, Some(governor))
+                            }
+                        };
+                        let built = cache.is_none();
+                        let result =
+                            tensor_group_streams_mut(active, &selected).and_then(|mut streams| {
+                                if ordinary_window {
+                                    DFlash2TextGenerationStream::fill_ragged_ordinary_window_bn(
+                                        &mut streams,
+                                        cache,
+                                    )
+                                } else {
+                                    DFlash2TextGenerationStream::fill_ragged_linear_window_bn(
+                                        &mut streams,
+                                        cache,
+                                    )
+                                }
+                            });
+                        match result {
+                            Ok((cache, timing)) => {
+                                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ragged_window");
+                                DFlash2StepDiagnostic::ragged(&mut step_diagnostic, built, &timing);
+                                let width = selected.len();
+                                let counters = &worker_ragged_linear;
+                                if let Some((regime, choice)) = cost_choice {
+                                    group_cost.observe(
+                                        regime,
+                                        choice,
+                                        timing.window_us,
+                                        timing.cache_build_us,
+                                        timing.emitted.iter().sum(),
+                                        u64::try_from(cost_epoch.elapsed().as_micros())
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                    counters.group_cost_windows.fetch_add(1, Ordering::Relaxed);
+                                    counters
+                                        .group_cost_ordinary_windows
+                                        .fetch_add(u64::from(choice.ordinary), Ordering::Relaxed);
+                                    counters
+                                        .group_cost_probe_windows
+                                        .fetch_add(u64::from(choice.probe), Ordering::Relaxed);
+                                    counters
+                                        .group_cost_resets
+                                        .fetch_add(u64::from(choice.reset), Ordering::Relaxed);
+                                    tracing::debug!(?regime, ?choice, window_us=timing.window_us,
+                                    emitted=?timing.emitted, "DFlash2 measured group cost");
+                                }
+                                let counters = &worker_ragged_linear;
+                                counters
+                                    .group_cost_shape_fallback_windows
+                                    .fetch_add(u64::from(shape_fallback), Ordering::Relaxed);
+                                counters.windows.fetch_add(1, Ordering::Relaxed);
+                                if ordinary_window {
+                                    counters.ordinary_windows.fetch_add(1, Ordering::Relaxed);
+                                    ragged_ordinary_streak += 1;
+                                } else {
+                                    ragged_ordinary_streak = 0;
+                                }
+                                counters.windows_by_width[width - 2]
+                                    .fetch_add(1, Ordering::Relaxed);
+                                counters
+                                    .row_windows
+                                    .fetch_add(width as u64, Ordering::Relaxed);
+                                counters.emitted_tokens.fetch_add(
+                                    timing.emitted.iter().sum::<usize>() as u64,
+                                    Ordering::Relaxed,
+                                );
+                                counters.accepted_draft_tokens.fetch_add(
+                                    timing.accepted.iter().sum::<usize>() as u64,
+                                    Ordering::Relaxed,
+                                );
+                                counters
+                                    .window_us
+                                    .fetch_add(timing.window_us, Ordering::Relaxed);
+                                counters.max_width.fetch_max(width, Ordering::Relaxed);
+                                if built {
+                                    counters.groups_built.fetch_add(1, Ordering::Relaxed);
+                                    counters
+                                        .cache_build_us
+                                        .fetch_add(timing.cache_build_us, Ordering::Relaxed);
+                                }
+                                counters.active_groups.store(1, Ordering::Relaxed);
+                                counters
+                                    .reserved_bytes
+                                    .store(memory_charge.bytes(), Ordering::Relaxed);
+                                if let Some(governor) = governor {
+                                    governor.commit();
+                                }
+                                *ragged_group = Some(DFlash2RaggedGroup {
+                                    request_ids,
+                                    cache,
+                                    memory_charge,
+                                });
+                            }
+                            Err(error) => {
+                                drop(memory_charge);
+                                worker_ragged_linear
+                                    .active_groups
+                                    .store(0, Ordering::Relaxed);
+                                worker_ragged_linear
+                                    .reserved_bytes
+                                    .store(0, Ordering::Relaxed);
+                                let error = GenerationError::from_error(&error);
+                                for &index in &selected {
+                                    outcomes[index].finished = true;
+                                    outcomes[index].failure = Some(error.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ragged");
+                let shareable: Vec<usize> = (0..active.len())
+                    .filter(|&index| {
+                        !claimed[index]
+                            && !outcomes[index].finished
+                            && active[index].stream.shared_tree_rows() > 0
+                    })
+                    .collect();
+                if shared_windows && shareable.len() >= 2 {
+                    // Groups as even as the count allows: a request left alone
+                    // would take a whole pass for its own rows.
+                    let groups = shareable
+                        .len()
+                        .div_ceil(super::dflash2_budget::SharedWidthPolicy::MAX_REQUESTS);
+                    let mut rest = &shareable[..];
+                    for group in 0..groups {
+                        let size = rest.len().div_ceil(groups - group);
+                        let (indices, tail) = rest.split_at(size);
+                        rest = tail;
+                        let results =
+                            tensor_group_streams_mut(active, indices).map(|mut streams| {
+                                DFlash2TextGenerationStream::fill_shared_row_tree_windows(
+                                    &mut streams,
+                                    &mut shared_widths,
+                                )
+                            });
+                        let results = results.unwrap_or_else(|error| {
+                            let error = format!("{error:#}");
+                            indices
+                                .iter()
+                                .map(|_| Err(anyhow::anyhow!("{error}")))
+                                .collect()
+                        });
+                        DFlash2StepDiagnostic::note(
+                            &mut step_diagnostic,
+                            "shared_window_rows",
+                            indices.len() as u64,
+                        );
+                        for (&index, result) in indices.iter().zip(results) {
+                            claimed[index] = true;
+                            if let Err(error) = result {
+                                outcomes[index].finished = true;
+                                outcomes[index].failure = Some(GenerationError::from_error(&error));
+                            }
+                        }
+                    }
+                }
+                let mut ready = BTreeMap::new();
+                for (index, key) in keys.iter().enumerate() {
+                    if !claimed[index] && !outcomes[index].finished {
+                        if let Some(key) = key {
+                            ready.entry(*key).or_insert_with(Vec::new).push(index);
+                        }
+                    }
+                }
+                for compatible_indices in ready.values() {
+                    let mut offset = 0_usize;
+                    while offset < compatible_indices.len() {
+                        let first_index = compatible_indices[offset];
+                        let key = keys[first_index].expect("ready DFlash2 row has a batch key");
+                        let chunk_limit =
+                            tensor_batch_max_width.min(compatible_indices.len() - offset);
+                        let chunk_width = key.largest_supported_batch_width(chunk_limit);
+                        let indices = &compatible_indices[offset..offset + chunk_width];
+                        offset += chunk_width;
+                        let ordinary_decode =
+                            keys[indices[0]].is_some_and(|key| key.is_ordinary_decode());
+                        DFlash2StepDiagnostic::note(
+                            &mut step_diagnostic,
+                            if ordinary_decode {
+                                "ordinary_rows"
+                            } else if indices.len() >= 2 {
+                                "tensor_window_rows"
+                            } else {
+                                "tree_window_rows"
+                            },
+                            indices.len() as u64,
+                        );
+                        let result = if ordinary_decode {
+                            indices.iter().copied().try_for_each(|index| {
+                                active[index].stream.fill_deferred_window_b1()
+                            })
+                        } else if indices.len() >= 2 {
+                            let request_ids = indices
+                                .iter()
+                                .map(|&index| active[index].request_id)
+                                .collect::<Vec<_>>();
+                            tensor_group_streams_mut(active, indices).and_then(|mut streams| {
+                                worker_tensor_batch_windows.fetch_add(1, Ordering::Relaxed);
+                                worker_tensor_batch_max_width
+                                    .fetch_max(indices.len(), Ordering::Relaxed);
+                                match DFlash2TextGenerationStream::fill_deferred_window_bn(
+                                    &mut streams,
+                                    None,
+                                ) {
+                                    Ok(Some(cache)) => {
+                                        worker_tensor_batch_groups_created
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        tensor_groups
+                                            .push(DFlash2TensorGroup { request_ids, cache });
+                                        Ok(())
+                                    }
+                                    Ok(None) => {
+                                        worker_tensor_batch_divergent_splits
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        Ok(())
+                                    }
+                                    Err(error) => Err(error),
+                                }
+                            })
+                        } else {
+                            active[indices[0]].stream.fill_deferred_window_b1()
+                        };
+                        if let Err(error) = result {
+                            let error = GenerationError::from_error(&error);
+                            for &index in indices {
+                                outcomes[index].finished = true;
+                                outcomes[index].failure = Some(error.clone());
+                            }
+                        }
+                    }
+                }
+
+                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ready_windows");
+                let mut group_index = 0_usize;
+                while group_index < tensor_groups.len() {
+                    let Some(positions) =
+                        tensor_group_positions(active, &tensor_groups[group_index].request_ids)
+                    else {
+                        tensor_groups.remove(group_index);
+                        continue;
+                    };
+                    if positions.iter().all(|&index| !outcomes[index].finished) {
+                        group_index += 1;
+                        continue;
+                    }
+                    let group = tensor_groups.remove(group_index);
+                    let mut streams = match tensor_group_streams_mut(active, &positions) {
+                        Ok(streams) => streams,
+                        Err(error) => {
+                            let error = GenerationError::from_error(&error);
+                            for &index in &positions {
+                                outcomes[index].finished = true;
+                                outcomes[index].failure = Some(error.clone());
+                            }
+                            continue;
+                        }
+                    };
+                    if let Err(error) = group.cache.scatter_to_rows(&mut streams) {
+                        let error = GenerationError::from_error(&error);
+                        for &index in &positions {
+                            outcomes[index].finished = true;
+                            outcomes[index].failure = Some(error.clone());
+                        }
+                    }
+                }
+
+                if ragged_group.as_ref().is_some_and(|group| {
+                    tensor_group_positions(active, &group.request_ids).is_none_or(|positions| {
+                        positions.iter().any(|&index| outcomes[index].finished)
+                    })
+                }) {
+                    let members = ragged_member_positions(active, ragged_group.as_ref());
+                    if let Err(error) =
+                        scatter_ragged_group(active, ragged_group, &worker_ragged_linear)
+                    {
+                        let error = GenerationError::from_error(&error);
+                        for &index in &members {
+                            outcomes[index].finished = true;
+                            outcomes[index].failure = Some(error.clone());
+                        }
+                    }
+                }
+
+                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "group_scatter");
+                for index in (0..active.len()).rev() {
+                    if !outcomes[index].finished {
+                        continue;
+                    }
+                    let outcome = outcomes.remove(index);
+                    let completed = active.remove(index);
+                    let metrics = completed.stream.metrics();
+                    if let Some(cache) = prefix_cache.as_deref() {
+                        tracing::debug!(
+                            prefix_cache = ?cache.snapshot(),
+                            prefix_cache_hit_tokens = completed.stream.prefix_cache_hit_tokens(),
+                            "DFlash2 prefix cache request summary"
+                        );
+                    }
+                    worker_counters.record(&metrics);
+                    if let Some(diagnostic) = token_id_diagnostic.as_mut() {
+                        diagnostic.record(
+                            completed.request_id.0,
+                            completed.stream.prompt_token_ids(),
+                            completed.stream.published_token_ids(),
+                            outcome.cancelled,
+                            outcome.failure.as_ref().map(|error| error.message.as_ref()),
+                            serde_json::to_value(&metrics).unwrap_or_default(),
+                        );
+                    }
+                    if metrics.ragged_linear_windows > 0 || metrics.ragged_ordinary_windows > 0 {
+                        worker_ragged_linear
+                            .requests_with_ragged_windows
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    worker_ragged_linear
+                        .tree_to_ragged_switches
+                        .fetch_add(metrics.tree_to_ragged_switches as u64, Ordering::Relaxed);
+                    worker_ragged_linear
+                        .ragged_to_tree_switches
+                        .fetch_add(metrics.ragged_to_tree_switches as u64, Ordering::Relaxed);
+                    if let Some(error) = outcome.failure {
+                        let _ = completed.event_tx.send(StepEvent {
+                            id: completed.request_id,
+                            token: 0,
+                            finish_reason: None,
+                            error: Some(error.clone()),
+                        });
+                        tracing::error!(
+                            target: "ironmlx::dflash2",
+                            request_id = completed.request_id.0,
+                            batch_width,
+                            error = %error,
+                            prefix_cache_hit_tokens = completed.stream.prefix_cache_hit_tokens(),
+                            metrics = %serde_json::to_string(&metrics).unwrap_or_default(),
+                            "DFlash2 request failed"
+                        );
+                    } else {
+                        tracing::info!(
+                            target: "ironmlx::dflash2",
+                            request_id = completed.request_id.0,
+                            batch_width,
+                            cancelled = outcome.cancelled,
+                            prefix_cache_hit_tokens = completed.stream.prefix_cache_hit_tokens(),
+                            metrics = %serde_json::to_string(&metrics).unwrap_or_default(),
+                            "DFlash2 request completed"
+                        );
+                    }
+                    worker_in_flight.fetch_sub(1, Ordering::Release);
+                    worker_active.store(active.len() as u64, Ordering::Relaxed);
+                }
+                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "complete");
+                DFlash2StepDiagnostic::finish(&mut step_diagnostic);
+            };
         loop {
             let forming_empty_batch = active.is_empty();
             let mut admission_window_waited = false;
@@ -1532,19 +2342,27 @@ where
                     }
                 }
                 order_admissions_shortest_first(&mut pending, b_max - active.len());
-                // A long prompt's prefill stalls every decoding stream for
+                // A long prompt's prefill slows every decoding stream for
                 // seconds: it waits (bounded) until the streams decoding now
                 // have finished, then prefills; those streams keep their
-                // decode rate and their memory is released first.
-                if defer_long_admission(
-                    &pending,
-                    &active,
-                    &mut long_deferred_since,
-                    LongAdmissionDefer {
-                        last: long_admission_last_defer(),
-                        per_token: long_admission_defer_per_token(),
-                    },
-                ) {
+                // decode rate and their memory is released first. Beside
+                // streams with more output left than that wait covers it
+                // starts at once, and they decode between its chunks.
+                let ends_soon = !prefill_beside_decode()
+                    || active.iter().all(|request| {
+                        request.stream.ragged_remaining_tokens() <= LONG_ADMISSION_WAIT_TOKENS
+                    });
+                if ends_soon
+                    && defer_long_admission(
+                        &pending,
+                        &active,
+                        &mut long_deferred_since,
+                        LongAdmissionDefer {
+                            last: long_admission_last_defer(),
+                            per_token: long_admission_defer_per_token(),
+                        },
+                    )
+                {
                     break;
                 }
                 let Some(DFlash2Command::Admit { request, reply_tx }) = pending.pop_front() else {
@@ -1954,9 +2772,41 @@ where
                     } else {
                         Ok(())
                     };
+                    // The requests already generating take their decode
+                    // steps between this prompt's prefill chunks, for
+                    // PREFILL_DECODE_SHARE of the time the chunks take.
+                    // Nothing is owed before the first chunk, so a prompt of
+                    // one chunk starts as soon as it would alone.
+                    let mut chunk_started = None::<std::time::Instant>;
+                    let mut between_chunks = |mut cache: Option<&mut DFlash2PrefixCache>| {
+                        if let Some(started) = chunk_started.filter(|_| !active.is_empty()) {
+                            let owed = started
+                                .elapsed()
+                                .mul_f64(PREFILL_DECODE_SHARE)
+                                .min(PREFILL_DECODE_MOST);
+                            let until = std::time::Instant::now() + owed;
+                            loop {
+                                decode_step(
+                                    &mut active,
+                                    cache.as_deref_mut(),
+                                    &mut tensor_groups,
+                                    &mut ragged_group,
+                                );
+                                // A step that ends a request counts the ones
+                                // left; this prefill's is still running.
+                                worker_active.store((active.len() + 1) as u64, Ordering::Relaxed);
+                                if active.is_empty() || std::time::Instant::now() >= until {
+                                    break;
+                                }
+                            }
+                        }
+                        chunk_started = Some(std::time::Instant::now());
+                        Ok(!active.is_empty())
+                    };
+                    let is_cancelled = || admission_replies[0].is_closed();
                     vision_ready
                         .and_then(|()| {
-                            DFlash2TextGenerationStream::new_scheduler_b1_text_only_with_cancellation(
+                            DFlash2TextGenerationStream::new_scheduler_b1_text_only_beside(
                                 &*model,
                                 &draft,
                                 &tokenizer,
@@ -1968,7 +2818,11 @@ where
                                 prefix_cache
                                     .as_mut()
                                     .map(|cache| (cache, prefix_fingerprint.as_str())),
-                                &|| admission_replies[0].is_closed(),
+                                &is_cancelled,
+                                prefill_beside_decode().then_some(
+                                    &mut between_chunks
+                                        as &mut super::dflash2::DFlash2BetweenChunks<'_>,
+                                ),
                             )
                         })
                         .map(|stream| vec![stream])
@@ -2086,781 +2940,12 @@ where
                 break;
             }
 
-            crate::core::playback_priority::before_decode_step(&|| {
-                active.iter().all(|request| request.event_tx.is_closed())
-            });
-            worker_batch_count.fetch_add(1, Ordering::Relaxed);
-            let batch_width = active.len();
-            DFlash2StepDiagnostic::begin(&mut step_diagnostic, batch_width);
-            // With two or more active rows and the switch on, every row
-            // publishes its whole committed window so rows reach window
-            // boundaries together. A lone row keeps the original one token
-            // per step.
-            let publish_whole_windows =
-                (ragged_linear_enabled || shared_windows) && active.len() >= 2;
-            let mut outcomes = (0..active.len())
-                .map(|_| DFlash2StepOutcome::default())
-                .collect::<Vec<_>>();
-
-            for (index, request) in active.iter_mut().enumerate() {
-                if let Some(error) = request.admission_failure.take() {
-                    outcomes[index].finished = true;
-                    outcomes[index].failure = Some(error);
-                    continue;
-                }
-                if request.event_tx.is_closed() {
-                    outcomes[index].cancelled = true;
-                    outcomes[index].finished = true;
-                    continue;
-                }
-                // A first token published at admission leaves nothing
-                // pending; the row only needs its next window.
-                if request.stream.pending_token_count() == 0 && !request.stream.is_finished() {
-                    continue;
-                }
-                loop {
-                    match request.stream.next_token_id_deferred() {
-                        Ok(Some(event)) => {
-                            outcomes[index].finished = event.finish_reason.is_some();
-                            outcomes[index].events.push(event);
-                        }
-                        Ok(None) => outcomes[index].finished = true,
-                        Err(error) => {
-                            outcomes[index].finished = true;
-                            outcomes[index].failure = Some(GenerationError::from_error(&error));
-                        }
-                    }
-                    if !publish_whole_windows
-                        || outcomes[index].finished
-                        || request.stream.pending_token_count() == 0
-                    {
-                        break;
-                    }
-                }
-            }
-
-            DFlash2StepDiagnostic::mark(&mut step_diagnostic, "next_tokens");
-            // Charge each row's K/V growth before its window runs; the
-            // reservations cover the grows' transient copies for this step.
-            let kv_growth_governor = crate::core::process_memory::global_process_memory_governor();
-            let _kv_growth_reservations = active
-                .iter_mut()
-                .zip(&outcomes)
-                .filter(|(_, outcome)| !outcome.finished && outcome.failure.is_none())
-                .filter_map(|(request, _)| {
-                    extend_dflash2_kv_charge(
-                        request,
-                        cache_cost,
-                        &kv_growth_governor,
-                        prefix_cache.as_mut(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            // The stream already owns a materialized token before any draft
-            // window is built. Publish it immediately so TTFT does not include
-            // the following speculative draft/verify cycle.
-            for (index, outcome) in outcomes.iter_mut().enumerate() {
-                if outcome.failure.is_some() {
-                    continue;
-                }
-                for event in &outcome.events {
-                    if active[index]
-                        .event_tx
-                        .send(StepEvent {
-                            error: None,
-                            id: active[index].request_id,
-                            token: event.token,
-                            finish_reason: event.finish_reason,
-                        })
-                        .is_err()
-                    {
-                        outcome.cancelled = true;
-                        outcome.finished = true;
-                        break;
-                    }
-                }
-            }
-
-            DFlash2StepDiagnostic::mark(&mut step_diagnostic, "publish");
-            let mut keys = vec![None; active.len()];
-            for (index, request) in active.iter().enumerate() {
-                if outcomes[index].finished || outcomes[index].failure.is_some() {
-                    continue;
-                }
-                match request.stream.tensor_batch_key() {
-                    Ok(key) => keys[index] = key,
-                    Err(error) => {
-                        outcomes[index].finished = true;
-                        outcomes[index].failure = Some(GenerationError::from_error(&error));
-                    }
-                }
-            }
-
-            DFlash2StepDiagnostic::mark(&mut step_diagnostic, "keys");
-            let mut claimed = vec![false; active.len()];
-            let mut group_index = 0_usize;
-            while group_index < tensor_groups.len() {
-                let group = tensor_groups.remove(group_index);
-                let Some(positions) = tensor_group_positions(&active, &group.request_ids) else {
-                    continue;
-                };
-                if positions.iter().any(|&index| outcomes[index].finished) {
-                    let mut streams = match tensor_group_streams_mut(&mut active, &positions) {
-                        Ok(streams) => streams,
-                        Err(error) => {
-                            let error = GenerationError::from_error(&error);
-                            for &index in &positions {
-                                outcomes[index].finished = true;
-                                outcomes[index].failure = Some(error.clone());
-                            }
-                            continue;
-                        }
-                    };
-                    if let Err(error) = group.cache.scatter_to_rows(&mut streams) {
-                        let error = GenerationError::from_error(&error);
-                        for &index in &positions {
-                            outcomes[index].finished = true;
-                            outcomes[index].failure = Some(error.clone());
-                        }
-                    }
-                    continue;
-                }
-                let group_key = keys[positions[0]];
-                if group_key.is_some_and(|key| key.is_ordinary_decode()) {
-                    let mut streams = match tensor_group_streams_mut(&mut active, &positions) {
-                        Ok(streams) => streams,
-                        Err(error) => {
-                            let error = GenerationError::from_error(&error);
-                            for &index in &positions {
-                                outcomes[index].finished = true;
-                                outcomes[index].failure = Some(error.clone());
-                            }
-                            continue;
-                        }
-                    };
-                    if let Err(error) = group.cache.scatter_to_rows(&mut streams) {
-                        let error = GenerationError::from_error(&error);
-                        for &index in &positions {
-                            outcomes[index].finished = true;
-                            outcomes[index].failure = Some(error.clone());
-                        }
-                    }
-                    continue;
-                }
-                if group_key.is_some_and(|key| key.supports_batch_width(positions.len()))
-                    && positions.iter().all(|&index| keys[index] == group_key)
-                {
-                    for &index in &positions {
-                        claimed[index] = true;
-                    }
-                    let mut streams = match tensor_group_streams_mut(&mut active, &positions) {
-                        Ok(streams) => streams,
-                        Err(error) => {
-                            let error = GenerationError::from_error(&error);
-                            for &index in &positions {
-                                outcomes[index].finished = true;
-                                outcomes[index].failure = Some(error.clone());
-                            }
-                            continue;
-                        }
-                    };
-                    worker_tensor_batch_windows.fetch_add(1, Ordering::Relaxed);
-                    worker_tensor_batch_max_width.fetch_max(positions.len(), Ordering::Relaxed);
-                    match DFlash2TextGenerationStream::fill_deferred_window_bn(
-                        &mut streams,
-                        Some(group.cache),
-                    ) {
-                        Ok(Some(cache)) => {
-                            tensor_groups.insert(
-                                group_index,
-                                DFlash2TensorGroup {
-                                    request_ids: group.request_ids,
-                                    cache,
-                                },
-                            );
-                            group_index += 1;
-                        }
-                        Ok(None) => {
-                            worker_tensor_batch_divergent_splits.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(error) => {
-                            let error = GenerationError::from_error(&error);
-                            for &index in &positions {
-                                outcomes[index].finished = true;
-                                outcomes[index].failure = Some(error.clone());
-                            }
-                        }
-                    }
-                } else if positions.iter().all(|&index| keys[index].is_some()) {
-                    let mut streams = match tensor_group_streams_mut(&mut active, &positions) {
-                        Ok(streams) => streams,
-                        Err(error) => {
-                            let error = GenerationError::from_error(&error);
-                            for &index in &positions {
-                                outcomes[index].finished = true;
-                                outcomes[index].failure = Some(error.clone());
-                            }
-                            continue;
-                        }
-                    };
-                    if let Err(error) = group.cache.scatter_to_rows(&mut streams) {
-                        let error = GenerationError::from_error(&error);
-                        for &index in &positions {
-                            outcomes[index].finished = true;
-                            outcomes[index].failure = Some(error.clone());
-                        }
-                    }
-                } else {
-                    for &index in &positions {
-                        claimed[index] = true;
-                    }
-                    tensor_groups.insert(group_index, group);
-                    group_index += 1;
-                }
-            }
-
-            DFlash2StepDiagnostic::mark(&mut step_diagnostic, "tensor_groups");
-            if ragged_linear_enabled && (active.len() >= 2 || ragged_group.is_some()) {
-                let speculative_candidates = keys
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, key)| {
-                        key.as_ref()?;
-                        let stream = &active[index].stream;
-                        (!claimed[index]
-                            && !outcomes[index].finished
-                            && stream.ragged_linear_eligible())
-                        .then(|| {
-                            (
-                                index,
-                                stream.ragged_draft_budget().unwrap_or(0),
-                                stream.ragged_supported_batch_widths(),
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let ordinary_widths = (2..=ragged_linear_max_width)
-                    .fold(0_u64, |mask, width| mask | (1_u64 << width));
-                let ordinary_candidates = keys
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, key)| {
-                        key.as_ref()?;
-                        (!claimed[index]
-                            && !outcomes[index].finished
-                            && active[index].stream.ragged_ordinary_eligible())
-                        .then_some((index, 0, ordinary_widths))
-                    })
-                    .collect::<Vec<_>>();
-                let probe_due = ragged_probe_interval > 0
-                    && ragged_ordinary_streak >= ragged_probe_interval
-                    && speculative_candidates.len() == ordinary_candidates.len();
-                let mut ordinary_window =
-                    ordinary_candidates.len() >= ragged_ordinary_min_width && !probe_due;
-                // Finish short tails as ordinary groups when drafting is no
-                // longer eligible; fixed/manual policies keep their old path.
-                if group_cost_enabled && speculative_candidates.len() < 2 {
-                    ordinary_window = true;
-                }
-                let ordinary_fallback_candidates = if group_cost_enabled {
-                    ordinary_candidates.clone()
-                } else {
-                    Vec::new()
-                };
-                let candidates = if ordinary_window {
-                    ordinary_candidates
-                } else {
-                    speculative_candidates
-                };
-                if candidates.len() == 1 && active.len() > 1 {
-                    worker_ragged_linear
-                        .single_eligible_steps
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                let current_positions = ragged_group
-                    .as_ref()
-                    .and_then(|group| tensor_group_positions(&active, &group.request_ids))
-                    .unwrap_or_default();
-                let mut selected = select_ragged_linear_rows(
-                    &candidates,
-                    &current_positions,
-                    ragged_linear_max_width,
-                );
-                let shape_fallback = if group_cost_enabled && !ordinary_window {
-                    let full = select_ragged_linear_rows(
-                        &ordinary_fallback_candidates,
-                        &current_positions,
-                        ragged_linear_max_width,
-                    );
-                    if full.len() > selected.len() && full.len() >= 2 {
-                        selected = full;
-                        ordinary_window = true;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                let cost_choice = if group_cost_enabled && !ordinary_window && selected.len() >= 2 {
-                    let context = selected
-                        .iter()
-                        .map(|&i| active[i].stream.ragged_context_tokens())
-                        .max()
-                        .unwrap_or(0);
-                    let draft = active[selected[0]]
-                        .stream
-                        .ragged_draft_budget()
-                        .unwrap_or(0);
-                    let regime = crate::core::dflash2_group_cost::Regime::new(
-                        selected.len(),
-                        context,
-                        draft,
-                    );
-                    let now = u64::try_from(cost_epoch.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    let remaining = selected
-                        .iter()
-                        .map(|&i| active[i].stream.ragged_remaining_tokens())
-                        .min()
-                        .unwrap_or(0);
-                    let choice = group_cost.choose(regime, now, remaining);
-                    ordinary_window = choice.ordinary;
-                    Some((regime, choice))
-                } else {
-                    None
-                };
-                let reuse = ragged_group.is_some() && selected == current_positions;
-                if !reuse {
-                    let members = ragged_member_positions(&active, ragged_group.as_ref());
-                    if let Err(error) =
-                        scatter_ragged_group(&mut active, &mut ragged_group, &worker_ragged_linear)
-                    {
-                        let error = GenerationError::from_error(&error);
-                        for &index in &members {
-                            outcomes[index].finished = true;
-                            outcomes[index].failure = Some(error.clone());
-                        }
-                    }
-                }
-                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ragged_select_scatter");
-                // A new group needs a KV budget charge (and process headroom)
-                // for its batched cache before it is built; otherwise the
-                // rows keep their original path this step.
-                let mut reservation = None;
-                if selected.len() >= 2
-                    && selected.iter().all(|&index| !outcomes[index].finished)
-                    && ragged_group.is_none()
-                {
-                    // Charged like the rows' own caches: the tokens each row's
-                    // charge already covers, not its whole output budget.
-                    let cap_tokens = crate::core::dflash2::ragged_batch_cache_cap(
-                        selected.iter().map(|&index| {
-                            active[index]
-                                .memory_charge
-                                .tokens()
-                                .min(active[index].stream.ragged_cache_tokens())
-                        }),
-                    );
-                    match reserve_ragged_group_memory(
-                        &budget_state,
-                        cache_cost,
-                        cap_tokens,
-                        selected.len(),
-                        ragged_budget_limit,
-                    ) {
-                        Ok(charge) => {
-                            match reserve_ragged_group_headroom(
-                                &crate::core::process_memory::global_process_memory_governor(),
-                                charge.bytes(),
-                                crate::core::process_memory::ProcessMemoryGovernor::sample_process,
-                            ) {
-                                Ok(governor) => reservation = Some((charge, governor)),
-                                Err(error) => {
-                                    tracing::debug!(%error, "DFlash2 ragged group: governor fallback");
-                                    worker_ragged_linear
-                                        .governor_fallbacks
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::debug!(%error, "DFlash2 ragged group: budget fallback");
-                            worker_ragged_linear
-                                .budget_fallbacks
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-                DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ragged_reserve");
-                let runnable = ragged_group.is_some() || reservation.is_some();
-                if runnable
-                    && selected.len() >= 2
-                    && selected.iter().all(|&index| !outcomes[index].finished)
-                {
-                    for &index in &selected {
-                        claimed[index] = true;
-                    }
-                    let request_ids = selected
-                        .iter()
-                        .map(|&index| active[index].request_id)
-                        .collect::<Vec<_>>();
-                    let (cache, memory_charge, governor) = match ragged_group.take() {
-                        Some(group) => (Some(group.cache), group.memory_charge, None),
-                        None => {
-                            let (charge, governor) =
-                                reservation.take().expect("new ragged group is reserved");
-                            (None, charge, Some(governor))
-                        }
-                    };
-                    let built = cache.is_none();
-                    let result =
-                        tensor_group_streams_mut(&mut active, &selected).and_then(|mut streams| {
-                            if ordinary_window {
-                                DFlash2TextGenerationStream::fill_ragged_ordinary_window_bn(
-                                    &mut streams,
-                                    cache,
-                                )
-                            } else {
-                                DFlash2TextGenerationStream::fill_ragged_linear_window_bn(
-                                    &mut streams,
-                                    cache,
-                                )
-                            }
-                        });
-                    match result {
-                        Ok((cache, timing)) => {
-                            DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ragged_window");
-                            DFlash2StepDiagnostic::ragged(&mut step_diagnostic, built, &timing);
-                            let width = selected.len();
-                            let counters = &worker_ragged_linear;
-                            if let Some((regime, choice)) = cost_choice {
-                                group_cost.observe(
-                                    regime,
-                                    choice,
-                                    timing.window_us,
-                                    timing.cache_build_us,
-                                    timing.emitted.iter().sum(),
-                                    u64::try_from(cost_epoch.elapsed().as_micros())
-                                        .unwrap_or(u64::MAX),
-                                );
-                                counters.group_cost_windows.fetch_add(1, Ordering::Relaxed);
-                                counters
-                                    .group_cost_ordinary_windows
-                                    .fetch_add(u64::from(choice.ordinary), Ordering::Relaxed);
-                                counters
-                                    .group_cost_probe_windows
-                                    .fetch_add(u64::from(choice.probe), Ordering::Relaxed);
-                                counters
-                                    .group_cost_resets
-                                    .fetch_add(u64::from(choice.reset), Ordering::Relaxed);
-                                tracing::debug!(?regime, ?choice, window_us=timing.window_us,
-                                    emitted=?timing.emitted, "DFlash2 measured group cost");
-                            }
-                            let counters = &worker_ragged_linear;
-                            counters
-                                .group_cost_shape_fallback_windows
-                                .fetch_add(u64::from(shape_fallback), Ordering::Relaxed);
-                            counters.windows.fetch_add(1, Ordering::Relaxed);
-                            if ordinary_window {
-                                counters.ordinary_windows.fetch_add(1, Ordering::Relaxed);
-                                ragged_ordinary_streak += 1;
-                            } else {
-                                ragged_ordinary_streak = 0;
-                            }
-                            counters.windows_by_width[width - 2].fetch_add(1, Ordering::Relaxed);
-                            counters
-                                .row_windows
-                                .fetch_add(width as u64, Ordering::Relaxed);
-                            counters.emitted_tokens.fetch_add(
-                                timing.emitted.iter().sum::<usize>() as u64,
-                                Ordering::Relaxed,
-                            );
-                            counters.accepted_draft_tokens.fetch_add(
-                                timing.accepted.iter().sum::<usize>() as u64,
-                                Ordering::Relaxed,
-                            );
-                            counters
-                                .window_us
-                                .fetch_add(timing.window_us, Ordering::Relaxed);
-                            counters.max_width.fetch_max(width, Ordering::Relaxed);
-                            if built {
-                                counters.groups_built.fetch_add(1, Ordering::Relaxed);
-                                counters
-                                    .cache_build_us
-                                    .fetch_add(timing.cache_build_us, Ordering::Relaxed);
-                            }
-                            counters.active_groups.store(1, Ordering::Relaxed);
-                            counters
-                                .reserved_bytes
-                                .store(memory_charge.bytes(), Ordering::Relaxed);
-                            if let Some(governor) = governor {
-                                governor.commit();
-                            }
-                            ragged_group = Some(DFlash2RaggedGroup {
-                                request_ids,
-                                cache,
-                                memory_charge,
-                            });
-                        }
-                        Err(error) => {
-                            drop(memory_charge);
-                            worker_ragged_linear
-                                .active_groups
-                                .store(0, Ordering::Relaxed);
-                            worker_ragged_linear
-                                .reserved_bytes
-                                .store(0, Ordering::Relaxed);
-                            let error = GenerationError::from_error(&error);
-                            for &index in &selected {
-                                outcomes[index].finished = true;
-                                outcomes[index].failure = Some(error.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ragged");
-            let shareable: Vec<usize> = (0..active.len())
-                .filter(|&index| {
-                    !claimed[index]
-                        && !outcomes[index].finished
-                        && active[index].stream.shared_tree_rows() > 0
-                })
-                .collect();
-            if shared_windows && shareable.len() >= 2 {
-                // Groups as even as the count allows: a request left alone
-                // would take a whole pass for its own rows.
-                let groups = shareable
-                    .len()
-                    .div_ceil(super::dflash2_budget::SharedWidthPolicy::MAX_REQUESTS);
-                let mut rest = &shareable[..];
-                for group in 0..groups {
-                    let size = rest.len().div_ceil(groups - group);
-                    let (indices, tail) = rest.split_at(size);
-                    rest = tail;
-                    let results =
-                        tensor_group_streams_mut(&mut active, indices).map(|mut streams| {
-                            DFlash2TextGenerationStream::fill_shared_row_tree_windows(
-                                &mut streams,
-                                &mut shared_widths,
-                            )
-                        });
-                    let results = results.unwrap_or_else(|error| {
-                        let error = format!("{error:#}");
-                        indices
-                            .iter()
-                            .map(|_| Err(anyhow::anyhow!("{error}")))
-                            .collect()
-                    });
-                    DFlash2StepDiagnostic::note(
-                        &mut step_diagnostic,
-                        "shared_window_rows",
-                        indices.len() as u64,
-                    );
-                    for (&index, result) in indices.iter().zip(results) {
-                        claimed[index] = true;
-                        if let Err(error) = result {
-                            outcomes[index].finished = true;
-                            outcomes[index].failure = Some(GenerationError::from_error(&error));
-                        }
-                    }
-                }
-            }
-            let mut ready = BTreeMap::new();
-            for (index, key) in keys.iter().enumerate() {
-                if !claimed[index] && !outcomes[index].finished {
-                    if let Some(key) = key {
-                        ready.entry(*key).or_insert_with(Vec::new).push(index);
-                    }
-                }
-            }
-            for compatible_indices in ready.values() {
-                let mut offset = 0_usize;
-                while offset < compatible_indices.len() {
-                    let first_index = compatible_indices[offset];
-                    let key = keys[first_index].expect("ready DFlash2 row has a batch key");
-                    let chunk_limit = tensor_batch_max_width.min(compatible_indices.len() - offset);
-                    let chunk_width = key.largest_supported_batch_width(chunk_limit);
-                    let indices = &compatible_indices[offset..offset + chunk_width];
-                    offset += chunk_width;
-                    let ordinary_decode =
-                        keys[indices[0]].is_some_and(|key| key.is_ordinary_decode());
-                    DFlash2StepDiagnostic::note(
-                        &mut step_diagnostic,
-                        if ordinary_decode {
-                            "ordinary_rows"
-                        } else if indices.len() >= 2 {
-                            "tensor_window_rows"
-                        } else {
-                            "tree_window_rows"
-                        },
-                        indices.len() as u64,
-                    );
-                    let result = if ordinary_decode {
-                        indices
-                            .iter()
-                            .copied()
-                            .try_for_each(|index| active[index].stream.fill_deferred_window_b1())
-                    } else if indices.len() >= 2 {
-                        let request_ids = indices
-                            .iter()
-                            .map(|&index| active[index].request_id)
-                            .collect::<Vec<_>>();
-                        tensor_group_streams_mut(&mut active, indices).and_then(|mut streams| {
-                            worker_tensor_batch_windows.fetch_add(1, Ordering::Relaxed);
-                            worker_tensor_batch_max_width
-                                .fetch_max(indices.len(), Ordering::Relaxed);
-                            match DFlash2TextGenerationStream::fill_deferred_window_bn(
-                                &mut streams,
-                                None,
-                            ) {
-                                Ok(Some(cache)) => {
-                                    worker_tensor_batch_groups_created
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    tensor_groups.push(DFlash2TensorGroup { request_ids, cache });
-                                    Ok(())
-                                }
-                                Ok(None) => {
-                                    worker_tensor_batch_divergent_splits
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    Ok(())
-                                }
-                                Err(error) => Err(error),
-                            }
-                        })
-                    } else {
-                        active[indices[0]].stream.fill_deferred_window_b1()
-                    };
-                    if let Err(error) = result {
-                        let error = GenerationError::from_error(&error);
-                        for &index in indices {
-                            outcomes[index].finished = true;
-                            outcomes[index].failure = Some(error.clone());
-                        }
-                    }
-                }
-            }
-
-            DFlash2StepDiagnostic::mark(&mut step_diagnostic, "ready_windows");
-            let mut group_index = 0_usize;
-            while group_index < tensor_groups.len() {
-                let Some(positions) =
-                    tensor_group_positions(&active, &tensor_groups[group_index].request_ids)
-                else {
-                    tensor_groups.remove(group_index);
-                    continue;
-                };
-                if positions.iter().all(|&index| !outcomes[index].finished) {
-                    group_index += 1;
-                    continue;
-                }
-                let group = tensor_groups.remove(group_index);
-                let mut streams = match tensor_group_streams_mut(&mut active, &positions) {
-                    Ok(streams) => streams,
-                    Err(error) => {
-                        let error = GenerationError::from_error(&error);
-                        for &index in &positions {
-                            outcomes[index].finished = true;
-                            outcomes[index].failure = Some(error.clone());
-                        }
-                        continue;
-                    }
-                };
-                if let Err(error) = group.cache.scatter_to_rows(&mut streams) {
-                    let error = GenerationError::from_error(&error);
-                    for &index in &positions {
-                        outcomes[index].finished = true;
-                        outcomes[index].failure = Some(error.clone());
-                    }
-                }
-            }
-
-            if ragged_group.as_ref().is_some_and(|group| {
-                tensor_group_positions(&active, &group.request_ids)
-                    .is_none_or(|positions| positions.iter().any(|&index| outcomes[index].finished))
-            }) {
-                let members = ragged_member_positions(&active, ragged_group.as_ref());
-                if let Err(error) =
-                    scatter_ragged_group(&mut active, &mut ragged_group, &worker_ragged_linear)
-                {
-                    let error = GenerationError::from_error(&error);
-                    for &index in &members {
-                        outcomes[index].finished = true;
-                        outcomes[index].failure = Some(error.clone());
-                    }
-                }
-            }
-
-            DFlash2StepDiagnostic::mark(&mut step_diagnostic, "group_scatter");
-            for index in (0..active.len()).rev() {
-                if !outcomes[index].finished {
-                    continue;
-                }
-                let outcome = outcomes.remove(index);
-                let completed = active.remove(index);
-                let metrics = completed.stream.metrics();
-                if let Some(cache) = prefix_cache.as_ref() {
-                    tracing::debug!(
-                        prefix_cache = ?cache.snapshot(),
-                        prefix_cache_hit_tokens = completed.stream.prefix_cache_hit_tokens(),
-                        "DFlash2 prefix cache request summary"
-                    );
-                }
-                worker_counters.record(&metrics);
-                if let Some(diagnostic) = token_id_diagnostic.as_mut() {
-                    diagnostic.record(
-                        completed.request_id.0,
-                        completed.stream.prompt_token_ids(),
-                        completed.stream.published_token_ids(),
-                        outcome.cancelled,
-                        outcome.failure.as_ref().map(|error| error.message.as_ref()),
-                        serde_json::to_value(&metrics).unwrap_or_default(),
-                    );
-                }
-                if metrics.ragged_linear_windows > 0 || metrics.ragged_ordinary_windows > 0 {
-                    worker_ragged_linear
-                        .requests_with_ragged_windows
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                worker_ragged_linear
-                    .tree_to_ragged_switches
-                    .fetch_add(metrics.tree_to_ragged_switches as u64, Ordering::Relaxed);
-                worker_ragged_linear
-                    .ragged_to_tree_switches
-                    .fetch_add(metrics.ragged_to_tree_switches as u64, Ordering::Relaxed);
-                if let Some(error) = outcome.failure {
-                    let _ = completed.event_tx.send(StepEvent {
-                        id: completed.request_id,
-                        token: 0,
-                        finish_reason: None,
-                        error: Some(error.clone()),
-                    });
-                    tracing::error!(
-                        target: "ironmlx::dflash2",
-                        request_id = completed.request_id.0,
-                        batch_width,
-                        error = %error,
-                        prefix_cache_hit_tokens = completed.stream.prefix_cache_hit_tokens(),
-                        metrics = %serde_json::to_string(&metrics).unwrap_or_default(),
-                        "DFlash2 request failed"
-                    );
-                } else {
-                    tracing::info!(
-                        target: "ironmlx::dflash2",
-                        request_id = completed.request_id.0,
-                        batch_width,
-                        cancelled = outcome.cancelled,
-                        prefix_cache_hit_tokens = completed.stream.prefix_cache_hit_tokens(),
-                        metrics = %serde_json::to_string(&metrics).unwrap_or_default(),
-                        "DFlash2 request completed"
-                    );
-                }
-                worker_in_flight.fetch_sub(1, Ordering::Release);
-                worker_active.store(active.len() as u64, Ordering::Relaxed);
-            }
-            DFlash2StepDiagnostic::mark(&mut step_diagnostic, "complete");
-            DFlash2StepDiagnostic::finish(&mut step_diagnostic);
+            decode_step(
+                &mut active,
+                prefix_cache.as_mut(),
+                &mut tensor_groups,
+                &mut ragged_group,
+            );
         }
     });
 

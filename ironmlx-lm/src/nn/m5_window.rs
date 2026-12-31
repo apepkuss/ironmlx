@@ -1,8 +1,8 @@
 //! One-pass affine4 projections of a speculative verification window on the M5 tensor
-//! units. Windows of one to eight rows share these kernels, whose product
-//! always spans eight rows: a row's bits do not depend on the window's width,
-//! so verification, rollback and single-token steps agree. A pass over
-//! several requests' windows takes up to two such products.
+//! units. A product spans eight rows, or 16 or 32 when a pass over several
+//! requests' windows holds more, and a row's bits are the same in each: they do
+//! not depend on the window's width, so verification, rollback and single-token
+//! steps agree.
 use crate::nn::linear::QuantizedLinearParts;
 use anyhow::Result;
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
@@ -109,9 +109,15 @@ pub(crate) fn kernel<'a>(
     Ok(slot.get().unwrap())
 }
 
-/// Eight-row products of a pass over `rows`.
-pub(crate) fn blocks(rows: i32) -> i32 {
-    (rows + ROWS - 1) / ROWS
+/// Rows of one product of a pass over `rows`, at most 32, and the products.
+/// The kernels read `rows` at run time: they come in these three widths.
+pub(crate) fn products(rows: i32) -> (i32, i32) {
+    let product = match rows {
+        ..=8 => 8,
+        9..=16 => 16,
+        _ => 32,
+    };
+    (product, (rows + product - 1) / product)
 }
 
 /// Rows of a BF16 activation the window kernels take, if they do.
@@ -138,6 +144,29 @@ pub(crate) fn project_first_on(
     outputs: i32,
     t: StreamOrDevice,
 ) -> Result<Option<Array>> {
+    // Narrow outputs need more K slices to keep the GPU's cores streaming.
+    let slices = match tiles.outputs {
+        ..=4096 => 8.min(tiles.inputs / 64),
+        _ => 2,
+    };
+    // The lanes read the codes themselves wherever that is not slower: on an
+    // M5 Max it is only for a pass of some 770 SIMD groups, the gated-delta
+    // input projection's (32 against 29 microseconds; 704 groups take the
+    // same either way, and 896 are faster through the lanes again).
+    let lanes = !(705..=800).contains(&((outputs + 31) / 32 * slices));
+    project_rows_on(x, tiles, outputs, slices, lanes, t)
+}
+
+/// [`project_first_on`] with `slices` SIMD groups a tile and the codes read
+/// by the lanes or by the units: the same bits either way.
+fn project_rows_on(
+    x: &Array,
+    tiles: &WindowTiles,
+    outputs: i32,
+    slices: i32,
+    lanes: bool,
+    t: StreamOrDevice,
+) -> Result<Option<Array>> {
     anyhow::ensure!(
         outputs == tiles.outputs || (outputs > 0 && outputs < tiles.outputs && outputs % 32 == 0),
         "a window projection takes whole tiles"
@@ -146,11 +175,7 @@ pub(crate) fn project_first_on(
     let Some(rows) = rows_of(x, tiles.inputs) else {
         return Ok(None);
     };
-    // Narrow outputs need more K slices to keep the GPU's cores streaming.
-    let slices = match tiles.outputs {
-        ..=4096 => 8.min(tiles.inputs / 64),
-        _ => 2,
-    };
+    let (product, products) = products(rows);
     let mut shape = x.shape().as_slice().to_vec();
     *shape.last_mut().unwrap() = outputs;
     let mut out = kernel(
@@ -164,14 +189,92 @@ pub(crate) fn project_first_on(
     .inputs(&[x, &tiles.weight, &tiles.pairs])
     .output_shapes(&[Shape::from(shape.as_slice())])
     .output_dtypes(&[Dtype::Bfloat16])
-    .template_int("M", rows)
+    .template_int("R", product)
     .template_int("N", tiles.padded)
     .template_int("NOUT", outputs)
     .template_int("K", tiles.inputs)
     .template_int("SK", slices)
-    .grid((outputs + 31) / 32 * 32 * slices, blocks(rows), 1)
+    .template_int("LANES", i32::from(lanes))
+    .grid((outputs + 31) / 32 * 32 * slices, products, 1)
     .threadgroup(32 * slices, 1, 1)
     .stream(t)
     .dispatch()?;
     Ok(Some(out.take_at(0)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    /// A row's projection is the same bits whichever rows share its pass
+    /// (eight, 16 and 32 take different products) and whether the lanes or
+    /// the units read the codes.
+    #[test]
+    #[serial(mlx_metal)]
+    fn a_rows_bits_do_not_depend_on_its_pass() -> Result<()> {
+        if !crate::nn::m5_affine4::tensor_unit_available() {
+            return Ok(());
+        }
+        let t = StreamOrDevice::default();
+        let _window = crate::nn::product_stable_qmm::window_scope();
+        let _shared = crate::nn::product_stable_qmm::shared_scope();
+        let normal = |shape: &[i32], seed: u64, scale: f64| -> Result<Array> {
+            let key = mlx::random::key(seed)?;
+            Ok(mlx::random::normal()
+                .shape(shape)
+                .scale(scale)
+                .key(&key)
+                .sample()?
+                .astype(Dtype::Bfloat16)?)
+        };
+        let bits = |a: &Array| -> Result<Vec<u32>> {
+            let values = a.astype(Dtype::Float32)?.to_vec::<f32>()?;
+            anyhow::ensure!(
+                values.iter().all(|v| v.is_finite()),
+                "projection is not finite"
+            );
+            Ok(values.into_iter().map(f32::to_bits).collect())
+        };
+        // Outputs that end within a tile, and inputs of one and of many groups.
+        for (n, k, slices) in [
+            (100, 64, 1),
+            (2048, 256, 4),
+            (4128, 2048, 2),
+            (300, 8192, 16),
+        ] {
+            let q = mlx::quantization::quantize(
+                &normal(&[n, k], 1, 0.05)?,
+                Some(64),
+                Some(4),
+                "affine",
+                None,
+            )?;
+            let parts = QuantizedLinearParts {
+                weight: &q[0],
+                scales: &q[1],
+                biases: Some(&q[2]),
+                bias: None,
+                group_size: 64,
+                bits: 4,
+                mode: crate::core::weights::QuantMode::Affine,
+            };
+            let tiles = WindowTiles::prepare(&parts, t)?.expect("window tiles");
+            // Rows of very different sizes, so that sums round.
+            let x = &normal(&[1, 32, k], 2, 1.0)? * &normal(&[1, 32, 1], 3, 30.0)?;
+            let whole = bits(&project_rows_on(&x, &tiles, n, slices, true, t)?.expect("rows"))?;
+            for rows in [1, 5, 8, 13, 16, 27, 32] {
+                let part = mlx::ops::indexing::slice_on(&x, &[0, 0, 0][..], &[1, rows, k][..], t)?;
+                for lanes in [true, false] {
+                    let got =
+                        bits(&project_rows_on(&part, &tiles, n, slices, lanes, t)?.expect("rows"))?;
+                    assert!(
+                        got == whole[..(rows * n) as usize],
+                        "{n} by {k}: {rows} rows, lanes {lanes}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }

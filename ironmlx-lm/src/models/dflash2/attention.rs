@@ -351,6 +351,15 @@ impl DFlash2KvCache {
     }
 }
 
+/// One request's part of [`DFlash2Attention::forward_blocks_on`].
+pub(super) struct AttentionLane<'a> {
+    /// Its rows of the joined context.
+    pub(super) rows: i32,
+    pub(super) mask: &'a Array,
+    pub(super) kept: Option<&'a Array>,
+    pub(super) cache: &'a mut DFlash2KvCache,
+}
+
 /// Whether a context projection of `rows` rows ending at position `end` is a
 /// long-context catch-up (the first window after a long prompt ingests up to
 /// a whole sliding window): it runs the ordinary projection instead of the
@@ -680,6 +689,159 @@ impl DFlash2Attention {
         let output = output
             .transpose_axes_on(&[0_i32, 2, 1, 3][..], target)?
             .reshape_on((batch, query_len, self.num_heads * self.head_dim), target)?;
+        self.o_proj.forward_on(&output, target)
+    }
+
+    /// [`Self::forward_on`] for the proposal blocks `[B, L, H]` of `B`
+    /// requests and their contexts, joined in `[1, S, H]`: the projections
+    /// take all rows at once, and each request attends over its own cache.
+    pub(super) fn forward_blocks_on(
+        &self,
+        x: &Array,
+        context: &Array,
+        lanes: &mut [AttentionLane<'_>],
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        let &[batch, query_len, _] = x.shape().as_slice() else {
+            anyhow::bail!("DFlash2 attention requires [B,L,H] inputs");
+        };
+        let context_rows: i32 = lanes.iter().map(|lane| lane.rows).sum();
+        anyhow::ensure!(
+            self.causal
+                && usize::try_from(batch)? == lanes.len()
+                && context.shape_at(1) == context_rows,
+            "DFlash2 blocks need one context and cache each"
+        );
+        let heads = |x: &Array, batch: i32, heads: i32| -> Result<Array> {
+            Ok(x.reshape_on((batch, -1, heads, self.head_dim), target)?
+                .transpose_axes_on(&[0_i32, 2, 1, 3][..], target)?)
+        };
+        let (q, proposal_k, proposal_v) = match &self.input_projections {
+            DFlash2InputProjections::Separate { q, k, v } => (
+                q.forward_on(x, target)?,
+                k.forward_on(x, target)?,
+                v.forward_on(x, target)?,
+            ),
+            DFlash2InputProjections::Fused {
+                projection,
+                q_width,
+                k_width,
+                ..
+            } => {
+                let output = projection.forward_on(x, target)?;
+                let parts = mlx::ops::shape::split_at_on(
+                    &output,
+                    &[*q_width, *q_width + *k_width],
+                    -1,
+                    target,
+                )?;
+                let [q, k, v] = <[Array; 3]>::try_from(parts).map_err(|parts| {
+                    anyhow!("DFlash2 fused Q/K/V returned {} parts", parts.len())
+                })?;
+                (q, k, v)
+            }
+        };
+        let (context_k, context_v) = match &self.input_projections {
+            DFlash2InputProjections::Separate { k, v, .. }
+            | DFlash2InputProjections::Fused { k, v, .. } => (
+                k.forward_on(context, target)?,
+                v.forward_on(context, target)?,
+            ),
+        };
+        let q = self
+            .q_norm
+            .forward_on(&heads(&q, batch, self.num_heads)?, target)?;
+        let proposal_k = self
+            .k_norm
+            .forward_on(&heads(&proposal_k, batch, self.num_kv_heads)?, target)?;
+        let context_k = self
+            .k_norm
+            .forward_on(&heads(&context_k, 1, self.num_kv_heads)?, target)?;
+        let proposal_v = heads(&proposal_v, batch, self.num_kv_heads)?;
+        let context_v = heads(&context_v, 1, self.num_kv_heads)?;
+        let starts = lanes
+            .iter()
+            .map(|lane| {
+                let base = lane.cache.processed();
+                Ok(match lane.kept {
+                    Some(kept) => {
+                        let base = Array::try_from((&[base][..], [1]))?;
+                        mlx::ops::binary::add_on(kept, &base, target)?
+                    }
+                    None => Array::try_from((&[base + lane.rows][..], [1]))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let starts =
+            mlx::ops::shape::concatenate_on(&starts.iter().collect::<Vec<_>>(), 0, target)?;
+        let rotate = |x: &Array| {
+            mlx::fast::rope_with_array_offset_on(
+                x,
+                self.head_dim,
+                false,
+                Some(self.rope_theta),
+                1.0,
+                &starts,
+                None,
+                target,
+            )
+        };
+        let (q, proposal_k) = (rotate(&q)?, rotate(&proposal_k)?);
+        let mut outputs = Vec::with_capacity(lanes.len());
+        let mut first = 0;
+        for (row, lane) in (0..).zip(lanes) {
+            let own = |x: &Array| {
+                let [_, heads, len, width] = <[i32; 4]>::try_from(x.shape().as_slice())?;
+                Ok::<_, anyhow::Error>(mlx::ops::indexing::slice_on(
+                    x,
+                    [row, 0, 0, 0],
+                    [row + 1, heads, len, width],
+                    target,
+                )?)
+            };
+            let context_of = |x: &Array| slice_seq(x, first, first + lane.rows, target);
+            let context_k = mlx::fast::rope_on(
+                &context_of(&context_k)?,
+                self.head_dim,
+                false,
+                Some(self.rope_theta),
+                1.0,
+                lane.cache.processed(),
+                None,
+                target,
+            )?;
+            let context_v = context_of(&context_v)?;
+            first += lane.rows;
+            let (keys, values) = lane.cache.append_with_proposal_on(
+                &context_k,
+                &context_v,
+                &own(&proposal_k)?,
+                &own(&proposal_v)?,
+                target,
+            )?;
+            let q = own(&q)?;
+            outputs.push(
+                match super::block_attention::attend_on(
+                    &q, &keys, &values, lane.mask, self.scale, target,
+                )? {
+                    Some(output) => output,
+                    None => mlx::fast::scaled_dot_product_attention_on(
+                        &q,
+                        &keys,
+                        &values,
+                        self.scale,
+                        "",
+                        Some(lane.mask),
+                        None,
+                        target,
+                    )?,
+                },
+            );
+        }
+        let output =
+            mlx::ops::shape::concatenate_on(&outputs.iter().collect::<Vec<_>>(), 0, target)?
+                .transpose_axes_on(&[0_i32, 2, 1, 3][..], target)?
+                .reshape_on((batch, query_len, self.num_heads * self.head_dim), target)?;
         self.o_proj.forward_on(&output, target)
     }
 

@@ -70,7 +70,7 @@ impl DFlash2TargetFamily {
         match self {
             Self::Qwen35Dense => M5ProfileTarget::Qwen35Dense,
             Self::Qwen38FlashNext => M5ProfileTarget::Qwen38FlashNext,
-            Self::Qwen4Affine4 => M5ProfileTarget::Unqualified,
+            Self::Qwen4Affine4 => M5ProfileTarget::Qwen4Affine4,
             Self::Qwen36Moe { .. } => M5ProfileTarget::Qwen36Moe,
         }
     }
@@ -81,6 +81,20 @@ impl DFlash2TargetFamily {
             (Self::Qwen35Dense, true) => ironmlx_core::m5_profile::DFLASH2_TREE_MAX_NODES,
             (Self::Qwen36Moe { .. }, true) => ironmlx_core::m5_profile::MOE_DFLASH2_TREE_MAX_NODES,
             (Self::Qwen38FlashNext | Self::Qwen4Affine4, _) | (_, false) => 0,
+        }
+    }
+
+    /// Default admission window in milliseconds when the option is omitted,
+    /// for the families that set one. A Qwen4 request that arrives while
+    /// others decode joins between their steps, so the first request of a
+    /// batch does not wait for more before its second token.
+    pub(crate) fn default_admission_deadline_ms(self, profile_active: bool) -> Option<u64> {
+        match (self, profile_active) {
+            (Self::Qwen35Dense, true) => {
+                Some(ironmlx_core::m5_profile::DFLASH2_ADMISSION_DEADLINE_MS)
+            }
+            (Self::Qwen4Affine4, _) => Some(0),
+            _ => None,
         }
     }
 

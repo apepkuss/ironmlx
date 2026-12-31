@@ -19,6 +19,16 @@ use mlx::ops::{
 use mlx::{Array, StreamOrDevice};
 use std::sync::Mutex;
 
+/// How the device finds the rows of a verification window whose tokens the
+/// host has not seen.
+#[derive(Clone, Copy)]
+pub(super) enum DeviceLookup<'a> {
+    /// The window's tokens, looked up in the resident table.
+    Tokens(&'a Array),
+    /// [`PleLayer::stage_on`]'s rows for at least the window's tokens.
+    Staged(&'a Array),
+}
+
 pub struct PleLayer {
     rows: Mutex<PleRows>,
     key: Linear,
@@ -169,6 +179,68 @@ impl PleLayer {
             .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?
             .release_resident())
     }
+    /// See [`PleRows::fill_file_cache`].
+    pub(super) fn fill_file_cache(&self) -> Result<()> {
+        self.rows
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?
+            .fill_file_cache()
+    }
+    /// Start reading the rows of a window of `ids` `[1, W]` that follow
+    /// `parents` `[W]` and `state`. `None` when the table is resident.
+    pub(super) fn stage_on(
+        &self,
+        windows: &[(&Array, &Array, &PleState)],
+        target: StreamOrDevice,
+    ) -> Result<Option<Vec<Array>>> {
+        let mut rows = self
+            .rows
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?;
+        if rows.resident().is_some() {
+            return Ok(None);
+        }
+        rows.stream()?
+            .stage_on(
+                &windows
+                    .iter()
+                    .map(|(ids, parents, state)| (*ids, *parents, &state.history))
+                    .collect::<Vec<_>>(),
+                target,
+            )
+            .map(Some)
+    }
+    /// [`Self::stage_on`] for tokens and parents the host has seen.
+    pub(super) fn stage_seen_on(
+        &self,
+        windows: &[(&[u32], &[i32], &PleState)],
+        target: StreamOrDevice,
+    ) -> Result<Option<Vec<Array>>> {
+        let mut rows = self
+            .rows
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?;
+        if rows.resident().is_some() {
+            return Ok(None);
+        }
+        rows.stream()?
+            .stage_seen_on(
+                &windows
+                    .iter()
+                    .map(|(tokens, parents, state)| (*tokens, *parents, &state.history))
+                    .collect::<Vec<_>>(),
+                target,
+            )
+            .map(Some)
+    }
+    /// Whether every window staged so far got its rows.
+    pub(super) fn check_staged(&self) -> Result<()> {
+        self.rows
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?
+            .stream()?
+            .check()
+    }
     pub fn new_state(&self) -> Result<PleState> {
         let history = self
             .rows
@@ -193,14 +265,18 @@ impl PleLayer {
         &self,
         hidden: &Array,
         tokens: &[u32],
-        device_ids: Option<&Array>,
+        lookup: Option<DeviceLookup>,
         state: &mut PleState,
         mut snapshots: Option<&mut Vec<PleState>>,
         target: StreamOrDevice,
     ) -> Result<Array> {
         let mut histories = Vec::new();
         let cfg = &self.cfg;
-        let seq = i32::try_from(device_ids.map_or(tokens.len(), Array::size))?;
+        let seq = match lookup {
+            Some(DeviceLookup::Tokens(ids)) => i32::try_from(ids.size())?,
+            Some(DeviceLookup::Staged(_)) => hidden.shape().as_slice()[1],
+            None => i32::try_from(tokens.len())?,
+        };
         let width = cfg.hidden_size * cfg.hc_count;
         ensure!(
             seq > 0 && hidden.shape().as_slice() == [1, seq, width],
@@ -218,7 +294,10 @@ impl PleLayer {
                 .rows
                 .lock()
                 .map_err(|_| anyhow::anyhow!("PLE cache lock poisoned"))?;
-            if let Some(ids) = device_ids {
+            if let Some(DeviceLookup::Staged(staged)) = lookup {
+                histories.resize(seq as usize, history.clone());
+                rows.stream()?.embeddings(staged, seq, target)?
+            } else if let Some(DeviceLookup::Tokens(ids)) = lookup {
                 histories.resize(seq as usize, history.clone());
                 rows.resident()
                     .context("device PLE requires resident rows")?
@@ -230,6 +309,49 @@ impl PleLayer {
                             .array(),
                         target,
                     )?
+            } else if let Some(per_chunk) = rows
+                .chunk_gather_rows(tokens.len())
+                .filter(|_| tree.is_none())
+            {
+                // A prefill chunk's rows take the host ten milliseconds and
+                // more: to work out, to read those the cache lacks and to
+                // decode. The submission of the layers before this one lasts
+                // about as long as they take the GPU, so another thread
+                // gathers the rows meanwhile and the GPU waits for neither.
+                let phase = crate::core::paging_stats::current_phase();
+                let width = rows.row_width();
+                let (cache, history) = (&mut *rows, &mut history);
+                let host = std::thread::scope(|scope| {
+                    let gather = scope.spawn(move || -> Result<Vec<Vec<half::bf16>>> {
+                        let _phase = crate::core::paging_stats::PhaseGuard::enter(phase);
+                        let indices: Vec<u64> = cache
+                            .index()
+                            .indices(tokens, history)?
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        cache.prefetch(&indices, || Ok(()))?;
+                        let host = indices
+                            .chunks(per_chunk)
+                            .map(|chunk| cache.gather_host(chunk))
+                            .collect();
+                        cache.finish_prefetch();
+                        host
+                    });
+                    let submitted = mlx::transforms::async_eval(&[hidden]);
+                    let host = gather
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("PLE gather thread panicked"))?;
+                    submitted?;
+                    host
+                })?;
+                let chunks = host
+                    .iter()
+                    .map(|rows| PleRows::host_rows_on(rows, width))
+                    .collect::<Result<Vec<_>>>()?;
+                let refs: Vec<&Array> = chunks.iter().collect();
+                mlx::ops::shape::concatenate_on(&refs, 0, target)?
+                    .reshape_on([1, seq, cfg.ple_embed_dim], target)?
             } else {
                 let indices: Vec<u64> = if let Some(tree) = &tree {
                     let mut rows_per_position =
@@ -262,17 +384,31 @@ impl PleLayer {
                 let staged =
                     !crate::nn::product_stable_qmm::chunk_armed() || rows.resident().is_none();
                 let wait = staged && seq > 1 && (snapshots.is_none() || indices.len() > per_chunk);
+                // The rows of a prefill chunk take the host tens of
+                // milliseconds: the layers before this one run meanwhile, and
+                // nothing here waits for them. The rows gathered stay a few
+                // megabytes of host memory until the chunk is evaluated.
+                let submit = || -> Result<()> {
+                    if wait {
+                        mlx::transforms::async_eval(&[hidden])?;
+                    }
+                    Ok(())
+                };
+                // A whole lookup's missing rows are read together, during
+                // the submission.
+                if indices.len() > per_chunk {
+                    rows.prefetch(&indices, submit)?;
+                } else {
+                    submit()?;
+                }
                 let mut chunks = Vec::new();
                 for chunk in indices.chunks(per_chunk) {
-                    chunks.push(rows.gather_on(chunk, wait, target)?);
+                    chunks.push(rows.gather_on(chunk, false, target)?);
                 }
+                rows.finish_prefetch();
                 let refs: Vec<&Array> = chunks.iter().collect();
-                let embeddings = mlx::ops::shape::concatenate_on(&refs, 0, target)?
-                    .reshape_on([1, seq, cfg.ple_embed_dim], target)?;
-                if wait {
-                    embeddings.eval()?;
-                }
-                embeddings
+                mlx::ops::shape::concatenate_on(&refs, 0, target)?
+                    .reshape_on([1, seq, cfg.ple_embed_dim], target)?
             }
         };
         // A verification window takes the gate in one dispatch: its operator

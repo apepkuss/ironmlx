@@ -45,6 +45,7 @@ impl DraftContextAccess for QsaState {
 
 #[path = "window_attention.rs"]
 mod window;
+pub(super) use window::WindowLane;
 
 pub struct QsaAttention {
     q: Linear,
@@ -63,6 +64,9 @@ pub struct QsaAttention {
     /// Dense fallback mask/scores are allowed only inside this reservation.
     scratch_bytes: usize,
     m5: super::qwen4_m5::Qwen4M5Profile,
+    /// Drop the raw indexer keys of pooled blocks during prefill
+    /// ([`QsaState::drop_pooled_raw_on`]).
+    bounded_raw: bool,
 }
 
 /// Widest window outside verification that may restructure a QSA history:
@@ -145,6 +149,17 @@ fn decode_mask_on(
     Ok(row.reshape_on([1, 1, 1, total], target)?)
 }
 
+/// Largest block-score matrix a chunk takes in one piece on the M5 path.
+const SCORE_WHOLE_BYTES: usize = 512 << 20;
+/// Block scores of one tile of a chunk whose matrix is larger.
+const SCORE_TILE_BYTES: usize = 128 << 20;
+/// Rows the tensor-unit index scores take in one group. Tiles of a multiple
+/// of it score each row in the group it has in an untiled chunk.
+const SCORE_GROUP_ROWS: i32 = 64;
+/// Fewest rows a tile is left with: the multi-row selection takes more than
+/// four.
+const SCORE_TAIL_ROWS: i32 = 4;
+
 impl QsaAttention {
     pub(super) fn config(&self) -> &FlashTextConfig {
         &self.cfg
@@ -165,6 +180,13 @@ impl QsaAttention {
             scratch_bytes,
             super::qwen4_m5::Qwen4M5Profile::default(),
         )
+    }
+
+    /// Let this layer's states drop the raw indexer keys of pooled blocks.
+    /// Their durable layout must record where the raw keys start.
+    pub(super) fn with_bounded_raw_index(mut self) -> Self {
+        self.bounded_raw = true;
+        self
     }
 
     /// Tile the projections of the verification window; `None` without them.
@@ -269,6 +291,7 @@ impl QsaAttention {
             cfg: cfg.clone(),
             scratch_bytes,
             m5,
+            bounded_raw: false,
         })
     }
 
@@ -287,6 +310,46 @@ impl QsaAttention {
             && state.allows_resident_prefix()
     }
 
+    /// Pooled keys of the `count` blocks whose raw keys are `raw`, by MLX's
+    /// own operators: the path of a run of blocks outside a prefill chunk.
+    fn pool_blocks_plain_on(
+        &self,
+        raw: &Array,
+        count: i32,
+        block_positions: &Array,
+        target: StreamOrDevice,
+    ) -> Result<Array> {
+        let ratio = self.cfg.indexer_compress_ratio;
+        let hd = self.cfg.indexer_head_dim;
+        let pooled = raw
+            .reshape_on([1, count, ratio, hd], target)?
+            .astype_on(Dtype::Float32, target)?
+            .mean_on(2, false, target)?
+            .astype_on(raw.dtype(), target)?;
+        let pooled = grouped_residual_rms_on(&pooled, &self.index_k_norm, target)?
+            .reshape_on([1, 1, count, hd], target)?;
+        let (cos, sin) = self
+            .m5
+            .cos_sin_on(&self.index_rope, block_positions, target)?;
+        let (pooled, _) = self.index_rope.apply(&pooled, &pooled, &cos, &sin)?;
+        Ok(pooled)
+    }
+
+    /// The pooling a request does once while it decodes: when its history
+    /// first passes the index budget, every block it has completed is pooled
+    /// in one run. Run at load, a request does not wait for these kernels to
+    /// compile at that token.
+    pub(super) fn prewarm_block_pooling_on(&self, target: StreamOrDevice) -> Result<Array> {
+        let ratio = self.cfg.indexer_compress_ratio;
+        let blocks = self.cfg.indexer_budget / ratio;
+        let raw = Array::zeros_on(
+            [1, blocks * ratio, self.cfg.indexer_head_dim],
+            Dtype::Bfloat16,
+            target,
+        )?;
+        self.pool_blocks_plain_on(&raw, blocks, &positions(0, blocks, ratio)?, target)
+    }
+
     /// Pool the completed blocks `state` has no key for yet, up to `blocks`.
     fn extend_blocks_on(
         &self,
@@ -297,10 +360,7 @@ impl QsaAttention {
     ) -> Result<()> {
         let ratio = self.cfg.indexer_compress_ratio;
         let hd = self.cfg.indexer_head_dim;
-        let frozen = state
-            .raw_prefix
-            .as_ref()
-            .map_or(0, |a| a.shape().as_slice()[1]);
+        let frozen = state.raw_start();
         // Read by position below the history length, so spare rows are fine.
         let raw = state
             .raw_index_keys
@@ -357,21 +417,11 @@ impl QsaAttention {
             } else {
                 None
             };
-            let pooled = if let Some(pooled) = fast {
-                pooled
-            } else {
-                let pooled = raw
-                    .reshape_on([1, blocks - previous, ratio, hd], target)?
-                    .astype_on(Dtype::Float32, target)?
-                    .mean_on(2, false, target)?
-                    .astype_on(raw.dtype(), target)?;
-                let pooled = grouped_residual_rms_on(&pooled, &self.index_k_norm, target)?
-                    .reshape_on([1, 1, blocks - previous, hd], target)?;
-                let (cos, sin) = self
-                    .m5
-                    .cos_sin_on(&self.index_rope, &block_positions, target)?;
-                let (pooled, _) = self.index_rope.apply(&pooled, &pooled, &cos, &sin)?;
-                pooled
+            let pooled = match fast {
+                Some(pooled) => pooled,
+                None => {
+                    self.pool_blocks_plain_on(&raw, blocks - previous, &block_positions, target)?
+                }
             };
             if state.raw_prefix.is_some() && state.block_keys.is_some() {
                 state.block_tail = Some(append(&state.block_tail, &pooled, 2, target)?);
@@ -403,11 +453,12 @@ impl QsaAttention {
             && state.allows_resident_prefix()
         {
             state.freeze_raw_on(cfg.indexer_compress_ratio, target)?;
+        } else if self.bounded_raw && self.m5.is_enabled() && state.allows_resident_prefix() {
+            // A prefill chunk: the blocks earlier chunks pooled need their
+            // raw keys no longer.
+            state.drop_pooled_raw_on(cfg.indexer_compress_ratio, target)?;
         }
-        let frozen = state
-            .raw_prefix
-            .as_ref()
-            .map_or(0, |a| a.shape().as_slice()[1]);
+        let frozen = state.raw_start();
         history::append_on(
             &mut state.raw_index_keys,
             &raw,
@@ -447,6 +498,17 @@ impl QsaAttention {
             .min(i32::MAX as usize / total as usize)
             .min(seq as usize) as i32;
         ensure!(tile_rows > 0, "QSA mask exceeds scratch reservation");
+        // On the M5 path a chunk's scores past [`SCORE_WHOLE_BYTES`] are
+        // taken in tiles too: MLX's buffer cache does not keep a matrix that
+        // large, so every layer of every chunk would allocate and release it.
+        let score_row_bytes = blocks as usize * 4;
+        let group_tile_rows = (self.m5.is_enabled()
+            && seq as usize * score_row_bytes > SCORE_WHOLE_BYTES)
+            .then(|| {
+                let groups = (SCORE_TILE_BYTES / score_row_bytes) as i32 / SCORE_GROUP_ROWS;
+                groups.max(1) * SCORE_GROUP_ROWS
+            })
+            .filter(|&rows| rows < tile_rows);
         let query = projected.slice(&[0, 0, 0, 0][..], &[1, seq, heads, hd][..])?;
         let fused = if index_query.is_some() {
             index_query
@@ -534,20 +596,31 @@ impl QsaAttention {
                 target,
             )
         };
+        let tile_rows = group_tile_rows.unwrap_or(tile_rows);
         let (selected, flags) = if tile_rows >= seq {
             select_rows(&query, state.offset, seq)?
         } else {
             // Even tiles keep every tile a multi-row prefill selection, which
-            // has no decode flags. Each tile is evaluated before the next is
-            // scored so only one tile's scores are alive.
+            // has no decode flags; whole groups do so by taking a tail of a
+            // few rows with the tile before it. Each tile is evaluated before
+            // the next is scored so only one tile's scores are alive.
             let tiles = (seq + tile_rows - 1) / tile_rows;
-            let step = (seq + tiles - 1) / tiles;
+            let step = if group_tile_rows.is_some() {
+                tile_rows
+            } else {
+                (seq + tiles - 1) / tiles
+            };
             let dims = query.shape().as_slice().to_vec();
             ensure!(dims.len() == 4 && dims[2] == seq, "QSA index query layout");
             let mut parts = Vec::with_capacity(tiles as usize);
             let mut start = 0;
             while start < seq {
-                let rows = step.min(seq - start);
+                let left = seq - start;
+                let rows = if group_tile_rows.is_some() && left - step <= SCORE_TAIL_ROWS {
+                    left
+                } else {
+                    step.min(left)
+                };
                 let rows_query = query.slice_on(
                     [0, 0, start, 0],
                     [dims[0], dims[1], start + rows, dims[3]],
@@ -667,44 +740,20 @@ impl QsaAttention {
     }
 
     /// Verification windows of several requests, `input` holding each one's
-    /// rows in turn. The projections take all rows as one window; attention
-    /// runs per request on its own tree, state and positions. Each row's
-    /// output is that of its own window.
+    /// rows in turn as `positions` does. The projections and attention take all
+    /// rows as one window, each request's on its own tree and state. Each
+    /// row's output is that of its own window.
     pub(super) fn forward_shared_window_on(
         &self,
         input: &Array,
-        lanes: &mut [(
-            &mut QsaState,
-            &std::rc::Rc<super::window_tree::WindowTree>,
-            &Array,
-        )],
+        lanes: &mut [WindowLane<'_>],
+        positions: &Array,
         target: StreamOrDevice,
     ) -> Result<Array> {
         let projected = self.project_on(input, target)?;
-        let mut gated = Vec::with_capacity(lanes.len());
-        let mut first = 0;
-        for (cache, tree, positions) in lanes.iter_mut() {
-            let next = first + tree.rows() as i32;
-            let own = projected
-                .iter()
-                .map(|a| {
-                    let width = a.shape().as_slice()[2];
-                    a.slice(&[0, first, 0][..], &[1, next, width][..])
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            first = next;
-            let _tree = super::window_tree::arm_shared(tree);
-            gated.push(
-                self.attend_window_on(
-                    [&own[0], &own[1], &own[2], &own[3]],
-                    cache,
-                    positions,
-                    target,
-                )?
-                .context("a shared Qwen4 window needs the one-pass attention")?,
-            );
-        }
-        let gated = concatenate_on(&gated.iter().collect::<Vec<_>>(), 1, target)?;
+        let gated = self
+            .attend_windows_on(projected.each_ref(), lanes, positions, target)?
+            .context("a shared Qwen4 window needs the one-pass attention")?;
         self.out.forward_on(&gated, target)
     }
 
@@ -870,22 +919,9 @@ impl QsaAttention {
                 && state.allows_resident_prefix()
                 && q.dtype() == Dtype::Bfloat16);
         if segmented && state.resident_prefix.is_none() {
-            let (pk, pv) = state.resident_kv_on(target)?;
-            state.resident_prefix = Some(if ordinary_indexed {
-                (
-                    pk.contiguous_on(false, target)?,
-                    pv.contiguous_on(false, target)?,
-                )
-            } else {
-                (pk, pv)
-            });
-            state.keys = None;
-            state.values = None;
+            state.freeze_resident_on(ordinary_indexed, target)?;
         } else if !segmented && state.resident_prefix.is_some() {
-            let (pk, pv) = state.resident_kv_on(target)?;
-            state.keys = Some(History::exact(pk, 2)?);
-            state.values = Some(History::exact(pv, 2)?);
-            state.resident_prefix = None;
+            state.thaw_resident_on(target)?;
         }
         let attended = if state.uses_paged_at(state.offset + seq, kv, hd) {
             #[cfg(unix)]
@@ -1236,6 +1272,205 @@ mod tests {
             assert!(raw.to_vec::<f32>().unwrap().iter().all(|&x| x == 3.0));
             assert_eq!(state.resident_prefix.is_some(), offset >= 2048);
             assert_eq!(state.raw_prefix.is_some(), offset >= 2048);
+        }
+    }
+
+    /// A state of 2051 positions whose raw key at position `p` is `p`, with
+    /// the 512 blocks they complete pooled and retained.
+    fn pooled_positions() -> QsaState {
+        let mut state = QsaState::new(8192).unwrap();
+        state.keys = Some(History::exact(filled(1.0, &[1, 2, 2051, 1]), 2).unwrap());
+        state.values = Some(History::exact(filled(2.0, &[1, 2, 2051, 1]), 2).unwrap());
+        state.raw_index_keys = Some(History::exact(raw_ramp(0, 2051), 1).unwrap());
+        state.block_keys = Some(filled(4.0, &[1, 1, 512, 1]));
+        state.positions = Some(filled(5.0, &[3, 1, 2051]));
+        state.retained_block_ratio = Some(4);
+        state.offset = 2051;
+        state
+    }
+
+    fn raw_ramp(from: i32, to: i32) -> Array {
+        let values: Vec<f32> = (from..to).map(|p| p as f32).collect();
+        Array::try_from((values.as_slice(), [1, to - from, 1])).unwrap()
+    }
+
+    /// Appends positions `state.offset..to` as a prefill chunk does, pooling
+    /// the blocks they complete.
+    fn append_pooled_positions(state: &mut QsaState, to: i32) {
+        let target = StreamOrDevice::default();
+        let rows = to - state.offset;
+        let cap = 8192;
+        let start = state.raw_start();
+        history::append_on(
+            &mut state.raw_index_keys,
+            &raw_ramp(state.offset, to),
+            1,
+            cap - start,
+            target,
+        )
+        .unwrap();
+        for (history, value) in [(&mut state.keys, 1.0), (&mut state.values, 2.0)] {
+            history::append_on(history, &filled(value, &[1, 2, rows, 1]), 2, cap, target).unwrap();
+        }
+        state.positions = Some(filled(5.0, &[3, 1, to]));
+        state.block_keys = Some(filled(4.0, &[1, 1, to / 4, 1]));
+        state.offset = to;
+    }
+
+    fn held_raw(state: &QsaState) -> Vec<f32> {
+        state
+            .raw_keys_on(().into())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn dropped_raw_keys_leave_the_open_block_for_every_later_step() {
+        let target = StreamOrDevice::default();
+        // Blocks a trim would pool again keep their raw keys.
+        let mut state = pooled_positions();
+        state.retained_block_ratio = None;
+        state.drop_pooled_raw_on(4, target).unwrap();
+        assert_eq!((state.raw_base, held_raw(&state).len()), (0, 2051));
+
+        let mut state = pooled_positions();
+        state.drop_pooled_raw_on(4, target).unwrap();
+        assert_eq!(state.raw_base, 2048);
+        assert_eq!(held_raw(&state), [2048.0, 2049.0, 2050.0]);
+        // The next chunk appends behind the open block and drops again.
+        append_pooled_positions(&mut state, 2059);
+        assert_eq!(
+            held_raw(&state),
+            (2048..2059).map(|p| p as f32).collect::<Vec<_>>()
+        );
+        state.drop_pooled_raw_on(4, target).unwrap();
+        assert_eq!((state.raw_base, state.raw_start()), (2056, 2056));
+        assert_eq!(held_raw(&state), [2056.0, 2057.0, 2058.0]);
+        // Decoding freezes a prefix that has no raw row left.
+        state.freeze_raw_on(4, target).unwrap();
+        assert!(state.raw_prefix.is_some());
+        assert_eq!((state.raw_base, state.raw_start()), (2056, 2056));
+        assert_eq!(held_raw(&state), [2056.0, 2057.0, 2058.0]);
+        // A drop of a frozen prefix moves the base and keeps the tail.
+        append_pooled_positions(&mut state, 2060);
+        state.drop_pooled_raw_on(4, target).unwrap();
+        assert_eq!((state.raw_base, state.raw_start()), (2056, 2056));
+        assert_eq!(held_raw(&state), [2056.0, 2057.0, 2058.0, 2059.0]);
+        // Trims: inside the tail, to a block boundary before it, and not
+        // into a block whose raw keys are gone.
+        state.trim_on(2057, target).unwrap();
+        assert_eq!(held_raw(&state), [2056.0]);
+        assert!(state.trim_on(2050, target).is_err());
+        state.trim_on(2052, target).unwrap();
+        assert_eq!(
+            (state.raw_base, state.raw_start(), state.offset),
+            (2052, 2052, 2052)
+        );
+        assert!(held_raw(&state).is_empty() && state.raw_prefix.is_none());
+        assert_eq!(
+            state.block_keys.as_ref().unwrap().shape().as_slice(),
+            [1, 1, 513, 1]
+        );
+        append_pooled_positions(&mut state, 2055);
+        assert_eq!(held_raw(&state), [2052.0, 2053.0, 2054.0]);
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn rollback_point_restores_a_forward_that_dropped_raw_keys() {
+        let target = StreamOrDevice::default();
+        for frozen in [false, true] {
+            let mut state = pooled_positions();
+            if frozen {
+                state.freeze_raw_on(4, target).unwrap();
+            }
+            let point = state.rollback_point_for(true);
+            assert!(point.lengths.is_some());
+            state.drop_pooled_raw_on(4, target).unwrap();
+            append_pooled_positions(&mut state, 2059);
+            state.roll_back(&point).unwrap();
+            assert_eq!(state.offset, 2051);
+            assert_eq!(state.raw_start(), 2048);
+            assert_eq!(held_raw(&state).last(), Some(&2050.0));
+            assert_eq!(
+                state.raw_keys_on(target).unwrap().shape().as_slice()[1],
+                2051 - state.raw_base
+            );
+            // The retried forward drops and appends the same way.
+            state.drop_pooled_raw_on(4, target).unwrap();
+            append_pooled_positions(&mut state, 2059);
+            assert_eq!(
+                held_raw(&state),
+                (2048..2059).map(|p| p as f32).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn thawed_resident_prefix_keeps_its_rows_and_those_stored_since() {
+        let target = StreamOrDevice::default();
+        // Keys count positions up, values down; four spare rows behind them.
+        let rows = |from: i32, to: i32, sign: f32| {
+            let values: Vec<f32> = (from..to).flat_map(|p| [sign * p as f32; 2]).collect();
+            let one = Array::try_from((values.as_slice(), [1, 1, to - from, 2])).unwrap();
+            concatenate_on(&[&one, &one], 1, target).unwrap()
+        };
+        // Every row the state holds; a prefix nothing was stored behind has
+        // no histories.
+        let read = |state: &QsaState| {
+            let (k, v) = match (&state.keys, &state.resident_prefix) {
+                (None, Some(prefix)) => prefix.clone(),
+                _ => state.resident_kv_on(target).unwrap(),
+            };
+            (k.to_vec::<f32>().unwrap(), v.to_vec::<f32>().unwrap())
+        };
+        let expected = |to: i32, sign: f32| rows(0, to, sign).to_vec::<f32>().unwrap();
+        for spare in [0, 4] {
+            let mut state = QsaState::new(64).unwrap();
+            for (history, sign) in [(&mut state.keys, 1.0), (&mut state.values, -1.0)] {
+                let held = rows(0, 6, sign);
+                let buffer = if spare > 0 {
+                    concatenate_on(&[&held, &rows(0, spare, 0.0)], 2, target).unwrap()
+                } else {
+                    held
+                };
+                let mut whole = History::exact(buffer, 2).unwrap();
+                whole.truncate(6).unwrap();
+                *history = Some(whole);
+            }
+            state.offset = 6;
+            state.freeze_resident_on(false, target).unwrap();
+            assert!(state.keys.is_none() && state.resident_source.is_some());
+            assert_eq!(read(&state), (expected(6, 1.0), expected(6, -1.0)));
+            // Rows stored behind the prefix join it when it thaws.
+            history::append_on(&mut state.keys, &rows(6, 7, 1.0), 2, 64, target).unwrap();
+            history::append_on(&mut state.values, &rows(6, 7, -1.0), 2, 64, target).unwrap();
+            state.offset = 7;
+            state.thaw_resident_on(target).unwrap();
+            assert!(state.resident_prefix.is_none() && state.resident_source.is_none());
+            assert_eq!(state.keys.as_ref().unwrap().len(), 7);
+            assert_eq!(read(&state), (expected(7, 1.0), expected(7, -1.0)));
+            // A prefill chunk appends behind them, and the next freeze views all.
+            history::append_reserving_on(&mut state.keys, &rows(7, 12, 1.0), 2, 64, target)
+                .unwrap();
+            history::append_reserving_on(&mut state.values, &rows(7, 12, -1.0), 2, 64, target)
+                .unwrap();
+            state.offset = 12;
+            state.freeze_resident_on(false, target).unwrap();
+            assert_eq!(read(&state), (expected(12, 1.0), expected(12, -1.0)));
+            // Thawing with nothing stored since gives the histories back.
+            state.thaw_resident_on(target).unwrap();
+            assert_eq!(read(&state), (expected(12, 1.0), expected(12, -1.0)));
+            // A trim into the prefix drops the histories it viewed.
+            state.freeze_resident_on(false, target).unwrap();
+            state.positions = Some(filled(5.0, &[3, 1, 12]));
+            state.raw_index_keys = Some(History::exact(filled(3.0, &[1, 12, 1]), 1).unwrap());
+            state.trim_on(5, target).unwrap();
+            assert!(state.resident_prefix.is_none() && state.resident_source.is_none());
+            assert_eq!(read(&state), (expected(5, 1.0), expected(5, -1.0)));
         }
     }
 

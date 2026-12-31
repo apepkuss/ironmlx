@@ -5,12 +5,10 @@
 // adds an exact zero: a row's bits depend neither on the rows beside it nor on where the
 // committed history ends. Scores stay within the range of exp() (both sides
 // are RMS normalized), so no running maximum is needed.
-constexpr int D = 256, B = 16, HEADS = 8, DIMS = 64, M = ROWS * HEADS;
+constexpr int B = 16, HEADS = 8, DIMS = 64, M = ROWS * HEADS;
 const int lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const int cls = threadgroup_position_in_grid.x, first = threadgroup_position_in_grid.y * ROWS;
-const int kv = threadgroup_position_in_grid.z;
-const int seq = queries_shape[2], base = offset[0], words = flags_shape[1];
-const int frozen = prefix_k_shape[2], count = min(ROWS, seq - first);
+const int cls = threadgroup_position_in_grid.x;
+const int seq = queries_shape[2], words = flags_shape[1];
 int end = 0;
 for (int r = 0; r < count; ++r)
   end = max(end, base + slots[(first + r) * 9] + 1);
@@ -36,7 +34,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 auto Q = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(queries_of, dextents<int32_t, 2>(D, M));
 auto W = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
     weight, dextents<int32_t, 2>(64, M));
-auto like = Rows((device bfloat *)prefix_v, dextents<int32_t, 2>(D, 64)).slice(0, 0);
+auto like = Rows((device bfloat *)frozen_v, dextents<int32_t, 2>(D, 64)).slice(0, 0);
 auto acc0 = run_op.template get_destination_cooperative_tensor<decltype(W), decltype(like), float>();
 auto acc1 = run_op.template get_destination_cooperative_tensor<decltype(W), decltype(like), float>();
 for (ushort i = 0; i < acc0.get_capacity(); ++i)
@@ -67,15 +65,15 @@ for (int run = cls * 64; run < end; run += CLASSES * 64) {
     const device bfloat *keys = own_k, *values = own_v;
     int step_k = D, step_v = D;
     if (in_prefix) {
-      step_k = prefix_k_strides[2], step_v = prefix_v_strides[2];
-      keys = prefix_k + kv * prefix_k_strides[1] + (int64_t)run * step_k;
-      values = prefix_v + kv * prefix_v_strides[1] + (int64_t)run * step_v;
+      step_k = frozen_step_k, step_v = frozen_step_v;
+      keys = frozen_k + (int64_t)run * step_k;
+      values = frozen_v + (int64_t)run * step_v;
     } else if (in_tail) {
-      step_k = tail_k_strides[2], step_v = tail_v_strides[2];
-      keys = tail_k + kv * tail_k_strides[1] + (int64_t)(run - frozen) * step_k;
-      values = tail_v + kv * tail_v_strides[1] + (int64_t)(run - frozen) * step_v;
+      step_k = since_step_k, step_v = since_step_v;
+      keys = since_k + (int64_t)(run - frozen) * step_k;
+      values = since_v + (int64_t)(run - frozen) * step_v;
     } else {
-      const int held = whole ? seq * RUNS : (first + pass) * RUNS + (run - base / 64 * 64) / 64;
+      const int held = whole ? seq * RUNS + request : (first + pass) * RUNS + (run - base / 64 * 64) / 64;
       keys += (held * 2 + kv) * 64 * D;
       values += (held * 2 + kv) * 64 * D;
     }

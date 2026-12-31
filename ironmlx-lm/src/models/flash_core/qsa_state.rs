@@ -60,10 +60,18 @@ pub struct QsaState {
     /// `[1, positions, indexer_head_dim]`.
     pub raw_index_keys: Option<History>,
     pub(crate) raw_prefix: Option<Array>,
+    /// Position of the first raw indexer key this state holds, in
+    /// [`Self::raw_prefix`] or else in [`Self::raw_index_keys`]. The keys
+    /// before it belonged to blocks whose pooled key is retained and were
+    /// dropped ([`Self::drop_pooled_raw_on`]).
+    pub(crate) raw_base: i32,
     pub block_keys: Option<Array>,
     pub(crate) block_tail: Option<Array>,
     pub(crate) retained_block_ratio: Option<i32>,
     pub(crate) resident_prefix: Option<(Array, Array)>,
+    /// The histories [`Self::resident_prefix`] views the rows of, kept so
+    /// that thawing it appends to them in place ([`Self::thaw_resident_on`]).
+    pub(crate) resident_source: Option<(History, History)>,
     pub(crate) position_prefix: Option<Array>,
     pub positions: Option<Array>,
     pub(crate) window: Option<WindowRows>,
@@ -185,7 +193,7 @@ impl QsaState {
             target,
         )?);
         let length = |a: Option<&Array>, axis: usize| a.map_or(0, |a| a.shape().as_slice()[axis]);
-        let limit = self.cap - length(self.raw_prefix.as_ref(), 1);
+        let limit = self.cap - self.raw_start();
         super::history::append_reserving_on(
             &mut self.raw_index_keys,
             &keep(&window.raw, 1)?,
@@ -252,12 +260,14 @@ impl QsaState {
         self.values = None;
         self.raw_index_keys = None;
         self.raw_prefix = None;
+        self.raw_base = 0;
         self.block_keys = None;
         self.block_tail = None;
         self.position_prefix = None;
         self.positions = None;
         self.retained_block_ratio = None;
         self.resident_prefix = None;
+        self.resident_source = None;
         self.window = None;
         self.unpacked = None;
         self.offset = 0;
@@ -339,10 +349,12 @@ impl QsaState {
             values: None,
             raw_index_keys: None,
             raw_prefix: None,
+            raw_base: 0,
             block_keys: None,
             block_tail: None,
             retained_block_ratio: None,
             resident_prefix: None,
+            resident_source: None,
             position_prefix: None,
             positions: None,
             window: None,
@@ -464,13 +476,34 @@ impl QsaState {
                 history.truncate(offset - prefix_len)?;
             }
         }
-        let frozen = self
-            .raw_prefix
-            .as_ref()
-            .map_or(0, |a| a.shape().as_slice()[1]);
-        if offset < frozen {
+        let frozen = self.raw_start();
+        let mut raw_base = self.raw_base;
+        if offset < raw_base {
+            // Only the pooled keys of whole blocks are left of these rows.
+            ensure!(
+                self.retained_block_ratio
+                    .is_some_and(|ratio| offset % ratio == 0),
+                "QSA rollback splits a block whose raw index was dropped"
+            );
+            // An empty history that starts at `offset`.
+            histories[2] = match (&self.raw_prefix, histories[2].take()) {
+                (_, Some(mut index)) => {
+                    index.truncate(0)?;
+                    Some(index)
+                }
+                (Some(prefix), None) => {
+                    let dim = prefix.shape().as_slice()[2];
+                    Some(History::exact(
+                        prefix.slice_on([0, 0, 0], [1, 0, dim], target)?,
+                        1,
+                    )?)
+                }
+                (None, None) => None,
+            };
+            raw_base = offset;
+        } else if offset < frozen {
             let mut restored = History::exact(self.raw_prefix.as_ref().unwrap().clone(), 1)?;
-            restored.truncate(offset)?;
+            restored.truncate(offset - raw_base)?;
             histories[2] = Some(restored);
         } else if let Some(index) = &mut histories[2] {
             index.truncate(offset - frozen)?;
@@ -486,8 +519,10 @@ impl QsaState {
         if offset < frozen {
             self.raw_prefix = None;
         }
+        self.raw_base = raw_base;
         if offset < prefix_len {
             self.resident_prefix = None;
+            self.resident_source = None;
         }
         self.position_prefix = prefix;
         self.positions = positions;
@@ -497,6 +532,54 @@ impl QsaState {
         Ok(())
     }
 
+    /// Position of the first row of [`Self::raw_index_keys`].
+    pub(crate) fn raw_start(&self) -> i32 {
+        self.raw_base
+            + self
+                .raw_prefix
+                .as_ref()
+                .map_or(0, |a| a.shape().as_slice()[1])
+    }
+
+    /// Forgets the raw indexer keys of the blocks whose pooled key this state
+    /// retains: nothing reads them again, and they are a fifth of a long
+    /// history's memory. A frozen prefix goes whole; without one, every raw
+    /// key before the open block does.
+    pub(crate) fn drop_pooled_raw_on(&mut self, ratio: i32, target: StreamOrDevice) -> Result<()> {
+        if self.retained_block_ratio != Some(ratio) {
+            return Ok(());
+        }
+        if let Some(prefix) = &self.raw_prefix {
+            let dims = prefix.shape();
+            let (rows, dim) = (dims.as_slice()[1], dims.as_slice()[2]);
+            if rows > 0 {
+                self.raw_prefix = Some(prefix.slice_on([0, rows, 0], [1, rows, dim], target)?);
+                self.raw_base += rows;
+            }
+            return Ok(());
+        }
+        let count = |a: &Option<Array>| a.as_ref().map_or(0, |v| v.shape().as_slice()[2]);
+        let pooled = ((count(&self.block_keys) + count(&self.block_tail)) * ratio).min(self.offset);
+        let Some(history) = self
+            .raw_index_keys
+            .as_ref()
+            .filter(|_| pooled > self.raw_base)
+        else {
+            return Ok(());
+        };
+        let raw = history.view_on(target)?;
+        let dim = raw.shape().as_slice()[2];
+        let tail = raw.slice_on(
+            [0, pooled - self.raw_base, 0],
+            [1, self.offset - self.raw_base, dim],
+            target,
+        )?;
+        self.raw_index_keys = Some(History::exact(tail, 1)?);
+        self.raw_base = pooled;
+        Ok(())
+    }
+
+    /// The raw indexer keys this state holds, from [`Self::raw_base`] on.
     pub(crate) fn raw_keys_on(&self, target: StreamOrDevice) -> Result<Array> {
         let tail = self
             .raw_index_keys
@@ -514,7 +597,11 @@ impl QsaState {
             return Ok(());
         };
         let frozen = pooled.shape().as_slice()[2] * ratio;
-        if self.raw_prefix.is_some() || frozen < 2048 || frozen > self.offset {
+        if self.raw_prefix.is_some()
+            || frozen < 2048
+            || frozen > self.offset
+            || frozen < self.raw_base
+        {
             return Ok(());
         }
         let raw = self
@@ -523,8 +610,9 @@ impl QsaState {
             .context("missing QSA index for pooled blocks")?
             .view_on(target)?;
         let dim = raw.shape().as_slice()[2];
-        let prefix = raw.slice_on([0, 0, 0], [1, frozen, dim], target)?;
-        let tail = raw.slice_on([0, frozen, 0], [1, self.offset, dim], target)?;
+        let base = self.raw_base;
+        let prefix = raw.slice_on([0, 0, 0], [1, frozen - base, dim], target)?;
+        let tail = raw.slice_on([0, frozen - base, 0], [1, self.offset - base, dim], target)?;
         self.raw_index_keys = Some(History::exact(tail, 1)?);
         self.raw_prefix = Some(prefix);
         Ok(())
@@ -544,7 +632,7 @@ impl QsaState {
             return Ok(());
         };
         let (held, more) = (keys.shape().as_slice()[2], tail.shape().as_slice()[2]);
-        let frozen = prefix.shape().as_slice()[1];
+        let frozen = self.raw_start();
         let grown = (held + more) * ratio;
         if more < (held / 8).max(4096) || frozen != held * ratio || grown > self.offset {
             return Ok(());
@@ -565,6 +653,65 @@ impl QsaState {
         self.raw_index_keys = Some(History::exact(rest, 1)?);
         self.block_keys = Some(concatenate_on(&[keys, tail], 2, target)?);
         self.block_tail = None;
+        Ok(())
+    }
+
+    /// Moves keys and values into a resident prefix, which later rows are
+    /// stored behind instead of in. A `contiguous` prefix is a copy of the
+    /// rows; otherwise it views the histories, which stay with the state so
+    /// that [`Self::thaw_resident_on`] need not copy them back.
+    pub(crate) fn freeze_resident_on(
+        &mut self,
+        contiguous: bool,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        debug_assert!(self.resident_prefix.is_none());
+        let (keys, values) = self.resident_kv_on(target)?;
+        let source = (self.keys.take(), self.values.take());
+        if contiguous {
+            self.resident_prefix = Some((
+                keys.contiguous_on(false, target)?,
+                values.contiguous_on(false, target)?,
+            ));
+            self.resident_source = None;
+        } else {
+            self.resident_prefix = Some((keys, values));
+            self.resident_source = match source {
+                (Some(keys), Some(values)) => Some((keys, values)),
+                _ => None,
+            };
+        }
+        Ok(())
+    }
+
+    /// Moves a resident prefix back into the histories. The histories it
+    /// views take the rows stored since in place, which a prefill would
+    /// otherwise pay with a copy of the whole prefix at every chunk; a
+    /// prefix without them is concatenated with those rows.
+    pub(crate) fn thaw_resident_on(&mut self, target: StreamOrDevice) -> Result<()> {
+        if self.resident_prefix.is_none() {
+            return Ok(());
+        }
+        let Some((mut keys, mut values)) = self.resident_source.take() else {
+            let (keys, values) = self.resident_kv_on(target)?;
+            self.keys = Some(History::exact(keys, 2)?);
+            self.values = Some(History::exact(values, 2)?);
+            self.resident_prefix = None;
+            return Ok(());
+        };
+        // The views go first: a history another array shares is copied.
+        self.resident_prefix = None;
+        let limit = self.cap;
+        for (history, tail) in [
+            (&mut keys, self.keys.take()),
+            (&mut values, self.values.take()),
+        ] {
+            if let Some(tail) = tail.filter(|tail| !tail.is_empty()) {
+                history.append_reserving_on(&tail.exact_on(target)?, limit, target)?;
+            }
+        }
+        self.keys = Some(keys);
+        self.values = Some(values);
         Ok(())
     }
 
@@ -645,7 +792,7 @@ impl QsaState {
             return Ok(());
         };
         let resident = match (&self.resident_prefix, &point.rest.resident_prefix) {
-            (Some(prefix), None) => Some(prefix.clone()),
+            (Some(prefix), None) => Some((prefix.clone(), self.resident_source.take())),
             _ => None,
         };
         let raw = match (&self.raw_prefix, &point.rest.raw_prefix) {
@@ -654,8 +801,11 @@ impl QsaState {
         };
         let kv_split = resident
             .as_ref()
-            .map_or(0, |(k, _)| k.shape().as_slice()[2]);
-        let raw_split = raw.as_ref().map_or(0, |a| a.shape().as_slice()[1]);
+            .map_or(0, |((k, _), _)| k.shape().as_slice()[2]);
+        // The raw history starts later than at the point when the forward
+        // froze a prefix or dropped pooled rows, all before the open block.
+        let raw_start = self.raw_start();
+        let raw_split = raw_start - point.rest.raw_start();
         let current = [
             self.keys.take(),
             self.values.take(),
@@ -689,12 +839,14 @@ impl QsaState {
         self.raw_index_keys = restored.pop().unwrap();
         self.values = restored.pop().unwrap();
         self.keys = restored.pop().unwrap();
-        if resident.is_some() {
-            self.resident_prefix = resident;
+        if let Some((prefix, source)) = resident {
+            self.resident_prefix = Some(prefix);
+            self.resident_source = source;
         }
         if raw.is_some() {
             self.raw_prefix = raw;
         }
+        self.raw_base = raw_start - (self.raw_start() - self.raw_base);
         Ok(())
     }
 }

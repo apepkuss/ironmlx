@@ -246,11 +246,15 @@ fn cached_lhs_indices(
     Ok(Some(indices))
 }
 
+/// `tiles_chunk`: the rows are a prefill chunk whose experts run on the M5
+/// tiles; they take the window's ranking kernel, which gives the same bits
+/// from registers.
 fn router_topk_scores_and_indices(
     logits: &Array,
     k: i32,
     num_experts: i32,
     norm_topk_prob: bool,
+    tiles_chunk: bool,
     target: StreamOrDevice,
 ) -> Result<(Array, Array)> {
     let dims = logits.shape();
@@ -262,11 +266,13 @@ fn router_topk_scores_and_indices(
         ));
     }
     let bs = shape[0];
-    if crate::nn::product_stable_qmm::q1_batch_armed()
+    let window = crate::nn::product_stable_qmm::q1_batch_armed()
+        && (1..=crate::nn::product_stable_qmm::stable_rows()).contains(&bs);
+    if (window || tiles_chunk)
         && k == 8
         && num_experts == 256
         && logits.dtype() == mlx::Dtype::Bfloat16
-        && matches!(shape, [s, 256] if (1..=crate::nn::product_stable_qmm::stable_rows()).contains(s))
+        && shape[1] == 256
     {
         return crate::models::qwen4_moe::qwen4_m5::router_rank_on(logits, norm_topk_prob, target);
     }
@@ -1600,6 +1606,56 @@ impl SparseMoeBlock {
         }))
     }
 
+    /// Moves the experts into the M5 store, which then serves every batch.
+    /// False, with nothing changed, for weights it does not take.
+    pub(crate) fn move_experts_to_m5_store(&mut self) -> Result<bool> {
+        use crate::nn::moe_m5_experts::{Native, NativeExperts, Store};
+        let Some((arrays, _)) = self.routed.as_ref().and_then(RoutedExperts::split_affine) else {
+            return Ok(false);
+        };
+        let [gw, gs, gb, uw, us, ub, dw, ds, db] = arrays;
+        let native = |weight, scales, biases| Native {
+            weight,
+            scales,
+            biases,
+        };
+        let projections = self.shared_expert_projections();
+        let shared: Vec<Native> = projections
+            .iter()
+            .filter_map(|linear| linear.quantized_parts())
+            .filter(|p| p.bits == 4 && p.group_size == 64 && p.bias.is_none())
+            .filter_map(|p| {
+                Some(native(
+                    p.weight.clone(),
+                    p.scales.clone(),
+                    p.biases?.clone(),
+                ))
+            })
+            .collect();
+        let Ok([shared_gate, shared_up, shared_down]) = <[Native; 3]>::try_from(shared) else {
+            return Ok(false);
+        };
+        let Some(store) = Store::new(NativeExperts {
+            gate: native(gw, gs, gb),
+            up: native(uw, us, ub),
+            down: native(dw, ds, db),
+            shared_gate,
+            shared_up,
+            shared_down,
+        }) else {
+            return Ok(false);
+        };
+        self.m5_experts = Some(store);
+        self.routed = None;
+        self.shared_expert = None;
+        Ok(true)
+    }
+
+    /// The M5 store that holds the experts, if any.
+    pub(crate) fn m5_store(&self) -> Option<&crate::nn::moe_m5_experts::Store> {
+        self.m5_experts.as_ref()
+    }
+
     /// Convert the M5 expert store to its tiled layout now (start-up).
     pub(crate) fn prepare_m5_experts(&self, target: StreamOrDevice) -> Result<bool> {
         match &self.m5_experts {
@@ -1834,6 +1890,7 @@ impl SparseMoeBlock {
             // The tile route computes the shared expert's gate logit in the
             // same projection (row E).
             let m5_route = self.m5_experts.is_some()
+                && self.tile_router.is_some()
                 && !crate::nn::moe_m5_experts::ab_off()
                 && x.dtype() == mlx::Dtype::Bfloat16;
             let tile_route = m5_route
@@ -1876,11 +1933,16 @@ impl SparseMoeBlock {
             // argpartition is applied after the full router softmax so this
             // mirrors the reference inference path; normalization is then
             // applied only when the checkpoint config requests it.
+            let tiles_chunk = bs > 32
+                && self.m5_experts.is_some()
+                && self.tile_router.is_none()
+                && self.shared_expert_gate.is_some();
             let (scores, inds_u32) = router_topk_scores_and_indices(
                 &logits,
                 k,
                 num_experts,
                 self.norm_topk_prob,
+                tiles_chunk,
                 target,
             )?;
             route_diagnostic::record(layer_idx, &inds_u32);
@@ -1888,6 +1950,37 @@ impl SparseMoeBlock {
                 && shared_gate.is_some()
             {
                 return with_residual(mlx::ops::zeros_like(x)?);
+            }
+            if let (Some(store), None, Some(route)) = (
+                self.m5_experts.as_ref(),
+                &self.tile_router,
+                self.shared_expert_gate.as_ref(),
+            ) {
+                // A window takes the tiles where its rows must not depend on
+                // each other; a pass wider than any window, a prefill chunk,
+                // always does.
+                let window = bs <= crate::nn::product_stable_qmm::stable_rows();
+                if (window && crate::nn::product_stable_qmm::q1_batch_armed()) || bs > 32 {
+                    let hyper = branch.map(|v| [&v.residual, &v.injection]);
+                    if let Some(out) = crate::models::qwen4_moe::m5_tiles::experts_on(
+                        store, &flat_x, &inds_u32, &scores, route, hyper, target,
+                    )? {
+                        let width = if hyper.is_some() { 4 * h } else { h };
+                        let out = out.reshape_on([b, s, width], target)?;
+                        return if hyper.is_some() {
+                            Ok(out)
+                        } else {
+                            with_residual(out)
+                        };
+                    }
+                }
+                let gate = route
+                    .forward_singleton_gather_on(x, target)?
+                    .sigmoid_on(target)?;
+                let out = crate::nn::moe_m5_experts::forward_on(
+                    store, &flat_x, &inds_u32, &scores, &gate, None, target,
+                )?;
+                return with_residual(out.reshape_on([b, s, h], target)?);
             }
             if let (true, Some(store), Some(gate)) =
                 (m5_route, self.m5_experts.as_ref(), shared_gate.as_ref())
@@ -2134,7 +2227,7 @@ mod tests {
             .try_into()
             .map_err(|e| anyhow!("build logits: {e}"))?;
         let (scores, inds) =
-            router_topk_scores_and_indices(&logits, 2, 4, false, StreamOrDevice::default())?;
+            router_topk_scores_and_indices(&logits, 2, 4, false, false, StreamOrDevice::default())?;
 
         let got = scores.to_vec::<f32>()?;
         let ids = inds.to_vec::<u32>()?;
@@ -2158,7 +2251,7 @@ mod tests {
             .try_into()
             .map_err(|e| anyhow!("build logits: {e}"))?;
         let (scores, inds) =
-            router_topk_scores_and_indices(&logits, 2, 4, true, StreamOrDevice::default())?;
+            router_topk_scores_and_indices(&logits, 2, 4, true, false, StreamOrDevice::default())?;
 
         let got = scores.to_vec::<f32>()?;
         let ids = inds.to_vec::<u32>()?;

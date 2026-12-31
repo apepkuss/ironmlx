@@ -117,8 +117,6 @@ struct Layer {
     linear_block: Option<super::qwen4_m5::LinearBlock>,
     batch_linear_block: Option<super::qwen4_m5::BatchLinearBlock>,
     window_rows_block: Option<super::qwen4_m5::WindowRowsLinearBlock>,
-    /// With the one-pass window profile.
-    shared_block: Option<super::qwen4_m5::SharedLinearBlock>,
     attention: Attention,
     ple: Option<PleLayer>,
     attn_hc: HyperConnection,
@@ -274,6 +272,8 @@ pub struct Qwen4TextModel {
     pub(crate) vision_config: Option<crate::models::qwen3_5::VisionConfig>,
     // Kept until model teardown; does not own KV or paged expert buffers.
     _weight_residency: Option<mlx::memory::WeightResidency>,
+    /// The experts' lease where [`Self::finish_load`] rearranged them.
+    expert_residency: Option<mlx::memory::WeightResidency>,
     weight_residency_report: Option<crate::core::residency::ResidentModel>,
     residency_binding_status: std::sync::atomic::AtomicU8,
     pub(crate) qsa_scratch_bytes: usize,
@@ -382,6 +382,13 @@ impl Qwen4TextModel {
             .context("PLE residency overflow")?;
         Ok(())
     }
+    /// Have the system's file cache hold the n-gram table this model streams.
+    pub(super) fn fill_ngram_file_cache(&self) -> Result<()> {
+        self.layers
+            .iter()
+            .filter_map(|layer| layer.ple.as_ref())
+            .try_for_each(super::ple::PleLayer::fill_file_cache)
+    }
     /// Return the resident n-gram table to checkpoint reads, which give the
     /// same rows. Runs between forwards, on the thread that drives them.
     pub(super) fn release_resident_ple(&self) -> Result<usize> {
@@ -429,7 +436,41 @@ impl Qwen4TextModel {
     pub fn weight_residency_report(&self) -> Option<crate::core::residency::ResidentModel> {
         self.weight_residency_report
     }
+    /// Rearranges the experts for the kernels that read them, a layer at a
+    /// time, and leases them where the text weights are leased. Call once the
+    /// loader is dropped: each layer then frees the checkpoint's arrays.
+    pub fn finish_load(&mut self) -> Result<()> {
+        let started = std::time::Instant::now();
+        let mut arrays = Vec::new();
+        for layer in &self.layers {
+            if let Moe::Qwen4M5(experts) = &layer.mlp {
+                arrays.extend(experts.rearranged()?);
+            }
+        }
+        if arrays.is_empty() {
+            return Ok(());
+        }
+        if self._weight_residency.is_some() {
+            self.expert_residency =
+                super::weight_residency::lease_experts(&arrays.iter().collect::<Vec<_>>());
+            if let (Some(lease), Some(report)) =
+                (&self.expert_residency, &mut self.weight_residency_report)
+            {
+                report.resident_bytes += lease.bytes();
+            }
+        }
+        tracing::info!(
+            arrays = arrays.len(),
+            leased = self.expert_residency.is_some(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Qwen4 expert layout prepared"
+        );
+        Ok(())
+    }
     pub(crate) fn bind_weight_residency(&self, target: StreamOrDevice) {
+        if let Some(lease) = &self.expert_residency {
+            let _ = lease.bind_on(target);
+        }
         if let Some(loan) = &self.expert_loan {
             if let Ok(loan) = loan.lock() {
                 for lease in loan.leases() {
@@ -602,13 +643,16 @@ impl Qwen4TextModel {
                     qwen4_m5,
                 )?))
             } else {
-                Attention::Sparse(Box::new(QsaAttention::from_weights(
-                    loader,
-                    &format!("{prefix}.self_attn"),
-                    &cfg,
-                    qsa_scratch_bytes,
-                    qwen4_m5,
-                )?))
+                Attention::Sparse(Box::new(
+                    QsaAttention::from_weights(
+                        loader,
+                        &format!("{prefix}.self_attn"),
+                        &cfg,
+                        qsa_scratch_bytes,
+                        qwen4_m5,
+                    )?
+                    .with_bounded_raw_index(),
+                ))
             };
             let ple = cfg
                 .ple_layer_ids
@@ -636,7 +680,6 @@ impl Qwen4TextModel {
                 linear_block: None,
                 batch_linear_block: None,
                 window_rows_block: None,
-                shared_block: None,
                 attention,
                 ple,
                 attn_hc: HyperConnection::from_weights(
@@ -662,12 +705,15 @@ impl Qwen4TextModel {
                         index,
                     )?))
                 } else {
-                    let moe = Box::new(SparseMoeBlock::from_loader_flash(
+                    let mut moe = Box::new(SparseMoeBlock::from_loader_flash(
                         loader,
                         &format!("{prefix}.mlp"),
                         cfg.num_experts_per_tok,
                         cfg.norm_topk_prob,
                     )?);
+                    if qwen4_m5.window() {
+                        moe.move_experts_to_m5_store()?;
+                    }
                     if qwen4_m5.is_enabled() {
                         Moe::Qwen4M5(Box::new(super::qwen4_m5::Experts::new(*moe, qwen4_m5)?))
                     } else {
@@ -701,15 +747,6 @@ impl Qwen4TextModel {
                     Self::VERIFY_WINDOW_ROWS.0,
                     Self::VERIFY_WINDOW_ROWS.1,
                 )?);
-                if qwen4_m5.window() {
-                    layer.shared_block = Some(super::qwen4_m5::SharedLinearBlock::new(
-                        &layer.attn_hc,
-                        delta,
-                        &layer.mlp_hc,
-                        experts,
-                        qwen4_m5,
-                    )?);
-                }
             }
             // The thread that runs a lendable layer compiles it (`expert_loan`).
             if index + lendable_layers < cfg.num_hidden_layers {
@@ -757,6 +794,7 @@ impl Qwen4TextModel {
             linear_inputs: true,
             sparse_inputs: true,
             hyper_down: true,
+            experts: true,
         };
         for layer in &layers {
             let inputs = match &layer.attention {
@@ -768,6 +806,10 @@ impl Qwen4TextModel {
                 Attention::Sparse(_) => &mut fused.sparse_inputs,
             };
             *all &= inputs.is_some();
+            fused.experts &= match &layer.mlp {
+                Moe::Qwen4M5(experts) => experts.rearranges()?,
+                _ => false,
+            };
             fused.arrays.extend(inputs.into_iter().flatten());
             for hc in [&layer.attn_hc, &layer.mlp_hc] {
                 let joined = hc.joined_arrays()?;
@@ -879,6 +921,7 @@ impl Qwen4TextModel {
             native_paged_batching,
             native_batch_unqualified,
             _weight_residency: weight_residency,
+            expert_residency: None,
             weight_residency_report,
             residency_binding_status: std::sync::atomic::AtomicU8::new(0),
             qsa_scratch_bytes,
@@ -1031,6 +1074,18 @@ impl Qwen4TextModel {
         })
     }
 
+    /// See [`QsaAttention::prewarm_block_pooling_on`]; `None` for a model
+    /// without a sparse layer.
+    pub(super) fn prewarm_block_pooling_on(&self, target: StreamOrDevice) -> Result<Option<Array>> {
+        self.layers
+            .iter()
+            .find_map(|layer| match &layer.attention {
+                Attention::Sparse(attention) => Some(attention.prewarm_block_pooling_on(target)),
+                _ => None,
+            })
+            .transpose()
+    }
+
     pub fn forward_tokens_on(
         &self,
         tokens: &[u32],
@@ -1038,7 +1093,11 @@ impl Qwen4TextModel {
         capture_layers: &[usize],
         target: StreamOrDevice,
     ) -> Result<FlashOutput> {
-        let base = cache.rollback_point_for(super::attention::forward_appends_only(tokens.len()));
+        let appends_only = super::attention::forward_appends_only(tokens.len());
+        if appends_only {
+            cache.thaw_resident_on(target)?;
+        }
+        let base = cache.rollback_point_for(appends_only);
         let result = self
             .forward_hidden_tokens_on(tokens, cache, capture_layers, target)
             .and_then(|output| {
@@ -1098,7 +1157,11 @@ impl Qwen4TextModel {
         let _window = (tokens.len() == 1)
             .then(|| self.qwen4_m5.window_scope())
             .flatten();
-        let base = cache.rollback_point_for(super::attention::forward_appends_only(tokens.len()));
+        let appends_only = super::attention::forward_appends_only(tokens.len());
+        if appends_only {
+            cache.thaw_resident_on(target)?;
+        }
+        let base = cache.rollback_point_for(appends_only);
         let result =
             self.forward_inner::<M1>(tokens, cache, capture_layers, positions, embeddings, target);
         if result.is_err() {
@@ -1214,6 +1277,26 @@ impl Qwen4TextModel {
             } else {
                 Array::try_from((tokens, [1, seq]))?
             };
+            let mut started = if device_ids.is_some() && embeddings.is_none() {
+                WINDOW_START.take()
+            } else {
+                None
+            };
+            let started_staged = started.as_mut().and_then(take_staged);
+            let started_ids = started.as_mut().and_then(Vec::pop);
+            let staged = if device_ids.is_some() && host_tokens.is_empty() && !wide {
+                match started_staged {
+                    Some(staged) => Some(staged),
+                    None => self.stage_window_on(
+                        &ids,
+                        window_tree::current(seq as usize)?.array(),
+                        |index| cache.layers.get(index),
+                        target,
+                    )?,
+                }
+            } else {
+                None
+            };
             let embedding = match embeddings {
                 Some(e) => e.clone(),
                 None => self.embedding.forward_on(&ids, target)?,
@@ -1239,6 +1322,7 @@ impl Qwen4TextModel {
                         && ((!linear_ready && !sparse_ready)
                             || (layer.ple.is_some() && wide)
                             || (layer.ple.is_some()
+                                && staged.is_none()
                                 && self
                                     .resident_ple_bytes
                                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -1252,9 +1336,9 @@ impl Qwen4TextModel {
                     host_tokens = std::borrow::Cow::Owned(values);
                 }
                 let tokens = host_tokens.as_ref();
-                if index == 0 && device_ids.is_some() && embeddings.is_none() {
+                if index == 0 {
                     if let (Some(started), LayerState::Linear { gdn, ple: None }) =
-                        (WINDOW_START.take(), &mut *state)
+                        (started.take(), &mut *state)
                     {
                         let rows = seq as usize;
                         let block = layer
@@ -1278,8 +1362,10 @@ impl Qwen4TextModel {
                     &layer.attention,
                     &mut *state,
                 ) {
+                    // A one-pass window takes one row as it takes more: a row's
+                    // recurrence is the same in whichever window it comes.
                     (Some(block), _, Attention::Linear(_), LayerState::Linear { gdn, ple })
-                        if ((2..=whole).contains(&seq) || wide)
+                        if ((2..=whole).contains(&seq) || wide || block.one_pass())
                             && matches!(target, StreamOrDevice::Default)
                             && gdn.offsets()[0] > 0 =>
                     {
@@ -1303,7 +1389,10 @@ impl Qwen4TextModel {
                                 let x = h + &ple.forward_collect_on(
                                     h,
                                     input,
-                                    lookup.map(|_| &ids),
+                                    lookup.map(|_| match &staged {
+                                        Some(staged) => super::ple::DeviceLookup::Staged(staged),
+                                        None => super::ple::DeviceLookup::Tokens(&ids),
+                                    }),
                                     state,
                                     Some(&mut states),
                                     target,
@@ -1481,12 +1570,18 @@ impl Qwen4TextModel {
                 mlx::transforms::async_eval(&[&hidden])?;
                 submitted.0 = Some(hidden.clone());
                 if host_tokens.is_empty() {
-                    let values = ids.to_vec::<u32>()?;
+                    let values = match &started_ids {
+                        Some(tokens) => started_tokens(tokens, seq as usize)?,
+                        None => ids.to_vec::<u32>()?,
+                    };
                     ensure!(
                         values.iter().all(|&v| v < self.config.vocab_size),
                         "invalid Flash token IDs"
                     );
                     host_tokens = std::borrow::Cow::Owned(values);
+                }
+                if staged.is_some() {
+                    self.check_staged_windows()?;
                 }
                 for (layer, mut history) in pending_histories {
                     let tree = window_tree::current(host_tokens.len())?;
@@ -1533,41 +1628,197 @@ impl Qwen4TextModel {
         result
     }
 
-    /// Layer 0 of a window over all of `ids` (`[1, W]`), submitted to the
-    /// device; `parents` (`[W]` i32) is the window's tree. Rows do not depend
-    /// on the rows after them, so a narrower verify of the same tokens takes
-    /// its leading ones.
-    pub(super) fn start_window_on(
+    /// The first layer over every row of one or more requests' windows, each
+    /// its tokens `[1, W]`, the row each follows `[W]` i32 and its caches,
+    /// which are only read. For each request the layer's outputs, then the
+    /// tokens and the staged n-gram rows; `None` where the layer cannot run
+    /// ahead.
+    pub(super) fn start_windows_on(
         &self,
-        ids: &Array,
-        parents: &Array,
-        cache: &[crate::core::cache::layer::LayerCache],
+        windows: &[(&Array, &Array, &[crate::core::cache::layer::LayerCache])],
         target: StreamOrDevice,
-    ) -> Result<Option<Vec<Array>>> {
-        let (Some(layer), Some(crate::core::cache::layer::LayerCache::Flash(state))) =
-            (self.layers.first(), cache.first())
-        else {
+    ) -> Result<Option<Vec<Vec<Array>>>> {
+        use crate::core::cache::layer::LayerCache;
+        let Some(layer) = self.layers.first() else {
             return Ok(None);
         };
-        let (Some(block), None, [LayerState::Linear { gdn, ple: None }]) =
-            (&layer.linear_block, &layer.ple, state.rows.as_slice())
-        else {
+        let (Some(block), None) = (&layer.linear_block, &layer.ple) else {
             return Ok(None);
         };
-        if !matches!(target, StreamOrDevice::Default)
-            || gdn.offsets()[0] <= 0
-            || !matches!(ids.shape().as_slice(), [1, 2..=8])
+        let mut requests = Vec::with_capacity(windows.len());
+        for (ids, _, cache) in windows {
+            let Some(LayerCache::Flash(state)) = cache.first() else {
+                return Ok(None);
+            };
+            let ([LayerState::Linear { gdn, ple: None }], &[1, rows @ 2..=8]) =
+                (state.rows.as_slice(), ids.shape().as_slice())
+            else {
+                return Ok(None);
+            };
+            if gdn.offsets()[0] <= 0 {
+                return Ok(None);
+            }
+            requests.push((&**gdn, rows as usize));
+        }
+        let total: usize = requests.iter().map(|(_, rows)| rows).sum();
+        if windows.is_empty()
+            || !matches!(target, StreamOrDevice::Default)
+            || total > Self::SHARED_WINDOW_ROWS
         {
             return Ok(None);
         }
         let bound = Array::try_from((&[self.config.vocab_size - 1][..], ()))?;
-        let ids = ids
-            .astype_on(Dtype::Uint32, target)?
-            .minimum_on(&bound, target)?;
+        let ids: Vec<&Array> = windows.iter().map(|(ids, ..)| *ids).collect();
+        let ids = match ids.as_slice() {
+            [ids] => (*ids).clone(),
+            ids => mlx::ops::shape::concatenate_on(ids, 1, target)?,
+        }
+        .astype_on(Dtype::Uint32, target)?
+        .minimum_on(&bound, target)?;
+        let mut tokens = Vec::with_capacity(windows.len());
+        let mut first = 0;
+        for (_, rows) in &requests {
+            let end = first + *rows as i32;
+            tokens.push(ids.slice_on([0, first], [1, end], target)?);
+            first = end;
+        }
+        // The rows are read while the device runs this layer: those of a lone
+        // window at once, those of several only when the host has seen the
+        // tokens and picked the few it verifies.
+        mlx::transforms::async_eval(&tokens.iter().collect::<Vec<_>>())?;
+        let staged = if windows.len() > 1 {
+            None
+        } else {
+            self.stage_windows_on(
+                &tokens
+                    .iter()
+                    .zip(windows)
+                    .map(|(ids, (_, parents, _))| (ids, *parents))
+                    .collect::<Vec<_>>(),
+                |window, index| match windows[window].2.get(index) {
+                    Some(LayerCache::Flash(layer)) => layer.rows.first(),
+                    _ => None,
+                },
+                target,
+            )?
+        };
+        let _shared = (windows.len() > 1).then(crate::nn::product_stable_qmm::shared_scope);
         let hyper = self.window_streams_of_on(&ids, target)?;
-        let outputs = block.run(&hyper, gdn, parents)?;
-        mlx::transforms::async_eval(&[&outputs[0]])?;
+        // The host has yet to read the trees: the device orders their rows.
+        let mut outputs = if let [(_, parents, _)] = windows {
+            block.run_ahead(&hyper, &requests, parents)?
+        } else {
+            let _window = self.qwen4_m5.window_scope();
+            let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
+            let mut parents: Vec<&Array> = windows.iter().map(|(_, parents, _)| *parents).collect();
+            let rest = Array::zeros([(Self::SHARED_WINDOW_ROWS - total) as i32], Dtype::Int32)?;
+            if rest.size() > 0 {
+                parents.push(&rest);
+            }
+            let parents = mlx::ops::shape::concatenate_on(&parents, 0, target)?;
+            block.run_ahead(&hyper, &requests, &parents)?
+        };
+        mlx::transforms::async_eval(&[&outputs[0][0]])?;
+        let width = self.config.hc_count * self.config.hidden_size;
+        let (mut first, shared) = (0, windows.len() > 1);
+        let mut staged = staged.map(Vec::into_iter);
+        for ((outputs, tokens), (_, rows)) in outputs.iter_mut().zip(tokens).zip(&requests) {
+            let end = first + *rows as i32;
+            if shared {
+                outputs[0] = outputs[0].slice_on([0, first, 0], [1, end, width], target)?;
+            }
+            first = end;
+            outputs.push(tokens);
+            outputs.push(match staged.as_mut().and_then(Iterator::next) {
+                Some(staged) => staged,
+                None => Array::zeros([0], Dtype::Uint32)?,
+            });
+        }
         Ok(Some(outputs))
+    }
+
+    /// Start reading the n-gram rows of a window of `ids` `[1, W]` u32 whose
+    /// tokens the host has not seen, given the layers' states before it.
+    /// `None` when the table is resident or the model has no single lookup.
+    fn stage_window_on<'a>(
+        &self,
+        ids: &Array,
+        parents: &Array,
+        state: impl Fn(usize) -> Option<&'a LayerState>,
+        target: StreamOrDevice,
+    ) -> Result<Option<Array>> {
+        Ok(self
+            .stage_windows_on(&[(ids, parents)], |_, index| state(index), target)?
+            .and_then(|mut rows| rows.pop()))
+    }
+
+    /// [`Self::stage_window_on`] for several requests' windows at once,
+    /// `state` given the window and the layer.
+    fn stage_windows_on<'a>(
+        &self,
+        windows: &[(&Array, &Array)],
+        state: impl Fn(usize, usize) -> Option<&'a LayerState>,
+        target: StreamOrDevice,
+    ) -> Result<Option<Vec<Array>>> {
+        if !self.qwen4_m5.is_enabled() || !matches!(target, StreamOrDevice::Default) {
+            return Ok(None);
+        }
+        let mut layers = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, layer)| Some((index, layer.ple.as_ref()?)));
+        let (Some((index, ple)), None) = (layers.next(), layers.next()) else {
+            return Ok(None);
+        };
+        let mut lookups = Vec::with_capacity(windows.len());
+        for (window, (ids, parents)) in windows.iter().enumerate() {
+            let Some(LayerState::Linear {
+                ple: Some(state), ..
+            }) = state(window, index)
+            else {
+                return Ok(None);
+            };
+            lookups.push((*ids, *parents, state));
+        }
+        ple.stage_on(&lookups, target)
+    }
+
+    /// [`Self::stage_windows_on`] for requests whose tokens the host has seen.
+    fn stage_seen_windows_on(
+        &self,
+        lanes: &[SharedLane],
+        tokens: &[Vec<u32>],
+        target: StreamOrDevice,
+    ) -> Result<Option<Vec<Array>>> {
+        let mut layers = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, layer)| Some((index, layer.ple.as_ref()?)));
+        let (Some((index, ple)), None) = (layers.next(), layers.next()) else {
+            return Ok(None);
+        };
+        let mut lookups = Vec::with_capacity(lanes.len());
+        for (lane, tokens) in lanes.iter().zip(tokens) {
+            let Some(LayerState::Linear {
+                ple: Some(state), ..
+            }) = lane.cache.layers.get(index)
+            else {
+                return Ok(None);
+            };
+            lookups.push((tokens.as_slice(), lane.tree.parents(), state));
+        }
+        ple.stage_seen_on(&lookups, target)
+    }
+
+    /// Whether every window staged so far got its rows; a window that did not
+    /// must not be used.
+    fn check_staged_windows(&self) -> Result<()> {
+        self.layers
+            .iter()
+            .filter_map(|layer| layer.ple.as_ref())
+            .try_for_each(super::ple::PleLayer::check_staged)
     }
 
     fn window_streams_of_on(&self, ids: &Array, target: StreamOrDevice) -> Result<Array> {
@@ -1786,7 +2037,7 @@ impl Qwen4TextModel {
     }
 
     /// Most rows of a pass that several requests' windows share.
-    pub(super) const SHARED_WINDOW_ROWS: usize = 2 * window_tree::MAX_ROWS;
+    pub(super) const SHARED_WINDOW_ROWS: usize = 4 * window_tree::MAX_ROWS;
 
     /// One-pass verification windows of several requests, at most
     /// [`Self::SHARED_WINDOW_ROWS`] rows in all. Each request's rows have the
@@ -1854,12 +2105,43 @@ impl Qwen4TextModel {
                 .minimum_on(&bound, target)?;
         }
         let total = end;
+        let mut positions = vec![0; 3 * total as usize];
+        for (lane, (first, end)) in lanes.iter().zip(&spans) {
+            let own = lane.positions.to_vec::<i32>()?;
+            let count = (end - first) as usize;
+            for axis in 0..3 {
+                positions[axis * total as usize + *first as usize..][..count]
+                    .copy_from_slice(&own[axis * count..][..count]);
+            }
+        }
+        let positions = Array::try_from((positions.as_slice(), [3, 1, total]))?;
+        let mut started_ids = Vec::with_capacity(lanes.len());
+        for lane in lanes.iter_mut() {
+            started_ids.push(lane.started.as_mut().and_then(|started| {
+                take_staged(started);
+                started.pop()
+            }));
+        }
         let resident_ple = self
             .resident_ple_bytes
             .load(std::sync::atomic::Ordering::Relaxed)
             > 0;
-        let host_tokens = |lane: &SharedLane| -> Result<Vec<u32>> { Ok(lane.ids.to_vec::<u32>()?) };
+        let host_tokens = |r: usize, lane: &SharedLane| -> Result<Vec<u32>> {
+            match &started_ids[r] {
+                Some(ids) => started_tokens(ids, lane.tree.rows()),
+                None => Ok(lane.ids.to_vec::<u32>()?),
+            }
+        };
         let mut tokens: Vec<Vec<u32>> = vec![Vec::new(); lanes.len()];
+        let mut staged: Vec<Option<Array>> = vec![None; lanes.len()];
+        if !resident_ple {
+            for (r, (lane, tokens)) in lanes.iter().zip(&mut tokens).enumerate() {
+                *tokens = host_tokens(r, lane)?;
+            }
+            if let Some(rows) = self.stage_seen_windows_on(lanes, &tokens, target)? {
+                staged = rows.into_iter().map(Some).collect();
+            }
+        }
         let mut prefixes: GroupPrefixes = (0..self.layers.len())
             .map(|_| lanes.iter().map(|_| Vec::new()).collect())
             .collect();
@@ -1868,9 +2150,7 @@ impl Qwen4TextModel {
         let mut submitted = SubmittedGroup(None);
         let mut hyper = None;
         for (index, layer) in self.layers.iter().enumerate() {
-            let next = if let (Some(shared), Some(block)) =
-                (&layer.shared_block, &layer.linear_block)
-            {
+            let next = if let Some(block) = &layer.linear_block {
                 if index == 0 && lanes.iter().all(|lane| lane.started.is_some()) {
                     // Every request's own pass over its proposals already ran.
                     let mut parts = Vec::with_capacity(lanes.len());
@@ -1903,8 +2183,15 @@ impl Qwen4TextModel {
                     if let Some(ple) = &layer.ple {
                         let mut deltas = Vec::with_capacity(lanes.len());
                         for (r, lane) in lanes.iter_mut().enumerate() {
-                            if !resident_ple && tokens[r].is_empty() {
-                                tokens[r] = host_tokens(lane)?;
+                            let lookup = match &staged[r] {
+                                Some(staged) => Some(super::ple::DeviceLookup::Staged(staged)),
+                                None if resident_ple => {
+                                    Some(super::ple::DeviceLookup::Tokens(&lane.ids))
+                                }
+                                None => None,
+                            };
+                            if lookup.is_none() && tokens[r].is_empty() {
+                                tokens[r] = host_tokens(r, lane)?;
                             }
                             let LayerState::Linear {
                                 ple: Some(state), ..
@@ -1912,7 +2199,7 @@ impl Qwen4TextModel {
                             else {
                                 anyhow::bail!("missing PLE state")
                             };
-                            if resident_ple {
+                            if lookup.is_some() {
                                 histories.push((index, r, state.history.clone()));
                             }
                             let _tree = window_tree::arm_shared(&lane.tree);
@@ -1920,7 +2207,7 @@ impl Qwen4TextModel {
                             deltas.push(ple.forward_collect_on(
                                 &input.slice(&[0, first, 0][..], &[1, end, width][..])?,
                                 &tokens[r],
-                                resident_ple.then_some(&lane.ids),
+                                lookup,
                                 state,
                                 Some(&mut ple_states[r]),
                                 target,
@@ -1943,7 +2230,7 @@ impl Qwen4TextModel {
                             LayerState::Sparse(_) => anyhow::bail!("expected a linear layer"),
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    let (y, outputs) = shared.run(&input, &states)?;
+                    let (y, outputs) = block.run_shared(&input, &states)?;
                     for (r, (lane, outputs)) in lanes.iter_mut().zip(&outputs).enumerate() {
                         let LayerState::Linear { gdn, .. } = &mut lane.cache.layers[index] else {
                             unreachable!()
@@ -1975,13 +2262,22 @@ impl Qwen4TextModel {
                         let position = lane.cache.position;
                         match &mut lane.cache.layers[index] {
                             LayerState::Sparse(state) if state.offset == position => {
-                                Ok((state, &lane.tree, &lane.positions))
+                                Ok(super::attention::WindowLane {
+                                    state,
+                                    tree: std::rc::Rc::clone(&lane.tree),
+                                    positions: &lane.positions,
+                                })
                             }
                             _ => anyhow::bail!("Qwen4 QSA position mismatch"),
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let y = attention.forward_shared_window_on(&branch.input, &mut states, target)?;
+                let y = attention.forward_shared_window_on(
+                    &branch.input,
+                    &mut states,
+                    &positions,
+                    target,
+                )?;
                 let mlp = layer.mlp_hc.after_branch_on(&branch, &y, target)?;
                 let _scope = crate::nn::moe_fast_path::scope();
                 moe.forward_branch_on(&mlp, target, index as i32)?
@@ -2007,10 +2303,13 @@ impl Qwen4TextModel {
         let hidden = self.scheduler_hidden_on(&hyper.context("missing window streams")?, target)?;
         mlx::transforms::async_eval(&[&hidden])?;
         submitted.0 = Some(hidden.clone());
-        for (lane, tokens) in lanes.iter().zip(&mut tokens) {
+        for (r, (lane, tokens)) in lanes.iter().zip(&mut tokens).enumerate() {
             if tokens.is_empty() {
-                *tokens = host_tokens(lane)?;
+                *tokens = host_tokens(r, lane)?;
             }
+        }
+        if staged.iter().any(Option::is_some) {
+            self.check_staged_windows()?;
         }
         for (layer, r, base) in histories {
             let lane = &mut lanes[r];
@@ -2087,10 +2386,7 @@ impl Qwen4TextModel {
         {
             if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) && position > 0 {
                 ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
-                let tree = window_tree::current(input.shape().as_slice()[1] as usize)?;
-                return block
-                    .forward(input, gdn, &tree, None)
-                    .map(LayerOutput::Streams);
+                return block.step(input, gdn).map(LayerOutput::Streams);
             }
         }
         let decode = layer
@@ -2725,8 +3021,16 @@ impl Qwen4TextModel {
         };
         let mut outputs = vec![&hidden];
         outputs.extend(&captures);
-        mlx::transforms::eval(&outputs)?;
-        // `hidden` depends on every submitted group, so nothing is in flight.
+        // A chunk whose caller waits for what it keeps of it is submitted and
+        // left running: what the host does between two chunks then goes on
+        // beside this one's last layers, not beside an idle GPU.
+        if last_row && crate::models::dflash2::ChunkWaitLeftToCaller::held() {
+            mlx::transforms::async_eval(&outputs)?;
+        } else {
+            mlx::transforms::eval(&outputs)?;
+        }
+        // `hidden` depends on every submitted group: nothing else is in
+        // flight, and nothing at all unless the caller waits for it.
         submitted.0 = None;
         cache.position += seq;
         Ok(FlashHiddenOutput { hidden, captures })
@@ -2959,6 +3263,23 @@ impl Qwen4TextModel {
 thread_local! {
     static WINDOW_START: std::cell::RefCell<Option<Vec<Array>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// The staged n-gram rows that [`Qwen4TextModel::start_window_on`] put after
+/// its layer's outputs, if it staged any.
+fn take_staged(started: &mut Vec<Array>) -> Option<Array> {
+    started.pop().filter(|staged| staged.size() > 0)
+}
+
+/// The first `rows` tokens a window start ran over, from the array
+/// [`Qwen4TextModel::start_windows_on`] left behind its outputs. The device
+/// writes them before the rest of the verify, so reading them does not wait
+/// for that.
+fn started_tokens(tokens: &Array, rows: usize) -> Result<Vec<u32>> {
+    let mut tokens = tokens.to_vec::<u32>()?;
+    ensure!(tokens.len() >= rows, "a window start of too few rows");
+    tokens.truncate(rows);
+    Ok(tokens)
 }
 
 /// Hands the next verify on this thread its first layer, already run over at

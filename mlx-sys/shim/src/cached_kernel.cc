@@ -153,11 +153,11 @@ void cached_kernel_remember(CachedKernelTable& table, const std::vector<int64_t>
   auto* kernel = dynamic_cast<mx::fast::CustomKernel*>(&outputs[0].primitive());
   if (kernel == nullptr) return;
   auto [name, source, source_hash, grid, threadgroup, shape_infos, ensure, init, scalars, precompiled,
-        shared_memory, compile_options] = kernel->state();
+        shared_memory, compile_options, structs] = kernel->state();
   (void)grid;
   (void)threadgroup;
   (void)init;
-  if (!scalars.empty() || precompiled || shared_memory != 0) return;
+  if (!scalars.empty() || precompiled || shared_memory != 0 || !structs.empty()) return;
   auto state = std::make_shared<CachedKernelState>();
   // MLX's library name for this kernel, so its compiled library is reused.
   char hash[32];

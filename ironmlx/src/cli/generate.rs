@@ -375,18 +375,20 @@ fn run_generation_with_model<M: Model + DenseVlMethods>(
     write_generation_events(|| stream.next_token())
 }
 
+/// `finish_load` runs once the checkpoint's own arrays are gone.
 fn run_generation_with_dflash2_model<M>(
-    model: &M,
+    mut model: M,
+    finish_load: impl FnOnce(&mut M) -> Result<()>,
     family: DFlash2TargetFamily,
     tokenizer: &Tokenizer,
-    loader: &Loader,
+    loader: Loader,
     model_type: &str,
     args: &GenerateArgs,
 ) -> Result<()>
 where
     M: Model + DenseVlMethods + DFlash2Target,
 {
-    let request = build_generate_request(model, tokenizer, loader, model_type, args)?;
+    let request = build_generate_request(&model, tokenizer, &loader, model_type, args)?;
     let draft_dir = args.dflash2_model_dir.as_ref().ok_or_else(|| {
         anyhow!("run_generation_with_dflash2_model called without --dflash2-model-dir")
     })?;
@@ -400,16 +402,16 @@ where
     let draft_bits = family.resolve_draft_bits(args.dflash2_draft_bits)?;
     let draft = ironmlx_lm::models::DFlash2DraftModel::from_loader_for_target(
         &draft_loader,
-        model,
+        &model,
         (draft_bits != 0).then_some(draft_bits),
     )
     .context("DFlash2DraftModel::from_loader")?;
     let draft_precision = super::dflash2_target::ensure_loaded_draft_precision(&draft, draft_bits)?;
     let checkpoint_block_size = usize::try_from(draft.config().dflash_config.block_size)
         .context("DFlash2 checkpoint block_size")?;
-    family.ensure_tree_supported(model, args.dflash2_tree_max_nodes.unwrap_or(0))?;
+    family.ensure_tree_supported(&model, args.dflash2_tree_max_nodes.unwrap_or(0))?;
     let block_size_resolution =
-        family.resolve_block_size(model, args.dflash2_block_size, checkpoint_block_size)?;
+        family.resolve_block_size(&model, args.dflash2_block_size, checkpoint_block_size)?;
     if args.qwen4_m1_dflash2 == ironmlx_core::m1_profile::M1ProfileMode::Auto
         && family == DFlash2TargetFamily::Qwen4Affine4
         && block_size_resolution.block_size == 8
@@ -418,7 +420,11 @@ where
             verifier.bind(loader.model_dir(), draft_dir, &draft)?;
         }
     }
+    // A target may rearrange its weights at its first forward: the checkpoint's
+    // own arrays must not outlive that beside them.
     drop(draft_loader);
+    drop(loader);
+    finish_load(&mut model)?;
     mlx::clear_cache();
     eprintln!(
         "ironmlx generate: DFlash2 target_profile={} draft_bits={} draft_loaded_precision={} draft_projections={} checkpoint_block_size={} resolved_block_size={} block_size_source={}",
@@ -431,7 +437,7 @@ where
         if block_size_resolution.explicit { "explicit" } else { "auto" },
     );
     let mut stream = DFlash2TextGenerationStream::new_text_only_with_options(
-        model,
+        &model,
         &draft,
         tokenizer,
         request,
@@ -730,7 +736,13 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
             model.configure_m1_profile(args.m1_profile);
             if let Some(family) = dflash2_family {
                 run_generation_with_dflash2_model(
-                    &model, family, &tokenizer, &loader, model_type, &args,
+                    model,
+                    |_| Ok(()),
+                    family,
+                    &tokenizer,
+                    loader,
+                    model_type,
+                    &args,
                 )
             } else if args.mtp_model_dir.is_some() {
                 run_generation_with_mtp_model(&model, &tokenizer, &loader, model_type, &args)
@@ -743,7 +755,13 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
                 let model = ironmlx_lm::models::Qwen35MoeModel::from_loader(&loader)
                     .context("Qwen35MoeModel::from_loader")?;
                 return run_generation_with_dflash2_model(
-                    &model, family, &tokenizer, &loader, model_type, &args,
+                    model,
+                    |_| Ok(()),
+                    family,
+                    &tokenizer,
+                    loader,
+                    model_type,
+                    &args,
                 );
             }
             if args.mtp_model_dir.is_some()
@@ -786,7 +804,13 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
             )?;
             if let Some(family) = dflash2_family {
                 run_generation_with_dflash2_model(
-                    &model, family, &tokenizer, &loader, model_type, &args,
+                    model,
+                    |_| Ok(()),
+                    family,
+                    &tokenizer,
+                    loader,
+                    model_type,
+                    &args,
                 )
             } else {
                 run_generation_with_model(&model, &tokenizer, &loader, model_type, &args)
@@ -804,7 +828,13 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
             )?;
             if let Some(family) = dflash2_family {
                 return run_generation_with_dflash2_model(
-                    &model, family, &tokenizer, &loader, model_type, &args,
+                    model,
+                    |model| model.finish_load(),
+                    family,
+                    &tokenizer,
+                    loader,
+                    model_type,
+                    &args,
                 );
             }
             if let Some(draft_dir) = &args.mtp_model_dir {

@@ -365,6 +365,19 @@ pub fn default_context_cap(
     })
 }
 
+/// The admission window a load of the model at `path` serves with when
+/// neither the launch nor a scheduler profile sets one; `None` keeps the
+/// scheduler's default.
+pub fn default_admission_deadline_ms(path: &Path) -> Result<Option<u64>> {
+    Ok(match read_model_type(path)?.as_str() {
+        // Its requests that arrive together prefill no slower one behind
+        // another than in one batch, and a request alone otherwise waits the
+        // window out before its prefill starts.
+        "qwen4_moe" => Some(0),
+        _ => None,
+    })
+}
+
 fn admission_budgets(
     minimum_occupied: usize,
     total_limit: Option<usize>,

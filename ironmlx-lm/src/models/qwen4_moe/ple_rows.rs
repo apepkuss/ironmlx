@@ -4,11 +4,11 @@
 use super::ple_index::PleIndex;
 use crate::core::load_observer::CancelFlag;
 use crate::core::paging_stats::{elapsed_us, PagingTelemetry};
-use crate::core::tensor_file::ModelTensorFiles;
+use crate::core::tensor_file::{ModelTensorFiles, RowColumn};
 use anyhow::{ensure, Context, Result};
 use mlx::{Array, StreamOrDevice};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
@@ -17,23 +17,54 @@ use std::{sync::atomic::Ordering::Relaxed, time::Instant};
 /// table several times larger than memory, so almost every one is a cold
 /// page; the window bounds how many of those page reads are in flight.
 const READAHEAD_REQUESTS: usize = 3 * 1024;
+/// Threads that read the rows of a prefill lookup. Reads of one file that
+/// the file cache holds wait on each other: 13.5k rows took 17 ms on two
+/// threads and 42 ms on 32. Reads that go to the SSD share its queue.
+const CACHED_READERS: usize = 2;
+const READERS: usize = 8;
 
 // Packed row payload lives in one slab (no allocation per row). The charge
 // bounds the hash entry, ordered-map node and allocator overhead together.
 const ENTRY_OVERHEAD: usize = 256;
+
+/// The cache's map hashes a row number with one multiplication: a prefill
+/// chunk looks up tens of thousands of rows that the GPU soon waits for.
+#[derive(Default, Clone, Copy)]
+struct RowHasher(u64);
+
+impl std::hash::Hasher for RowHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(self.0 ^ u64::from(byte));
+        }
+    }
+    fn write_u64(&mut self, row: u64) {
+        let mixed = row.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+}
+
+type RowMap = HashMap<u64, (usize, u64), std::hash::BuildHasherDefault<RowHasher>>;
 
 pub struct PleRows {
     packed_io: bool,
     resident: Option<super::qwen4_m5_ple::ResidentPle>,
     files: Arc<ModelTensorFiles>,
     shards: Vec<String>,
-    index: PleIndex,
+    index: Arc<PleIndex>,
+    /// Reads verification windows ahead of their lookup.
+    stream: Option<super::ple_stream::PleStream>,
     width: usize,
     row_bytes: usize,
     group: usize,
     capacity: usize,
     staging_bytes: usize,
-    rows: HashMap<u64, (usize, u64)>,
+    /// Rows read ahead for the lookup under way, by row.
+    staged: Vec<(u64, Vec<u8>)>,
+    rows: RowMap,
     payload: Vec<u8>,
     telemetry: Arc<PagingTelemetry>,
     ages: BTreeMap<u64, u64>,
@@ -132,13 +163,15 @@ impl PleRows {
             resident: None,
             files,
             shards,
-            index,
+            index: Arc::new(index),
+            stream: None,
             width,
             row_bytes,
             group,
             capacity,
             staging_bytes,
-            rows: HashMap::new(),
+            staged: Vec::new(),
+            rows: RowMap::default(),
             payload: vec![0; capacity * row_bytes],
             telemetry: Arc::new(PagingTelemetry::new(false)),
             ages: BTreeMap::new(),
@@ -173,6 +206,27 @@ impl PleRows {
         self.resident.as_ref()
     }
 
+    /// Let the system's file cache take the whole table in the background,
+    /// so that rows read for the first time do not wait for the SSD.
+    pub(super) fn fill_file_cache(&mut self) -> Result<()> {
+        self.stream()?.fill_file_cache()
+    }
+
+    /// The reader of verification windows for rows that are not resident.
+    pub(super) fn stream(&mut self) -> Result<&mut super::ple_stream::PleStream> {
+        if self.stream.is_none() {
+            self.stream = Some(super::ple_stream::PleStream::new(
+                &self.files,
+                &self.shards,
+                &self.index,
+                self.width,
+                self.group,
+                &self.telemetry,
+            )?);
+        }
+        Ok(self.stream.as_mut().expect("created above"))
+    }
+
     pub(super) fn with_packed_io(mut self, enabled: bool) -> Self {
         self.packed_io = enabled;
         self
@@ -199,6 +253,18 @@ impl PleRows {
     pub fn index(&self) -> &PleIndex {
         &self.index
     }
+    /// The rows of one gather when `tokens` tokens are a prefill chunk whose
+    /// rows this cache reads from the files: more than one gather holds.
+    pub fn chunk_gather_rows(&self, tokens: usize) -> Option<usize> {
+        let heads = self.index.heads();
+        let per_gather = self.max_gather_rows() / heads * heads;
+        (self.resident.is_none() && per_gather > 0 && tokens * heads > per_gather)
+            .then_some(per_gather)
+    }
+    /// Columns of a row.
+    pub fn row_width(&self) -> usize {
+        self.width
+    }
     pub fn max_gather_rows(&self) -> usize {
         (self.staging_bytes / (self.width * 16 + 1024)).min(i32::MAX as usize)
     }
@@ -217,7 +283,84 @@ impl PleRows {
         }
     }
 
+    /// [`Self::read_lookup_rows`] for the rows of a prefill chunk, a share
+    /// to each of a few threads: read one after another they hold up the
+    /// chunk for tens of milliseconds.
+    fn read_many_rows(&self, rows: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
+        self.read_many_rows_during(rows, || Ok(()))
+    }
+
+    /// [`Self::read_many_rows`] while the caller's thread runs `meanwhile`.
+    fn read_many_rows_during(
+        &self,
+        rows: &[u64],
+        meanwhile: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<(u64, Vec<u8>)>> {
+        let sizes = [
+            self.width / 2,
+            self.width / self.group * 2,
+            self.width / self.group * 2,
+        ];
+        let mut columns = std::collections::BTreeMap::new();
+        let mut located = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let (shard, local) = self.physical_row(row)?;
+            let shard = shard as usize;
+            if let std::collections::btree_map::Entry::Vacant(entry) = columns.entry(shard) {
+                let of = |suffix: &str| {
+                    self.files
+                        .row_column(&format!("{}.{suffix}", self.shards[shard]))
+                };
+                entry.insert([of("weight")?, of("scales")?, of("biases")?]);
+            }
+            located.push((row, shard, local));
+        }
+        self.files.validate_sources()?;
+        let (row_bytes, columns) = (self.row_bytes, &columns);
+        let read = |part: &[(u64, usize, u64)]| -> Result<Vec<(u64, Vec<u8>)>> {
+            part.iter()
+                .map(|&(row, shard, local)| {
+                    let mut bytes = vec![0; row_bytes];
+                    let mut at = 0;
+                    for (column, size) in columns[&shard].iter().zip(sizes) {
+                        column.read_into(local, &mut bytes[at..at + size])?;
+                        at += size;
+                    }
+                    Ok((row, bytes))
+                })
+                .collect()
+        };
+        let cached = columns.values().flatten().all(RowColumn::cached);
+        let threads = if cached { CACHED_READERS } else { READERS };
+        let parts: Vec<_> = located
+            .chunks(located.len().div_ceil(threads).max(1))
+            .collect();
+        let read = &read;
+        let output = std::thread::scope(|scope| {
+            let workers: Vec<_> = parts
+                .iter()
+                .map(|part| scope.spawn(move || read(part)))
+                .collect();
+            meanwhile()?;
+            let mut output = Vec::with_capacity(located.len());
+            for worker in workers {
+                output.extend(
+                    worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("PLE row reader panicked"))??,
+                );
+            }
+            anyhow::Ok(output)
+        })?;
+        self.files.validate_sources()?;
+        Ok(output)
+    }
+
     fn read_lookup_rows(&self, rows: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
+        // Fewer rows are not worth the threads.
+        if rows.len() >= 256 {
+            return self.read_many_rows(rows);
+        }
         let mut runs: Vec<(usize, u64, u64, u64)> = Vec::new();
         for &row in rows {
             let (shard, local) = self.physical_row(row)?;
@@ -274,6 +417,43 @@ impl PleRows {
         Ok(output)
     }
 
+    /// Reads the rows of a whole prefill lookup that the cache lacks, on a few
+    /// threads, before its chunks gather them: a chunk alone misses too few
+    /// rows to share out. The caller's thread runs `meanwhile` during the
+    /// reads. The rows wait beside the cache until [`Self::finish_prefetch`].
+    pub fn prefetch(
+        &mut self,
+        indices: &[u64],
+        meanwhile: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.staged.clear();
+        if self.resident.is_some() {
+            return meanwhile();
+        }
+        let mut missing = indices.to_vec();
+        missing.sort_unstable();
+        missing.dedup();
+        for &row in &missing {
+            self.physical_row(row)?;
+        }
+        missing.retain(|r| !self.rows.contains_key(r));
+        if missing.len() < 256 {
+            return meanwhile();
+        }
+        self.files.validate_sources()?;
+        let started = Instant::now();
+        self.staged = self.read_many_rows_during(&missing, meanwhile)?;
+        let now = self.telemetry.ple.current();
+        now.read_bytes
+            .fetch_add((missing.len() * self.row_bytes) as u64, Relaxed);
+        now.read_us.fetch_add(elapsed_us(started), Relaxed);
+        Ok(())
+    }
+
+    pub fn finish_prefetch(&mut self) {
+        self.staged = Vec::new();
+    }
+
     /// Returns [row_count, row_width] BF16 entries in caller order, including
     /// duplicates. Affine arithmetic uses one fp32 FMA and one BF16 rounding,
     /// matching MLX's gather/dequantize contract for these checkpoint rows.
@@ -307,6 +487,29 @@ impl PleRows {
                 target,
             );
         }
+        let result = Self::host_rows_on(&self.gather_host(indices)?, self.width)?;
+        if wait {
+            result.eval()?;
+        }
+        Ok(result)
+    }
+
+    /// The array of rows that [`Self::gather_host`] returned.
+    pub fn host_rows_on(rows: &[half::bf16], width: usize) -> Result<Array> {
+        Ok(Array::try_from((
+            rows,
+            [i32::try_from(rows.len() / width)?, i32::try_from(width)?],
+        ))?)
+    }
+
+    /// The rows of [`Self::gather_on`] in host memory, without an array: for
+    /// a thread other than the one that submits to the GPU. Not for resident
+    /// rows, which the GPU gathers.
+    pub fn gather_host(&mut self, indices: &[u64]) -> Result<Vec<half::bf16>> {
+        ensure!(
+            !indices.is_empty() && indices.len() <= i32::MAX as usize && self.resident.is_none(),
+            "PLE gather needs a nonempty supported row count"
+        );
         let peak = indices
             .len()
             .checked_mul(self.width * 16 + 1024)
@@ -320,13 +523,19 @@ impl PleRows {
             self.physical_row(row)?;
         }
         self.files.validate_sources()?;
-        let missing: Vec<_> = indices
+        let mut missing: Vec<_> = indices
             .iter()
             .copied()
-            .filter(|r| !self.rows.contains_key(r))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+            .filter(|r| {
+                !self.rows.contains_key(r)
+                    && self
+                        .staged
+                        .binary_search_by_key(r, |(key, _)| *key)
+                        .is_err()
+            })
             .collect();
+        missing.sort_unstable();
+        missing.dedup();
         let prefetched = if missing.is_empty() {
             Vec::new()
         } else {
@@ -344,38 +553,88 @@ impl PleRows {
                 .fetch_add(elapsed_us(read_start), Relaxed);
             rows
         };
-        let mut output = Vec::with_capacity(indices.len() * self.width);
-        for &row in indices {
+        // Rows are decoded once their slots are known, a share to each of a
+        // few threads: a cache with room for all of them evicts none of
+        // them on the way. A smaller one may reuse a slot, so its rows
+        // decode in turn.
+        let settled = indices.len() < self.capacity;
+        let mut output = vec![half::bf16::ZERO; indices.len() * self.width];
+        let mut slots = Vec::with_capacity(indices.len());
+        let (width, group, row_bytes) = (self.width, self.group, self.row_bytes);
+        let decode = move |bytes: &[u8], output: &mut [half::bf16]| {
+            let scales = width / 2;
+            let biases = scales + width / group * 2;
+            // A group's 16 codes share a scale and a bias: their values
+            // once, then a lookup for each column.
+            let bf16 = |start: usize| {
+                f32::from_bits(
+                    (u16::from_le_bytes(bytes[start..start + 2].try_into().unwrap()) as u32) << 16,
+                )
+            };
+            for (index, output) in output.chunks_exact_mut(group).enumerate() {
+                let (scale, bias) = (bf16(scales + 2 * index), bf16(biases + 2 * index));
+                let values: [half::bf16; 16] = std::array::from_fn(|code| {
+                    half::bf16::from_f32((code as f32).mul_add(scale, bias))
+                });
+                let first = index * group / 2;
+                for (pair, &byte) in output
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(&bytes[first..first + group / 2])
+                {
+                    pair[0] = values[usize::from(byte & 15)];
+                    pair[1] = values[usize::from(byte >> 4)];
+                }
+            }
+        };
+        // A row this gather has touched already is among the newest: only
+        // its first use moves it in the order.
+        if self.clock == u64::MAX {
+            self.rebase_clock();
+        }
+        let floor = self.clock;
+        // The counters once for the gather: a row costs one map lookup.
+        let (mut hits, mut misses) = (0_u64, 0_u64);
+        for (at, &row) in indices.iter().enumerate() {
             if self.clock == u64::MAX {
                 self.rebase_clock();
             }
-            self.clock += 1;
-            if let Some((_, age)) = self.rows.get_mut(&row) {
-                self.ages.remove(age);
-                *age = self.clock;
-                self.hits = self.hits.saturating_add(1);
-                self.telemetry.ple.current().hits.fetch_add(1, Relaxed);
+            let mut aged = false;
+            let slot = if let Some((slot, age)) = self.rows.get_mut(&row) {
+                if *age <= floor {
+                    self.clock += 1;
+                    self.ages.remove(age);
+                    *age = self.clock;
+                    aged = true;
+                }
+                hits += 1;
+                *slot
             } else {
-                let bytes =
-                    if let Ok(index) = prefetched.binary_search_by_key(&row, |(key, _)| *key) {
-                        prefetched[index].1.clone()
-                    } else {
-                        // An initially resident row can be evicted earlier in this
-                        // same gather when the configured cache is exceptionally small.
-                        let started = Instant::now();
-                        let mut rows = self.read_lookup_rows(&[row])?;
-                        self.telemetry
-                            .ple
-                            .current()
-                            .read_bytes
-                            .fetch_add(self.row_bytes as u64, Relaxed);
-                        self.telemetry
-                            .ple
-                            .current()
-                            .read_us
-                            .fetch_add(elapsed_us(started), Relaxed);
-                        rows.remove(0).1
-                    };
+                use std::borrow::Cow;
+                let bytes: Cow<[u8]> = if let Ok(index) =
+                    prefetched.binary_search_by_key(&row, |(key, _)| *key)
+                {
+                    Cow::Borrowed(&prefetched[index].1)
+                } else if let Ok(index) = self.staged.binary_search_by_key(&row, |(key, _)| *key) {
+                    Cow::Borrowed(&self.staged[index].1)
+                } else {
+                    // An initially resident row can be evicted earlier in this
+                    // same gather when the configured cache is exceptionally small.
+                    let started = Instant::now();
+                    let mut rows = self.read_lookup_rows(&[row])?;
+                    self.telemetry
+                        .ple
+                        .current()
+                        .read_bytes
+                        .fetch_add(self.row_bytes as u64, Relaxed);
+                    self.telemetry
+                        .ple
+                        .current()
+                        .read_us
+                        .fetch_add(elapsed_us(started), Relaxed);
+                    Cow::Owned(rows.remove(0).1)
+                };
                 ensure!(bytes.len() == self.row_bytes, "PLE row storage changed");
                 let slot = if self.rows.len() == self.capacity {
                     let (old_age, old_row) =
@@ -404,37 +663,52 @@ impl PleRows {
                 };
                 self.payload[slot * self.row_bytes..(slot + 1) * self.row_bytes]
                     .copy_from_slice(&bytes);
+                self.clock += 1;
+                aged = true;
                 self.rows.insert(row, (slot, self.clock));
-                self.misses = self.misses.saturating_add(1);
-                self.telemetry.ple.current().misses.fetch_add(1, Relaxed);
+                misses += 1;
+                slot
+            };
+            if aged {
+                self.ages.insert(self.clock, row);
             }
-            self.ages.insert(self.clock, row);
-            let slot = self.rows[&row].0;
-            let bytes = &self.payload[slot * self.row_bytes..(slot + 1) * self.row_bytes];
-            let scales = self.width / 2;
-            let biases = scales + self.width / self.group * 2;
-            for column in 0..self.width {
-                let byte = bytes[column / 2];
-                let quant = (byte >> (4 * (column % 2))) & 15;
-                let offset = column / self.group * 2;
-                let bf16 = |start| {
-                    f32::from_bits(
-                        (u16::from_le_bytes(bytes[start..start + 2].try_into().unwrap()) as u32)
-                            << 16,
-                    )
-                };
-                let value = (quant as f32).mul_add(bf16(scales + offset), bf16(biases + offset));
-                output.push(half::bf16::from_f32(value));
+            if settled {
+                slots.push(slot);
+            } else {
+                decode(
+                    &self.payload[slot * row_bytes..(slot + 1) * row_bytes],
+                    &mut output[at * width..(at + 1) * width],
+                );
             }
         }
+        if settled {
+            const THREADS: usize = 8;
+            let payload = &self.payload;
+            let run = |slots: &[usize], output: &mut [half::bf16]| {
+                for (&slot, output) in slots.iter().zip(output.chunks_exact_mut(width)) {
+                    decode(&payload[slot * row_bytes..(slot + 1) * row_bytes], output);
+                }
+            };
+            if slots.len() < 1024 {
+                run(&slots, &mut output);
+            } else {
+                let share = slots.len().div_ceil(THREADS);
+                std::thread::scope(|scope| {
+                    for (slots, output) in slots.chunks(share).zip(output.chunks_mut(share * width))
+                    {
+                        scope.spawn(move || run(slots, output));
+                    }
+                });
+            }
+        }
+        self.hits = self.hits.saturating_add(hits);
+        self.misses = self.misses.saturating_add(misses);
+        let now = self.telemetry.ple.current();
+        now.hits.fetch_add(hits, Relaxed);
+        now.misses.fetch_add(misses, Relaxed);
         // Source validation also catches edits racing a hot-cache lookup.
         self.files.validate_sources()?;
-        let result =
-            Array::try_from((output.as_slice(), [indices.len() as i32, self.width as i32]))?;
-        if wait {
-            result.eval()?;
-        }
-        Ok(result)
+        Ok(output)
     }
 
     fn rebase_clock(&mut self) {

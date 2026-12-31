@@ -136,6 +136,10 @@ impl MtpSpeculativeModel for Qwen4TextModel {
             len > 0 && len == self.mtp_prefix_len(main_len),
             "Qwen4 MTP row holds {len} positions after {main_len} prompt positions"
         );
+        ensure!(
+            state.raw_base == 0,
+            "Qwen4 MTP row dropped raw index keys its durable layout has no place for"
+        );
         let (mut tensors, blocks) = qsa_durable_tensors(&state, mtp.attention.config())?;
         let context = state.draft_context();
         let ids = context.vocabulary.ids();
@@ -193,7 +197,7 @@ impl MtpSpeculativeModel for Qwen4TextModel {
             .get(row)
             .context("Qwen4 MTP cache row missing")?
             .packed_kv();
-        validate_qsa_durable(&state[1..6], mtp.attention.config(), len, blocks, packed)?;
+        validate_qsa_durable(&state[1..6], mtp.attention.config(), len, blocks, 0, packed)?;
         ensure!(
             state[6].dtype() == Dtype::Uint32 && state[6].shape().as_slice() == [vocabulary.max(1)],
             "Qwen4 MTP prefix vocabulary layout mismatch"
@@ -224,7 +228,7 @@ impl MtpSpeculativeModel for Qwen4TextModel {
             len <= template.cap,
             "Qwen4 MTP prefix exceeds the row capacity"
         );
-        let mut restored = qsa_from_durable(template, &state[1..6], len, blocks)?;
+        let mut restored = qsa_from_durable(template, &state[1..6], len, blocks, 0, 0)?;
         *restored.draft_context() = DraftContext {
             origin_consumed: origin == 1,
             vocabulary: ContextVocabulary::from_ids(ids),

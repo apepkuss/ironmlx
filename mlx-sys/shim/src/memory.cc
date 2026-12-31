@@ -157,11 +157,18 @@ class ResidencyRefresher {
           std::unique_lock<std::mutex> lock(mtx_);
           while (!cv_.wait_for(lock, interval, [this] { return stop_; })) {
             auto pool = mlx::core::metal::new_scoped_memory_pool();
-            std::lock_guard<std::mutex> sets_lock(residency_mutex_of(sets));
-            for (auto& set : residency_sets_of(sets)) {
-              if (set.size != 0) {
-                set.set->requestResidency();
-              }
+            // As MLX's own refresh does: collect the sets under the sets'
+            // mutex, then request residency under each set's own, so that a
+            // request the kernel holds up delays changes to that set alone.
+            auto to_refresh = [&sets] {
+              std::lock_guard<std::mutex> sets_lock(residency_mutex_of(sets));
+              auto all = residency_sets_of(sets);
+              std::erase_if(all, [](const auto& set) { return set->size == 0; });
+              return all;
+            }();
+            for (auto& set : to_refresh) {
+              std::lock_guard<std::mutex> set_lock(set->mtx);
+              set->set->requestResidency();
             }
           }
         }) {}

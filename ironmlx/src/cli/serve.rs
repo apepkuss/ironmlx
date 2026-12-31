@@ -387,8 +387,9 @@ pub struct ServeArgs {
 
     /// How a model with an n-gram embedding table holds it: `resident` keeps
     /// it in memory, `stream` reads its rows from the checkpoint on demand.
-    /// Defaults to resident when the table is at most a fifth of the
-    /// machine's memory. A resident table that does not fit beside the rest
+    /// Defaults to stream where the model runs on its M5 path, which reads
+    /// the rows without slowing a request, and otherwise to resident when
+    /// the table is at most a fifth of the machine's memory. A resident table that does not fit beside the rest
     /// of the model is streamed for that load, with a warning.
     #[arg(long = "ngram-table")]
     pub ngram_table: Option<ironmlx_lm::core::residency::NgramTableMode>,
@@ -939,23 +940,22 @@ fn install_m5_profile(args: &mut ServeArgs, dflash2: bool, family: Option<DFlash
     );
 }
 
-/// DFlash2 serve defaults of the M5 profile for options not given
-/// explicitly: tree max nodes (15, otherwise 0) and admission deadline (0).
+/// DFlash2 serve defaults of the target family, with or without the M5
+/// profile, for options not given explicitly: tree max nodes and admission
+/// deadline.
 fn apply_m5_profile_defaults(
     args: &mut ServeArgs,
     dflash2: bool,
     active: bool,
     family: DFlash2TargetFamily,
 ) {
-    use ironmlx_core::m5_profile;
     if !dflash2 {
         return;
     }
     args.dflash2_tree_max_nodes
         .get_or_insert(family.default_tree_max_nodes(active));
-    if active && family == DFlash2TargetFamily::Qwen35Dense {
-        args.admission_deadline_ms
-            .get_or_insert(m5_profile::DFLASH2_ADMISSION_DEADLINE_MS);
+    if let Some(deadline) = family.default_admission_deadline_ms(active) {
+        args.admission_deadline_ms.get_or_insert(deadline);
     }
 }
 
@@ -3057,6 +3057,30 @@ mod scheduler_profile_tests {
         );
         assert_eq!(not_dflash2.dflash2_tree_max_nodes, None);
         assert_eq!(not_dflash2.admission_deadline_ms, None);
+
+        // Qwen4 has no admission window, whether or not the profile is active.
+        for active in [false, true] {
+            let mut qwen4 = base_args();
+            apply_m5_profile_defaults(&mut qwen4, true, active, DFlash2TargetFamily::Qwen4Affine4);
+            assert_eq!(qwen4.admission_deadline_ms, Some(0));
+            let mut explicit = base_args();
+            explicit.admission_deadline_ms = Some(9);
+            apply_m5_profile_defaults(
+                &mut explicit,
+                true,
+                active,
+                DFlash2TargetFamily::Qwen4Affine4,
+            );
+            assert_eq!(explicit.admission_deadline_ms, Some(9));
+        }
+        let mut flash_next = base_args();
+        apply_m5_profile_defaults(
+            &mut flash_next,
+            true,
+            true,
+            DFlash2TargetFamily::Qwen38FlashNext,
+        );
+        assert_eq!(flash_next.admission_deadline_ms, None);
     }
 
     #[test]

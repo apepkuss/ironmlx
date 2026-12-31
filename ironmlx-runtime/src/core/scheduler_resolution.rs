@@ -733,6 +733,25 @@ pub fn model_default_max_cache_cap(
     }
 }
 
+/// The admission window a model serves with when neither its launch nor a
+/// scheduler profile sets one, if it has a choice of its own. A failure to
+/// read the model keeps the scheduler's default.
+fn model_default_admission_deadline_ms(model_dir: &Path) -> Option<u64> {
+    if !model_dir.join("config.json").is_file() {
+        return None;
+    }
+    match crate::core::flash_load::default_admission_deadline_ms(model_dir) {
+        Ok(window) => window,
+        Err(error) => {
+            tracing::warn!(
+                model = %model_dir.display(),
+                "model default admission window unavailable, using {DEFAULT_ADMISSION_DEADLINE_MS} ms: {error:#}"
+            );
+            None
+        }
+    }
+}
+
 pub struct SchedulerProfileRequest<'a> {
     /// Profile named for this model; it takes precedence over the store.
     pub manifest_profile: Option<&'a Path>,
@@ -806,6 +825,16 @@ pub fn resolve_scheduler_for_model_with_store(
         scheduler_runtime_profile.config.max_cache_cap = cap;
         for rule in &mut scheduler_runtime_profile.rules {
             rule.config.max_cache_cap = cap;
+        }
+    }
+    // An admission window nothing sets, the launch or a profile, is the
+    // model's own choice too.
+    if args.admission_deadline_ms.is_none() && scheduler_profile_load.is_none() {
+        if let Some(window) = model_default_admission_deadline_ms(model_dir) {
+            scheduler_runtime_profile.config.admission_deadline_ms = window;
+            for rule in &mut scheduler_runtime_profile.rules {
+                rule.config.admission_deadline_ms = window;
+            }
         }
     }
     match (&scheduler_profile_load, store) {

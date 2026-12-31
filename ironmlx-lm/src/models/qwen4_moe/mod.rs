@@ -27,9 +27,12 @@ use super::flash_core::{paged_moe, paged_qsa};
 pub mod ple;
 pub use super::flash_core::ple_index;
 pub(crate) mod m5_rows;
+pub(crate) mod m5_tiles;
 mod m5_window;
 #[cfg(unix)]
 pub mod ple_rows;
+#[cfg(unix)]
+mod ple_stream;
 pub(crate) mod qwen4_m5;
 #[cfg(unix)]
 mod qwen4_m5_draft;

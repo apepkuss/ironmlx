@@ -121,6 +121,19 @@ impl GatedDeltaNet {
         Ok(input.prepare_window_tiles(target)? && self.out_proj.prepare_window_tiles(target)?)
     }
 
+    /// The weights of [`super::m5_window_gdn::window_on`].
+    pub(crate) fn window_constants_on(&self, target: StreamOrDevice) -> Result<Array> {
+        super::m5_window_gdn::constants_on(
+            [
+                self.conv1d.weight(),
+                &self.a_log,
+                &self.dt_bias,
+                self.norm.weight(),
+            ],
+            target,
+        )
+    }
+
     pub(crate) fn window_arrays(&self) -> Vec<Array> {
         [self.fused_input_projection(), Some(&self.out_proj)]
             .into_iter()
@@ -430,7 +443,6 @@ impl GatedDeltaNet {
     ) -> Result<Array> {
         self.forward_inner_on(
             x,
-            false,
             mask,
             per_row_lens,
             cache,
@@ -442,53 +454,23 @@ impl GatedDeltaNet {
         )
     }
 
-    /// The input projections of verification rows, for
-    /// [`Self::forward_projected_on`]; the rows may belong to several
-    /// requests.
+    /// The input projections of verification rows, which may belong to
+    /// several requests.
     pub(crate) fn project_rows_on(&self, x: &Array, target: StreamOrDevice) -> Result<Array> {
         self.fused_input_projection()
             .ok_or_else(|| anyhow!("shared GDN rows need the fused input projection"))?
             .forward_on(x, target)
     }
 
-    /// The output projection of [`Self::forward_projected_on`]'s rows.
+    /// The output projection of verification rows.
     pub(crate) fn output_rows_on(&self, x: &Array, target: StreamOrDevice) -> Result<Array> {
         self.out_proj.forward_on(x, target)
     }
 
-    /// [`Self::forward_with_prefixes_on`] between its projections: takes one
-    /// request's rows of [`Self::project_rows_on`] and returns the output
-    /// projection's input.
-    pub(crate) fn forward_projected_on(
-        &self,
-        projected: &Array,
-        cache: &mut GatedDeltaCache,
-        target: StreamOrDevice,
-        prefixes: &mut Vec<Array>,
-        parents: &Array,
-        pending: Option<[&Array; 5]>,
-    ) -> Result<Array> {
-        self.forward_inner_on(
-            projected,
-            true,
-            None,
-            None,
-            Some(cache),
-            target,
-            0,
-            Some(prefixes),
-            Some(parents),
-            pending,
-        )
-    }
-
-    /// `projected`: `x` is the fused input projection's output, and the
-    /// result the output projection's input.
     #[allow(clippy::too_many_arguments)]
     fn forward_inner_on(
         &self,
         x: &Array,
-        projected: bool,
         mask: Option<&Array>,
         per_row_lens: Option<&[i32]>,
         mut cache: Option<&mut GatedDeltaCache>,
@@ -512,7 +494,7 @@ impl GatedDeltaNet {
                 dims.len()
             ));
         }
-        if dims[2] != self.cfg.hidden_size && !projected {
+        if dims[2] != self.cfg.hidden_size {
             return Err(anyhow!(
                 "GatedDeltaNet::forward: x.last_dim={} != hidden_size={}",
                 dims[2],
@@ -681,11 +663,7 @@ impl GatedDeltaNet {
                         || (self.flash_math && seq <= super::product_stable_qmm::stable_rows())
                         || long_prefill
                     {
-                        let output = if projected {
-                            x.clone()
-                        } else {
-                            projection.forward_on(x, target)?
-                        };
+                        let output = projection.forward_on(x, target)?;
                         fused_output = Some(output.clone());
                         let mut parts = mlx::ops::shape::split_at_on(
                             &output,
@@ -751,6 +729,63 @@ impl GatedDeltaNet {
             let zero_z = mlx::ops::zeros_like(&z)?;
             let normed = &(&z * &zero_z) + &(&keep * &mlx::ops::zeros_like(&keep)?);
             return self.out_proj.forward_on(&normed, target);
+        }
+        // A prefill chunk of one request on the tensor units: preparation,
+        // recurrence and gated norm from the projections. The recurrence
+        // takes its sums in another order than the stages below.
+        if self.prefill_fused
+            && self.flash_math
+            && fused_output.is_none()
+            && batch == 1
+            && seq > super::product_stable_qmm::stable_rows()
+            && prefixes.is_none()
+            && mask.is_none()
+            && tree.is_none()
+            && !capture_active
+            && per_row_lens.is_none()
+            && self.conv1d.bias().is_none()
+            && long_scan_min_position().is_none()
+        {
+            if let Some(c) = cache.as_deref_mut() {
+                let zeros;
+                let state = if c.offsets().iter().all(|&o| o == 0) {
+                    zeros = Array::zeros(
+                        [
+                            batch,
+                            self.cfg.num_v_heads,
+                            self.cfg.head_v_dim,
+                            self.cfg.head_k_dim,
+                        ],
+                        Dtype::Float32,
+                    )?;
+                    &zeros
+                } else {
+                    c.recurrent_state()
+                };
+                if let Some(chunk) = crate::models::flash_core::gdn_kernel::chunk_on(
+                    &qkv,
+                    &z,
+                    &a,
+                    &b,
+                    c.conv_state(),
+                    self.conv1d.weight(),
+                    &self.a_log,
+                    &self.dt_bias,
+                    self.norm.weight(),
+                    self.norm.eps(),
+                    state,
+                    target,
+                )? {
+                    c.update_conv(chunk.tail);
+                    c.update_recurrent(chunk.state);
+                    c.advance(&[seq])?;
+                    super::decoder_layer::prefill_stage("gdn_recurrence", &[&chunk.normed])?;
+                    let normed_flat = chunk
+                        .normed
+                        .reshape_on((batch, seq, self.cfg.value_dim()), target)?;
+                    return self.out_proj.forward_on(&normed_flat, target);
+                }
+            }
         }
         // Fused decode/verify preparation: conv-state prepend, conv1d + SiLU,
         // q/k norms and gates in one dispatch.
@@ -894,10 +929,6 @@ impl GatedDeltaNet {
         anyhow::ensure!(
             parents.is_none() || fused_prep.is_some(),
             "a GDN window tree needs the fused preparation"
-        );
-        anyhow::ensure!(
-            !projected || fused_prep.is_some(),
-            "projected GDN rows need the fused preparation"
         );
         // Step 2a: prepend conv_state
         let conv_input = if let Some(p) = fused_prep.as_ref() {
@@ -1505,9 +1536,6 @@ impl GatedDeltaNet {
                 self.norm.forward_on(&y, Some(&z_per_head), target)?
             };
             let normed_flat = normed.reshape_on((batch, seq, self.cfg.value_dim()), target)?;
-            if projected {
-                return Ok(normed_flat);
-            }
             self.out_proj.forward_on(&normed_flat, target)?
         };
 

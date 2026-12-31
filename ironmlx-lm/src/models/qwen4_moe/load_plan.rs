@@ -41,7 +41,8 @@ pub struct Qwen4LoadRequest {
     pub prefill_chunk_size: usize,
     pub draft_bytes: u64,
     pub active_pages: Option<crate::core::active_pages::ActivePagesConfig>,
-    /// The user's n-gram table choice; `None` takes [`NgramTableMode::default_for`].
+    /// The user's n-gram table choice; `None` streams the table on the M5
+    /// path and otherwise takes [`NgramTableMode::default_for`].
     pub ngram_table: Option<NgramTableMode>,
     /// The user's K/V precision; `None` takes [`super::default_kv_precision`].
     pub kv_precision: Option<KvPrecision>,
@@ -183,6 +184,19 @@ fn ngram_table_resident_capable(cfg: &FlashTextConfig, table_bytes: u64) -> Resu
         && cfg.ple_index(0)?.heads() == 16)
 }
 
+/// The n-gram table mode of a load whose user has not chosen one. With the
+/// M5 path the rows a window needs are read while its first layer runs, from
+/// a file cache the load fills, so streaming costs no speed there and leaves
+/// the table's memory to the system; other loads keep
+/// [`NgramTableMode::default_for`].
+fn default_ngram_table(table_bytes: u64, physical_ram_bytes: u64, m5: bool) -> NgramTableMode {
+    if m5 {
+        NgramTableMode::Stream
+    } else {
+        NgramTableMode::default_for(table_bytes, physical_ram_bytes)
+    }
+}
+
 /// Size of the n-gram table a load could hold resident, from `config.json`
 /// and the checkpoint headers only; `None` if it cannot be resident.
 pub fn resident_ngram_table_bytes(path: &Path) -> Result<Option<u64>> {
@@ -206,11 +220,13 @@ pub fn resident_component_options(
     path: &Path,
     physical_ram_bytes: u64,
 ) -> Result<Vec<ResidentComponentOption>> {
+    // Whether a load takes the M5 path, as far as the machine decides it.
+    let m5 = super::qwen4_m5::Qwen4M5Profile::for_model(true)?.is_enabled();
     Ok(resident_ngram_table_bytes(path)?
         .map(|bytes| ResidentComponentOption {
             id: crate::core::residency::NGRAM_TABLE_COMPONENT_ID,
             bytes,
-            default: NgramTableMode::default_for(bytes, physical_ram_bytes),
+            default: default_ngram_table(bytes, physical_ram_bytes, m5),
         })
         .into_iter()
         .collect())
@@ -671,7 +687,7 @@ impl Qwen4LoadPlan {
         // tables leave: it never shrinks the expert cache or drops them.
         let ngram_table = if ngram_table_resident_capable(&cfg, ple_tables)? {
             let requested = request.ngram_table.unwrap_or_else(|| {
-                NgramTableMode::default_for(ple_tables, request.physical_ram_bytes)
+                default_ngram_table(ple_tables, request.physical_ram_bytes, m5.is_enabled())
             });
             let available = residency.weight_headroom_bytes();
             let fits = requested == NgramTableMode::Resident && ple_tables <= available && {
@@ -863,6 +879,8 @@ impl Qwen4LoadPlan {
         )?;
         if self.resident_ple_bytes > 0 {
             model.load_resident_ple(self.resident_ple_bytes, loader.cancelled())?;
+        } else if self.m5.is_enabled() {
+            model.fill_ngram_file_cache()?;
         }
         // The pages of an active state hold the rows of this precision.
         model.kv_precision = self.kv_precision.mode;
@@ -1168,6 +1186,15 @@ fn largest_default_context<L: PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_m5_path_streams_the_ngram_table_unless_the_user_chose() {
+        use NgramTableMode::{Resident, Stream};
+        let (table, ram) = (10 * GIB, 128 * GIB);
+        assert_eq!(default_ngram_table(table, ram, true), Stream);
+        assert_eq!(default_ngram_table(table, ram, false), Resident);
+        assert_eq!(default_ngram_table(table, 32 * GIB, false), Stream);
+    }
 
     #[test]
     fn prefill_peak_counts_scores_for_the_rows_of_the_chunk() {

@@ -1581,11 +1581,21 @@ mod tests {
                 depth += group;
             }
             let grouped = concatenate(&grouped.iter().collect::<Vec<_>>(), 2)?;
-            assert_eq!(
-                astype(&serial, Dtype::Float32)?.to_vec::<f32>()?,
-                astype(&grouped, Dtype::Float32)?.to_vec::<f32>()?,
-                "prefix {prefix}"
-            );
+            // From 1024 keys MLX attends a group of 16 to 32 stacked rows
+            // with its split kernel, whose sums take another order than the
+            // one-row kernel's: the rows agree to BF16 rounding, not bit for
+            // bit. Below that one kernel serves both.
+            let serial = astype(&serial, Dtype::Float32)?.to_vec::<f32>()?;
+            let grouped = astype(&grouped, Dtype::Float32)?.to_vec::<f32>()?;
+            if prefix + 8 < 1024 {
+                assert_eq!(serial, grouped, "prefix {prefix}");
+            }
+            // An output is an average of values of up to 0.315 in size.
+            let apart = serial
+                .iter()
+                .zip(&grouped)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(apart <= 0.315 / 1024., "prefix {prefix}: {apart}");
         }
         Ok(())
     }

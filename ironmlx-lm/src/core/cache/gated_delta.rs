@@ -43,8 +43,8 @@ pub struct GatedDeltaCacheSnapshot {
 /// to reach it and only the kept one is computed.
 #[derive(Clone)]
 pub(crate) struct RecurrentReplay {
-    /// `[k, v, g, beta]` of the whole window, `[1, T, ..]`.
-    pub(crate) inputs: [Array; 4],
+    /// What replays the whole window's rows, for `nn::m5_window_gdn`.
+    pub(crate) held: Array,
     /// The window's rows from the state on, in order.
     pub(crate) rows: Vec<i32>,
 }
@@ -79,21 +79,10 @@ impl GatedDeltaCacheSnapshot {
 
     /// The recurrent state, after the replay that is pending if any.
     fn recurrent_on(&self, target: StreamOrDevice) -> Result<Array> {
-        let Some(RecurrentReplay {
-            inputs: [k, v, g, beta],
-            rows,
-        }) = &self.replay
-        else {
+        let Some(RecurrentReplay { held, rows }) = &self.replay else {
             return Ok(self.recurrent_state.clone());
         };
-        let count = i32::try_from(rows.len())?;
-        crate::nn::gated_delta_net::replay_rows_on(
-            [k, v, g, beta],
-            &self.recurrent_state,
-            &Array::try_from((rows.as_slice(), [count]))?,
-            count,
-            target,
-        )
+        crate::nn::m5_window_gdn::replay_on(held, &self.recurrent_state, rows, target)
     }
 
     pub(crate) fn prefix_state_for_row_on(

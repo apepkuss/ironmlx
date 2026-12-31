@@ -206,6 +206,19 @@ impl Store {
         Ok(tiled)
     }
 
+    /// Experts, hidden and intermediate width.
+    pub(crate) fn shape(&self) -> [i32; 3] {
+        [self.experts, self.hidden, self.intermediate]
+    }
+
+    /// Codes and (scale, bias) pairs of the routed gate and up rows, 32 of
+    /// each in turn, of the routed down projection, and of the shared
+    /// expert's two.
+    pub(crate) fn tiles(&self, target: StreamOrDevice) -> Result<[[Array; 2]; 4]> {
+        let t = self.tiled(target)?;
+        Ok([t.gate_up, t.down, t.shared_gate_up, t.shared_down].map(|t| [t.weight, t.sb]))
+    }
+
     /// Convert to the tiled layout now (start-up), not in the first request.
     pub(crate) fn prepare(&self, target: StreamOrDevice) -> Result<()> {
         self.tiled(target).map(|_| ())

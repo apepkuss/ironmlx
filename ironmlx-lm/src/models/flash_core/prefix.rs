@@ -88,7 +88,9 @@ pub(crate) fn qsa_durable_specs(
 }
 
 /// One QSA row as [`qsa_durable_specs`] lays it out, and how many completed
-/// blocks the padded block keys hold.
+/// blocks the padded block keys hold. The raw indexer keys before
+/// [`QsaState::raw_base`], which the state dropped, are zeros: the caller
+/// records that position beside the payload.
 pub(crate) fn qsa_durable_tensors(
     qsa: &QsaState,
     cfg: &FlashTextConfig,
@@ -106,7 +108,17 @@ pub(crate) fn qsa_durable_tensors(
     let mut arrays = vec![
         keys,
         values,
-        qsa.raw_keys_on(().into())?,
+        if qsa.raw_base > 0 {
+            concatenate(
+                &[
+                    &Array::zeros([1, qsa.raw_base, cfg.indexer_head_dim], Dtype::Bfloat16)?,
+                    &qsa.raw_keys_on(().into())?,
+                ],
+                1,
+            )?
+        } else {
+            qsa.raw_keys_on(().into())?
+        },
         qsa.position_history_on(().into())?
             .context("incomplete Flash sparse positions")?,
     ];
@@ -140,12 +152,14 @@ pub(crate) fn qsa_durable_tensors(
 }
 
 /// Checks durable QSA tensors against [`qsa_durable_specs`] without reading
-/// any history back.
+/// any history back. `raw_base` is where their raw indexer keys start
+/// ([`QsaState::raw_base`]).
 pub(crate) fn validate_qsa_durable(
     tensors: &[Array],
     cfg: &FlashTextConfig,
     len: i32,
     blocks: i32,
+    raw_base: i32,
     packed: bool,
 ) -> Result<()> {
     let expected = qsa_durable_specs(cfg, len, packed);
@@ -164,6 +178,11 @@ pub(crate) fn validate_qsa_durable(
         "QSA prefix block count mismatch"
     );
     ensure!(
+        raw_base % cfg.indexer_compress_ratio == 0
+            && (0..=blocks * cfg.indexer_compress_ratio).contains(&raw_base),
+        "QSA prefix raw index does not start within its pooled blocks"
+    );
+    ensure!(
         tensors[3].to_vec::<i32>()?.iter().all(|&p| p >= 0),
         "negative Flash MRoPE position"
     );
@@ -172,11 +191,15 @@ pub(crate) fn validate_qsa_durable(
 
 /// `template` holding the validated durable row instead of its own history.
 /// The template keeps its capacity and the drafting context slot is empty.
+/// A row whose raw indexer keys start at `raw_base > 0` retains its pooled
+/// blocks at `ratio` tokens each, as the state that dropped the rest did.
 pub(crate) fn qsa_from_durable(
     template: &QsaState,
     tensors: &[Array],
     len: i32,
     blocks: i32,
+    raw_base: i32,
+    ratio: i32,
 ) -> Result<QsaState> {
     let mut qsa = template.clone();
     // Import a bounded durable prefix into a fresh logical history;
@@ -184,7 +207,19 @@ pub(crate) fn qsa_from_durable(
     qsa.reset();
     qsa.keys = Some(History::exact(tensors[0].clone(), 2)?);
     qsa.values = Some(History::exact(tensors[1].clone(), 2)?);
-    qsa.raw_index_keys = Some(History::exact(tensors[2].clone(), 1)?);
+    qsa.raw_index_keys = Some(History::exact(
+        if raw_base > 0 {
+            let width = tensors[2].shape().as_slice()[2];
+            slice_strided(&tensors[2], [0, raw_base, 0], [1, len, width], [1, 1, 1])?
+        } else {
+            tensors[2].clone()
+        },
+        1,
+    )?);
+    if raw_base > 0 {
+        qsa.raw_base = raw_base;
+        qsa.retained_block_ratio = Some(ratio);
+    }
     qsa.positions = Some(tensors[3].clone());
     qsa.block_keys = if blocks > 0 {
         Some(slice_strided(
@@ -319,6 +354,7 @@ impl FlashLayerCache {
                     .as_ref()
                     .context("Flash durable layout unavailable")?;
                 let (arrays, blocks) = qsa_durable_tensors(qsa, cfg)?;
+                meta[4] = qsa.raw_base;
                 meta[5] = blocks;
                 arrays
             }
@@ -371,8 +407,13 @@ impl FlashLayerCache {
             }
             LayerState::Sparse(_) => {
                 let ratio = self.prefix_config.as_ref().unwrap().indexer_compress_ratio;
+                // meta[4] is where the raw indexer keys start; builds
+                // before it existed took only 0 there and refuse the rest.
                 ensure!(
-                    meta[2] == 1 && meta[4] == 0 && (0..=len / ratio).contains(&meta[5]),
+                    meta[2] == 1
+                        && (0..=len / ratio).contains(&meta[5])
+                        && meta[4] % ratio == 0
+                        && (0..=meta[5] * ratio).contains(&meta[4]),
                     "Flash prefix sparse metadata mismatch"
                 );
                 ensure!(
@@ -416,7 +457,15 @@ impl FlashLayerCache {
                 }
             }
             LayerState::Sparse(qsa) => {
-                LayerState::Sparse(qsa_from_durable(qsa, &tensors[1..], len, meta[5])?)
+                let ratio = self.prefix_config.as_ref().unwrap().indexer_compress_ratio;
+                LayerState::Sparse(qsa_from_durable(
+                    qsa,
+                    &tensors[1..],
+                    len,
+                    meta[5],
+                    meta[4],
+                    ratio,
+                )?)
             }
         };
         self.rows[row] = restored;
@@ -1033,5 +1082,82 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(cache.join_durable_prefix(&meta, &runs).is_err());
+    }
+
+    /// A row that dropped the raw keys of its pooled blocks is saved with
+    /// where the rest start, and restored it holds the same rows.
+    #[test]
+    #[serial_test::serial(mlx_metal)]
+    fn sparse_payload_keeps_where_dropped_raw_keys_start() {
+        let cfg = cfg();
+        let (ratio, budget) = (cfg.indexer_compress_ratio, cfg.indexer_budget);
+        let cap = budget * 3;
+        let fresh = || {
+            let mut cache = FlashLayerCache::new(
+                vec![LayerState::Sparse(QsaState::new(cap).unwrap())],
+                Arc::new(()),
+                3,
+                cap,
+            )
+            .unwrap();
+            cache.prefix_config = Some(Arc::new(cfg.clone()));
+            cache
+        };
+        let len = budget + 6;
+        let (blocks, base) = (len / ratio, len / ratio * ratio);
+        let mut cache = fresh();
+        let specs = cache.durable_prefix_spec(len).unwrap().tensors;
+        let ramp = |spec: &PrefixTensorSpec| {
+            let count: i32 = spec.shape.iter().product();
+            let values: Vec<i32> = (0..count).map(|i| i % 97 + 1).collect();
+            Array::try_from((values.as_slice(), spec.shape.as_slice()))
+                .unwrap()
+                .astype(spec.dtype)
+                .unwrap()
+        };
+        let meta = [VERSION, 3, 1, len, 0, blocks];
+        let mut whole = vec![Array::try_from((meta.as_slice(), [6])).unwrap()];
+        whole.extend(specs[1..].iter().map(ramp));
+        cache.restore_durable_prefix(&whole, 0, len).unwrap();
+        let LayerState::Sparse(qsa) = &mut cache.rows[0] else {
+            unreachable!()
+        };
+        qsa.retained_block_ratio = Some(ratio);
+        qsa.drop_pooled_raw_on(ratio, ().into()).unwrap();
+        assert_eq!(qsa.raw_base, base);
+        let (stored, _) = cache.durable_prefix_for_row(0).unwrap();
+        assert_eq!(stored[META].to_vec::<i32>().unwrap()[4], base);
+        let bits = |a: &Array| a.astype(Dtype::Float32).unwrap().to_vec::<f32>().unwrap();
+        let width = cfg.indexer_head_dim as usize;
+        let (raw, original) = (bits(&stored[RAW_KEYS]), bits(&whole[RAW_KEYS]));
+        assert!(raw[..base as usize * width].iter().all(|&x| x == 0.0));
+        assert_eq!(
+            raw[base as usize * width..],
+            original[base as usize * width..]
+        );
+        for i in [KEYS, VALUES, POSITIONS, BLOCKS] {
+            assert_eq!(bits(&stored[i]), bits(&whole[i]));
+        }
+        let mut restored = fresh();
+        restored.restore_durable_prefix(&stored, 0, len).unwrap();
+        let LayerState::Sparse(qsa) = &restored.rows[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            (qsa.raw_base, qsa.retained_block_ratio),
+            (base, Some(ratio))
+        );
+        assert_eq!(
+            bits(&qsa.raw_keys_on(().into()).unwrap()),
+            original[base as usize * width..]
+        );
+        // A start inside a block, or past the pooled ones, is refused.
+        for bad in [base - 1, base + ratio] {
+            let mut meta = stored[META].to_vec::<i32>().unwrap();
+            meta[4] = bad;
+            let mut broken = stored.clone();
+            broken[META] = Array::try_from((meta.as_slice(), [6])).unwrap();
+            assert!(fresh().restore_durable_prefix(&broken, 0, len).is_err());
+        }
     }
 }

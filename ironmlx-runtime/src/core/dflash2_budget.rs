@@ -570,16 +570,37 @@ impl Default for PathWidthPolicy {
 
 impl PathWidthPolicy {
     /// Upper probability bounds of the calibration bins.
-    const BINS: [f64; 10] = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.97, f64::INFINITY];
-    const PRIOR: [[f64; 10]; 4] = [
-        [0.12, 0.19, 0.18, 0.26, 0.35, 0.50, 0.56, 0.58, 0.73, 0.96],
-        [0.15, 0.14, 0.18, 0.32, 0.37, 0.43, 0.51, 0.64, 0.74, 0.95],
-        [0.10, 0.12, 0.12, 0.24, 0.48, 0.45, 0.62, 0.66, 0.76, 0.96],
-        [0.11, 0.19, 0.31, 0.41, 0.45, 0.50, 0.50, 0.50, 0.50, 0.50],
+    const BINS: [f64; 12] = [
+        0.05,
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.7,
+        0.8,
+        0.9,
+        0.97,
+        f64::INFINITY,
+    ];
+    const PRIOR: [[f64; 12]; 4] = [
+        [
+            0.04, 0.08, 0.12, 0.19, 0.18, 0.26, 0.35, 0.50, 0.56, 0.58, 0.73, 0.96,
+        ],
+        [
+            0.04, 0.08, 0.15, 0.14, 0.18, 0.32, 0.37, 0.43, 0.51, 0.64, 0.74, 0.95,
+        ],
+        [
+            0.04, 0.08, 0.10, 0.12, 0.12, 0.24, 0.48, 0.45, 0.62, 0.66, 0.76, 0.96,
+        ],
+        [
+            0.04, 0.08, 0.13, 0.19, 0.31, 0.41, 0.45, 0.50, 0.50, 0.50, 0.50, 0.50,
+        ],
     ];
     const PRIOR_WEIGHT: f64 = 16.0;
     /// Cost of a verified proposal relative to the window's base on an M5 Max.
-    const SLOPE: f64 = 0.075;
+    const SLOPE: f64 = 0.037;
     /// Windows over which the cost line and the pace forget.
     const DECAY: f64 = 0.97;
     /// Tokens of a typical window, until the request has its own pace.
@@ -756,21 +777,26 @@ impl Default for SharedWidthPolicy {
 
 impl SharedWidthPolicy {
     pub(crate) const MAX_REQUESTS: usize = 4;
-    /// Rows of one product of the window kernels.
+    /// Rows of the narrowest product of the window kernels.
     const BLOCK: usize = 8;
     const DECAY: f64 = 0.97;
     const PRIOR_TOKENS: f64 = 2.6;
     const PRIOR_ROWS: f64 = 3.5;
     const PRIOR_WINDOWS: f64 = 6.0;
 
-    /// Window time on an M5 Max, measured over 2 to 4 requests and 4 to 16
-    /// rows: every request drafts and attends on its own, and a second block
-    /// of rows takes a second product of every projection.
+    /// Window time on an M5 Max, measured over 2 to 4 requests and 4 to 32
+    /// rows (within 0.25 ms on average): a row costs less the more there
+    /// are, as they share experts, and the projections take 8, 16 or 32 at
+    /// once.
     fn expected_us(requests: usize, rows: usize) -> f64 {
-        4800.0
-            + 1900.0 * requests as f64
-            + 500.0 * rows as f64
-            + 1500.0 * rows.saturating_sub(1).div_euclid(Self::BLOCK) as f64
+        let within = |from: usize, to: usize| rows.clamp(from, to) as f64 - from as f64;
+        7200.0
+            + 1200.0 * requests as f64
+            + 460.0 * within(0, Self::BLOCK)
+            + 350.0 * within(Self::BLOCK, 2 * Self::BLOCK)
+            + 300.0 * within(2 * Self::BLOCK, 4 * Self::BLOCK)
+            + if rows > Self::BLOCK { 500.0 } else { 0.0 }
+            + if rows > 2 * Self::BLOCK { 1550.0 } else { 0.0 }
     }
 
     /// How many proposals of each request to verify, at least one, in at most

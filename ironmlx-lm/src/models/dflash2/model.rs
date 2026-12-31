@@ -7,7 +7,7 @@ use crate::core::Loader;
 use crate::nn::{Linear, RmsNorm};
 use crate::Result;
 
-use super::attention::DFlash2KvCache;
+use super::attention::{AttentionLane, DFlash2KvCache};
 use super::config::{DFlash2Config, DFlash2TargetSpec};
 use super::layer::DFlash2DecoderLayer;
 use super::selector::DFlash2CandidateSelector;
@@ -665,6 +665,7 @@ impl NativeDraft {
                 }
             }
         }
+        self.prewarm_joined_on(target_model, target)?;
         // Ragged multi-request proposals of every certified batch width.
         let max_batch = target_model
             .dflash2_verify_capabilities()
@@ -705,6 +706,59 @@ impl NativeDraft {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "DFlash2 drafter prewarmed"
         );
+        Ok(())
+    }
+
+    /// Proposals of two to four requests in one pass, with contexts that fill
+    /// each width of the window products and with one or both vocabularies.
+    fn prewarm_joined_on<T: DFlash2Target>(
+        &self,
+        target_model: &T,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        if target_model.dflash2_shared_window_rows() == 0 {
+            return Ok(());
+        }
+        let context_dim = self.config.hidden_size
+            * i32::try_from(self.config.dflash_config.target_layer_ids.len())?;
+        let proposals = usize::try_from(self.config.dflash_config.block_size - 1)?;
+        let anchor = Array::try_from((&[1000_u32][..], [1, 1]))?;
+        let dtype = target_model.dflash2_embed_on(&anchor, target)?.dtype();
+        let kept = Array::try_from((&[1_i32][..], [1]))?;
+        let sampled = target_model
+            .dflash2_rejection_sampling()
+            .then_some(super::chain::Draw {
+                seed: 0,
+                temperature: 1.0,
+            });
+        for lanes in 2..=4_usize {
+            for rows in 1..=self.config.dflash_config.block_size {
+                for draw in [None, sampled] {
+                    let mut caches = (0..lanes)
+                        .map(|_| self.make_cache(0))
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut of = caches
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(at, cache)| {
+                            Ok(DFlash2DraftLane {
+                                anchor: anchor.clone(),
+                                context: Array::zeros((1_i32, rows, context_dim), dtype)?,
+                                kept: (rows > 1).then(|| kept.clone()),
+                                common: rows % 2 == 0 || at > 0,
+                                draw,
+                                cache,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if let Some(rows) =
+                        self.propose_rows_on(target_model, [proposals, proposals], &mut of, target)?
+                    {
+                        mlx::transforms::eval(&rows.iter().flatten().collect::<Vec<_>>())?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1192,6 +1246,9 @@ impl NativeDraft {
         // Hand the context projection and every layer to the GPU as soon as
         // it is built: drafting starts while the rest of its graph is encoded.
         let staged = target_model.dflash2_draft_fast_paths();
+        if self.blocks_join(lanes) {
+            return self.joined_lattices_on(target_model, lanes, target);
+        }
         let mut hiddens = Vec::with_capacity(lanes.len());
         let mut contexts = Vec::with_capacity(lanes.len());
         let mut masks = Vec::with_capacity(lanes.len());
@@ -1276,6 +1333,120 @@ impl NativeDraft {
                     target,
                 )?;
                 Ok((proposal_hidden, logits, vocab_ids, anchor))
+            })
+            .collect()
+    }
+
+    /// Whether the window kernels take the lanes' blocks and contexts in one
+    /// pass: up to four of each of at most eight rows.
+    fn blocks_join(&self, lanes: &[LatticeLane<'_>]) -> bool {
+        const ROWS: i32 = crate::nn::m5_window::ROWS;
+        crate::nn::product_stable_qmm::window_armed()
+            && self.config.is_causal
+            && (2..=4).contains(&lanes.len())
+            && lanes.iter().all(|lane| {
+                lane.input_ids.shape() == lanes[0].input_ids.shape()
+                    && lane.input_ids.shape_at(0) == 1
+                    && lane.input_ids.shape_at(1) <= ROWS
+                    && lane.target_hidden.shape_at(1) <= ROWS
+                    && lane.cache.extra_vocab.is_empty()
+            })
+            && self.fc.window_tiles().is_some()
+            && self
+                .layers
+                .iter()
+                .flat_map(|layer| layer.projections())
+                .all(|projection| projection.window_tiles().is_some())
+    }
+
+    /// [`Self::proposal_lattices_on`] with one pass over all blocks.
+    fn joined_lattices_on<T: DFlash2Target>(
+        &self,
+        target_model: &T,
+        lanes: &mut [LatticeLane<'_>],
+        target: StreamOrDevice,
+    ) -> Result<Vec<Lattice>> {
+        let _rows = crate::nn::product_stable_qmm::proposals_scope();
+        let join = |parts: &[&Array], axis| mlx::ops::shape::concatenate_on(parts, axis, target);
+        for lane in lanes.iter() {
+            self.validate_proposal(lane.input_ids, lane.target_hidden, lane.cache, false)?;
+        }
+        let ids: Vec<&Array> = lanes.iter().map(|lane| lane.input_ids).collect();
+        let mut hidden = target_model.dflash2_embed_on(&join(&ids, 0)?, target)?;
+        let context: Vec<&Array> = lanes.iter().map(|lane| lane.target_hidden).collect();
+        let context = self
+            .hidden_norm
+            .forward_on(&self.fc.forward_on(&join(&context, 1)?, target)?, target)?;
+        mlx::transforms::async_eval(&[&context, &hidden])?;
+        let block = lanes[0].input_ids.shape_at(1);
+        let masks = lanes
+            .iter()
+            .map(|lane| {
+                let added = lane.target_hidden.shape_at(1);
+                let after = lane.cache.layers[0].len_after_append(added);
+                let mask = proposal_mask(
+                    true,
+                    block,
+                    after,
+                    self.config.sliding_window,
+                    hidden.dtype(),
+                    target,
+                )?;
+                match lane.kept {
+                    Some(kept) => hide_rejected_context(&mask, kept, after, added, target),
+                    None => Ok(mask),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let mut of: Vec<_> = lanes
+                .iter_mut()
+                .zip(&masks)
+                .map(|(lane, mask)| AttentionLane {
+                    rows: lane.target_hidden.shape_at(1),
+                    mask,
+                    kept: lane.kept,
+                    cache: &mut lane.cache.layers[index],
+                })
+                .collect();
+            hidden = layer.forward_blocks_on(&hidden, &context, &mut of, target)?;
+            mlx::transforms::async_eval(&[&hidden])?;
+        }
+        let hidden = self.norm.forward_on(&hidden, target)?;
+        let cut = |x: &Array, from: [i32; 3], to: [i32; 3]| {
+            mlx::ops::indexing::slice_on(x, from, to, target)
+        };
+        let width = self.config.hidden_size;
+        let batch = i32::try_from(lanes.len())?;
+        let proposals = cut(&hidden, [0, 1, 0], [batch, block, width])?;
+        let own = |x: &Array, at: i32| cut(x, [at, 0, 0], [at + 1, block - 1, x.shape_at(2)]);
+        // One product for every lane: over the whole vocabulary as soon as one
+        // lane needs it, since a second pass would read the head again.
+        let common = lanes.iter().all(|lane| lane.common);
+        let rows = proposals.reshape_on((1, batch * (block - 1), width), target)?;
+        let (logits, ids) = draft_logits_on(target_model, &rows, true, &[], common, target)?;
+        let first = match (&ids, target_model.dflash2_common_vocab()) {
+            (None, Some((first, _))) => i32::try_from(first)?.min(logits.shape_at(2)),
+            _ => logits.shape_at(2),
+        };
+        let heads = (0..batch)
+            .zip(lanes.iter())
+            .map(|(at, lane)| {
+                let from = at * (block - 1);
+                let columns = if lane.common {
+                    first
+                } else {
+                    logits.shape_at(2)
+                };
+                cut(&logits, [0, from, 0], [1, from + block - 1, columns])
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        (0..batch)
+            .zip(lanes)
+            .zip(heads)
+            .map(|((at, lane), logits)| {
+                let anchor = mlx::ops::indexing::slice_on(lane.input_ids, [0, 0], [1, 1], target)?;
+                Ok((own(&proposals, at)?, logits, ids.clone(), anchor))
             })
             .collect()
     }
