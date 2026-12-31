@@ -667,10 +667,8 @@ fn qwen36_moe_dflash2_exact_sampling_matches_target_distribution() {
     let mut second_trials = 0_usize;
     let mut accepted_lengths = vec![0_usize; draft_len + 1];
     for _ in 0..trials {
-        let uniforms = prepare_uniforms(&mut prng_state, draft_len + 1)
-            .expect("uniforms")
-            .to_vec::<f32>()
-            .expect("read uniforms");
+        let uniforms =
+            ironmlx_core::sampler::draw_uniforms(&mut prng_state, draft_len + 1).expect("uniforms");
         let prepared = prepare_dflash2_exact_sampling(&logits, sampler, draft_len, true)
             .expect("prepare")
             .expect("prepared sampling");

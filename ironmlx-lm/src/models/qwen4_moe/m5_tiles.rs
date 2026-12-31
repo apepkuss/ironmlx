@@ -19,7 +19,7 @@ const TILE_WORDS: i32 = 10;
 /// Most rows of a window, whose tiles sit at their first routes.
 const WINDOW_ROWS: i32 = 32;
 /// Most rows of one pass: a route, one of nine a row, is a 16-bit index.
-const MAX_ROWS: i32 = 4096;
+pub(crate) const MAX_ROWS: i32 = 4096;
 
 fn kernel(
     slot: &'static OnceLock<MetalKernel>,
@@ -38,6 +38,21 @@ fn kernel(
         let _ = slot.set(built);
     }
     Ok(slot.get().expect("kernel built"))
+}
+
+/// Whether [`experts_on`] takes a store of `shape` beside the shared expert's
+/// gate `route`, for BF16 activations.
+pub(crate) fn takes(shape: [i32; 3], route: &Linear) -> bool {
+    route.quantized_parts().is_some_and(|gate| {
+        shape == [256, 2048, 512]
+            && matches!(gate.bits, 4 | 8)
+            && gate.group_size == 64
+            && gate.bias.is_none()
+            && gate.mode == crate::core::weights::QuantMode::Affine
+            && gate.weight.shape().as_slice() == [1, 64 * gate.bits]
+            && gate.scales.dtype() == Dtype::Bfloat16
+            && gate.biases.is_some_and(|b| b.dtype() == Dtype::Bfloat16)
+    })
 }
 
 /// The experts' output `[rows, 2048]` for `x` `[rows, 2048]`, or with `hyper`
@@ -87,16 +102,12 @@ pub(crate) fn experts_on(
         return Ok(Some(mlx::ops::shape::concatenate_on(&parts, 0, t)?));
     }
     if !(1..=MAX_ROWS).contains(&rows)
-        || store.shape() != [256, 2048, 512]
+        || !takes(store.shape(), route)
         || x.dtype() != Dtype::Bfloat16
         || ids.shape().as_slice() != [rows, 8]
         || ids.dtype() != Dtype::Uint32
         || scores.shape().as_slice() != [rows, 8]
         || scores.dtype() != Dtype::Bfloat16
-        || gate.bits != 4
-        || gate.group_size != 64
-        || gate.weight.shape().as_slice() != [1, 256]
-        || gate.scales.dtype() != Dtype::Bfloat16
     {
         return Ok(None);
     }
@@ -114,6 +125,7 @@ pub(crate) fn experts_on(
     .inputs(&[x, gate.weight, gate.scales, gate_biases])
     .output_shapes(&[Shape::from([rows])])
     .output_dtypes(&[Dtype::Bfloat16])
+    .template_int("BITS", gate.bits)
     .grid(32 * rows, 1, 1)
     .threadgroup(32, 1, 1)
     .stream(t)
@@ -186,6 +198,7 @@ pub(crate) fn experts_on(
         ])
         .output_shapes(&[Shape::from([rows * 9, 512])])
         .output_dtypes(&[Dtype::Bfloat16])
+        .template_int("SHARED_BITS", store.shared_bits())
         .grid(gate_up_threads * 16, count, 1)
         .threadgroup(gate_up_threads, 1, 1)
         .stream(t)
@@ -216,6 +229,7 @@ pub(crate) fn experts_on(
         .inputs(&[&act, &tiles, &dw, &dp, &sdw, &sdp])
         .output_shapes(&[Shape::from([rows * 9, 2048])])
         .output_dtypes(&[Dtype::Bfloat16])
+        .template_int("SHARED_BITS", store.shared_bits())
         .grid(64 * 32, count, 1)
         .threadgroup(64, 1, 1)
         .stream(t)

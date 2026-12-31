@@ -1,6 +1,7 @@
 //! Greedy target projection. Bound each six-bit logit using a four-bit
 //! projection and the row's L2 quantization error, then recompute every
-//! possible winner with the checkpoint's Q1 arithmetic.
+//! possible winner as a lone row's projection sums it: MLX's product, or
+//! [`super::qwen4_m5::head_rows_on`] where windows verify in one pass.
 use crate::nn::Linear;
 use anyhow::{Context, Result};
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
@@ -9,16 +10,18 @@ use std::sync::OnceLock;
 pub(super) struct GreedyHead {
     coarse: Linear,
     radius: Array,
+    /// Whether [`super::qwen4_m5::head_rows_on`] projects lone rows.
+    window: bool,
 }
 const DOT: &str = include_str!("qwen4_m5_head_dot.metal");
 const N: i32 = 248320;
 
 impl GreedyHead {
-    pub(super) fn new(head: &Linear) -> Result<Option<Self>> {
-        Self::for_vocabulary(head, N)
+    pub(super) fn new(head: &Linear, window: bool) -> Result<Option<Self>> {
+        Self::for_vocabulary(head, N, window)
     }
 
-    fn for_vocabulary(head: &Linear, rows: i32) -> Result<Option<Self>> {
+    fn for_vocabulary(head: &Linear, rows: i32, window: bool) -> Result<Option<Self>> {
         let Some(p) = head.quantized_parts() else {
             return Ok(None);
         };
@@ -77,7 +80,9 @@ impl GreedyHead {
                 Ok((&bound.square_on(())?.sum_on(-1, false, ())? * &scalar(64.)?).sqrt_on(())?)
             };
             // Each QMV lane accumulates at most 16 stripes and the SIMD sum
-            // has five levels. 2e-5 exceeds gamma(128) for float32. Inflate
+            // has five levels; the window kernel adds 64 products of a group,
+            // then at most 12 partial sums. 2e-5 exceeds gamma(128) for
+            // float32. Inflate
             // the norm for the float32 reduction used to build it as well.
             let magnitude = &magnitude(&s, &b, 63.)? + &magnitude(&cs, &cb, 15.)?;
             let radius = &(&error * &scalar(1.0001)?) + &(&magnitude * &scalar(2e-5)?);
@@ -98,7 +103,47 @@ impl GreedyHead {
         Ok(Some(Self {
             coarse: Linear::new_quant(w, s, Some(b), None, 64, 4),
             radius,
+            window,
         }))
+    }
+
+    /// What a lone row's projection gives `x[m]` for the token `id[m]`.
+    fn dots_on(&self, head: &Linear, x: &Array, id: &Array, t: StreamOrDevice) -> Result<Array> {
+        static SEED: OnceLock<MetalKernel> = OnceLock::new();
+        if SEED.get().is_none() {
+            let kernel = MetalKernel::builder("ironmlx_qwen4_m5_head_lower")
+                .inputs(&["x", "w", "sc", "bias", "id"])
+                .outputs(&["val"])
+                .header(DOT)
+                .source(
+                    "const uint m = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup;\n\
+                     const float z = head_dot<WINDOW>(x + m * 2048, w, sc, bias, id[m], lane);\n\
+                     if (!lane)\n  val[m] = float(bfloat(z));",
+                )
+                .build()?;
+            let _ = SEED.set(kernel);
+        }
+        let p = head.quantized_parts().context("missing checkpoint head")?;
+        let m = x.shape().as_slice()[0];
+        Ok(SEED
+            .get()
+            .unwrap()
+            .dispatch_builder()
+            .inputs(&[
+                x,
+                p.weight,
+                p.scales,
+                p.biases.context("missing head bias")?,
+                id,
+            ])
+            .output_shapes(&[Shape::from([m])])
+            .output_dtypes(&[Dtype::Float32])
+            .template_int("WINDOW", i32::from(self.window))
+            .grid(32 * m, 1, 1)
+            .threadgroup(32, 1, 1)
+            .stream(t)
+            .dispatch()?
+            .take_at(0)?)
     }
 
     pub(super) fn argmax_on(&self, head: &Linear, x: &Array, t: StreamOrDevice) -> Result<Array> {
@@ -108,30 +153,33 @@ impl GreedyHead {
         let p = head.quantized_parts().context("missing checkpoint head")?;
         let b = p.biases.context("missing head bias")?;
         let cp = self.coarse.quantized_parts().unwrap();
-        let c = mlx::quantization::quantized_matmul_on(
-            &x,
-            cp.weight,
-            cp.scales,
-            cp.biases,
-            true,
-            Some(64),
-            Some(4),
-            "affine",
-            t,
-        )?;
+        // The bound holds whatever the order of the coarse sums.
+        let wide = if m >= 4 {
+            super::qwen4_m5::head_rows_on(&x, &cp, t)?
+        } else {
+            None
+        };
+        let c = match wide {
+            Some(c) => c,
+            None => mlx::quantization::quantized_matmul_on(
+                &x,
+                cp.weight,
+                cp.scales,
+                cp.biases,
+                true,
+                Some(64),
+                Some(4),
+                "affine",
+                t,
+            )?,
+        };
         let id = c.argmax_on(-1, false, t)?;
         let norm = x
             .astype_on(Dtype::Float32, t)?
             .square_on(t)?
             .sum_on(-1, false, t)?
             .sqrt_on(t)?;
-        static SEED: OnceLock<MetalKernel> = OnceLock::new();
         static TILES: OnceLock<MetalKernel> = OnceLock::new();
-        if SEED.get().is_none() {
-            let f=MetalKernel::builder("ironmlx_qwen4_m5_head_lower").inputs(&["x","w","sc","bias","id"]).outputs(&["val"])
-                .header(DOT).source("uint m=threadgroup_position_in_grid.x;float z=head_row_dot(x+m*2048,w,sc,bias,id[m],thread_index_in_simdgroup);if(!thread_index_in_simdgroup)val[m]=float(bfloat(z));").build()?;
-            let _ = SEED.set(f);
-        }
         if TILES.get().is_none() {
             let f = MetalKernel::builder("ironmlx_qwen4_m5_head_select")
                 .inputs(&["x", "w", "sc", "bias", "c", "err", "lower", "length"])
@@ -141,18 +189,7 @@ impl GreedyHead {
                 .build()?;
             let _ = TILES.set(f);
         }
-        let lower = SEED
-            .get()
-            .unwrap()
-            .dispatch_builder()
-            .inputs(&[&x, p.weight, p.scales, b, &id])
-            .output_shapes(&[Shape::from([m])])
-            .output_dtypes(&[Dtype::Float32])
-            .grid(32 * m, 1, 1)
-            .threadgroup(32, 1, 1)
-            .stream(t)
-            .dispatch()?
-            .take_at(0)?;
+        let lower = self.dots_on(head, &x, &id, t)?;
         let tiles = Shape::from([m, n / 256]);
         let mut out = TILES
             .get()
@@ -162,6 +199,7 @@ impl GreedyHead {
             .output_shapes(&[tiles.clone(), tiles])
             .output_dtypes(&[Dtype::Float32, Dtype::Uint32])
             .template_int("N", n)
+            .template_int("WINDOW", i32::from(self.window))
             .grid(128 * (n / 256), m, 1)
             .threadgroup(128, 1, 1)
             .stream(t)
@@ -200,8 +238,23 @@ mod tests {
             .try_into()
             .unwrap();
         let head = Linear::new_quant(w, s, Some(b), None, 64, 6);
-        let screened = GreedyHead::for_vocabulary(&head, 2048)?.unwrap();
-        for m in 1..=4 {
+        let project = |x: &Array, window: bool| -> Result<Array> {
+            if window {
+                let parts = head.quantized_parts().unwrap();
+                return super::super::qwen4_m5::head_rows_on(&x.reshape([1, 2048])?, &parts, t)?
+                    .context("window head");
+            }
+            head.forward_on(&x.reshape([1, 2048])?, t)
+        };
+        // Windows, and passes of four rows or more, run on the GPU tensor units.
+        let tensor_units =
+            crate::nn::m5_affine4::tensor_unit_available() && mlx::metal::nax_available()?;
+        for (window, m) in [false, true]
+            .into_iter()
+            .flat_map(|w| (1..=6).map(move |m| (w, m)))
+            .filter(|&(window, m)| tensor_units || (!window && m < 4))
+        {
+            let screened = GreedyHead::for_vocabulary(&head, 2048, window)?.unwrap();
             for seed in 0..8 {
                 let x = if seed == 0 {
                     Array::zeros([1, m, 2048], Dtype::Bfloat16)?
@@ -210,14 +263,32 @@ mod tests {
                 };
                 let full = (0..m)
                     .map(|i| {
-                        head.forward_on(&x.slice_on([0, i, 0], [1, i + 1, 2048], t)?, t)?
+                        project(&x.slice_on([0, i, 0], [1, i + 1, 2048], t)?, window)?
                             .argmax_on(-1, false, t)
                             .map_err(Into::into)
                     })
                     .collect::<Result<Vec<Array>>>()?;
-                let gold = mlx::ops::shape::concatenate_on(&full.iter().collect::<Vec<_>>(), 1, t)?
+                let gold = mlx::ops::shape::concatenate_on(&full.iter().collect::<Vec<_>>(), 0, t)?
                     .to_vec::<u32>()?;
                 assert_eq!(screened.argmax_on(&head, &x, t)?.to_vec::<u32>()?, gold);
+                if m == 1 {
+                    // Every token's own dot has the bits of the projection.
+                    let ids: Vec<u32> = (0..2048).collect();
+                    let ids = Array::try_from((ids.as_slice(), [2048]))?;
+                    let rows = x.reshape([1, 2048])?.broadcast_to([2048, 2048])?;
+                    let rows = mlx::ops::shape::contiguous_on(&rows, false, t)?;
+                    let bits = |a: Array| -> Result<Vec<u32>> {
+                        let values = a.astype(Dtype::Float32)?.to_vec::<f32>()?;
+                        assert!(values.iter().all(|v| v.is_finite()));
+                        Ok(values.into_iter().map(f32::to_bits).collect())
+                    };
+                    let dots = bits(screened.dots_on(&head, &rows, &ids, t)?)?;
+                    assert_eq!(
+                        dots,
+                        bits(project(&x, window)?)?,
+                        "window {window} seed {seed}"
+                    );
+                }
             }
         }
         Ok(())

@@ -6659,7 +6659,7 @@
       <div id="modal-ngram-table-section" style="display:none;margin-top:14px;border-top:0.5px solid var(--border);padding-top:14px;">
         <div class="modal-row">
           <div class="modal-field">
-            <div class="field-label-with-help"><label for="modal-ngram-table"><span data-i18n="ngram_table_mode">N-GRAM TABLE</span> <span id="modal-ngram-table-size"></span></label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About the n-gram table" data-i18n-aria-label="ngram_table_help_label" aria-describedby="ngram-table-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="ngram-table-help" role="tooltip" data-i18n="ngram_table_help">This model looks up an n-gram table for every token. Keeping it in memory processes prompts faster; reading it from disk saves that memory. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.</span></span></div>
+            <div class="field-label-with-help"><label for="modal-ngram-table"><span data-i18n="ngram_table_mode">N-GRAM TABLE</span> <span id="modal-ngram-table-size"></span></label><span class="profile-help profile-help-fixed"><button type="button" class="profile-help-trigger" aria-label="About the n-gram table" data-i18n-aria-label="ngram_table_help_label" aria-describedby="ngram-table-help">?</button><span class="profile-help-tooltip profile-help-tooltip-fixed" id="ngram-table-help" role="tooltip" data-i18n="ngram_table_help">This model looks up an n-gram table for every token. Reading it from disk saves that memory, and on M5 chips the speed stays about the same. On other chips, keeping it in memory can process prompts faster. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.</span></span></div>
             <select id="modal-ngram-table">
               <option value="resident" data-i18n="ngram_table_resident">Keep in memory</option>
               <option value="stream" data-i18n="ngram_table_stream">Read from disk</option>
@@ -7357,7 +7357,7 @@
       kv_precision_now_int8: "Loaded now: 8-bit",
       ngram_table_mode: "N-GRAM TABLE",
       ngram_table_help_label: "About the n-gram table",
-      ngram_table_help: "This model looks up an n-gram table for every token. Keeping it in memory processes prompts faster; reading it from disk saves that memory. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.",
+      ngram_table_help: "This model looks up an n-gram table for every token. Reading it from disk saves that memory, and on M5 chips the speed stays about the same. On other chips, keeping it in memory can process prompts faster. If the table does not fit in memory when the model loads, that load reads it from disk and tells you.",
       ngram_table_resident: "Keep in memory",
       ngram_table_stream: "Read from disk",
       ngram_table_now_resident: "Loaded now: kept in memory",
@@ -8277,7 +8277,7 @@
       kv_precision_now_int8: "当前加载：8 位",
       ngram_table_mode: "N-GRAM 表",
       ngram_table_help_label: "了解 n-gram 表",
-      ngram_table_help: "该模型每个 token 都要查 n-gram 表。常驻内存时提示词处理更快；从磁盘读取可省下这部分内存。若加载时内存放不下，本次加载会改为从磁盘读取并提示你。",
+      ngram_table_help: "该模型每个 token 都要查 n-gram 表。从磁盘读取可省下这部分内存，在 M5 芯片上速度基本不变；在其他芯片上，常驻内存时提示词处理可能更快。若加载时内存放不下，本次加载会改为从磁盘读取并提示你。",
       ngram_table_resident: "常驻内存",
       ngram_table_stream: "从磁盘读取",
       ngram_table_now_resident: "当前加载：常驻内存",
@@ -9205,7 +9205,7 @@
       kv_precision_now_int8: "目前載入：8 位元",
       ngram_table_mode: "N-GRAM 表",
       ngram_table_help_label: "瞭解 n-gram 表",
-      ngram_table_help: "此模型每個 token 都要查 n-gram 表。常駐記憶體時提示詞處理更快；從磁碟讀取可省下這部分記憶體。若載入時記憶體放不下，本次載入會改為從磁碟讀取並提示你。",
+      ngram_table_help: "此模型每個 token 都要查 n-gram 表。從磁碟讀取可省下這部分記憶體，在 M5 晶片上速度基本不變；在其他晶片上，常駐記憶體時提示詞處理可能更快。若載入時記憶體放不下，本次載入會改為從磁碟讀取並提示你。",
       ngram_table_resident: "常駐記憶體",
       ngram_table_stream: "從磁碟讀取",
       ngram_table_now_resident: "目前載入：常駐記憶體",
@@ -10128,7 +10128,7 @@
       kv_precision_now_int8: "現在の読み込み：8 ビット",
       ngram_table_mode: "N-GRAM テーブル",
       ngram_table_help_label: "n-gram テーブルについて",
-      ngram_table_help: "このモデルはトークンごとに n-gram テーブルを参照します。メモリに常駐させるとプロンプト処理が速くなり、ディスクから読み込むとその分のメモリを節約できます。読み込み時にメモリに収まらない場合は、その読み込みではディスクから読み込み、お知らせします。",
+      ngram_table_help: "このモデルはトークンごとに n-gram テーブルを参照します。ディスクから読み込むとその分のメモリを節約でき、M5 チップでは速度はほぼ変わりません。その他のチップでは、メモリに常駐させるとプロンプト処理が速くなることがあります。読み込み時にメモリに収まらない場合は、その読み込みではディスクから読み込み、お知らせします。",
       ngram_table_resident: "メモリに常駐",
       ngram_table_stream: "ディスクから読み込む",
       ngram_table_now_resident: "現在の読み込み：メモリに常駐",
@@ -11051,7 +11051,7 @@
       kv_precision_now_int8: "현재 로드: 8비트",
       ngram_table_mode: "N-GRAM 테이블",
       ngram_table_help_label: "n-gram 테이블 정보",
-      ngram_table_help: "이 모델은 토큰마다 n-gram 테이블을 조회합니다. 메모리에 상주시키면 프롬프트 처리가 빨라지고, 디스크에서 읽으면 그만큼 메모리를 절약합니다. 로드할 때 메모리에 들어가지 않으면 그 로드에서는 디스크에서 읽고 알려 드립니다.",
+      ngram_table_help: "이 모델은 토큰마다 n-gram 테이블을 조회합니다. 디스크에서 읽으면 그만큼 메모리를 절약하며, M5 칩에서는 속도가 거의 같습니다. 다른 칩에서는 메모리에 상주시키면 프롬프트 처리가 더 빨라질 수 있습니다. 로드할 때 메모리에 들어가지 않으면 그 로드에서는 디스크에서 읽고 알려 드립니다.",
       ngram_table_resident: "메모리에 상주",
       ngram_table_stream: "디스크에서 읽기",
       ngram_table_now_resident: "현재 로드: 메모리에 상주",

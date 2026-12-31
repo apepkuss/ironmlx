@@ -12,8 +12,167 @@ use mlx::{Array, StreamOrDevice};
 
 /// Requests that may decode together in shared verification windows.
 pub(super) const SHARED_WINDOW_REQUESTS: usize = 4;
+/// A prompt's length picks among MLX's product and sort kernels: one per row
+/// count up to eight, as a turn after a cached prefix has, and each built
+/// once more for a row count that divides its blocks, as a long prompt's
+/// whole chunks do.
+pub(super) const PREWARM_PROMPT_LENGTHS: [i32; 16] =
+    [2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 64, 84, 200, 700, 704, 1024];
 
 impl Qwen4TextModel {
+    /// The kernels a prompt or a window takes over a history of each size
+    /// class, on empty inputs: the results wait to be evaluated.
+    pub(super) fn prewarm_history_on(&self, t: StreamOrDevice) -> Result<Vec<Array>> {
+        // Page selection specializes on the context's size class, and the
+        // acceptance on the window: build the rest here, not in a request.
+        let mut rest = Vec::new();
+        for blocks in [1024, 2048, 4096, 8192, 8200] {
+            // MLX builds a kernel once more for an input of eight elements
+            // or more, as an eight-row window's starts are.
+            for rows in [2, 8, 16] {
+                let scores = Array::zeros([1, rows, blocks], mlx::Dtype::Float32)?;
+                let _window = (rows <= 8).then(|| self.qwen4_m5.window_scope());
+                let starts = if rows == 8 { rows } else { 1 };
+                let (pages, flags) = crate::models::flash_core::index_scores::select_blocks_on(
+                    &scores,
+                    None,
+                    blocks * 4 - rows,
+                    rows,
+                    4,
+                    512,
+                    &Array::try_from((
+                        vec![blocks * 4 - rows; starts as usize].as_slice(),
+                        [starts],
+                    ))?,
+                    t,
+                )?;
+                rest.push(pages);
+                rest.extend(flags);
+                // Past the radix selection a prompt chunk passes the peaks of
+                // its scores.
+                if blocks > 8192 {
+                    let peaks = Array::zeros([rows, (blocks + 31) / 32], mlx::Dtype::Uint32)?;
+                    let (pages, flags) = crate::models::flash_core::index_scores::select_blocks_on(
+                        &scores,
+                        Some(&peaks),
+                        blocks * 4 - rows,
+                        rows,
+                        4,
+                        512,
+                        &Array::try_from((
+                            vec![blocks * 4 - rows; starts as usize].as_slice(),
+                            [starts],
+                        ))?,
+                        t,
+                    )?;
+                    rest.push(pages);
+                    rest.extend(flags);
+                }
+            }
+        }
+        let first = Array::try_from((&[4096i32][..], [1]))?;
+        let pages = Array::zeros([1, 2, 512], mlx::Dtype::Int32)?;
+        rest.push(super::qwen4_m5_sdpa::page_flags_on(
+            &pages, &first, 2, 128, 4, 4098, t,
+        )?);
+        // The windows above attend a short history; a long one has its own
+        // kernels.
+        let zeros = |shape: &[i32]| Array::zeros(shape, mlx::Dtype::Bfloat16);
+        // Keys and values as the caches of this process hold them.
+        let rows = |count: i32| {
+            if self.packs_kv() {
+                let width = crate::models::flash_core::kv_pack::PACKED_ROW;
+                Array::zeros([1, 2, count, width], mlx::Dtype::Uint8)
+            } else {
+                zeros(&[1, 2, count, 256])
+            }
+        };
+        let long = (rows(8200)?, rows(8200)?);
+        let own = rows(2)?;
+        rest.push(super::qwen4_m5_sdpa::window_on(
+            &zeros(&[1, 16, 2, 256])?,
+            &zeros(&[1, 2, 16, 256])?,
+            &long,
+            None,
+            (&own, &own),
+            None,
+            &Array::zeros([2, 3, 32], mlx::Dtype::Uint32)?,
+            &window_tree::WindowTree::new(&[-1, 0])?,
+            8200,
+            t,
+        )?);
+        // A prompt chunk over a history past the radix selection sorts its
+        // pages.
+        let chunk = Array::zeros([1, 16, 512], mlx::Dtype::Uint32)?;
+        rest.push(mlx::ops::sort::sort_on(
+            &chunk.astype_on(mlx::Dtype::Int32, t)?,
+            -1,
+            t,
+        )?);
+        // Part of a packed history copied out of its reserve.
+        if self.packs_kv() {
+            // A window over a long history packs its rows without reading
+            // them back.
+            let fresh = zeros(&[1, 2, 2, 256])?;
+            let pair = crate::models::flash_core::kv_pack::pack_pair_on(&fresh, &fresh, false, t)?;
+            rest.extend([pair.packed.0, pair.packed.1]);
+            let reserve = rows(4)?;
+            let width = crate::models::flash_core::kv_pack::PACKED_ROW;
+            rest.push(mlx::ops::shape::contiguous_on(
+                &reserve.slice(&[0, 0, 0, 0][..], &[1, 2, 2, width][..])?,
+                false,
+                t,
+            )?);
+        }
+        // A write into a buffer something else still holds copies it whole.
+        let held = zeros(&[8])?;
+        rest.push(mlx::ops::indexing::slice_update_on(
+            &held,
+            &zeros(&[1])?,
+            &[0][..],
+            &[1][..],
+            &[1][..],
+            t,
+        )?);
+        // Each with the peaks of its scores and, for a layer whose frozen
+        // blocks are few, without: two, four and eight rows differ in which
+        // inputs have eight elements or more.
+        let peaks = Array::zeros([8, 258], mlx::Dtype::Uint32)?;
+        for with in [true, false] {
+            for (rows, extra) in [(2, 1), (4, 2), (8, 1)] {
+                let ends: Vec<i32> = (0..rows).map(|row| 32_801 - rows + row).collect();
+                rest.push(crate::models::flash_core::index_scores::window_pages_on(
+                    &Array::zeros([1, rows, 8200], mlx::Dtype::Float32)?,
+                    with.then_some((&peaks, 8200)),
+                    &ends,
+                    &Array::zeros([rows, extra], mlx::Dtype::Int32)?,
+                    8200,
+                    t,
+                )?);
+            }
+        }
+        let (scores, peaks) = crate::models::flash_core::index_scores::window_scores_on(
+            &Array::zeros([1, 4, 2, 128], mlx::Dtype::Bfloat16)?,
+            &Array::zeros([1, 1, 64, 128], mlx::Dtype::Bfloat16)?,
+            None,
+            t,
+        )?;
+        rest.extend([scores, peaks]);
+        let scores = Array::zeros([1, 2, 8], mlx::Dtype::Float32)?;
+        let map = Array::try_from((&[0, 1][..], [2, 1]))?;
+        rest.push(crate::models::flash_core::index_scores::remap_on(
+            &scores, &map, 6, t,
+        )?);
+        rest.push(crate::models::flash_core::index_scores::remap_on(
+            &Array::zeros([1, 8, 8], mlx::Dtype::Float32)?,
+            &Array::zeros([8, 1], mlx::Dtype::Int32)?,
+            6,
+            t,
+        )?);
+        rest.extend(self.prewarm_block_pooling_on(t)?);
+        Ok(rest)
+    }
+
     /// Shared windows of every row count, each followed by a window that
     /// replays the kept rows. Requests attend on their own, with the kernels
     /// of their own windows, so one context is enough.
@@ -307,11 +466,7 @@ impl DFlash2Target for Qwen4TextModel {
         if self.dflash2_shared_window_rows() > 0 {
             self.prewarm_shared_windows(&captures, t)?;
         }
-        // A prompt's length picks among MLX's product and sort kernels: one
-        // per row count up to eight, as a turn after a cached prefix has, and
-        // each built once more for a row count that divides its blocks, as a
-        // long prompt's whole chunks do.
-        for length in [2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 64, 84, 200, 700, 704, 1024] {
+        for length in PREWARM_PROMPT_LENGTHS {
             let mut cache = self.make_cache(1, 4096, mlx::Dtype::Bfloat16)?;
             let out = self.dflash2_forward_target_on(
                 &tokens(length)?,
@@ -323,152 +478,7 @@ impl DFlash2Target for Qwen4TextModel {
             )?;
             mlx::transforms::eval(&[&out.hidden, &out.context_hidden])?;
         }
-        // Page selection specializes on the context's size class, and the
-        // acceptance on the window: build the rest here, not in a request.
-        let mut rest = Vec::new();
-        for blocks in [1024, 2048, 4096, 8192, 8200] {
-            // MLX builds a kernel once more for an input of eight elements
-            // or more, as an eight-row window's starts are.
-            for rows in [2, 8, 16] {
-                let scores = Array::zeros([1, rows, blocks], mlx::Dtype::Float32)?;
-                let _window = (rows <= 8).then(|| self.qwen4_m5.window_scope());
-                let starts = if rows == 8 { rows } else { 1 };
-                let (pages, flags) = crate::models::flash_core::index_scores::select_blocks_on(
-                    &scores,
-                    None,
-                    blocks * 4 - rows,
-                    rows,
-                    4,
-                    512,
-                    &Array::try_from((
-                        vec![blocks * 4 - rows; starts as usize].as_slice(),
-                        [starts],
-                    ))?,
-                    t,
-                )?;
-                rest.push(pages);
-                rest.extend(flags);
-                // Past the radix selection a prompt chunk passes the peaks of
-                // its scores.
-                if blocks > 8192 {
-                    let peaks = Array::zeros([rows, (blocks + 31) / 32], mlx::Dtype::Uint32)?;
-                    let (pages, flags) = crate::models::flash_core::index_scores::select_blocks_on(
-                        &scores,
-                        Some(&peaks),
-                        blocks * 4 - rows,
-                        rows,
-                        4,
-                        512,
-                        &Array::try_from((
-                            vec![blocks * 4 - rows; starts as usize].as_slice(),
-                            [starts],
-                        ))?,
-                        t,
-                    )?;
-                    rest.push(pages);
-                    rest.extend(flags);
-                }
-            }
-        }
-        let first = Array::try_from((&[4096i32][..], [1]))?;
-        let pages = Array::zeros([1, 2, 512], mlx::Dtype::Int32)?;
-        rest.push(super::qwen4_m5_sdpa::page_flags_on(
-            &pages, &first, 2, 128, 4, 4098, t,
-        )?);
-        // The windows above attend a short history; a long one has its own
-        // kernels.
-        let zeros = |shape: &[i32]| Array::zeros(shape, mlx::Dtype::Bfloat16);
-        // Keys and values as the caches of this process hold them.
-        let rows = |count: i32| {
-            if self.packs_kv() {
-                let width = crate::models::flash_core::kv_pack::PACKED_ROW;
-                Array::zeros([1, 2, count, width], mlx::Dtype::Uint8)
-            } else {
-                zeros(&[1, 2, count, 256])
-            }
-        };
-        let long = (rows(8200)?, rows(8200)?);
-        let own = rows(2)?;
-        rest.push(super::qwen4_m5_sdpa::window_on(
-            &zeros(&[1, 16, 2, 256])?,
-            &zeros(&[1, 2, 16, 256])?,
-            &long,
-            None,
-            (&own, &own),
-            None,
-            &Array::zeros([2, 3, 32], mlx::Dtype::Uint32)?,
-            &window_tree::WindowTree::new(&[-1, 0])?,
-            8200,
-            t,
-        )?);
-        // A prompt chunk over a history past the radix selection sorts its
-        // pages.
-        let chunk = Array::zeros([1, 16, 512], mlx::Dtype::Uint32)?;
-        rest.push(mlx::ops::sort::sort_on(
-            &chunk.astype_on(mlx::Dtype::Int32, t)?,
-            -1,
-            t,
-        )?);
-        // Part of a packed history copied out of its reserve.
-        if self.packs_kv() {
-            // A window over a long history packs its rows without reading
-            // them back.
-            let fresh = zeros(&[1, 2, 2, 256])?;
-            let pair = crate::models::flash_core::kv_pack::pack_pair_on(&fresh, &fresh, false, t)?;
-            rest.extend([pair.packed.0, pair.packed.1]);
-            let reserve = rows(4)?;
-            let width = crate::models::flash_core::kv_pack::PACKED_ROW;
-            rest.push(mlx::ops::shape::contiguous_on(
-                &reserve.slice(&[0, 0, 0, 0][..], &[1, 2, 2, width][..])?,
-                false,
-                t,
-            )?);
-        }
-        // A write into a buffer something else still holds copies it whole.
-        let held = zeros(&[8])?;
-        rest.push(mlx::ops::indexing::slice_update_on(
-            &held,
-            &zeros(&[1])?,
-            &[0][..],
-            &[1][..],
-            &[1][..],
-            t,
-        )?);
-        // Each with the peaks of its scores and, for a layer whose frozen
-        // blocks are few, without: two, four and eight rows differ in which
-        // inputs have eight elements or more.
-        let peaks = Array::zeros([8, 258], mlx::Dtype::Uint32)?;
-        for with in [true, false] {
-            for (rows, extra) in [(2, 1), (4, 2), (8, 1)] {
-                let ends: Vec<i32> = (0..rows).map(|row| 32_801 - rows + row).collect();
-                rest.push(crate::models::flash_core::index_scores::window_pages_on(
-                    &Array::zeros([1, rows, 8200], mlx::Dtype::Float32)?,
-                    with.then_some((&peaks, 8200)),
-                    &ends,
-                    &Array::zeros([rows, extra], mlx::Dtype::Int32)?,
-                    8200,
-                    t,
-                )?);
-            }
-        }
-        let (scores, peaks) = crate::models::flash_core::index_scores::window_scores_on(
-            &Array::zeros([1, 4, 2, 128], mlx::Dtype::Bfloat16)?,
-            &Array::zeros([1, 1, 64, 128], mlx::Dtype::Bfloat16)?,
-            None,
-            t,
-        )?;
-        rest.extend([scores, peaks]);
-        let scores = Array::zeros([1, 2, 8], mlx::Dtype::Float32)?;
-        let map = Array::try_from((&[0, 1][..], [2, 1]))?;
-        rest.push(crate::models::flash_core::index_scores::remap_on(
-            &scores, &map, 6, t,
-        )?);
-        rest.push(crate::models::flash_core::index_scores::remap_on(
-            &Array::zeros([1, 8, 8], mlx::Dtype::Float32)?,
-            &Array::zeros([8, 1], mlx::Dtype::Int32)?,
-            6,
-            t,
-        )?);
+        let mut rest = self.prewarm_history_on(t)?;
         for width in 1..=7 {
             let (kept, anchor) = chain::resolve_on(&tokens(width)?, &tokens(width + 1)?, t)?;
             rest.extend([kept, anchor]);
@@ -485,7 +495,6 @@ impl DFlash2Target for Qwen4TextModel {
             rest.push(mlx::ops::indexing::take_on(&context, &path, 1, t)?);
             rest.extend([kept, anchor]);
         }
-        rest.extend(self.prewarm_block_pooling_on(t)?);
         mlx::transforms::eval(&rest.iter().collect::<Vec<_>>())?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -650,7 +659,16 @@ impl DFlash2Target for Qwen4TextModel {
         captures: &[usize],
         target: StreamOrDevice,
     ) -> Result<DFlash2TargetOutput> {
-        self.forward_shared_window_on(lanes, captures, target)
+        let output = self.forward_shared_window_on(lanes, captures, target)?;
+        let context_hidden = mlx::ops::shape::concatenate_on(
+            &output.captures.iter().collect::<Vec<_>>(),
+            -1,
+            target,
+        )?;
+        Ok(DFlash2TargetOutput {
+            hidden: output.hidden,
+            context_hidden,
+        })
     }
 
     fn dflash2_commit_tree_on(

@@ -330,6 +330,45 @@ impl DSparkDraft {
         })
     }
 
+    /// Before serving: a proposal of every length after every number of rows
+    /// a window commits, at the context lengths where attention changes its
+    /// kernel. Compiling one during a response holds up its text, and the
+    /// verify-width policy times that window.
+    pub fn prewarm<T: DFlash2Target>(
+        &self,
+        model: &T,
+        cache: &mut DFlash2DraftCache,
+    ) -> Result<()> {
+        // MLX splits the attention of a block over at least this many keys.
+        const SPLIT_KEYS: i32 = 128;
+        let started = std::time::Instant::now();
+        let t = StreamOrDevice::default();
+        let c = &self.config;
+        let anchor = Array::try_from((&[1000_u32][..], [1, 1]))?;
+        let dtype = model.dflash2_embed_on(&anchor, t)?.dtype();
+        let taps = c.hidden_size * c.target_layer_ids.len() as i32;
+        // Contexts to grow to: a short one, one whose next window reaches the
+        // split exactly, and a full window, which the local layers mask.
+        let split = SPLIT_KEYS - 2 * c.block_size;
+        for keys in [c.block_size, split, c.sliding_window_size] {
+            let fill = (keys - cache.position_signature()?.0).max(1);
+            for rows in [fill, c.block_size].into_iter().chain(1..c.block_size) {
+                let context = Array::zeros((1, rows, taps), dtype)?;
+                let count = rows.min(c.block_size - 1) as usize;
+                let mut block = self.begin(model, &anchor, &context, cache, count, t)?;
+                self.extend(model, &mut block, count, true, t)?;
+                let outputs: Vec<_> = block.tokens.iter().chain(&block.confidence).collect();
+                mlx::transforms::eval(&outputs)?;
+            }
+        }
+        mlx::clear_cache();
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Inkling DSpark drafter prewarmed"
+        );
+        Ok(())
+    }
+
     /// Proposals for `ids[1..]` after the anchor `ids[0]`, with the
     /// log-probability of each when `with_confidence`.
     pub fn propose<T: DFlash2Target>(

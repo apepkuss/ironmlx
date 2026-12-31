@@ -19,9 +19,14 @@ const ushort y = iron_lane_row(lane), column = iron_lane_col(lane);
 const bool shared = tile.expert == 256;
 const uint r0 = tile.route[y], r1 = tile.route[y + 8];
 const int64_t at = shared ? 0 : tile.expert;
-const IronRows sum = iron_expert<512, 32>(
-    act + r0 * 512, act + r1 * 512, (shared ? sw : w) + at * 131072 + tx * 2048,
-    (shared ? sp : p) + (at * 16384 + tx * 32) * 2, 2048, lane);
+IronRows sum;
+if (SHARED_BITS == 8 && shared)
+  sum = iron_expert<512, 32, 8>(act + r0 * 512, act + r1 * 512, sw + tx * 4096, sp + tx * 64, 2048,
+                                lane);
+else
+  sum = iron_expert<512, 32>(act + r0 * 512, act + r1 * 512,
+                             (shared ? sw : w) + at * 131072 + tx * 2048,
+                             (shared ? sp : p) + (at * 16384 + tx * 32) * 2, 2048, lane);
 for (ushort i = 0; i < 4; ++i)
   if (y + (i % 2) * 8u < rows)
     *reinterpret_cast<device bfloat4 *>(

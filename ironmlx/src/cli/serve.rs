@@ -1269,6 +1269,17 @@ where
         mtp_loader.loaded_tensor_bytes(),
     );
     load_timer.finish("draft_weights");
+    if model.mtp_startup_warmup() {
+        ironmlx_runtime::core::single_request::run_mtp_startup_warmup(
+            &model,
+            &mtp,
+            &tokenizer,
+            mtp_config.draft_tokens,
+            scheduler_config.prefill_chunk_size,
+            scheduler_config.b_max,
+        )?;
+        load_timer.finish("warmup");
+    }
 
     let model_id = single_model_id(args)?;
     let paged_prefix_cache = resolve_paged_prefix_cache_config(args, scheduler_config, &model_id)?;
@@ -2550,8 +2561,7 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             else {
                 anyhow::bail!("Qwen4 MoE load plan missing");
             };
-            let model = plan.build_model(&loader, args.resident_weights)?;
-            record_flash_residency(&args, model.weight_residency_report())?;
+            let mut model = plan.build_model(&loader, args.resident_weights)?;
             // Qwen4's retained weights were read and evaluated on the load
             // thread; only the deferred vision tower remains cold.
             let mut static_memory_estimate = StaticMemoryEstimate::from_allocated_weights(
@@ -2560,6 +2570,8 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
             );
             static_memory_estimate.allocated.vision = false;
             drop(loader);
+            model.finish_load()?;
+            record_flash_residency(&args, model.weight_residency_report())?;
             // Qwen4 pages its own history; the generic active-KV offload does not apply.
             let mut qwen4_args = args.clone();
             qwen4_args.active_kv_offload = false;
@@ -2628,6 +2640,9 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 let draft =
                     ironmlx_lm::models::DFlash2DraftModel::from_inkling_sidecar(&loader, &path)?;
                 drop(loader);
+                draft
+                    .prewarm_on(&model)
+                    .context("Inkling DSpark drafter prewarm")?;
                 let estimate = StaticMemoryEstimate::from_allocated_weights(
                     component_bytes
                         .text

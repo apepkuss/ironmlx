@@ -1,22 +1,22 @@
 //! Model-side speculative verification, sampling composition, and cache operations.
 use crate::core::cache::layer::{LayerCache, LayerCacheSnapshot};
 use crate::core::cache::MtpCache;
-use crate::core::sampler::{
-    draw_uniforms, prepare_target_tokens_with_uniforms_batch,
-    sample_target_tokens_with_uniforms_batch, CompactTopKRows, Sampler,
-};
 #[cfg(test)]
-use crate::core::sampler::{SamplingDistribution, SamplingTestExt};
+use crate::core::sampler::{draw_uniforms, SamplingDistribution, SamplingTestExt};
+use crate::core::sampler::{
+    sample_target_tokens_with_uniforms_batch, CompactTopKRows, Sampler, TokenDraws,
+};
 use crate::core::speculative_model::MtpSpeculativeModel;
 #[cfg(test)]
 use crate::core::{Loader, Model};
+use crate::models::dflash2::chain::{sample_window_on, WindowSampling};
 #[cfg(test)]
 use crate::nn::MtpStepOutput;
 use crate::Result;
 use anyhow::anyhow;
 #[cfg(test)]
 use mlx::Dtype;
-use mlx::{random, Array, StreamOrDevice};
+use mlx::{Array, StreamOrDevice};
 /// Outcome of comparing MTP draft tokens with the main model's verified tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeculativeResolution {
@@ -52,43 +52,9 @@ pub enum DraftTokenDistribution {
     Sampled(SamplingDistribution),
 }
 
-pub fn split_speculative_draft_prng(prng_state: &mut Array) -> Result<Array> {
-    anyhow::ensure!(
-        prng_state.size() == 2,
-        "speculative PRNG state must contain one two-word key, got shape {:?}",
-        prng_state.shape().as_slice()
-    );
-    let original_shape = prng_state.shape().as_slice().to_vec();
-    let flat = prng_state.reshape(&[2_i32][..])?;
-    let (next_decision_key, draft_key) = random::split(&flat)?;
-    *prng_state = next_decision_key.reshape(original_shape.as_slice())?;
-    Ok(draft_key)
-}
-
-pub fn sample_draft_logits_position(
-    logits: &Array,
-    _sampler: Sampler,
-    _history: &[u32],
-    _draft_prng: Option<&mut Array>,
-) -> Result<(u32, DraftTokenDistribution)> {
-    let dims = logits.shape();
-    let dims = dims.as_slice();
-    anyhow::ensure!(
-        dims.len() == 3 && dims[0] == 1 && dims[1] == 1,
-        "draft logits must be [1, 1, V], got {dims:?}"
-    );
-    let vocab = dims[2];
-    let row = logits.reshape((vocab,))?;
-    let token = mlx::ops::reduction::argmax(&row, -1, false)?.item::<u32>()?;
-    Ok((token, DraftTokenDistribution::Deterministic))
-}
-
-pub fn sample_draft_logits_position_with_uniform(
-    logits: &Array,
-    _sampler: Sampler,
-    _history: &[u32],
-    _uniform: f32,
-) -> Result<(u32, DraftTokenDistribution)> {
+/// The draft head's own pick. It draws nothing: the target alone samples, one
+/// uniform for each output position.
+pub fn sample_draft_logits_position(logits: &Array) -> Result<(u32, DraftTokenDistribution)> {
     let dims = logits.shape();
     let dims = dims.as_slice();
     anyhow::ensure!(
@@ -326,7 +292,9 @@ pub fn resolve_exact_deterministic_target_tokens(
 /// Sampling once from each target distribution `p` is equivalent to the
 /// standard accept/reject algorithm: a sampled draft token is accepted when
 /// the target sample matches it; otherwise that same target sample has the
-/// conditional residual distribution over all non-draft tokens.
+/// conditional residual distribution over all non-draft tokens. Position `i`
+/// samples with the uniform plain decoding would draw there, and `prng_state`
+/// is left after the tokens to append.
 pub fn resolve_exact_deterministic_target_logits(
     draft_tokens: &[u32],
     target_logits: &Array,
@@ -356,65 +324,123 @@ pub fn resolve_exact_deterministic_target_logits(
         .collect::<Vec<_>>();
     let history_refs = histories.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let sampler_refs = vec![&sampler; positions];
-    let uniforms = draw_uniforms(prng_state, positions)?;
-    let target_tokens =
-        sample_target_tokens_with_uniforms_batch(&sampler_refs, &rows, &history_refs, &uniforms)?;
-    resolve_exact_deterministic_target_tokens(draft_tokens, &target_tokens)
+    let draws = TokenDraws::peek(prng_state, positions)?;
+    let target_tokens = sample_target_tokens_with_uniforms_batch(
+        &sampler_refs,
+        &rows,
+        &history_refs,
+        draws.uniforms(),
+    )?;
+    let resolution = resolve_exact_deterministic_target_tokens(draft_tokens, &target_tokens)?;
+    draws.commit(prng_state, resolution.tokens_to_append.len())?;
+    Ok(resolution)
 }
 
-/// [`resolve_exact_deterministic_target_logits`] for a sampler that reads no
-/// token history, with nothing read back before the verification: the
-/// window's input `[1, positions]` (the committed token, then the draft) and
-/// the `positions` uniforms may still be on the device. The target's
-/// candidates, the uniforms, the input and `also` are evaluated together, so
-/// the window waits for the device once. Returns the draft with the
-/// resolution.
-pub fn resolve_exact_deterministic_device_draft(
-    verify_input: &Array,
-    target_logits: &Array,
+/// A sampled window whose draft and uniforms may still be on the device:
+/// resolves it under a sampler that reads no token history, with nothing
+/// read back before the verification.
+pub struct DeviceDraftWindow {
+    verify_input: Array,
+    rows: Array,
+    uniforms: Array,
     sampler: Sampler,
-    uniforms: &Array,
-    also: &[&Array],
-) -> Result<(Vec<u32>, SpeculativeResolution)> {
-    anyhow::ensure!(
-        sampler.temperature > 0.0 && !sampler.requires_sampling_history(),
-        "a device draft resolves only under a sampler that reads no token history"
-    );
-    let shape = target_logits.shape();
-    let dims = shape.as_slice();
-    anyhow::ensure!(
-        dims.len() == 3
-            && dims[0] == 1
-            && dims[1] > 0
-            && verify_input.size() == dims[1] as usize
-            && uniforms.size() == dims[1] as usize,
-        "device draft target logits must be [1, positions, V] for {} window tokens and {} uniforms, got {dims:?}",
-        verify_input.size(),
-        uniforms.size()
-    );
-    let positions = dims[1] as usize;
-    let rows = target_logits.reshape(&[dims[1], dims[2]][..])?;
-    let sampler_refs = vec![&sampler; positions];
-    let histories: Vec<&[u32]> = vec![&[]; positions];
-    let compact = CompactTopKRows::prepare(&sampler_refs, &rows, &histories)?;
-    let mut pending: Vec<&Array> = vec![uniforms, verify_input];
-    pending.extend(compact.as_ref().map(CompactTopKRows::payload));
-    pending.extend_from_slice(also);
-    mlx::transforms::eval(&pending)?;
-    let uniforms: Vec<f32> = uniforms.to_vec()?;
-    let settled = match &compact {
-        Some(compact) => compact.sample(&uniforms)?,
-        None => None,
-    };
-    let target_tokens = match settled {
-        Some(tokens) => tokens,
-        None => prepare_target_tokens_with_uniforms_batch(&sampler_refs, &rows, &histories)?
-            .sample(&uniforms)?,
-    };
-    let input: Vec<u32> = verify_input.to_vec()?;
-    let draft_tokens = input[1..].to_vec();
-    let resolution = resolve_exact_deterministic_target_tokens(&draft_tokens, &target_tokens)?;
-    Ok((draft_tokens, resolution))
+    /// The target's tokens picked on the device, and which of them are
+    /// certain.
+    picked: Option<(Array, Array)>,
+    compact: Option<CompactTopKRows>,
+}
+
+impl DeviceDraftWindow {
+    /// `verify_input` is the window's `[1, positions]` input (the committed
+    /// token, then the draft); `uniforms` holds one draw for each position.
+    pub fn prepare(
+        verify_input: &Array,
+        target_logits: &Array,
+        sampler: Sampler,
+        uniforms: &Array,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            sampler.temperature > 0.0 && !sampler.requires_sampling_history(),
+            "a device draft resolves only under a sampler that reads no token history"
+        );
+        let shape = target_logits.shape();
+        let dims = shape.as_slice();
+        anyhow::ensure!(
+            dims.len() == 3
+                && dims[0] == 1
+                && dims[1] > 0
+                && verify_input.size() == dims[1] as usize
+                && uniforms.size() == dims[1] as usize,
+            "device draft target logits must be [1, positions, V] for {} window tokens and {} uniforms, got {dims:?}",
+            verify_input.size(),
+            uniforms.size()
+        );
+        let positions = dims[1] as usize;
+        let rows = target_logits.reshape(&[dims[1], dims[2]][..])?;
+        let picked = sample_window_on(
+            &rows,
+            uniforms,
+            WindowSampling {
+                temperature: sampler.temperature,
+                top_k: sampler.top_k.unwrap_or(0),
+                top_p: sampler.top_p.unwrap_or(1.0),
+                min_p: sampler.min_p.unwrap_or(0.0),
+            },
+            StreamOrDevice::default(),
+        )?;
+        let compact = if picked.is_some() {
+            None
+        } else {
+            CompactTopKRows::prepare(&vec![&sampler; positions], &rows, &vec![&[][..]; positions])?
+        };
+        Ok(Self {
+            verify_input: verify_input.clone(),
+            rows,
+            uniforms: uniforms.clone(),
+            sampler,
+            picked,
+            compact,
+        })
+    }
+
+    /// What [`Self::resolve`] reads: the target's tokens or candidates, the
+    /// uniforms and the input.
+    pub fn pending(&self) -> Vec<&Array> {
+        let mut pending = vec![&self.uniforms, &self.verify_input];
+        if let Some((tokens, certain)) = &self.picked {
+            pending.extend([tokens, certain]);
+        }
+        pending.extend(self.compact.as_ref().map(CompactTopKRows::payload));
+        pending
+    }
+
+    /// The draft with its resolution. The window waits for the device once.
+    pub fn resolve(self) -> Result<(Vec<u32>, SpeculativeResolution)> {
+        mlx::transforms::eval(&self.pending())?;
+        let settled = match (&self.picked, &self.compact) {
+            (Some((tokens, certain)), _) if !certain.to_vec::<u32>()?.contains(&0) => {
+                Some(tokens.to_vec::<u32>()?)
+            }
+            (None, Some(compact)) => compact.sample(&self.uniforms.to_vec::<f32>()?)?,
+            _ => None,
+        };
+        let target_tokens = match settled {
+            Some(tokens) => tokens,
+            None => {
+                let positions = self.uniforms.size();
+                sample_target_tokens_with_uniforms_batch(
+                    &vec![&self.sampler; positions],
+                    &self.rows,
+                    &vec![&[][..]; positions],
+                    &self.uniforms.to_vec::<f32>()?,
+                )?
+            }
+        };
+        let input: Vec<u32> = self.verify_input.to_vec()?;
+        let draft_tokens = input[1..].to_vec();
+        let resolution = resolve_exact_deterministic_target_tokens(&draft_tokens, &target_tokens)?;
+        Ok((draft_tokens, resolution))
+    }
 }
 
 #[cfg(test)]
@@ -1335,14 +1361,27 @@ mod tests {
     #[test]
     #[serial_test::serial(mlx_metal)]
     fn device_draft_resolves_as_the_host_draft_does() {
-        for vocab in [65_536_usize, 1_000] {
+        // BF16 rows are picked on the device, unless ties at the top-k cutoff
+        // send them back to the host.
+        for (vocab, dtype, leaders) in [
+            (65_536_usize, Dtype::Float32, 0),
+            (1_000, Dtype::Float32, 0),
+            (65_536, Dtype::Bfloat16, 0),
+            (65_536, Dtype::Bfloat16, 40),
+        ] {
             let positions = 3_usize;
-            let values: Vec<f32> = (0..positions * vocab)
+            let mut values: Vec<f32> = (0..positions * vocab)
                 .map(|i| ((i * 2_654_435_761) % 4_093) as f32 / 4_093.0 * 6.0 - 3.0)
                 .collect();
+            for (position, row) in values.chunks_mut(vocab).enumerate() {
+                for leader in 0..leaders {
+                    row[(leader * 1_571 + position * 97) % vocab] = 7.5 - 0.0625 * leader as f32;
+                }
+            }
             let logits: Array = (&values[..], &[1_i32, positions as i32, vocab as i32][..])
                 .try_into()
                 .unwrap();
+            let logits = logits.astype(dtype).unwrap();
             let sampler = Sampler::greedy()
                 .with_temperature(0.9)
                 .with_top_k(20)
@@ -1372,19 +1411,18 @@ mod tests {
                 .unwrap();
 
                 let mut device_prng = key.clone();
-                let uniforms =
-                    ironmlx_core::sampler::prepare_uniforms(&mut device_prng, positions).unwrap();
+                let draws = TokenDraws::peek(&device_prng, positions).unwrap();
+                let uniforms = draws.array().unwrap();
                 let input: Array = (&[7_u32, draft[0], draft[1]][..], &[1_i32, 3][..])
                     .try_into()
                     .unwrap();
-                let (read, device) = resolve_exact_deterministic_device_draft(
-                    &input,
-                    &logits,
-                    sampler,
-                    &uniforms,
-                    &[&device_prng],
-                )
-                .unwrap();
+                let (read, device) =
+                    DeviceDraftWindow::prepare(&input, &logits, sampler, &uniforms)
+                        .and_then(DeviceDraftWindow::resolve)
+                        .unwrap();
+                draws
+                    .commit(&mut device_prng, device.tokens_to_append.len())
+                    .unwrap();
                 assert_eq!(read, draft);
                 assert_eq!(device.accepted_draft_len, host.accepted_draft_len);
                 assert_eq!(device.tokens_to_append, host.tokens_to_append);
@@ -1398,29 +1436,74 @@ mod tests {
         }
     }
 
+    /// Text under a seed is the same decoded one token at a time and in
+    /// windows of any widths, whatever they propose.
     #[test]
-    fn speculative_prng_split_is_reproducible_independent_and_shape_preserving() {
-        for shape in [&[2_i32][..], &[1_i32, 2_i32][..]] {
-            let mut decision_a = mlx::random::key(47).unwrap().reshape(shape).unwrap();
-            let mut decision_b = mlx::random::key(47).unwrap().reshape(shape).unwrap();
-
-            let draft_a = split_speculative_draft_prng(&mut decision_a).unwrap();
-            let draft_b = split_speculative_draft_prng(&mut decision_b).unwrap();
-
-            assert_eq!(decision_a.shape().as_slice(), shape);
-            assert_eq!(decision_b.shape().as_slice(), shape);
-            assert_eq!(
-                decision_a.to_vec::<u32>().unwrap(),
-                decision_b.to_vec::<u32>().unwrap()
-            );
-            assert_eq!(
-                draft_a.to_vec::<u32>().unwrap(),
-                draft_b.to_vec::<u32>().unwrap()
-            );
-            assert_ne!(
-                decision_a.to_vec::<u32>().unwrap(),
-                draft_a.to_vec::<u32>().unwrap()
-            );
+    #[serial_test::serial(mlx_metal)]
+    fn windows_sample_the_text_of_single_tokens() {
+        const TOKENS: usize = 48;
+        const VOCAB: usize = 64;
+        let values: Vec<f32> = (0..(TOKENS + 4) * VOCAB)
+            .map(|i| ((i * 2_654_435_761) % 4_093) as f32 / 4_093.0 * 4.0)
+            .collect();
+        let rows = |from: usize, count: usize| -> Array {
+            (
+                &values[from * VOCAB..(from + count) * VOCAB],
+                &[1_i32, count as i32, VOCAB as i32][..],
+            )
+                .try_into()
+                .unwrap()
+        };
+        for sampler in [
+            Sampler::greedy().with_temperature(0.9),
+            Sampler::greedy()
+                .with_temperature(0.9)
+                .with_top_k(20)
+                .with_top_p(0.95),
+        ] {
+            for seed in 0..4_u64 {
+                let mut prng = mlx::random::key(seed).unwrap();
+                let single: Vec<u32> = (0..TOKENS)
+                    .map(|at| {
+                        let row = rows(at, 1).reshape(&[VOCAB as i32][..]).unwrap();
+                        sampler.sample(&row, &[], &mut prng).unwrap()
+                    })
+                    .collect();
+                for widest in 0..4_usize {
+                    let mut prng = mlx::random::key(seed).unwrap();
+                    let mut text = Vec::new();
+                    let mut window = 0;
+                    while text.len() < TOKENS {
+                        // Proposals of every length, right up to some row.
+                        let drafts = if widest == 0 {
+                            0
+                        } else {
+                            window % (widest + 1)
+                        };
+                        let draft: Vec<u32> = (0..drafts)
+                            .map(|row| {
+                                let token = single.get(text.len() + row).copied().unwrap_or(0);
+                                if (window * 7 + row) % 5 == 4 {
+                                    (token + 1) % VOCAB as u32
+                                } else {
+                                    token
+                                }
+                            })
+                            .collect();
+                        let resolution = resolve_exact_deterministic_target_logits(
+                            &draft,
+                            &rows(text.len(), drafts + 1),
+                            sampler,
+                            &[],
+                            &mut prng,
+                        )
+                        .unwrap();
+                        text.extend(resolution.tokens_to_append);
+                        window += 1;
+                    }
+                    assert_eq!(text[..TOKENS], single, "seed {seed} widest {widest}");
+                }
+            }
         }
     }
 

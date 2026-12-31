@@ -11,14 +11,12 @@ use crate::core::generation_types::{GenerateEvent, GenerateRequest};
 use crate::core::scheduler::paged_prefix_fingerprint_for_request;
 use crate::core::speculative::{
     add_elapsed_us, elapsed_us_since, resolve_exact_deterministic_target_logits,
-    sample_draft_logits_position, sample_draft_logits_position_with_uniform,
-    sample_logits_positions, slice_hidden_position, split_speculative_draft_prng,
+    sample_draft_logits_position, sample_logits_positions, slice_hidden_position,
     trim_full_layer_cache_rows_to_accepted_prefix, verify_input, DraftTokenDistribution,
     Gemma4DrafterPolicyState, MtpDraftPolicyKvState, MtpDraftPolicyWindow, MtpSpeculativeConfig,
     MtpSpeculativeStats,
 };
 use crate::Result;
-use ironmlx_core::sampler::draw_uniforms;
 use ironmlx_lm::core::model::Model;
 use ironmlx_lm::core::speculative_ops::resolve_speculative_tokens;
 use ironmlx_lm::core::vision::DenseVlMethods;
@@ -1225,19 +1223,12 @@ impl<'m> Gemma4DrafterGenerationStream<'m> {
     ) -> Result<(Vec<u32>, Vec<DraftTokenDistribution>)> {
         let mut draft_tokens = Vec::with_capacity(draft_budget);
         let mut draft_distributions = Vec::with_capacity(draft_budget);
-        let mut draft_history = self.history.clone();
         let mut input_hidden = self.last_hidden.clone();
         let mut input_token = current_token;
         let kv_valid_len = (self.history.len() - 1) as i32;
         let draft_position = draft_position_for_shared_kv(kv_valid_len);
-        let draft_uniforms = if self.request.sampler.temperature <= 0.0 {
-            vec![0.0; draft_budget]
-        } else {
-            let mut draft_prng = split_speculative_draft_prng(&mut self.prng_state)?;
-            draw_uniforms(&mut draft_prng, draft_budget)?
-        };
 
-        for &draft_uniform in draft_uniforms.iter().take(draft_budget) {
+        for _ in 0..draft_budget {
             let token_arr: Array = (&[input_token][..], &[1_i32, 1_i32][..]).try_into()?;
             let token_embed = self.model.embed_on(&token_arr, ())?;
             let inputs_embeds =
@@ -1252,25 +1243,10 @@ impl<'m> Gemma4DrafterGenerationStream<'m> {
             )?;
             add_elapsed_us(&mut self.stats.draft_forward_us, draft_forward_start);
             let sampling_start = Instant::now();
-            let (next_token, distribution) = if self.request.sampler.temperature <= 0.0 {
-                sample_draft_logits_position(
-                    &output.logits,
-                    self.request.sampler,
-                    &draft_history,
-                    None,
-                )?
-            } else {
-                sample_draft_logits_position_with_uniform(
-                    &output.logits,
-                    self.request.sampler,
-                    &draft_history,
-                    draft_uniform,
-                )?
-            };
+            let (next_token, distribution) = sample_draft_logits_position(&output.logits)?;
             add_elapsed_us(&mut self.stats.sampling_us, sampling_start);
             draft_tokens.push(next_token);
             draft_distributions.push(distribution);
-            draft_history.push(next_token);
             input_hidden = output.hidden_states;
             input_token = next_token;
         }

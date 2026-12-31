@@ -164,8 +164,7 @@ use crate::core::speculative::{
     layer_cache_supports_accepted_prefix_trim, resolve_exact_deterministic_target_logits,
     resolve_exact_deterministic_target_tokens, resolve_greedy_verified_hidden_until_mismatch,
     restore_layer_cache, rollback_main_cache_to_accepted_prefix, sample_draft_logits_position,
-    sample_draft_logits_position_with_uniform, sample_logits_positions, slice_hidden_position,
-    slice_position_ids_prefix, split_speculative_draft_prng,
+    sample_logits_positions, slice_hidden_position, slice_position_ids_prefix,
     trim_full_layer_cache_rows_to_accepted_prefix, verify_input, zero_hidden_like_position,
     DraftTokenDistribution, Gemma4DrafterPolicyState, MainCacheRollbackInput,
     MtpDraftPolicyKvState, MtpDraftPolicyWindow, MtpSpeculativeConfig, MtpSpeculativeStats,
@@ -178,9 +177,9 @@ use crate::core::vl_prefix::{
 };
 use ironmlx_lm::core::cache::active_payload::ActiveKvEntryChunkReader;
 use ironmlx_lm::core::model::Model;
-use ironmlx_lm::core::speculative_model::{DraftSampling, MtpSpeculativeModel};
+use ironmlx_lm::core::speculative_model::{DraftSampling, MtpSharedWindow, MtpSpeculativeModel};
 use ironmlx_lm::core::speculative_ops::{
-    resolve_exact_deterministic_device_draft, resolve_speculative_tokens, SpeculativeResolution,
+    resolve_speculative_tokens, DeviceDraftWindow, SpeculativeResolution,
 };
 use {
     crate::core::cache::export_segmented_prefix_for_row,
@@ -210,8 +209,7 @@ use {
 };
 use {
     ironmlx_core::sampler::sample_target_tokens_with_uniforms_batch,
-    ironmlx_core::sampler::Sampler,
-    ironmlx_core::sampler::{draw_uniforms, prepare_uniforms},
+    ironmlx_core::sampler::Sampler, ironmlx_core::sampler::TokenDraws,
 };
 use {
     ironmlx_lm::core::cache::layer::enable_paged_hot_cold_tiering_caches,
@@ -267,9 +265,13 @@ struct MtpDeferredTailCommit {
     position_ids: Array,
 }
 
+/// The first proposal of a window not open yet, submitted as soon as the one
+/// before it settled.
 struct PreparedMtpProposal {
     history_len: usize,
     input: u32,
+    /// Of a sampled proposal: the generator state its window starts from.
+    prng: Option<Vec<u32>>,
     hidden: Array,
     token: Array,
     cache: MtpCacheSnapshot,
@@ -321,26 +323,32 @@ struct MtpBatchedFillContext {
 /// verification will draw, and its token history when a penalty reads it.
 struct CoupledDraft {
     sampler: Sampler,
-    /// Not evaluated until something reads them: a draft sampled on the
-    /// device takes them there, and the verification that draws the same
-    /// count reads them with its own result.
+    draws: TokenDraws,
+    /// `draws`' uniforms, for what samples on the device.
     uniforms: Array,
-    /// The generator state after drawing `uniforms`.
-    advanced: Array,
-    host: Option<Vec<f32>>,
     history: Vec<u32>,
 }
 
 impl CoupledDraft {
-    /// The uniform of draft position `offset` on the host, for a draft that
-    /// is sampled there.
-    fn host_uniform(&mut self, offset: usize) -> Result<f32> {
-        if self.host.is_none() {
-            self.host = Some(self.uniforms.to_vec()?);
-        }
-        self.host
-            .as_deref()
-            .and_then(|uniforms| uniforms.get(offset).copied())
+    /// The uniforms a window of `drafts` proposals draws from the generator
+    /// at `prng`, which stays where it is.
+    fn peek(sampler: Sampler, prng: &Array, drafts: usize, history: Vec<u32>) -> Result<Self> {
+        let draws = TokenDraws::peek(prng, drafts + 1)?;
+        Ok(Self {
+            sampler,
+            uniforms: draws.array()?,
+            draws,
+            history,
+        })
+    }
+
+    /// The uniform of draft position `offset`, for a draft that is sampled on
+    /// the host.
+    fn host_uniform(&self, offset: usize) -> Result<f32> {
+        self.draws
+            .uniforms()
+            .get(offset)
+            .copied()
             .ok_or_else(|| anyhow!("coupled draft has no uniform for position {offset}"))
     }
 }
@@ -372,6 +380,68 @@ struct MtpSingleWindowState<'a> {
     stats: &'a mut MtpSpeculativeStats,
     row: &'a mut SchedulerMtpRowState,
     observations: Option<&'a mut Vec<CanonicalMtpWindowObservation>>,
+}
+
+/// One request's window between its draft and the end of its verification.
+struct OpenMtpWindow {
+    row_idx: usize,
+    sampler: Sampler,
+    constrained: bool,
+    stop_token_ids: Vec<u32>,
+    history: Vec<u32>,
+    current_token: u32,
+    remaining: usize,
+    started: Instant,
+    /// What drafting and the verify forward added to the statistics.
+    opened: MtpSpeculativeStats,
+    kv_state: MtpDraftPolicyKvState,
+    draft_budget: usize,
+    maintain_mtp_cache: bool,
+    compact_prng: Array,
+    coupled: Option<CoupledDraft>,
+    /// `[1, tokens]`: the committed token, then the draft.
+    verify_arr: Array,
+    verify_start_pos: i32,
+    rope_delta: i32,
+    verify_pos_ids: Array,
+    pre_window_hidden: Array,
+    mtp_cache_snapshot: MtpCacheSnapshot,
+    base_snapshot: Option<Vec<ironmlx_lm::core::cache::layer::LayerCacheSnapshot>>,
+    mask_worker: Option<MtpMaskWorker>,
+}
+
+/// The target's masks for a window, the draft they belong to, and the time
+/// they took.
+type MtpMaskWorker = std::thread::JoinHandle<(
+    Result<Vec<ironmlx_lm::core::constrained::SimpleVob>>,
+    Vec<u32>,
+    std::time::Duration,
+)>;
+
+/// What the target picks for a window, not read back yet.
+enum MtpWindowTargets {
+    /// `[1, tokens]` winners of the unmasked logits.
+    Greedy(Array),
+    /// With the draws its rows sample with.
+    Sampled(DeviceDraftWindow, TokenDraws),
+}
+
+impl MtpWindowTargets {
+    fn pending(&self) -> Vec<&Array> {
+        match self {
+            Self::Greedy(ids) => vec![ids],
+            Self::Sampled(window, _) => window.pending(),
+        }
+    }
+}
+
+/// Read a window's draft from its verify input `[1, tokens]`.
+fn read_window_draft(verify_input: &Array, stats: &mut MtpSpeculativeStats) -> Result<Vec<u32>> {
+    let start = Instant::now();
+    let input: Vec<u32> = verify_input.to_vec()?;
+    stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
+    add_elapsed_us(&mut stats.draft_host_sync_us, start);
+    Ok(input[1..].to_vec())
 }
 
 fn reborrow_mtp_window_observations<'a>(
@@ -9482,6 +9552,10 @@ impl<M: Model> Scheduler<M> {
     where
         M: MtpSpeculativeModel,
     {
+        if model.mtp_shared_window_rows() > 0 {
+            // Each window has the arithmetic of its own pass.
+            return 1;
+        }
         let samplers = rows
             .iter()
             .filter_map(|&row| self.slots[row].as_ref())
@@ -12171,12 +12245,17 @@ impl<M: Model> Scheduler<M> {
                         position_history
                     }));
                     let key_start = ctx_idx * 2;
-                    let mut row_prng: Array =
+                    let row_prng: Array =
                         (&compact_prng_host[key_start..key_start + 2], &[2_i32][..]).try_into()?;
-                    compact_uniforms.extend(draw_uniforms(&mut row_prng, verify_len as usize)?);
-                    let updated_key: Vec<u32> = row_prng.to_vec()?;
-                    compact_prng_host[key_start..key_start + 2].copy_from_slice(&updated_key);
-                    compact_ranges.push((ctx_idx, token_start, verify_len as usize));
+                    let draws = TokenDraws::peek(&row_prng, verify_len as usize)?;
+                    compact_uniforms.extend_from_slice(draws.uniforms());
+                    compact_ranges.push((
+                        ctx_idx,
+                        token_start,
+                        verify_len as usize,
+                        row_prng,
+                        draws,
+                    ));
                     compact_logits_rows.push(row_logits.reshape(&[verify_len, vocab][..])?);
                 }
                 if !compact_logits_rows.is_empty() {
@@ -12192,12 +12271,16 @@ impl<M: Model> Scheduler<M> {
                         &compact_history_refs,
                         &compact_uniforms,
                     )?;
-                    for &(ctx_idx, token_start, verify_len) in &compact_ranges {
+                    for (ctx_idx, token_start, verify_len, mut row_prng, draws) in compact_ranges {
                         let ctx = &contexts[ctx_idx];
-                        resolutions[ctx_idx] = Some(resolve_exact_deterministic_target_tokens(
+                        let resolution = resolve_exact_deterministic_target_tokens(
                             &ctx.draft_tokens,
                             &target_tokens[token_start..token_start + verify_len],
-                        )?);
+                        )?;
+                        draws.commit(&mut row_prng, resolution.tokens_to_append.len())?;
+                        compact_prng_host[ctx_idx * 2..][..2]
+                            .copy_from_slice(&row_prng.to_vec::<u32>()?);
+                        resolutions[ctx_idx] = Some(resolution);
                     }
                 }
                 stats.verify_accept_host_sync_count =
@@ -14598,7 +14681,10 @@ impl<M: Model> Scheduler<M> {
             Phase::Decoding
         };
         let draft_policy = QwenMtpDraftPolicyState::new(cfg.max_draft_tokens)
-            .with_parallel_verifier(self.b_max == 1 && model.has_parallel_mtp_verifier());
+            .with_parallel_verifier(
+                model.has_parallel_mtp_verifier()
+                    && (self.b_max == 1 || model.mtp_shared_window_rows() > 0),
+            );
         self.mtp_state = Some(SchedulerMtpState {
             cfg,
             rows: HashMap::from([(
@@ -15165,6 +15251,33 @@ impl<M: Model> Scheduler<M> {
         Ok(events)
     }
 
+    /// One decode step of a lone request whose window drafts nothing: the
+    /// cost of ordinary decode. The drafter's cache keeps up, so any later
+    /// step can draft again, and the draft policy does not count the window.
+    pub(crate) fn step_mtp_undrafted(
+        &mut self,
+        model: &M,
+        mtp: &M::MtpHead,
+    ) -> Result<Vec<StepEvent>>
+    where
+        M: MtpSpeculativeModel,
+    {
+        anyhow::ensure!(
+            self.active_count() == 1,
+            "step_mtp_undrafted requires a lone request"
+        );
+        let state = self
+            .mtp_state
+            .as_mut()
+            .ok_or_else(|| anyhow!("step_mtp_undrafted: MTP state absent"))?;
+        let max_draft_tokens = std::mem::take(&mut state.cfg.max_draft_tokens);
+        let events = self.step_mtp_batch_without_postfill(model, mtp);
+        if let Some(state) = self.mtp_state.as_mut() {
+            state.cfg.max_draft_tokens = max_draft_tokens;
+        }
+        events
+    }
+
     pub fn mtp_at_batch_window_boundary(&self) -> bool {
         self.mtp_state.as_ref().is_some_and(|state| {
             state.rows.iter().all(|(&row_idx, row)| {
@@ -15445,13 +15558,45 @@ impl<M: Model> Scheduler<M> {
         Ok(cache)
     }
 
+    /// Only the row caches take in a deferred tail, which a window shared
+    /// with a long context also leaves for a short one.
     fn should_use_row_cache_mtp_draft(contexts: &[MtpBatchedFillContext]) -> bool {
-        contexts
-            .iter()
-            .map(|ctx| ctx.verify_start_pos)
-            .max()
-            .unwrap_or(0)
-            >= MTP_BATCH_DRAFT_ROW_CACHE_MIN_OFFSET
+        contexts.iter().any(|ctx| {
+            ctx.verify_start_pos >= MTP_BATCH_DRAFT_ROW_CACHE_MIN_OFFSET
+                || ctx.deferred_tail_commit.is_some()
+        })
+    }
+
+    /// Writes the accepted token a batched window left out of the drafter
+    /// cache, before a window of the request's own drafts from it.
+    fn commit_deferred_mtp_tail(
+        model: &M,
+        mtp: &M::MtpHead,
+        stats: &mut MtpSpeculativeStats,
+        row_state: &mut SchedulerMtpRowState,
+    ) -> Result<()>
+    where
+        M: MtpSpeculativeModel,
+    {
+        let Some(tail) = row_state.deferred_tail_commit.take() else {
+            return Ok(());
+        };
+        // Its cache was taken without the tail.
+        row_state.prepared_first = None;
+        let commit_start = Instant::now();
+        let token: Array = (&[tail.token][..], &[1_i32, 1_i32][..]).try_into()?;
+        let hidden = model.mtp_forward_hidden_on(
+            mtp,
+            &tail.prev_hidden,
+            &token,
+            &tail.position_ids,
+            None,
+            Some(&mut row_state.mtp_cache),
+            mlx::StreamOrDevice::default(),
+        )?;
+        mlx::transforms::eval(&[&hidden])?;
+        add_mtp_decode_cache_commit_us(stats, commit_start);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -15594,6 +15739,20 @@ impl<M: Model> Scheduler<M> {
     {
         if rows_to_fill.is_empty() {
             return Ok(());
+        }
+        if model.mtp_shared_window_rows() > 0 {
+            return self.fill_mtp_windows_shared(
+                rows_to_fill,
+                MtpSingleWindowConfig {
+                    speculative: cfg,
+                    projection,
+                },
+                stats,
+                row_states,
+                model,
+                mtp,
+                observations,
+            );
         }
         // The batched verifier below resolves greedy tokens. A sampling
         // request must instead verify against its own target distribution,
@@ -16826,13 +16985,78 @@ impl<M: Model> Scheduler<M> {
         let MtpSingleWindowState {
             cache,
             stats,
-            row: row_state,
+            row,
             observations,
         } = state;
+        let Some(mut open) =
+            self.open_mtp_window(row_idx, window, model, mtp, cache, stats, row)?
+        else {
+            return Ok(());
+        };
+        let before = stats.clone();
+        let verify_forward_start = Instant::now();
+        // A zero-draft window is an ordinary single-token target decode. Do
+        // not force it through the exact speculative QMM path; there is no
+        // drafted position whose result needs cross-shape verification.
+        let _verify_qmm = (open.draft_budget > 0).then(ironmlx_lm::nn::verify_qmm_scope);
+        let verified_hidden = model.forward_text_hidden(
+            &open.verify_arr,
+            &open.verify_pos_ids,
+            None,
+            None,
+            Some(cache),
+            mlx::StreamOrDevice::default(),
+        )?;
+        add_elapsed_us(&mut stats.verify_forward_us, verify_forward_start);
+        let targets = self
+            .prepare_mtp_window_targets(
+                &mut [(&mut open, &verified_hidden)],
+                model,
+                mtp,
+                window.projection,
+                stats,
+            )?
+            .pop()
+            .flatten();
+        add_mtp_stats(&mut open.opened, stats.saturating_delta_since(&before));
+        self.close_mtp_window(
+            open,
+            targets,
+            &verified_hidden,
+            1,
+            window,
+            model,
+            mtp,
+            MtpSingleWindowState {
+                cache,
+                stats,
+                row,
+                observations,
+            },
+        )
+    }
+
+    /// Draft one request's next window and lay out its verification. `cache`
+    /// is the request's own single-row cache. `None` when the request has
+    /// every token it asked for.
+    #[allow(clippy::too_many_arguments)]
+    fn open_mtp_window(
+        &mut self,
+        row_idx: usize,
+        window: MtpSingleWindowConfig,
+        model: &M,
+        mtp: &M::MtpHead,
+        cache: &[LayerCache],
+        stats: &mut MtpSpeculativeStats,
+        row_state: &mut SchedulerMtpRowState,
+    ) -> Result<Option<OpenMtpWindow>>
+    where
+        M: MtpSpeculativeModel,
+    {
         let (prompt_ids, generated_tokens, max_new_tokens, sampler, stop_token_ids, constraint) = {
             let state = self.slots[row_idx]
                 .as_ref()
-                .ok_or_else(|| anyhow!("fill_mtp_window_single: row slot absent"))?;
+                .ok_or_else(|| anyhow!("open_mtp_window: row slot absent"))?;
             (
                 state.prompt_ids.clone(),
                 state.generated_tokens.clone(),
@@ -16845,23 +17069,22 @@ impl<M: Model> Scheduler<M> {
         let emitted = generated_tokens.len();
         let remaining = max_new_tokens.saturating_sub(emitted);
         if remaining == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let current_token = *generated_tokens
             .last()
-            .ok_or_else(|| anyhow!("fill_mtp_window_single: no current token"))?;
+            .ok_or_else(|| anyhow!("open_mtp_window: no current token"))?;
         let mut history = Vec::with_capacity(prompt_ids.len() + generated_tokens.len());
         history.extend_from_slice(&prompt_ids);
         history.extend_from_slice(&generated_tokens);
 
         let window_started = Instant::now();
         let stats_before_window = stats.clone();
-        let timing_before = stats.draft_cap_timing();
-        let context_tokens = history.len();
         let kv_state = MtpDraftPolicyKvState::from_runtime(
             self.paged_prefix_cache.is_some(),
             self.active_kv_config.enabled,
         );
+        Self::commit_deferred_mtp_tail(model, mtp, stats, row_state)?;
 
         let max_supported_draft_tokens = window.speculative.max_draft_tokens;
         let draft_budget = row_state
@@ -16869,28 +17092,38 @@ impl<M: Model> Scheduler<M> {
             .min(max_supported_draft_tokens)
             .min(remaining);
         let maintain_mtp_cache = row_state.draft_policy.should_maintain_mtp_cache();
-        let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
+        let compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
         // A sampling row drafts with the uniforms its verification draws
         // next: where the draft distribution is close to the target's, both
         // pick the same token. The target still samples every position from
         // its own distribution, so the output distribution does not change.
         // At zero temperature the target alone needs to apply penalties.
-        let mut coupled = if sampler.temperature <= 0.0 || draft_budget == 0 {
-            None
-        } else {
-            let mut peek = compact_prng.clone();
-            Some(CoupledDraft {
-                sampler,
-                uniforms: prepare_uniforms(&mut peek, draft_budget + 1)?,
-                advanced: peek,
-                host: None,
-                history: if sampler.requires_sampling_history() {
-                    history.clone()
-                } else {
-                    Vec::new()
-                },
+        let sampled = sampler.temperature > 0.0 && draft_budget > 0;
+        let mut prepared = row_state.prepared_first.take().filter(|p| {
+            draft_budget > 0
+                && p.input == current_token
+                && p.history_len == history.len()
+                && p.prng.is_some() == sampled
+        });
+        if let Some(prng) = prepared.as_ref().and_then(|p| p.prng.as_ref()) {
+            if *prng != compact_prng.to_vec::<u32>()? {
+                prepared = None;
+            }
+        }
+        let mut coupled = sampled
+            .then(|| {
+                CoupledDraft::peek(
+                    sampler,
+                    &compact_prng,
+                    draft_budget,
+                    if sampler.requires_sampling_history() {
+                        history.clone()
+                    } else {
+                        Vec::new()
+                    },
+                )
             })
-        };
+            .transpose()?;
         // A constrained row drafts unmasked: the draft only proposes, and
         // the target's masks are computed from its tokens during the verify
         // forward, so the grammar never stalls a draft step.
@@ -16904,6 +17137,7 @@ impl<M: Model> Scheduler<M> {
             history.len(),
             self.row_rope_delta(model, row_idx),
             coupled.as_mut(),
+            prepared,
         )?;
         let draft_budget = draft_result.tokens.len();
         let current: Array = (&[current_token][..], &[1_i32, 1_i32][..]).try_into()?;
@@ -16914,15 +17148,6 @@ impl<M: Model> Scheduler<M> {
             token_steps.push(&current);
             token_steps.extend(draft_result.tokens.iter());
             mlx::ops::shape::concatenate_on(&token_steps, 1, mlx::StreamOrDevice::default())?
-        };
-        let draft_arr = if sampler.is_pipelinable() && constraint.is_none() {
-            None
-        } else {
-            Some(mlx::ops::indexing::slice(
-                &verify_arr,
-                &[0_i32, 1_i32][..],
-                &[1_i32, i32::try_from(draft_budget + 1)?][..],
-            )?)
         };
         let mtp_cache_snapshot = draft_result.cache_snapshot;
         let verify_len = draft_budget + 1;
@@ -16946,15 +17171,10 @@ impl<M: Model> Scheduler<M> {
         // thread while this one builds and encodes the verify.
         let constrained_draft = match constraint.as_ref() {
             Some(constraint) => {
-                let draft_tokens: Vec<u32> = match draft_arr.as_ref() {
-                    Some(draft_arr) if draft_budget > 0 => {
-                        let sync_start = Instant::now();
-                        let tokens = draft_arr.to_vec()?;
-                        stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
-                        add_elapsed_us(&mut stats.draft_host_sync_us, sync_start);
-                        tokens
-                    }
-                    _ => Vec::new(),
+                let draft_tokens = if draft_budget > 0 {
+                    read_window_draft(&verify_arr, stats)?
+                } else {
+                    Vec::new()
                 };
                 let scratch = constraint.fork();
                 Some((scratch, draft_tokens))
@@ -16973,27 +17193,201 @@ impl<M: Model> Scheduler<M> {
             })
             .transpose()
             .context("spawn constrained MTP mask worker")?;
-        let verify_forward_start = Instant::now();
-        // A zero-draft window is an ordinary single-token target decode. Do
-        // not force it through the exact speculative QMM path; there is no
-        // drafted position whose result needs cross-shape verification.
-        let _verify_qmm = (draft_budget > 0).then(ironmlx_lm::nn::verify_qmm_scope);
-        let verified_hidden = {
-            model.forward_text_hidden(
-                &verify_arr,
-                &verify_pos_ids,
-                None,
-                None,
-                Some(cache),
-                mlx::StreamOrDevice::default(),
-            )?
+        Ok(Some(OpenMtpWindow {
+            row_idx,
+            sampler,
+            constrained: constraint.is_some(),
+            stop_token_ids,
+            history,
+            current_token,
+            remaining,
+            started: window_started,
+            opened: stats.saturating_delta_since(&stats_before_window),
+            kv_state,
+            draft_budget,
+            maintain_mtp_cache,
+            compact_prng,
+            coupled,
+            verify_arr,
+            verify_start_pos,
+            rope_delta,
+            verify_pos_ids,
+            pre_window_hidden,
+            mtp_cache_snapshot,
+            base_snapshot,
+            mask_worker,
+        }))
+    }
+
+    /// Lay out what the target picks for windows verified in one pass, each
+    /// with its rows' hidden states. `None` for a window whose picks depend on
+    /// a grammar mask or on the token history. The target's head runs once for
+    /// the greedy windows and once for the sampled ones.
+    fn prepare_mtp_window_targets(
+        &self,
+        windows: &mut [(&mut OpenMtpWindow, &Array)],
+        model: &M,
+        mtp: &M::MtpHead,
+        projection: MtpTargetProjection,
+        stats: &mut MtpSpeculativeStats,
+    ) -> Result<Vec<Option<MtpWindowTargets>>>
+    where
+        M: MtpSpeculativeModel,
+    {
+        let target = mlx::StreamOrDevice::default();
+        let greedy: Vec<bool> = windows
+            .iter()
+            .map(|(open, _)| open.sampler.is_pipelinable())
+            .collect();
+        let mut targets: Vec<Option<MtpWindowTargets>> = windows.iter().map(|_| None).collect();
+        for picks in [true, false] {
+            let members: Vec<usize> = (0..windows.len())
+                .filter(|&at| {
+                    let open = &windows[at].0;
+                    greedy[at] == picks
+                        && if picks {
+                            open.draft_budget > 0 || open.constrained
+                        } else {
+                            open.sampler.temperature > 0.0
+                                && !open.constrained
+                                && !open.sampler.requires_sampling_history()
+                        }
+                })
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let projection_start = Instant::now();
+            let hidden: Vec<&Array> = members.iter().map(|&at| windows[at].1).collect();
+            let joined;
+            let hidden = match hidden[..] {
+                [one] => one,
+                _ => {
+                    joined = mlx::ops::shape::concatenate_on(&hidden, 1, target)?;
+                    &joined
+                }
+            };
+            let projected = if picks {
+                model.mtp_verified_argmax_on(mtp, hidden, target)?
+            } else {
+                Some(project_mtp_target_hidden(
+                    model, hidden, projection, target,
+                )?)
+            };
+            let Some(projected) = projected else {
+                continue;
+            };
+            if !picks {
+                add_elapsed_us(&mut stats.projection_us, projection_start);
+            }
+            let mut start = 0;
+            for &at in &members {
+                let open = &mut *windows[at].0;
+                let rows = open.draft_budget as i32 + 1;
+                let own = if members.len() == 1 {
+                    projected.clone()
+                } else {
+                    let (mut from, mut to) = (
+                        vec![0; projected.ndim()],
+                        projected.shape().as_slice().to_vec(),
+                    );
+                    (from[1], to[1]) = (start, start + rows);
+                    projected.slice_on(from.as_slice(), to.as_slice(), target)?
+                };
+                start += rows;
+                targets[at] = Some(if picks {
+                    MtpWindowTargets::Greedy(own)
+                } else {
+                    Self::prepare_mtp_window_samples(open, &own, stats)?
+                });
+            }
+        }
+        Ok(targets)
+    }
+
+    /// The draws of a sampled window over its rows' `logits`.
+    fn prepare_mtp_window_samples(
+        open: &mut OpenMtpWindow,
+        logits: &Array,
+        stats: &mut MtpSpeculativeStats,
+    ) -> Result<MtpWindowTargets> {
+        let sampling_start = Instant::now();
+        let verify_len = open.draft_budget + 1;
+        let (draws, uniforms) = match open
+            .coupled
+            .take()
+            .filter(|coupled| coupled.uniforms.size() == verify_len)
+        {
+            // The draft peeked at exactly these draws.
+            Some(coupled) => (coupled.draws, coupled.uniforms),
+            None => {
+                let draws = TokenDraws::peek(&open.compact_prng, verify_len)?;
+                let uniforms = draws.array()?;
+                (draws, uniforms)
+            }
         };
-        add_elapsed_us(&mut stats.verify_forward_us, verify_forward_start);
+        let window = DeviceDraftWindow::prepare(&open.verify_arr, logits, open.sampler, &uniforms)?;
+        add_elapsed_us(&mut stats.sampling_us, sampling_start);
+        Ok(MtpWindowTargets::Sampled(window, draws))
+    }
+
+    /// Settle a window against its verified hidden states: commit what the
+    /// target accepts, and roll back the rest of the caches. `sharing` is the
+    /// number of windows its verification pass held.
+    #[allow(clippy::too_many_arguments)]
+    fn close_mtp_window(
+        &mut self,
+        open: OpenMtpWindow,
+        targets: Option<MtpWindowTargets>,
+        verified_hidden: &Array,
+        sharing: u64,
+        window: MtpSingleWindowConfig,
+        model: &M,
+        mtp: &M::MtpHead,
+        state: MtpSingleWindowState<'_>,
+    ) -> Result<()>
+    where
+        M: MtpSpeculativeModel,
+    {
+        let OpenMtpWindow {
+            row_idx,
+            sampler,
+            constrained,
+            stop_token_ids,
+            history,
+            current_token,
+            remaining,
+            started,
+            opened,
+            kv_state,
+            draft_budget,
+            maintain_mtp_cache,
+            mut compact_prng,
+            coupled: _,
+            verify_arr,
+            verify_start_pos,
+            rope_delta,
+            verify_pos_ids,
+            pre_window_hidden,
+            mtp_cache_snapshot,
+            base_snapshot,
+            mask_worker,
+        } = open;
+        let MtpSingleWindowState {
+            cache,
+            stats,
+            row: row_state,
+            observations,
+        } = state;
+        let stats_before = stats.clone();
+        let context_tokens = history.len();
+        let verify_len = draft_budget + 1;
+        let max_supported_draft_tokens = window.speculative.max_draft_tokens;
         // Target masks for every verified position, from the worker. The
         // verify is committed first so the GPU never waits on the grammar.
         let speculative_masks = match mask_worker {
             Some(worker) => {
-                mlx::transforms::async_eval(&[&verified_hidden])?;
+                mlx::transforms::async_eval(&[verified_hidden])?;
                 let (masks, draft_tokens, elapsed) = worker
                     .join()
                     .map_err(|_| anyhow!("constrained MTP mask worker panicked"))?;
@@ -17005,10 +17399,10 @@ impl<M: Model> Scheduler<M> {
             None => None,
         };
         let (draft_tokens, resolution) =
-            if draft_budget == 0 && sampler.is_pipelinable() && constraint.is_none() {
+            if draft_budget == 0 && sampler.is_pipelinable() && !constrained {
                 let resolution = resolve_greedy_verified_hidden_until_mismatch(
                     model,
-                    &verified_hidden,
+                    verified_hidden,
                     &[],
                     stats,
                     mlx::StreamOrDevice::default(),
@@ -17016,11 +17410,10 @@ impl<M: Model> Scheduler<M> {
                 (Vec::new(), resolution)
             } else if sampler.is_pipelinable() {
                 let projection_start = Instant::now();
-                let optimized = model.mtp_verified_argmax_on(
-                    mtp,
-                    &verified_hidden,
-                    mlx::StreamOrDevice::default(),
-                )?;
+                let optimized = match targets {
+                    Some(MtpWindowTargets::Greedy(ids)) => Some(ids),
+                    _ => None,
+                };
                 // Under a constraint the unmasked winners settle the window
                 // when each one the window keeps is allowed: masking only
                 // removes candidates, and no earlier index ties with it.
@@ -17055,13 +17448,13 @@ impl<M: Model> Scheduler<M> {
                     settled
                 } else {
                     let projection_start = Instant::now();
-                    let optimized = optimized.filter(|_| constraint.is_none());
+                    let optimized = optimized.filter(|_| !constrained);
                     let verified_ids = if let Some(ids) = optimized {
                         ids
                     } else {
                         let verified_logits = project_mtp_target_hidden(
                             model,
-                            &verified_hidden,
+                            verified_hidden,
                             window.projection,
                             mlx::StreamOrDevice::default(),
                         )?;
@@ -17077,7 +17470,7 @@ impl<M: Model> Scheduler<M> {
                     };
                     add_elapsed_us(&mut stats.projection_us, projection_start);
                     let sampling_start = Instant::now();
-                    if model.has_parallel_mtp_verifier() && constraint.is_none() {
+                    if model.has_parallel_mtp_verifier() && !constrained {
                         add_elapsed_us(&mut stats.sampling_us, sampling_start);
                         let wait = Instant::now();
                         let ids: Vec<u32> = verified_ids.to_vec()?;
@@ -17114,69 +17507,43 @@ impl<M: Model> Scheduler<M> {
                         resolve_packed_greedy_acceptance(&packed, verify_len + 1, 0, draft_budget)?
                     }
                 }
+            } else if let Some(MtpWindowTargets::Sampled(sampled, draws)) = targets {
+                // Nothing of the window has been read back yet: the target's
+                // candidates and the draft reach the host in one evaluation.
+                stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
+                let sampling_start = Instant::now();
+                let settled = sampled.resolve()?;
+                draws.commit(&mut compact_prng, settled.1.tokens_to_append.len())?;
+                add_elapsed_us(&mut stats.sampling_us, sampling_start);
+                settled
             } else {
                 let projection_start = Instant::now();
                 let verified_logits = project_mtp_target_hidden(
                     model,
-                    &verified_hidden,
+                    verified_hidden,
                     window.projection,
                     mlx::StreamOrDevice::default(),
                 )?;
                 add_elapsed_us(&mut stats.projection_us, projection_start);
                 let sampling_start = Instant::now();
-                let settled = if sampler.temperature > 0.0
-                    && speculative_masks.is_none()
-                    && !sampler.requires_sampling_history()
-                {
-                    // Nothing of the window has been read back yet: the
-                    // target's candidates, the uniforms, the draft and the
-                    // generator state reach the host in one evaluation.
-                    stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
-                    let uniforms = match coupled
-                        .as_ref()
-                        .filter(|coupled| coupled.uniforms.size() == verify_len)
-                    {
-                        // The draft peeked at exactly this draw.
-                        Some(coupled) => {
-                            compact_prng = coupled.advanced.clone();
-                            coupled.uniforms.clone()
-                        }
-                        None => prepare_uniforms(&mut compact_prng, verify_len)?,
-                    };
-                    resolve_exact_deterministic_device_draft(
-                        &verify_arr,
+                let draft_tokens = read_window_draft(&verify_arr, stats)?;
+                let verified_logits = if let Some((masks, _)) = speculative_masks.as_ref() {
+                    ironmlx_lm::core::constrained::apply_speculative_token_masks(
                         &verified_logits,
-                        sampler,
-                        &uniforms,
-                        &[&compact_prng],
+                        &[Some(masks.clone())],
                     )?
                 } else {
-                    let draft_arr = draft_arr.as_ref().ok_or_else(|| {
-                        anyhow!("fill_mtp_window_single: non-greedy draft array absent")
-                    })?;
-                    let sync_start = Instant::now();
-                    let draft_tokens: Vec<u32> = draft_arr.to_vec()?;
-                    stats.draft_host_sync_count = stats.draft_host_sync_count.saturating_add(1);
-                    add_elapsed_us(&mut stats.draft_host_sync_us, sync_start);
-                    let verified_logits = if let Some((masks, _)) = speculative_masks.as_ref() {
-                        ironmlx_lm::core::constrained::apply_speculative_token_masks(
-                            &verified_logits,
-                            &[Some(masks.clone())],
-                        )?
-                    } else {
-                        verified_logits
-                    };
-                    let resolution = resolve_mtp_target_logits(
-                        &draft_tokens,
-                        &verified_logits,
-                        sampler,
-                        &history,
-                        &mut compact_prng,
-                    )?;
-                    (draft_tokens, resolution)
+                    verified_logits
                 };
+                let resolution = resolve_mtp_target_logits(
+                    &draft_tokens,
+                    &verified_logits,
+                    sampler,
+                    &history,
+                    &mut compact_prng,
+                )?;
                 add_elapsed_us(&mut stats.sampling_us, sampling_start);
-                settled
+                (draft_tokens, resolution)
             };
         let verify_input = verify_input(current_token, &draft_tokens);
         if let Some(observations) = observations {
@@ -17205,7 +17572,7 @@ impl<M: Model> Scheduler<M> {
             let accepted_hidden = {
                 let base_snapshot = base_snapshot
                     .as_ref()
-                    .ok_or_else(|| anyhow!("fill_mtp_window_single: rollback snapshot absent"))?;
+                    .ok_or_else(|| anyhow!("close_mtp_window: rollback snapshot absent"))?;
                 rollback_main_cache_to_accepted_prefix(
                     model,
                     cache,
@@ -17214,7 +17581,7 @@ impl<M: Model> Scheduler<M> {
                         accepted_by_row: &[(0, accepted_len)],
                         verify_input: &verify_input,
                         accepted_position_ids: &accepted_position_ids,
-                        verified_hidden: &verified_hidden,
+                        verified_hidden,
                     },
                     mlx::StreamOrDevice::default(),
                 )?
@@ -17229,7 +17596,7 @@ impl<M: Model> Scheduler<M> {
             (
                 verified_hidden.clone(),
                 verify_pos_ids.clone(),
-                slice_hidden_position(&verified_hidden, accepted_len as i32 - 1)?,
+                slice_hidden_position(verified_hidden, accepted_len as i32 - 1)?,
             )
         };
         let accepted_input = verify_input[..accepted_len].to_vec();
@@ -17277,12 +17644,17 @@ impl<M: Model> Scheduler<M> {
             )?;
         }
         let committed_tokens = tokens_to_append.len();
-        if self.b_max == 1
-            && model.has_parallel_mtp_verifier()
-            && sampler.is_pipelinable()
-            && constraint.is_none()
+        // The next window's first proposal needs nothing of what follows, so
+        // it is submitted here: the GPU works on it beside the bookkeeping.
+        // Sampled proposals of requests that share a pass go out together
+        // instead: their draws run side by side.
+        let sampling = DraftSampling::new(&sampler).filter(|_| sharing == 1);
+        if model.has_parallel_mtp_verifier()
+            && (sampler.is_pipelinable() || sampling.is_some())
+            && !constrained
             && committed_tokens < remaining
             && draft_budget > 0
+            && row_state.adaptive_draft_tokens > 0
         {
             if let Some(&input) = tokens_to_append
                 .last()
@@ -17294,14 +17666,37 @@ impl<M: Model> Scheduler<M> {
                 let token = Array::try_from((&[input][..], [1, 1]))?;
                 let before = row_state.mtp_cache.snapshot();
                 let started = Instant::now();
-                let prepare = model.mtp_greedy_proposal_on(
-                    mtp,
-                    &row_state.last_hidden,
-                    &token,
-                    &position,
-                    &mut row_state.mtp_cache,
-                    mlx::StreamOrDevice::default(),
-                );
+                let target = mlx::StreamOrDevice::default();
+                let coupled = sampling
+                    .map(|_| {
+                        let drafts = row_state
+                            .adaptive_draft_tokens
+                            .min(max_supported_draft_tokens)
+                            .min(remaining - committed_tokens);
+                        CoupledDraft::peek(sampler, &compact_prng, drafts, Vec::new())
+                    })
+                    .transpose()?;
+                let prepare = match (sampling, &coupled) {
+                    (Some(sampling), Some(coupled)) => model.mtp_sampled_proposal_on(
+                        mtp,
+                        &row_state.last_hidden,
+                        &token,
+                        &position,
+                        &mut row_state.mtp_cache,
+                        sampling,
+                        &coupled.uniforms,
+                        0,
+                        target,
+                    ),
+                    _ => model.mtp_greedy_proposal_on(
+                        mtp,
+                        &row_state.last_hidden,
+                        &token,
+                        &position,
+                        &mut row_state.mtp_cache,
+                        target,
+                    ),
+                };
                 let after = row_state.mtp_cache.snapshot();
                 row_state.mtp_cache.restore(&before)?;
                 if let Some((hidden, token)) = prepare? {
@@ -17309,6 +17704,10 @@ impl<M: Model> Scheduler<M> {
                     row_state.prepared_first = Some(PreparedMtpProposal {
                         history_len: next_len,
                         input,
+                        prng: coupled
+                            .is_some()
+                            .then(|| compact_prng.to_vec::<u32>())
+                            .transpose()?,
                         hidden,
                         token,
                         cache: after,
@@ -17318,8 +17717,13 @@ impl<M: Model> Scheduler<M> {
             }
         }
         row_state.pending_tokens.extend(tokens_to_append);
-        let total_us = elapsed_us_since(window_started);
-        let stats_delta = stats.saturating_delta_since(&stats_before_window);
+        if max_supported_draft_tokens == 0 {
+            // `step_mtp_undrafted`: nothing here for the draft policy.
+            return self.scatter_prng_state_from_rows(&[row_idx], &compact_prng);
+        }
+        let total_us = elapsed_us_since(started) / sharing;
+        let mut stats_delta = stats.saturating_delta_since(&stats_before);
+        add_mtp_stats(&mut stats_delta, opened);
         let change = row_state
             .draft_policy
             .observe_window(MtpDraftPolicyWindow::from_stats_delta(
@@ -17341,9 +17745,7 @@ impl<M: Model> Scheduler<M> {
             .draft_policy
             .current_budget()
             .min(max_supported_draft_tokens);
-        let timing_delta = stats
-            .draft_cap_timing()
-            .saturating_delta_since(timing_before);
+        let timing_delta = stats_delta.draft_cap_timing();
         stats.record_draft_cap_observation(
             max_supported_draft_tokens,
             &[draft_tokens.len()],
@@ -17366,6 +17768,138 @@ impl<M: Model> Scheduler<M> {
         Ok(())
     }
 
+    /// The next windows of several requests, verified in passes they share.
+    /// Every request drafts, verifies and settles as in a window of its own;
+    /// only the target's forward is common.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_mtp_windows_shared(
+        &mut self,
+        rows: &[usize],
+        window: MtpSingleWindowConfig,
+        stats: &mut MtpSpeculativeStats,
+        row_states: &mut HashMap<usize, SchedulerMtpRowState>,
+        model: &M,
+        mtp: &M::MtpHead,
+        mut observations: Option<&mut Vec<CanonicalMtpWindowObservation>>,
+    ) -> Result<()>
+    where
+        M: MtpSpeculativeModel,
+    {
+        let target = mlx::StreamOrDevice::default();
+        let widest = window.speculative.max_draft_tokens + 1;
+        for rows in rows.chunks((model.mtp_shared_window_rows() / widest).max(1)) {
+            let mut windows = Vec::with_capacity(rows.len());
+            for &row_idx in rows {
+                let compact = self
+                    .cache_rows
+                    .iter()
+                    .position(|&r| r == row_idx)
+                    .context("shared MTP row missing from cache layout")?;
+                let cache = self.cache.as_deref().context("shared MTP cache absent")?;
+                let (cap, dtype) = cache_cap_and_dtype(cache)?;
+                let bits = self.kv_cache_turboquant_bits_for_rows(&[row_idx])?;
+                let mut single =
+                    self.make_model_cache_for_rows(model, &[row_idx], cap, dtype, bits)?;
+                adopt_cache_row_layers(&mut single, cache, 0, compact, "shared MTP input")?;
+                let row_state = row_states
+                    .get_mut(&row_idx)
+                    .context("shared MTP row state absent")?;
+                if let Some(open) =
+                    self.open_mtp_window(row_idx, window, model, mtp, &single, stats, row_state)?
+                {
+                    windows.push((open, single, compact));
+                }
+            }
+            if windows.is_empty() {
+                continue;
+            }
+            let before = stats.clone();
+            let verify_forward_start = Instant::now();
+            let _verify_qmm = windows
+                .iter()
+                .any(|(open, ..)| open.draft_budget > 0)
+                .then(ironmlx_lm::nn::verify_qmm_scope);
+            let hidden =
+                if windows.len() > 1 && windows.iter().all(|(open, ..)| open.draft_budget > 0) {
+                    let mut shared: Vec<_> = windows
+                        .iter_mut()
+                        .map(|(open, cache, _)| MtpSharedWindow {
+                            ids: &open.verify_arr,
+                            start: open.verify_start_pos + open.rope_delta,
+                            cache,
+                        })
+                        .collect();
+                    model.forward_mtp_shared_windows_on(&mut shared, target)?
+                } else {
+                    windows
+                        .iter_mut()
+                        .map(|(open, cache, _)| {
+                            model.forward_text_hidden(
+                                &open.verify_arr,
+                                &open.verify_pos_ids,
+                                None,
+                                None,
+                                Some(cache),
+                                target,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                };
+            add_elapsed_us(&mut stats.verify_forward_us, verify_forward_start);
+            let mut verified: Vec<_> = windows
+                .iter_mut()
+                .map(|(open, ..)| open)
+                .zip(&hidden)
+                .collect();
+            let targets = self.prepare_mtp_window_targets(
+                &mut verified,
+                model,
+                mtp,
+                window.projection,
+                stats,
+            )?;
+            // The first request read back waits for the pass; the others'
+            // picks are ready by then.
+            let pending: Vec<&Array> = targets
+                .iter()
+                .flatten()
+                .flat_map(MtpWindowTargets::pending)
+                .collect();
+            mlx::transforms::async_eval(&pending)?;
+            let sharing = windows.len() as u64;
+            let passed = divided_mtp_stats_timing(&stats.saturating_delta_since(&before), sharing);
+            for (((mut open, mut cache, compact), targets), hidden) in
+                windows.into_iter().zip(targets).zip(&hidden)
+            {
+                let row_idx = open.row_idx;
+                add_mtp_stats(&mut open.opened, passed.clone());
+                self.close_mtp_window(
+                    open,
+                    targets,
+                    hidden,
+                    sharing,
+                    window,
+                    model,
+                    mtp,
+                    MtpSingleWindowState {
+                        cache: &mut cache,
+                        stats,
+                        row: row_states
+                            .get_mut(&row_idx)
+                            .context("shared MTP row state absent")?,
+                        observations: reborrow_mtp_window_observations(&mut observations),
+                    },
+                )?;
+                let main = self
+                    .cache
+                    .as_deref_mut()
+                    .context("shared MTP cache absent")?;
+                adopt_cache_row_layers(main, &cache, compact, 0, "shared MTP output")?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draft_mtp_tokens_single_greedy_device(
         &mut self,
@@ -17378,6 +17912,7 @@ impl<M: Model> Scheduler<M> {
         history_len: usize,
         rope_delta: i32,
         mut coupled: Option<&mut CoupledDraft>,
+        prepared: Option<PreparedMtpProposal>,
     ) -> Result<MtpDeviceDraftResult>
     where
         M: MtpSpeculativeModel,
@@ -17392,9 +17927,7 @@ impl<M: Model> Scheduler<M> {
             .and_then(|value| i32::try_from(value).ok())
             .ok_or_else(|| anyhow!("draft_mtp_tokens_single_greedy_device: invalid history len"))?;
 
-        if let Some(seed) = row_state.prepared_first.take().filter(|p| {
-            draft_budget > 0 && greedy && p.input == current_token && p.history_len == history_len
-        }) {
+        if let Some(seed) = prepared {
             row_state.mtp_cache.restore(&seed.cache)?;
             tokens.push(seed.token.clone());
             input_token = seed.token;
@@ -20706,7 +21239,10 @@ impl<M: Model> Scheduler<M> {
             .chunk_start
             .saturating_add(selected_tokens as i32)
             .min(handle.prompt_len);
-        let mut chunk_end = if handle.is_vl {
+        // An image is cut where the request alone would cut it.
+        let whole_images =
+            model.image_blocks_need_one_forward() || !model.vision_embeds_are_evaluated();
+        let mut chunk_end = if handle.is_vl && whole_images {
             extend_vl_chunk_end_for_image_pad(
                 &handle.prompt_ids,
                 handle.image_token_id,
@@ -23532,11 +24068,6 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             .min(effective_max_draft_tokens)
             .min(remaining);
         let mut compact_prng = self.compact_prng_state_for_rows(&[row_idx])?;
-        let mut draft_prng = if sampler.temperature <= 0.0 {
-            None
-        } else {
-            Some(split_speculative_draft_prng(&mut compact_prng)?)
-        };
         let mut draft_constraint = constraint.clone();
         let (draft_tokens, _draft_distributions) = self.draft_gemma4_drafter_tokens_single(
             stats,
@@ -23545,9 +24076,7 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             drafter,
             current_token,
             draft_budget,
-            &history,
-            sampler,
-            draft_prng.as_mut(),
+            history.len(),
             draft_constraint.as_mut(),
         )?;
         let verify_input = verify_input(current_token, &draft_tokens);
@@ -23775,24 +24304,17 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
         drafter: &ironmlx_lm::models::gemma4::Gemma4AssistantModel,
         current_token: u32,
         draft_budget: usize,
-        history: &[u32],
-        sampler: Sampler,
-        draft_prng: Option<&mut Array>,
+        history_len: usize,
         mut constraint: Option<&mut ironmlx_lm::core::constrained::ConstraintSession>,
     ) -> Result<(Vec<u32>, Vec<DraftTokenDistribution>)> {
         let mut draft_tokens = Vec::with_capacity(draft_budget);
         let mut draft_distributions = Vec::with_capacity(draft_budget);
-        let mut draft_history = history.to_vec();
         let mut input_hidden = row_state.last_hidden.clone();
         let mut input_token = current_token;
-        let kv_valid_len = (history.len() - 1) as i32;
+        let kv_valid_len = (history_len - 1) as i32;
         let draft_position = ironmlx_lm::models::gemma4::draft_position_for_shared_kv(kv_valid_len);
-        let draft_uniforms = match draft_prng {
-            Some(prng) => draw_uniforms(prng, draft_budget)?,
-            None => vec![0.0; draft_budget],
-        };
 
-        for &draft_uniform in draft_uniforms.iter().take(draft_budget) {
+        for _ in 0..draft_budget {
             let token_arr: Array = (&[input_token][..], &[1_i32, 1_i32][..]).try_into()?;
             let token_embed = model.embed_on(&token_arr, mlx::StreamOrDevice::default())?;
             let inputs_embeds = mlx::ops::shape::concatenate_on(
@@ -23818,23 +24340,13 @@ impl Scheduler<ironmlx_lm::models::Gemma4Model> {
             } else {
                 output.logits.clone()
             };
-            let (next_token, distribution) = if sampler.temperature <= 0.0 {
-                sample_draft_logits_position(&logits, sampler, &draft_history, None)?
-            } else {
-                sample_draft_logits_position_with_uniform(
-                    &logits,
-                    sampler,
-                    &draft_history,
-                    draft_uniform,
-                )?
-            };
+            let (next_token, distribution) = sample_draft_logits_position(&logits)?;
             add_elapsed_us(&mut stats.sampling_us, sampling_start);
             if let Some(constraint) = constraint.as_mut() {
                 constraint.commit_token(next_token)?;
             }
             draft_tokens.push(next_token);
             draft_distributions.push(distribution);
-            draft_history.push(next_token);
             input_hidden = output.hidden_states;
             input_token = next_token;
         }
@@ -30455,6 +30967,110 @@ mod tests {
         assert_eq!(events[1].token, 8);
     }
 
+    /// A scheduler of `rows` decoding requests, each with its settled window
+    /// drained and an accepted tail its drafter cache does not hold yet, as a
+    /// window shared with a long context leaves them.
+    fn mtp_scheduler_with_deferred_tails(
+        rows: usize,
+        cfg: MtpSpeculativeConfig,
+    ) -> Scheduler<ScriptedMtpSchedulerModel> {
+        let mut scheduler = Scheduler::<ScriptedMtpSchedulerModel>::new(
+            rows,
+            32768,
+            crate::core::memory_budget::test_meta_qwen35(),
+        )
+        .expect("scheduler startup");
+        for row in 0..rows as u32 {
+            scheduler
+                .admit(mtp_req(vec![10 * row + 1, 10 * row + 2], 12))
+                .expect("admit row");
+        }
+        let model = ScriptedMtpSchedulerModel::new_with_first_token_calls(
+            3,
+            rows,
+            vec![4; rows],
+            vec![vec![4, 5]; rows],
+        );
+        if rows == 1 {
+            scheduler.prefill_admitted_mtp_single(&model, &FakeMtpHead, cfg)
+        } else {
+            scheduler.prefill_admitted_mtp_batch(&model, &FakeMtpHead, cfg)
+        }
+        .expect("mtp prefill");
+        let state = scheduler.mtp_state.as_mut().expect("scheduler MTP state");
+        for row in state.rows.values_mut() {
+            row.pending_tokens.clear();
+            row.prepared_first = None;
+            row.deferred_tail_commit = Some(MtpDeferredTailCommit {
+                token: 4,
+                prev_hidden: row.last_hidden.clone(),
+                position_ids: build_position_ids(2, 1).expect("tail position"),
+            });
+        }
+        scheduler
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn mtp_short_window_commits_the_tail_a_long_neighbour_deferred() {
+        let cfg = MtpSpeculativeConfig::new(1, Sampler::greedy()).expect("mtp cfg");
+        let mut scheduler = mtp_scheduler_with_deferred_tails(2, cfg);
+        let base = mtp_cache_offset(&scheduler);
+        let mut state = scheduler.mtp_state.take().expect("scheduler MTP state");
+        // Row 0 alone opens a window, and the target rejects its draft.
+        let model = ScriptedMtpSchedulerModel::new_with_first_token_calls(
+            0,
+            0,
+            vec![20, 8],
+            vec![vec![14], vec![]],
+        );
+        scheduler
+            .fill_mtp_windows_batched(
+                &[0],
+                cfg,
+                &mut state.stats,
+                &mut state.rows,
+                &model,
+                &FakeMtpHead,
+                MtpTargetProjection::Neural,
+                None,
+            )
+            .expect("a short window after a deferred tail");
+        assert_eq!(state.stats.rollback_count, 1);
+        assert_eq!(state.rows[&0].pending_tokens, VecDeque::from([14_u32]));
+        assert!(state.rows[&0].deferred_tail_commit.is_none());
+        assert_eq!(
+            state.rows[&0].mtp_cache.offset(),
+            base + 2,
+            "the drafter cache keeps the deferred tail and the current token"
+        );
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn mtp_single_window_commits_a_deferred_tail_before_drafting() {
+        let cfg = MtpSpeculativeConfig::new(1, Sampler::greedy()).expect("mtp cfg");
+        let mut scheduler = mtp_scheduler_with_deferred_tails(1, cfg);
+        let base = mtp_cache_offset(&scheduler);
+        let model = ScriptedMtpSchedulerModel::new_with_first_token_calls(
+            0,
+            0,
+            vec![8],
+            vec![vec![14, 15]],
+        );
+        scheduler
+            .fill_mtp_window_single(0, &model, &FakeMtpHead)
+            .expect("a window of its own after a deferred tail");
+        let row = &scheduler.mtp_state.as_ref().expect("MTP state").rows[&0];
+        assert_eq!(row.pending_tokens, VecDeque::from([14_u32]));
+        assert!(row.deferred_tail_commit.is_none());
+        assert_eq!(
+            row.mtp_cache.offset(),
+            base + 2,
+            "the drafter cache keeps the deferred tail and the current token"
+        );
+    }
+
     #[test]
     #[serial(mlx_metal)]
     fn mtp_batch_zero_budget_probe_commits_deferred_tail_without_drafting() {
@@ -30533,9 +31149,17 @@ mod tests {
             mtp_state.stats.draft_attempts_by_position,
             Vec::<usize>::new()
         );
-        assert_eq!(model.mtp_hidden_batch_sizes(), vec![2]);
-        assert_eq!(model.mtp_hidden_seq_lens(), vec![1]);
+        assert_eq!(model.mtp_hidden_batch_sizes(), vec![1, 1]);
+        assert_eq!(model.mtp_hidden_seq_lens(), vec![1, 1]);
         assert_eq!(model.text_hidden_batch_sizes(), vec![2]);
+        for (row_idx, token) in [(0_usize, 3_u32), (1, 3)] {
+            let tail = mtp_state.rows[&row_idx].deferred_tail_commit.as_ref();
+            assert_eq!(
+                tail.map(|tail| tail.token),
+                Some(token),
+                "the probe's own token of row {row_idx} waits for the next window"
+            );
+        }
         assert_eq!(mtp_state.rows[&0].pending_tokens, VecDeque::from([8_u32]));
         assert_eq!(mtp_state.rows[&1].pending_tokens, VecDeque::from([9_u32]));
     }

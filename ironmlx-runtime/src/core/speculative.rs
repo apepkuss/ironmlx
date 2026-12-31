@@ -9,16 +9,14 @@ use mlx::{Array, StreamOrDevice};
 use serde::{Deserialize, Serialize};
 
 use crate::core::generation_types::{GenerateEvent, GenerateRequest};
-use ironmlx_core::sampler::draw_uniforms;
 use ironmlx_core::sampler::Sampler;
 use ironmlx_lm::core::model_input::build_position_ids;
 pub(crate) use ironmlx_lm::core::speculative_ops::{
     commit_mtp_cache_hidden_prefix, commit_mtp_cache_hidden_tail,
     layer_cache_supports_accepted_prefix_trim, resolve_exact_deterministic_target_logits,
     resolve_exact_deterministic_target_tokens, restore_layer_cache,
-    rollback_main_cache_to_accepted_prefix, sample_draft_logits_position,
-    sample_draft_logits_position_with_uniform, sample_logits_positions, slice_hidden_position,
-    slice_position_ids_prefix, split_speculative_draft_prng,
+    rollback_main_cache_to_accepted_prefix, sample_draft_logits_position, sample_logits_positions,
+    slice_hidden_position, slice_position_ids_prefix,
     trim_full_layer_cache_rows_to_accepted_prefix, verify_input, zero_hidden_like_position,
     DraftTokenDistribution, ExactSamplingCounters, MainCacheRollbackInput,
 };
@@ -2462,19 +2460,12 @@ where
     ) -> Result<MtpDraftResult> {
         let mtp_snapshot = self.mtp_cache.snapshot();
         let mut draft_tokens = Vec::with_capacity(draft_budget);
-        let mut draft_history = self.history.clone();
         let mut input_hidden = self.last_hidden.clone();
         let mut input_token = current_token;
         let start_pos = (self.history.len() - 1) as i32;
-        let draft_uniforms = if self.request.sampler.temperature <= 0.0 {
-            vec![0.0; draft_budget]
-        } else {
-            let mut draft_prng = split_speculative_draft_prng(&mut self.prng_state)?;
-            draw_uniforms(&mut draft_prng, draft_budget)?
-        };
         let mut distributions = Vec::with_capacity(draft_budget);
 
-        for (offset, &draft_uniform) in draft_uniforms.iter().enumerate().take(draft_budget) {
+        for offset in 0..draft_budget {
             let token_arr: Array = (&[input_token][..], &[1_i32, 1_i32][..]).try_into()?;
             let position_ids = self.position_ids(start_pos + offset as i32, 1)?;
             let draft_forward_start = Instant::now();
@@ -2490,26 +2481,11 @@ where
             add_elapsed_us(&mut self.stats.draft_forward_us, draft_forward_start);
             let draft_logits = constrain_speculative_logits(constraint, &output.logits, &[])?;
             let sampling_start = Instant::now();
-            let (next_token, distribution) = if self.request.sampler.temperature <= 0.0 {
-                sample_draft_logits_position(
-                    &draft_logits,
-                    self.request.sampler,
-                    &draft_history,
-                    None,
-                )?
-            } else {
-                sample_draft_logits_position_with_uniform(
-                    &draft_logits,
-                    self.request.sampler,
-                    &draft_history,
-                    draft_uniform,
-                )?
-            };
+            let (next_token, distribution) = sample_draft_logits_position(&draft_logits)?;
             add_elapsed_us(&mut self.stats.sampling_us, sampling_start);
             commit_constraint_token(constraint, next_token)?;
             draft_tokens.push(next_token);
             distributions.push(distribution);
-            draft_history.push(next_token);
             input_hidden = output.hidden_states;
             input_token = next_token;
         }

@@ -1,6 +1,6 @@
 //! Hyper-connection kernels of a DFlash2 verification window, on the tiled
 //! products of [`crate::nn::m5_window`].
-use crate::nn::m5_window::{kernel, products, rows_of, WindowTiles};
+use crate::nn::m5_window::{kernel, rows_of, WindowTiles};
 use anyhow::Result;
 use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
 use std::sync::OnceLock;
@@ -22,7 +22,7 @@ pub(super) fn hyper_down_on(
     }
     const PARTS: i32 = 4;
     const SLICES: i32 = 16;
-    let (product, products) = products(rows);
+    let (product, products) = tiles.products(rows);
     let sums = kernel(
         &SUMS,
         "ironmlx_qwen4_m5_window_hyper_down",
@@ -35,6 +35,7 @@ pub(super) fn hyper_down_on(
     .output_shapes(&[Shape::from([PARTS, rows, tiles.padded])])
     .output_dtypes(&[Dtype::Float32])
     .template_int("R", product)
+    .template_int("BITS", tiles.bits)
     .template_int("NPAD", tiles.padded)
     .template_int("PARTS", PARTS)
     .template_int("SK", SLICES)
@@ -79,7 +80,7 @@ pub(super) fn hyper_mix_on(
         return Ok(None);
     }
     const SLICES: i32 = 4;
-    let (product, products) = products(rows);
+    let (product, products) = tiles.products(rows);
     let mut out = kernel(
         &SLOT,
         "ironmlx_qwen4_m5_window_hyper_mix",
@@ -98,6 +99,7 @@ pub(super) fn hyper_mix_on(
     .output_shapes(&[Shape::from([1, rows, 2048])])
     .output_dtypes(&[Dtype::Bfloat16])
     .template_int("R", product)
+    .template_int("BITS", tiles.bits)
     .template_int("SK", SLICES)
     .grid(64 * 128 * SLICES, products, 1)
     .threadgroup(128 * SLICES, 1, 1)

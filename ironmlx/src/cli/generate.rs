@@ -365,7 +365,14 @@ fn run_generation_with_model<M: Model + DenseVlMethods>(
     args: &GenerateArgs,
 ) -> Result<()> {
     let request = build_generate_request(model, tokenizer, loader, model_type, args)?;
+    generate_with_model(model, tokenizer, request)
+}
 
+fn generate_with_model<M: Model + DenseVlMethods>(
+    model: &M,
+    tokenizer: &Tokenizer,
+    request: GenerateRequest,
+) -> Result<()> {
     let has_images = request.pixel_values.is_some();
     let mut stream = if has_images {
         GenerationStream::new(model, tokenizer, request)?
@@ -466,10 +473,33 @@ where
     M: MtpSpeculativeModel + DenseVlMethods,
 {
     let request = build_generate_request(model, tokenizer, loader, model_type, args)?;
+    let draft_tokens = mtp_draft_tokens(loader, args);
+    generate_with_mtp_model(model, tokenizer, request, draft_tokens, args)
+}
+
+fn mtp_draft_tokens(loader: &Loader, args: &GenerateArgs) -> usize {
+    resolve_mtp_draft_tokens(
+        loader.config_raw_value(),
+        args.mtp_draft_tokens
+            .map(MtpDraftTokensArg::Explicit)
+            .unwrap_or(MtpDraftTokensArg::Omitted),
+    )
+}
+
+fn generate_with_mtp_model<M>(
+    model: &M,
+    tokenizer: &Tokenizer,
+    request: GenerateRequest,
+    draft_tokens: usize,
+    args: &GenerateArgs,
+) -> Result<()>
+where
+    M: MtpSpeculativeModel + DenseVlMethods,
+{
     let mtp_dir = args
         .mtp_model_dir
         .as_ref()
-        .ok_or_else(|| anyhow!("run_generation_with_mtp_model called without --mtp-model-dir"))?;
+        .ok_or_else(|| anyhow!("generate_with_mtp_model called without --mtp-model-dir"))?;
     if !mtp_dir.exists() {
         return Err(anyhow!(
             "--mtp-model-dir must point to a local directory (got '{}')",
@@ -480,12 +510,6 @@ where
     let mtp = model
         .load_mtp_head(&mtp_loader)
         .context("loading MTP draft head")?;
-    let draft_tokens = resolve_mtp_draft_tokens(
-        loader.config_raw_value(),
-        args.mtp_draft_tokens
-            .map(MtpDraftTokensArg::Explicit)
-            .unwrap_or(MtpDraftTokensArg::Omitted),
-    );
     let cfg = MtpSpeculativeConfig::new(draft_tokens, request.sampler)?;
     if request.pixel_values.is_some() {
         let mut stream = ironmlx_runtime::core::single_request::MtpSchedulerGenerationStream::new(
@@ -520,12 +544,7 @@ fn run_generation_with_gemma4_drafter_model(
         Loader::open_gemma4_drafter(mtp_dir).context("Loader::open_gemma4_drafter")?;
     let drafter = ironmlx_lm::models::gemma4::Gemma4AssistantModel::from_loader(&drafter_loader)
         .context("Gemma4AssistantModel::from_loader")?;
-    let draft_tokens = resolve_mtp_draft_tokens(
-        loader.config_raw_value(),
-        args.mtp_draft_tokens
-            .map(MtpDraftTokensArg::Explicit)
-            .unwrap_or(MtpDraftTokensArg::Omitted),
-    );
+    let draft_tokens = mtp_draft_tokens(loader, args);
     let cfg = MtpSpeculativeConfig::new(draft_tokens, request.sampler)?;
     let mut stream = ironmlx_runtime::core::gemma4_generation::Gemma4DrafterGenerationStream::new(
         model, &drafter, tokenizer, request, cfg,
@@ -822,7 +841,7 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
             else {
                 anyhow::bail!("Qwen4 MoE load plan missing");
             };
-            let model = plan.build_model(
+            let mut model = plan.build_model(
                 &loader,
                 ironmlx_runtime::core::resident_weights::ResidentWeightsMode::Auto,
             )?;
@@ -844,9 +863,18 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
                     args.mtp_draft_tokens,
                 )?;
                 anyhow::ensure!(validation.compatible, "{}", validation.message);
-                run_generation_with_mtp_model(&model, &tokenizer, &loader, model_type, &args)
+            }
+            let request = build_generate_request(&model, &tokenizer, &loader, model_type, &args)?;
+            let draft_tokens = mtp_draft_tokens(&loader, &args);
+            // The experts are rearranged once the checkpoint's own arrays are
+            // gone: the two do not fit side by side.
+            drop(loader);
+            model.finish_load()?;
+            mlx::clear_cache();
+            if args.mtp_model_dir.is_some() {
+                generate_with_mtp_model(&model, &tokenizer, request, draft_tokens, &args)
             } else {
-                run_generation_with_model(&model, &tokenizer, &loader, model_type, &args)
+                generate_with_model(&model, &tokenizer, request)
             }
         }
         ironmlx_lm::models::ModelArchitecture::Glm4MoeLite => {

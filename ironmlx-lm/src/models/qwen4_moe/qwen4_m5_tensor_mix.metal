@@ -1,4 +1,4 @@
-// Hyper-connection up projection, [M, 256] by [8192, 256] affine4, with its
+// Hyper-connection up projection, [M, 256] by [8192, 256] affine, with its
 // sigmoid gates and the mean over the four streams. SK SIMD groups project one
 // stream's gates for 32 columns; the streams then add in order, BF16.
 const uint lane = thread_index_in_simdgroup;
@@ -7,7 +7,7 @@ const int tile = threadgroup_position_in_grid.x;
 constexpr int STEP = 4 / SK;
 const int M = x_ndim > 2 ? x_shape[0] * x_shape[1] : x_shape[0];
 const int top = int(threadgroup_position_in_grid.y) * R, col = iron_tile_col(lane);
-IronTile<R> acc = iron_tile<R>(
+IronTile<R> acc = iron_tile<R, BITS>(
     x + top * 256, 256, M - top, w, sb, 8192, h * 64 + tile, slice * STEP, (slice + 1) * STEP, lane);
 threadgroup float4 sums[4 * SK * 64];
 threadgroup bfloat4 part[4 * 64];

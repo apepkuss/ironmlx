@@ -724,20 +724,23 @@ impl Qwen4TextModel {
             if let (Attention::Linear(delta), Moe::Qwen4M5(experts)) =
                 (&layer.attention, &layer.mlp)
             {
-                layer.linear_block = Some(super::qwen4_m5::LinearBlock::new(
+                let block = super::qwen4_m5::LinearBlock::new(
                     &layer.attn_hc,
                     delta,
                     &layer.mlp_hc,
                     experts,
                     qwen4_m5,
-                )?);
-                layer.batch_linear_block = Some(super::qwen4_m5::BatchLinearBlock::new(
-                    &layer.attn_hc,
-                    delta,
-                    &layer.mlp_hc,
-                    experts,
-                    qwen4_m5,
-                )?);
+                )?;
+                if !block.one_pass() {
+                    layer.batch_linear_block = Some(super::qwen4_m5::BatchLinearBlock::new(
+                        &layer.attn_hc,
+                        delta,
+                        &layer.mlp_hc,
+                        experts,
+                        qwen4_m5,
+                    )?);
+                }
+                layer.linear_block = Some(block);
                 layer.window_rows_block = Some(super::qwen4_m5::WindowRowsLinearBlock::new(
                     &layer.attn_hc,
                     delta,
@@ -869,14 +872,11 @@ impl Qwen4TextModel {
                 add(layer.mlp_hc.prepare_window_tiles()?)?;
             }
             add(mixer.prepare_window_tiles()?)?;
-            add(head
-                .prepare_window_tiles(StreamOrDevice::Default)?
-                .then(|| {
-                    head.window_tiles()
-                        .into_iter()
-                        .flat_map(|tiles| tiles.arrays())
-                        .collect()
-                }))?;
+            // A six-bit head keeps its own kernels.
+            if head.prepare_window_tiles(StreamOrDevice::Default)? {
+                let arrays = head.window_tiles().into_iter().flat_map(|t| t.arrays());
+                add(Some(arrays.collect()))?;
+            }
             let bytes: usize = tiles.iter().map(|a| a.size() * a.dtype().byte_size()).sum();
             tracing::info!(
                 bytes,
@@ -2039,6 +2039,11 @@ impl Qwen4TextModel {
     /// Most rows of a pass that several requests' windows share.
     pub(super) const SHARED_WINDOW_ROWS: usize = 4 * window_tree::MAX_ROWS;
 
+    /// Whether [`Self::verify_shared_window_on`] can take a pass at all.
+    pub(super) fn shared_windows_ready(&self) -> bool {
+        self.qwen4_m5.window() && self.layer_major_verify && self.active_pages.is_none()
+    }
+
     /// One-pass verification windows of several requests, at most
     /// [`Self::SHARED_WINDOW_ROWS`] rows in all. Each request's rows have the
     /// arithmetic of its own window, whichever requests share the pass. The
@@ -2055,10 +2060,12 @@ impl Qwen4TextModel {
             lanes.len() > 1
                 && rows <= Self::SHARED_WINDOW_ROWS
                 && lanes.iter().all(|lane| lane.tree.rows() > 1)
-                && self.dflash_instance.is_some()
-                && !self.use_mtp_hidden()
-                && self.qwen4_m5.window()
-                && self.active_pages.is_none()
+                && if self.use_mtp_hidden() {
+                    capture_layers.is_empty()
+                } else {
+                    self.dflash_instance.is_some()
+                }
+                && self.shared_windows_ready()
                 && matches!(target, StreamOrDevice::Default),
             "unsupported shared Qwen4 window"
         );
@@ -2381,12 +2388,19 @@ impl Qwen4TextModel {
             open.is_none() || tokens.len() > 1,
             "Qwen4 open layer input outside a chunk"
         );
-        if let (Some(block), LayerState::Linear { gdn, ple: None }) =
-            (&layer.linear_block, &mut *state)
-        {
-            if tokens.len() == 1 && matches!(target, StreamOrDevice::Default) && position > 0 {
+        if let (Some(block), LayerState::Linear { gdn, ple }) = (&layer.linear_block, &mut *state) {
+            if tokens.len() == 1
+                && matches!(target, StreamOrDevice::Default)
+                && position > 0
+                && (ple.is_none() || block.one_pass())
+            {
                 ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
-                return block.step(input, gdn).map(LayerOutput::Streams);
+                let x = if let (Some(ple), Some(state)) = (&layer.ple, ple) {
+                    input + &ple.forward_on(input, tokens, state, target)?
+                } else {
+                    input.clone()
+                };
+                return block.step(&x, &mut [gdn]).map(LayerOutput::Streams);
             }
         }
         let decode = layer
@@ -2756,6 +2770,8 @@ impl Qwen4TextModel {
             self.validate_request(std::slice::from_ref(token), row, &[])?;
             ensure!(row.position > 0, "Qwen4 batched decode needs a prefix");
         }
+        // The kernels of a lone token, as [`Self::forward_inputs_on`] takes.
+        let _window = self.qwen4_m5.window_scope();
         let width = self.config.hc_count * self.config.hidden_size;
         let ids = Array::try_from((tokens, [1, count as i32]))?;
         let embedding = self.embedding.forward_on(&ids, target)?;
@@ -2763,7 +2779,7 @@ impl Qwen4TextModel {
         let mut hyper = mlx::ops::shape::concatenate_on(&streams, -1, target)?;
         let mut submitted = SubmittedGroup(None);
         for (index, layer) in self.layers.iter().enumerate() {
-            let linear = layer.batch_linear_block.as_ref().filter(|_| {
+            let linear = layer.linear_block.as_ref().filter(|_| {
                 rows.iter().all(|row| match &row.layers[index] {
                     LayerState::Linear { ple, .. } => ple.is_some() == layer.ple.is_some(),
                     LayerState::Sparse(_) => false,
@@ -2812,7 +2828,10 @@ impl Qwen4TextModel {
                     ensure!(gdn.offsets() == [position], "Qwen4 GDN position mismatch");
                     caches.push(&mut **gdn);
                 }
-                block.forward(&input, &mut caches)?
+                match &layer.batch_linear_block {
+                    Some(batch) => batch.forward(&input, &mut caches)?,
+                    None => block.step(&input, &mut caches)?,
+                }
             } else if let Some((attention, moe)) = sparse {
                 use super::attention::position_stable as stable;
                 let branch = stable(|| layer.attn_hc.branch_on(&hyper, target))?;
@@ -3252,8 +3271,21 @@ impl Qwen4TextModel {
         if hidden.shape().as_slice().last()
             == Some(&(self.config.hc_count * self.config.hidden_size))
         {
-            self.head
-                .forward_on(&self.mixer.final_mix_on(hidden, target)?, target)
+            let mixed = {
+                let _window = self.qwen4_m5.window_scope();
+                self.mixer.final_mix_on(hidden, target)?
+            };
+            // Where windows verify in one pass, a lone row takes their
+            // kernel: its logits do not depend on what it is projected with.
+            if let (true, [1, rows, width]) = (self.qwen4_m5.window(), mixed.shape().as_slice()) {
+                if let Some(head) = self.head.quantized_parts() {
+                    let flat = mixed.reshape_on([*rows, *width], target)?;
+                    if let Some(y) = super::qwen4_m5::head_rows_on(&flat, &head, target)? {
+                        return Ok(mlx::ops::shape::expand_dims_on(&y, 0, target)?);
+                    }
+                }
+            }
+            self.head.forward_on(&mixed, target)
         } else {
             self.head.forward_on(hidden, target)
         }

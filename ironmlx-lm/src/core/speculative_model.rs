@@ -53,6 +53,16 @@ pub struct MtpCandidateScores {
     pub ids: std::sync::Arc<[u32]>,
 }
 
+/// One request's verification window in a pass that several share.
+pub struct MtpSharedWindow<'a> {
+    /// `[1, tokens]`: the committed token, then the draft.
+    pub ids: &'a Array,
+    /// Position of the first token.
+    pub start: i32,
+    /// The request's own single-row cache.
+    pub cache: &'a mut [LayerCache],
+}
+
 /// Narrow model capability required by single-request MTP speculative decoding.
 pub trait MtpSpeculativeModel: Model {
     type MtpHead;
@@ -68,11 +78,47 @@ pub trait MtpSpeculativeModel: Model {
     /// and long prompts wait for the running requests to finish.
     const MTP_JOIN_DECODE_STEPS: Option<usize> = None;
 
+    /// [`Self::MTP_JOIN_DECODE_STEPS`] as this loaded model takes it: `None`
+    /// on hosts where a whole chunk would stall the running requests.
+    fn mtp_join_decode_steps(&self) -> Option<usize> {
+        Self::MTP_JOIN_DECODE_STEPS
+    }
+
     /// Allow independent exact sampling windows for multiple requests.
     /// Requires a row-isolated target cache and single-row verification
     /// equivalent to the model's normal batched decode.
     fn supports_rowwise_mtp_sampling(&self) -> bool {
         false
+    }
+
+    /// Most rows of a verification pass that several requests' windows can
+    /// share through [`Self::forward_mtp_shared_windows_on`]; 0 if none can.
+    fn mtp_shared_window_rows(&self) -> usize {
+        0
+    }
+
+    /// Verify the windows of at least two requests in one pass, each at
+    /// least two tokens long. A request's hidden states, one array of the
+    /// result, and its cache are what its own window would leave, whichever
+    /// requests share the pass. On error every cache is restored.
+    fn forward_mtp_shared_windows_on(
+        &self,
+        _windows: &mut [MtpSharedWindow<'_>],
+        _target: StreamOrDevice,
+    ) -> Result<Vec<Array>> {
+        anyhow::bail!("this model has no shared MTP verification windows")
+    }
+
+    /// Compile what windows of at most `widest` tokens run, alone or up to
+    /// `requests` of them in a pass, before the first of them.
+    fn prewarm_mtp_windows_on(
+        &self,
+        _mtp: &Self::MtpHead,
+        _requests: usize,
+        _widest: usize,
+        _target: StreamOrDevice,
+    ) -> Result<()> {
+        Ok(())
     }
 
     fn load_mtp_head(&self, loader: &Loader) -> Result<Self::MtpHead>;

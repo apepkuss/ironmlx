@@ -19,7 +19,7 @@ float best = -INFINITY;
 uint id = 0xffffffffu;
 for (uint j = sg; j < atomic_load_explicit(&count, memory_order_relaxed); j += 4) {
   uint n = list[j];
-  float z = float(bfloat(head_row_dot(x + m * 2048, w, sc, bias, n, lane)));
+  float z = float(bfloat(head_dot<WINDOW>(x + m * 2048, w, sc, bias, n, lane)));
   if ((isnan(z) && (!isnan(best) || n < id)) || z > best || (z == best && n < id)) {
     best = z;
     id = n;

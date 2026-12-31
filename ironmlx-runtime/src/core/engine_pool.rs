@@ -5166,7 +5166,11 @@ async fn load_engine_variant(
                 }
                 let path = mtp.model_dir.join("mtp.safetensors");
                 let draft = run_load_section(|| {
-                    ironmlx_lm::models::DFlash2DraftModel::from_inkling_sidecar(&loader, &path)
+                    let draft = ironmlx_lm::models::DFlash2DraftModel::from_inkling_sidecar(
+                        &loader, &path,
+                    )?;
+                    draft.prewarm_on(&model_impl)?;
+                    anyhow::Ok(draft)
                 })
                 .context("loading bundled Inkling DSpark")?;
                 let draft_bytes = std::fs::metadata(&path)?.len() as usize;
@@ -5583,6 +5587,7 @@ where
                 &tokenizer,
                 mtp_config.draft_tokens,
                 profile.config.prefill_chunk_size,
+                profile.config.b_max,
             )
         })
         .context("MTP startup warmup")?;

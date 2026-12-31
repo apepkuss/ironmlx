@@ -8,7 +8,11 @@ use super::{
     qwen4_m5_draft::ContextVocabulary,
     text_model::Qwen4TextModel,
 };
-use crate::core::{cache::MtpCache, speculative_model::MtpSpeculativeModel, Loader, Model};
+use crate::core::{
+    cache::{layer::LayerCache, MtpCache},
+    speculative_model::{MtpSharedWindow, MtpSpeculativeModel},
+    Loader, Model,
+};
 use crate::models::flash_core::prefix::{
     qsa_durable_tensors, qsa_from_durable, validate_qsa_durable, MTP_QSA_STATE_FORMAT,
 };
@@ -58,6 +62,86 @@ enum DraftExperts {
     Dedicated(Box<super::qwen4_m5::Experts>),
 }
 impl Qwen4TextModel {
+    /// Most rows of a verification window of one pass.
+    pub(super) fn verify_window_rows(&self) -> i32 {
+        if self.qwen4_m5.window() {
+            crate::nn::m5_window::ROWS
+        } else {
+            4
+        }
+    }
+
+    /// Two passes over windows of `widths` tokens from `start` on, one for
+    /// each cache: the second replays the token the first kept. The caches
+    /// end as they were.
+    fn prewarm_mtp_pass_on(
+        &self,
+        mtp: &Qwen4Mtp,
+        caches: &mut [Vec<LayerCache>],
+        widths: &[usize],
+        start: i32,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        let snapshots = |caches: &[Vec<LayerCache>]| -> Vec<Vec<_>> {
+            caches
+                .iter()
+                .map(|cache| cache.iter().map(LayerCache::snapshot).collect())
+                .collect()
+        };
+        let _verify = crate::nn::verify_qmm_scope();
+        let prefixes = snapshots(caches);
+        for start in [start, start + 1] {
+            let bases = snapshots(caches);
+            let inputs = widths
+                .iter()
+                .map(|&width| prewarm_input(start, width as i32))
+                .collect::<Result<Vec<_>>>()?;
+            for cache in caches.iter_mut() {
+                self.begin_mtp_accepted_prefix_capture(cache)?;
+            }
+            let hidden = if let ([cache], [(ids, positions)]) = (&mut *caches, &inputs[..]) {
+                self.forward_text_hidden(ids, positions, None, None, Some(cache), target)?
+            } else {
+                let mut windows: Vec<_> = caches
+                    .iter_mut()
+                    .zip(&inputs)
+                    .map(|(cache, (ids, _))| MtpSharedWindow { ids, start, cache })
+                    .collect();
+                let hidden = self.forward_mtp_shared_windows_on(&mut windows, target)?;
+                mlx::ops::shape::concatenate_on(&hidden.iter().collect::<Vec<_>>(), 1, target)?
+            };
+            let mut picks = vec![self.project_mtp_verify_hidden_on(&hidden, target)?];
+            picks.extend(self.mtp_verified_argmax_on(mtp, &hidden, target)?);
+            mlx::transforms::eval(&picks.iter().collect::<Vec<_>>())?;
+            for (cache, base) in caches.iter_mut().zip(&bases) {
+                self.restore_prefix_rows_on(cache, base, &[1], target)?;
+            }
+        }
+        // The replay on its own, as a request that leaves runs it.
+        let kept: Vec<&Array> = caches
+            .iter()
+            .flatten()
+            .flat_map(LayerCache::diagnostic_buffers)
+            .collect();
+        mlx::transforms::eval(&kept)?;
+        for (cache, prefix) in caches.iter_mut().zip(&prefixes) {
+            for (layer, prefix) in cache.iter_mut().zip(prefix) {
+                layer.restore(prefix)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Most rows of a pass that several requests' windows share. The window
+    /// kernels take eight-bit codes in passes of at most 16.
+    fn verify_pass_rows(&self) -> i32 {
+        if self.shared_windows_ready() {
+            16
+        } else {
+            self.verify_window_rows()
+        }
+    }
+
     fn mtp_input_on(
         &self,
         mtp: &Qwen4Mtp,
@@ -103,10 +187,29 @@ impl Qwen4TextModel {
     }
 }
 
+/// `rows` tokens for a prewarm pass and their positions from `start` on.
+fn prewarm_input(start: i32, rows: i32) -> Result<(Array, Array)> {
+    let ids = vec![1000u32; rows as usize];
+    let positions: Vec<i32> = (0..3).flat_map(|_| start..start + rows).collect();
+    Ok((
+        Array::try_from((ids.as_slice(), [1, rows]))?,
+        Array::try_from((positions.as_slice(), [3, 1, rows]))?,
+    ))
+}
+
 impl MtpSpeculativeModel for Qwen4TextModel {
     type MtpHead = Qwen4Mtp;
     const MTP_ADMISSION_BATCH_LIMIT: Option<usize> = Some(4);
     const MTP_JOIN_DECODE_STEPS: Option<usize> = Some(16);
+
+    /// Without the M5 path one chunk can take tens of seconds, so a joining
+    /// prompt is read in chunks of the decode cadence instead.
+    fn mtp_join_decode_steps(&self) -> Option<usize> {
+        self.qwen4_m5
+            .is_enabled()
+            .then_some(Self::MTP_JOIN_DECODE_STEPS)
+            .flatten()
+    }
 
     fn mtp_prefix_state_format(&self, _mtp: &Qwen4Mtp, cache: &MtpCache) -> Option<String> {
         cache.qsa_rows().ok()?;
@@ -242,6 +345,130 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         !self.native_paged_batching_enabled()
     }
 
+    fn mtp_shared_window_rows(&self) -> usize {
+        if self.use_mtp_hidden() && self.shared_windows_ready() {
+            self.verify_pass_rows() as usize
+        } else {
+            0
+        }
+    }
+
+    fn forward_mtp_shared_windows_on(
+        &self,
+        windows: &mut [MtpSharedWindow<'_>],
+        target: StreamOrDevice,
+    ) -> Result<Vec<Array>> {
+        let chain: Vec<i32> = (-1..super::window_tree::MAX_ROWS as i32 - 1).collect();
+        let mut lanes = Vec::with_capacity(windows.len());
+        let mut ends = Vec::with_capacity(windows.len());
+        let mut end = 0;
+        for window in windows.iter_mut() {
+            let rows = window.ids.size();
+            ensure!(
+                (2..=chain.len()).contains(&rows),
+                "a shared Qwen4 MTP window takes 2 to {} tokens, got {rows}",
+                chain.len()
+            );
+            end += rows as i32;
+            ends.push(end);
+            lanes.push(crate::models::dflash2::DFlash2WindowLane {
+                started: None,
+                ids: window.ids.clone(),
+                parents: &chain[..rows],
+                start: window.start,
+                cache: &mut *window.cache,
+            });
+        }
+        let hidden = self
+            .forward_shared_window_on(&mut lanes, &[], target)?
+            .hidden;
+        drop(lanes);
+        for window in windows.iter_mut() {
+            let rows = window.ids.size();
+            for layer in window.cache.iter_mut() {
+                if let LayerCache::Flash(layer) = layer {
+                    layer.append_window(rows, self.config.indexer_compress_ratio, target)?;
+                }
+            }
+        }
+        let width = self.scheduler_hidden_width();
+        let mut first = 0;
+        ends.into_iter()
+            .map(|end| {
+                let own = hidden.slice_on([0, first, 0], [1, end, width], target)?;
+                first = end;
+                Ok(own)
+            })
+            .collect()
+    }
+
+    /// Each width a request's own window has, on a history whose window lies
+    /// across a run of 64 positions and on one that selects pages, and each
+    /// row count of a pass that several share; then prompts by length, and
+    /// longer histories.
+    fn prewarm_mtp_windows_on(
+        &self,
+        mtp: &Qwen4Mtp,
+        requests: usize,
+        widest: usize,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        if self.mtp_shared_window_rows() == 0 || widest < 2 {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let prefill = |context: i32| -> Result<Vec<LayerCache>> {
+            let mut cache = self.make_cache(1, 4096, Dtype::Bfloat16)?;
+            let (ids, positions) = prewarm_input(0, context)?;
+            self.forward_text_hidden(&ids, &positions, None, None, Some(&mut cache), target)?
+                .eval()?;
+            Ok(cache)
+        };
+        for length in super::dflash2::PREWARM_PROMPT_LENGTHS {
+            prefill(length)?;
+        }
+        let history = self.prewarm_history_on(target)?;
+        mlx::transforms::eval(&history.iter().collect::<Vec<_>>())?;
+        for context in [63, 2064] {
+            let mut cache = [prefill(context)?];
+            for width in 2..=widest {
+                self.prewarm_mtp_pass_on(mtp, &mut cache, &[width], context, target)?;
+            }
+        }
+        let requests = requests.min(self.mtp_shared_window_rows() / widest);
+        if requests > 1 {
+            let prefill = |context| {
+                (0..requests)
+                    .map(|_| prefill(context))
+                    .collect::<Result<Vec<_>>>()
+            };
+            // Requests attend on their own, with the kernels of their own
+            // windows, so one context is enough for the row counts.
+            let mut caches = prefill(16)?;
+            for total in 4..=requests * widest {
+                let count = total.div_ceil(widest).max(2);
+                // Windows of two rows never add up to an odd pass.
+                if total < 2 * count {
+                    continue;
+                }
+                let widths: Vec<_> = (0..count).map(|at| (total + at) / count).collect();
+                self.prewarm_mtp_pass_on(mtp, &mut caches[..count], &widths, 16, target)?;
+            }
+            // Windows across a run of 64 positions take kernels of their
+            // own, one set for each number of requests.
+            let mut caches = prefill(63)?;
+            for count in 2..=requests {
+                let widths = vec![2; count];
+                self.prewarm_mtp_pass_on(mtp, &mut caches[..count], &widths, 63, target)?;
+            }
+        }
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Qwen4 MTP windows prewarmed"
+        );
+        Ok(())
+    }
+
     fn has_parallel_mtp_verifier(&self) -> bool {
         self.qwen4_m5.is_enabled() && self.layer_major_verify
     }
@@ -253,15 +480,12 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         self.has_parallel_mtp_verifier()
     }
 
-    /// Two rows verify in one pass only with equal two-token windows.
+    /// Requests verify in one pass only the windows they open together.
     fn mtp_windows_in_lockstep(&self) -> bool {
         self.has_parallel_mtp_verifier()
     }
 
-    fn begin_mtp_accepted_prefix_capture(
-        &self,
-        cache: &mut [crate::core::cache::layer::LayerCache],
-    ) -> Result<()> {
+    fn begin_mtp_accepted_prefix_capture(&self, cache: &mut [LayerCache]) -> Result<()> {
         for layer in cache {
             layer.begin_speculative_prefix_capture()?;
         }
@@ -270,7 +494,7 @@ impl MtpSpeculativeModel for Qwen4TextModel {
 
     fn restore_mtp_accepted_prefix_rows_on(
         &self,
-        cache: &mut [crate::core::cache::layer::LayerCache],
+        cache: &mut [LayerCache],
         snapshots: &[crate::core::cache::layer::LayerCacheSnapshot],
         accepted_lens: &[usize],
         target: StreamOrDevice,
@@ -280,7 +504,7 @@ impl MtpSpeculativeModel for Qwen4TextModel {
 
     fn try_restore_mtp_single_prefix_on(
         &self,
-        cache: &mut [crate::core::cache::layer::LayerCache],
+        cache: &mut [LayerCache],
         base: &[crate::core::cache::layer::LayerCacheSnapshot],
         accepted_len: usize,
         target: StreamOrDevice,
@@ -295,7 +519,7 @@ impl MtpSpeculativeModel for Qwen4TextModel {
     fn load_mtp_head(&self, loader: &Loader) -> Result<Self::MtpHead> {
         let cfg = &self.config;
         let target_head = if self.qwen4_m5.mtp_tables_enabled() {
-            super::qwen4_m5_head::GreedyHead::new(&self.head)?
+            super::qwen4_m5_head::GreedyHead::new(&self.head, self.qwen4_m5.window())?
         } else {
             None
         };
@@ -458,11 +682,14 @@ impl MtpSpeculativeModel for Qwen4TextModel {
         let Some(head) = &mtp.target_head else {
             return Ok(None);
         };
-        if !matches!(hidden.shape().as_slice(), [1, 2..=4, 8192])
+        let rows = 2..=self.verify_pass_rows();
+        if !matches!(hidden.shape().as_slice(), [1, s, 8192] if rows.contains(s))
             || hidden.dtype() != Dtype::Bfloat16
         {
             return Ok(None);
         }
+        let _window = self.qwen4_m5.window_scope();
+        let _shared = crate::nn::product_stable_qmm::shared_scope();
         let _batch = crate::nn::product_stable_qmm::q1_batch_scope();
         let mixed = self.mixer.final_mix_on(hidden, t)?;
         Ok(Some(head.argmax_on(&self.head, &mixed, t)?))
@@ -618,7 +845,10 @@ impl MtpSpeculativeModel for Qwen4TextModel {
             batch > 0 && seq > 0 && width == self.scheduler_hidden_width(),
             "Qwen4 MTP verify projection shape mismatch"
         );
-        if self.qwen4_m5.is_enabled() && batch == 1 && (2..=4).contains(&seq) {
+        if self.qwen4_m5.is_enabled() && batch == 1 && (2..=self.verify_pass_rows()).contains(&seq)
+        {
+            let _window = self.qwen4_m5.window_scope();
+            let _shared = crate::nn::product_stable_qmm::shared_scope();
             let _stable = crate::nn::product_stable_qmm::q1_batch_scope();
             return self.project_on(hidden, target);
         }

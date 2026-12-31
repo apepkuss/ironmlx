@@ -9,7 +9,7 @@ use ironmlx_lm::core::vision::DenseVlMethods;
 
 use super::generation_types::{GenerateEvent, GenerateRequest};
 use super::scheduler::{Phase, Scheduler, StepEvent};
-use super::speculative::MtpSpeculativeConfig;
+use super::speculative::{MtpSpeculativeConfig, QwenMtpDraftPolicyState};
 use crate::Result;
 
 fn mtp_scheduler_effective_cap_for_cli(request_cap: usize, model_max_context: i32) -> usize {
@@ -104,22 +104,26 @@ impl<'m, M: MtpSpeculativeModel + DenseVlMethods> MtpSchedulerGenerationStream<'
 }
 
 /// Prompt and output lengths of the startup warmup requests: long enough for
-/// the draft policy to open windows of each width it uses.
-const STARTUP_WARMUP_PROMPT_TOKENS: u32 = 40;
+/// the draft policy to open windows of each width it uses, and for a head
+/// that fits its drafts to the prompt to do so.
+const STARTUP_WARMUP_PROMPT_TOKENS: [u32; 2] = [40, 120];
+/// A prompt past one chunk, whose head runs kernels of its own over it.
+const STARTUP_WARMUP_LONG_PROMPT_TOKENS: u32 = 2100;
 const STARTUP_WARMUP_NEW_TOKENS: usize = 16;
 
-/// Runs one short synthetic greedy request and one sampled request through
-/// the single-request MTP pipeline before serving starts, so the Metal
-/// libraries and pipelines specialized on the verification width are
-/// compiled here instead of inside the first requests (about half a second
-/// when the system's shader cache does not hold them). The token ids are
-/// fixed and no prefix cache is involved, so serving state is unchanged.
-pub(crate) fn run_mtp_startup_warmup<M>(
+/// Runs short synthetic requests, greedy and sampled, through the
+/// single-request MTP pipeline before serving starts, so the Metal libraries
+/// and pipelines specialized on the verification width are compiled here
+/// instead of inside the first requests (about half a second when the
+/// system's shader cache does not hold them). The token ids are fixed and no
+/// prefix cache is involved, so serving state is unchanged.
+pub fn run_mtp_startup_warmup<M>(
     model: &M,
     mtp: &M::MtpHead,
     tokenizer: &Tokenizer,
     draft_tokens: usize,
     prefill_chunk_size: usize,
+    max_requests: usize,
 ) -> Result<()>
 where
     M: MtpSpeculativeModel + DenseVlMethods,
@@ -132,10 +136,14 @@ where
             .with_top_k(20)
             .with_top_p(0.95),
     ];
-    for (salt, sampler) in samplers.into_iter().enumerate() {
+    let requests = STARTUP_WARMUP_PROMPT_TOKENS
+        .into_iter()
+        .flat_map(|length| samplers.map(|sampler| (length, sampler)))
+        .chain([(STARTUP_WARMUP_LONG_PROMPT_TOKENS, samplers[0])]);
+    for (salt, (length, sampler)) in requests.enumerate() {
         let request = GenerateRequest {
             priority: Default::default(),
-            prompt_ids: (0..STARTUP_WARMUP_PROMPT_TOKENS)
+            prompt_ids: (0..length)
                 .map(|i| 1000 + (i * 7919 + salt as u32 * 104_729) % 50_000)
                 .collect(),
             max_new_tokens: STARTUP_WARMUP_NEW_TOKENS,
@@ -159,6 +167,14 @@ where
             }
         }
     }
+    let policy = QwenMtpDraftPolicyState::new(draft_tokens)
+        .with_parallel_verifier(model.mtp_shared_window_rows() > 0);
+    model.prewarm_mtp_windows_on(
+        mtp,
+        max_requests,
+        policy.current_budget() + 1,
+        mlx::StreamOrDevice::default(),
+    )?;
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "MTP startup warmup finished"

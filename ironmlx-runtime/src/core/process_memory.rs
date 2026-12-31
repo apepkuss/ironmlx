@@ -2011,16 +2011,15 @@ mod tests {
 
     #[test]
     fn a_release_is_judged_once_the_host_has_the_pages_back() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        // The footprint is down at once; the pages turn free 1 GiB at a
-        // time, beginning after the footprint has been flat for a while.
+        // The footprint is down at once; the pages turn free 1 GiB every
+        // 20 ms, beginning after the footprint has been flat for a while.
+        // They do so by the clock, as on a host: the sleeps between samples
+        // can take several times as long as asked for.
         let governor = ProcessMemoryGovernor::new(config()).unwrap();
-        let samples = AtomicUsize::new(0);
+        let released = Instant::now();
         governor.set_test_telemetry(move || {
-            let freed = samples
-                .fetch_add(1, Ordering::SeqCst)
-                .saturating_sub(5)
-                .min(6);
+            let steps = released.elapsed().as_millis() as usize / 20;
+            let freed = steps.saturating_sub(5).min(6);
             let mut sample = telemetry(gib(4));
             sample.vm = Some(HostVmStatistics {
                 free_bytes: gib(2 + freed),

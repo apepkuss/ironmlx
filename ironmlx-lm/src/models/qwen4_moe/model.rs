@@ -147,13 +147,15 @@ impl Qwen4TextModel {
         result
     }
 
-    /// See [`crate::models::dflash2::DFlash2Target::dflash2_forward_shared_window_on`].
+    /// The windows of several requests in one pass; the output holds each
+    /// one's rows in turn. See
+    /// [`crate::models::dflash2::DFlash2Target::dflash2_forward_shared_window_on`].
     pub(super) fn forward_shared_window_on(
         &self,
         lanes: &mut [crate::models::dflash2::DFlash2WindowLane<'_>],
         capture_layers: &[usize],
         target: StreamOrDevice,
-    ) -> Result<DFlash2TargetOutput> {
+    ) -> Result<super::text_model::FlashHiddenOutput> {
         self.restore_experts()?;
         self.bind_weight_residency(target);
         let mut shared = Vec::with_capacity(lanes.len());
@@ -231,15 +233,7 @@ impl Qwen4TextModel {
                 }
             }
         }
-        let context_hidden = mlx::ops::shape::concatenate_on(
-            &output.captures.iter().collect::<Vec<_>>(),
-            -1,
-            target,
-        )?;
-        Ok(DFlash2TargetOutput {
-            hidden: output.hidden,
-            context_hidden,
-        })
+        Ok(output)
     }
 
     /// Decode one token for each row with a nonzero length, in balanced
@@ -433,7 +427,7 @@ impl Qwen4TextModel {
         });
         let deferred = self.qwen4_m5.is_enabled()
             && batch == 1
-            && ((2..=4).contains(&seq)
+            && ((2..=self.verify_window_rows()).contains(&seq)
                 || (self.dflash_instance.is_some() && (5..=8).contains(&seq)))
             && mode.is_verify()
             && self.layer_major_verify
@@ -885,10 +879,10 @@ impl Qwen4TextModel {
                     for (index, captured) in captured.into_iter().enumerate() {
                         prefixes[index][row] = captured;
                     }
-                    if deferred && self.dflash_instance.is_some() {
+                    if deferred {
                         // A complete B1 window needs no padding or row joins.
-                        // The DFlash2 consumer schedules projection and acceptance
-                        // on the same stream before reading the accepted prefix.
+                        // Its consumer schedules projection and acceptance on
+                        // the same stream before reading the accepted prefix.
                         return Ok(DFlash2TargetOutput {
                             hidden: output.hidden,
                             context_hidden: context,
@@ -1240,7 +1234,7 @@ impl Model for Qwen4TextModel {
                 || (batch_width > 1
                     && !self.batched_decode_ready(StreamOrDevice::Default)
                     && !self.native_paged_batching_enabled()))
-            && (1..=4).contains(&verify_width)
+            && (1..=self.verify_window_rows() as usize).contains(&verify_width)
             && context_tokens <= self.config.max_position_embeddings as usize
     }
 

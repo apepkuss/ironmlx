@@ -1003,6 +1003,82 @@ pub(crate) fn wide_qmv_on(
     }))
 }
 
+/// `x` `[M, K]` through a head's own four- or six-bit codes, every row of a
+/// verification pass in one read of the weights. A row's bits do not depend
+/// on the rows beside it. `None` where the kernel does not take the head.
+pub(super) fn head_rows_on(
+    x: &Array,
+    p: &crate::nn::linear::QuantizedLinearParts<'_>,
+    target: StreamOrDevice,
+) -> Result<Option<Array>> {
+    use mlx::{Dtype, MetalKernel, Shape};
+    use std::sync::OnceLock;
+    const ROWS: i32 = 16;
+    static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+    let (&[m, k], &[n, packed]) = (x.shape().as_slice(), p.weight.shape().as_slice()) else {
+        return Ok(None);
+    };
+    let Some(biases) = p.biases.filter(|_| p.bias.is_none()) else {
+        return Ok(None);
+    };
+    if !matches!(p.bits, 4 | 6)
+        || p.group_size != 64
+        || p.mode != crate::core::weights::QuantMode::Affine
+        || m < 1
+        || k % 512 != 0
+        || n % 32 != 0
+        || packed * 32 != k * p.bits
+        || x.dtype() != Dtype::Bfloat16
+        || p.weight.dtype() != Dtype::Uint32
+        || p.scales.dtype() != Dtype::Bfloat16
+        || biases.dtype() != Dtype::Bfloat16
+        || p.scales.shape().as_slice() != [n, k / 64]
+        || biases.shape() != p.scales.shape()
+    {
+        return Ok(None);
+    }
+    if m > ROWS {
+        let parts = (0..m)
+            .step_by(ROWS as usize)
+            .map(|at| {
+                let part = x.slice_on([at, 0], [(at + ROWS).min(m), k], target)?;
+                head_rows_on(&part, p, target)?.context("head rows")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let parts: Vec<&Array> = parts.iter().collect();
+        return Ok(Some(mlx::ops::shape::concatenate_on(&parts, 0, target)?));
+    }
+    if KERNEL.get().is_none() {
+        let kernel = MetalKernel::builder("ironmlx_qwen4_m5_head_rows")
+            .inputs(&["x", "w", "sc", "bias"])
+            .outputs(&["y"])
+            .header(
+                "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
+                 using namespace mpp::tensor_ops;\n",
+            )
+            .source(include_str!("qwen4_m5_head_rows.metal"))
+            .build()?;
+        let _ = KERNEL.set(kernel);
+    }
+    let slices = 8;
+    let mut y = KERNEL
+        .get()
+        .unwrap()
+        .dispatch_builder()
+        .inputs(&[x, p.weight, p.scales, biases])
+        .output_shapes(&[Shape::from([m, n])])
+        .output_dtypes(&[Dtype::Bfloat16])
+        .template_int("N", n)
+        .template_int("K", k)
+        .template_int("BITS", p.bits)
+        .template_int("SK", slices)
+        .grid(n * slices, 1, 1)
+        .threadgroup(32 * slices, 1, 1)
+        .stream(target)
+        .dispatch()?;
+    Ok(Some(y.take_at(0)?))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn routed_on(
     x: &Array,
@@ -1328,10 +1404,24 @@ impl LinearBlock {
         Ok(outputs.into_iter().next().expect("checked outputs"))
     }
 
-    /// One token of plain decode: the layer on the arithmetic of the layers
-    /// that decode through their own graphs and of [`BatchLinearBlock`], so a
-    /// request decodes the same alone and beside others.
-    pub(super) fn step(&self, input: &Array, cache: &mut GatedDeltaCache) -> Result<Array> {
+    /// One token of plain decode from each request of `caches`, `input`
+    /// holding a row for each. With one-pass windows it is a window of one
+    /// row per request, so a request decodes the same alone, beside others
+    /// and in windows of any width; other blocks take one request, on the
+    /// arithmetic of [`BatchLinearBlock`].
+    pub(super) fn step(&self, input: &Array, caches: &mut [&mut GatedDeltaCache]) -> Result<Array> {
+        if self.one_pass() {
+            let requests: Vec<_> = caches.iter().map(|cache| (&**cache, &[-1][..])).collect();
+            let outputs = self.run_windows(input, &requests)?;
+            let tree = super::window_tree::WindowTree::new(&[-1])?;
+            for (outputs, cache) in outputs.iter().zip(caches) {
+                self.commit(outputs, cache, &tree, None)?;
+            }
+            return Ok(outputs[0][0].clone());
+        }
+        let [cache] = caches else {
+            bail!("a Qwen4 linear block steps one request at a time")
+        };
         let outputs =
             self.graph
                 .invoke_metal_block(&[input, cache.conv_state(), cache.recurrent_state()])?;

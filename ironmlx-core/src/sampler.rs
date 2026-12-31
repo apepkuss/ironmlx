@@ -359,7 +359,7 @@ impl Sampler {
             }
         }
         let mut next_key = prng_state_row.clone();
-        let uniform = prepare_uniforms(&mut next_key, 1)?;
+        let uniform = prepare_uniform(&mut next_key)?;
         mlx::transforms::async_eval(&[&uniform, &next_key])?;
         let distribution = self.distribution(logits, history)?;
         let token = distribution.sample_with_uniform(uniform.item::<f32>()?)?;
@@ -1217,7 +1217,7 @@ fn sample_rows_on_device(
     let mut uniforms = Vec::with_capacity(samplers.len());
     for row in 0..samplers.len() {
         let mut key = key_of(row)?;
-        uniforms.push(prepare_uniforms(&mut key, 1)?);
+        uniforms.push(prepare_uniform(&mut key)?);
         keys.push(key);
     }
     let refs: Vec<&Array> = uniforms.iter().collect();
@@ -1628,24 +1628,114 @@ pub(crate) fn draw_uniform(prng_state_row: &mut Array) -> Result<f32> {
         .ok_or_else(|| anyhow::anyhow!("uniform draw returned no samples"))
 }
 
+/// The uniforms of the next `count` tokens; see [`TokenDraws`].
 pub fn draw_uniforms(prng_state_row: &mut Array, count: usize) -> Result<Vec<f32>> {
-    Ok(prepare_uniforms(prng_state_row, count)?.to_vec()?)
+    let draws = TokenDraws::peek(prng_state_row, count)?;
+    draws.commit(prng_state_row, count)?;
+    Ok(draws.uniforms)
 }
 
-pub fn prepare_uniforms(prng_state_row: &mut Array, count: usize) -> Result<Array> {
+/// What the next tokens of a request draw from its key: one uniform for each
+/// output position, and the key each token leaves. Every token takes one split
+/// of the key, whether it is decoded alone or in a window, and a window leaves
+/// the key after the tokens it commits. The text under a seed therefore does
+/// not depend on how the windows fall.
+#[derive(Debug, Clone)]
+pub struct TokenDraws {
+    uniforms: Vec<f32>,
+    /// The key after each draw.
+    keys: Vec<[u32; 2]>,
+}
+
+impl TokenDraws {
+    /// The draws of the next `count` tokens from `prng_state_row`, which stays
+    /// where it is. They are computed on the host, with the values of
+    /// [`prepare_uniform`].
+    pub fn peek(prng_state_row: &Array, count: usize) -> Result<Self> {
+        let state = prng_state_row.to_vec::<u32>()?;
+        let &[first, second] = state.as_slice() else {
+            anyhow::bail!(
+                "uniform PRNG state must contain one two-word key, got shape {:?}",
+                prng_state_row.shape().as_slice()
+            );
+        };
+        let mut key = [first, second];
+        let mut draws = Self {
+            uniforms: Vec::with_capacity(count),
+            keys: Vec::with_capacity(count),
+        };
+        for _ in 0..count {
+            // `random::split`: two hashes, whose first words are the next key
+            // and whose second words the key drawn from.
+            let ([next_0, draw_0], [next_1, draw_1]) =
+                (threefry2x32(key, [0, 2]), threefry2x32(key, [1, 3]));
+            key = [next_0, next_1];
+            let [bits, _] = threefry2x32([draw_0, draw_1], [0, 0]);
+            draws
+                .uniforms
+                .push((bits as f32 / u32::MAX as f32).min(1.0_f32.next_down()));
+            draws.keys.push(key);
+        }
+        Ok(draws)
+    }
+
+    pub fn uniforms(&self) -> &[f32] {
+        &self.uniforms
+    }
+
+    /// [`Self::uniforms`] as the `[count]` array a device sampler reads.
+    pub fn array(&self) -> Result<Array> {
+        Ok((
+            &self.uniforms[..],
+            &[i32::try_from(self.uniforms.len())?][..],
+        )
+            .try_into()?)
+    }
+
+    /// Leaves `prng_state_row` after the first `tokens` draws.
+    pub fn commit(&self, prng_state_row: &mut Array, tokens: usize) -> Result<()> {
+        let Some(last) = tokens.checked_sub(1) else {
+            return Ok(());
+        };
+        let key = self.keys.get(last).ok_or_else(|| {
+            anyhow::anyhow!("{tokens} tokens committed of {} draws", self.keys.len())
+        })?;
+        *prng_state_row = (&key[..], prng_state_row.shape().as_slice()).try_into()?;
+        Ok(())
+    }
+}
+
+/// The hash behind `mlx::random`.
+fn threefry2x32(key: [u32; 2], count: [u32; 2]) -> [u32; 2] {
+    const ROTATIONS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
+    let ks = [key[0], key[1], key[0] ^ key[1] ^ 0x1BD1_1BDA];
+    let mut x = count[0].wrapping_add(ks[0]);
+    let mut y = count[1].wrapping_add(ks[1]);
+    for round in 0..5 {
+        for rotation in ROTATIONS[round % 2] {
+            x = x.wrapping_add(y);
+            y = y.rotate_left(rotation) ^ x;
+        }
+        x = x.wrapping_add(ks[(round + 1) % 3]);
+        y = y
+            .wrapping_add(ks[(round + 2) % 3])
+            .wrapping_add(round as u32 + 1);
+    }
+    [x, y]
+}
+
+/// The uniform of the next token, `[1]`, left on the device.
+fn prepare_uniform(prng_state_row: &mut Array) -> Result<Array> {
     anyhow::ensure!(
         prng_state_row.size() == 2,
         "uniform PRNG state must contain one two-word key, got shape {:?}",
         prng_state_row.shape().as_slice()
     );
-    if count == 0 {
-        return Ok(Array::zeros(&[0_i32][..], mlx::Dtype::Float32)?);
-    }
     let original_shape = prng_state_row.shape().as_slice().to_vec();
     let flat_key = prng_state_row.reshape(&[2_i32][..])?;
     let (next_key, sample_key) = random::split(&flat_key)?;
     let u_arr = random::uniform()
-        .shape(i32::try_from(count)?)
+        .shape(1)
         .dtype(mlx::Dtype::Float32)
         .key(&sample_key)
         .sample()?;
@@ -2143,18 +2233,32 @@ mod tests {
         filtered
     }
 
+    /// A window's draws are those its tokens take one at a time, and a
+    /// window leaves the key where its committed tokens leave it.
     #[test]
-    fn batched_uniform_draw_is_deterministic_and_advances_once() {
-        let mut left = mlx::random::key(42).unwrap();
-        let mut right = mlx::random::key(42).unwrap();
-        let left_draws = draw_uniforms(&mut left, 5).unwrap();
-        let right_draws = draw_uniforms(&mut right, 5).unwrap();
-        assert_eq!(left_draws, right_draws);
-        assert!(left_draws.iter().all(|draw| (0.0..1.0).contains(draw)));
-        assert_eq!(
-            left.to_vec::<u32>().unwrap(),
-            right.to_vec::<u32>().unwrap()
-        );
+    fn window_draws_are_those_of_single_tokens() {
+        for seed in 0..2_000_u64 {
+            for shape in [&[2_i32][..], &[1_i32, 2][..]] {
+                let state = mlx::random::key(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    .unwrap()
+                    .reshape(shape)
+                    .unwrap();
+                let draws = TokenDraws::peek(&state, 4).unwrap();
+                let mut single = state.clone();
+                for (at, &uniform) in draws.uniforms().iter().enumerate() {
+                    let alone = prepare_uniform(&mut single).unwrap().item::<f32>().unwrap();
+                    assert!((0.0..1.0).contains(&uniform));
+                    assert_eq!(uniform.to_bits(), alone.to_bits(), "seed {seed} token {at}");
+                    let mut committed = state.clone();
+                    draws.commit(&mut committed, at + 1).unwrap();
+                    assert_eq!(committed.shape().as_slice(), shape);
+                    assert_eq!(
+                        committed.to_vec::<u32>().unwrap(),
+                        single.to_vec::<u32>().unwrap()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

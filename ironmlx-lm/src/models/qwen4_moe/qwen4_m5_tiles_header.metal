@@ -6,6 +6,7 @@ using namespace mpp::tensor_ops;
 // Codes are [K / 64][STEP][32 bytes] and (scale, bias) pairs [K / 64][PAIRS].
 // The sums run over the 64-input groups [g0, g1): a row's sum over a range
 // does not depend on the rows that share the product.
+// Eight-bit codes are [K / 64][STEP][64 bytes], with a pair for 128 inputs.
 //
 // Of the 16x32 product a lane owns two runs of four columns, 16 apart, in
 // two rows, 8 apart: elements 4 * (2 * run + row).
@@ -15,10 +16,18 @@ inline ushort iron_lane_row(uint lane) {
 inline ushort iron_lane_col(uint lane) {
   return ((lane >> 3) & 1) * 8 + (lane & 1) * 4;
 }
+template <int BITS>
+struct IronCodes {
+  using type = ushort;
+};
+template <>
+struct IronCodes<8> {
+  using type = uint;
+};
 struct IronRows {
   float4 v[4];
 };
-template <int K, int STEP>
+template <int K, int STEP, int BITS = 4>
 inline IronRows iron_expert(
     const device bfloat *row0, const device bfloat *row1, const device uint *codes,
     const device bfloat *pairs, int PAIRS, uint lane, int g0 = 0, int g1 = K / 64) {
@@ -32,20 +41,22 @@ inline IronRows iron_expert(
   for (ushort i = 0; i < 16; ++i)
     sums[i] = 0;
   const ushort y = iron_lane_row(lane), x = iron_lane_col(lane);
-  const device ushort *code = (const device ushort *)codes + y * 16 + x / 4;
+  // Four codes.
+  using Codes = typename IronCodes<BITS>::type;
+  const device Codes *code = (const device Codes *)codes + y * 16 + x / 4;
   const device bfloat2 *pair = (const device bfloat2 *)pairs + y;
   row0 += x;
   row1 += x;
   struct Group {
-    ushort codes[16];
+    Codes codes[16];
     bfloat2 pairs[4];
   };
   auto read = [&](int g) {
     Group of;
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
-      of.pairs[j] = pair[g * PAIRS + 8 * j];
-      const device ushort *z = code + g * STEP * 16 + 8 * j * 16;
+      of.pairs[j] = pair[g / (BITS / 4) * PAIRS + 8 * j];
+      const device Codes *z = code + g * STEP * 16 + 8 * j * 16;
 #pragma unroll
       for (ushort i = 0; i < 4; ++i)
         of.codes[4 * j + i] = z[4 * i];
@@ -68,8 +79,9 @@ inline IronRows iron_expert(
       for (ushort j = 0; j < 4; ++j)
 #pragma unroll
         for (ushort h = 0; h < 2; ++h) {
-          const ushort c = now.codes[4 * j + 2 * t + h];
-          const ushort4 bits = ushort4(c, c >> 4, c >> 8, c >> 12) & ushort4(15);
+          const Codes c = now.codes[4 * j + 2 * t + h];
+          const ushort4 bits =
+              ushort4(c, c >> BITS, c >> (2 * BITS), c >> (3 * BITS)) & ushort4((1 << BITS) - 1);
           const half4 value =
               half4(fma(float4(as_type<half4>(bits)), float4(scale[j]), float4(bias[j])));
 #pragma unroll

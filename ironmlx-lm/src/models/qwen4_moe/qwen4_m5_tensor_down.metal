@@ -1,4 +1,4 @@
-// Hyper-connection down projection, [M, 8192] by [N, 8192] affine4 with the
+// Hyper-connection down projection, [M, 8192] by [N, 8192] affine with the
 // four injection gates after the 256 low-rank outputs: the sums over each of
 // PARTS runs of inputs. A tensor op takes about a microsecond however little
 // it reads, so a SIMD group's chain is two ops long, and the few output tiles
@@ -11,7 +11,7 @@ constexpr int STEP = 128 / (PARTS * SK);
 const int M = x_ndim > 2 ? x_shape[0] * x_shape[1] : x_shape[0];
 const int top = int(threadgroup_position_in_grid.y) * R, first = (run * SK + sg) * STEP;
 IronTile<R> acc =
-    iron_tile<R>(x + top * 8192, 8192, M - top, w, sb, NPAD, tile, first, first + STEP, lane);
+    iron_tile<R, BITS>(x + top * 8192, 8192, M - top, w, sb, NPAD, tile, first, first + STEP, lane);
 threadgroup float4 part[SK * 64];
 const int col = iron_tile_col(lane);
 for (int e = 0; e < R / 8; ++e) {

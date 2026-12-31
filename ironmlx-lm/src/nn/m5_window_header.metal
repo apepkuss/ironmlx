@@ -1,9 +1,9 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
-// Affine4 products of a verification window on the M5 tensor units: R
+// Affine products of a verification window on the M5 tensor units: R
 // activation rows by 32 outputs per SIMD group, a 64-wide quantization group
-// at a time. Weights are tiled [N / 32][K / 64][32][32 bytes] and scale/bias
-// pairs are [K / 64][N]. A pass spans 8, 16 or 32 rows and sums a row's
+// at a time. Weights of B bits, 4 or 8, are tiled [N / 32][K / 64][32][8 B bytes]
+// and scale/bias pairs are [K / 64][N]. A pass spans 8, 16 or 32 rows and sums a row's
 // products in the same order in each, so a row's bits do not depend on how
 // many rows the pass holds.
 //
@@ -20,6 +20,14 @@ inline int iron_tile_row(uint lane) {
 inline int iron_tile_col(uint lane) {
   return int((((lane >> 2) & 2) | (lane & 1)) * 4);
 }
+template <int B>
+struct IronFour {
+  using type = ushort;
+};
+template <>
+struct IronFour<8> {
+  using type = uint;
+};
 #define IRON_UNROLL _Pragma("clang loop unroll(full)")
 // The sums of group `g`'s activations for the lane's rows: the four lanes
 // of a row each sum a quarter of the group.
@@ -86,7 +94,7 @@ inline IronTile<R> iron_tile_units(
 // together. Of a 16x32 op a lane fills rows y and y + 8 of the activations
 // and, for the codes, outputs y + 8 a (a < 4); of both, inputs x to x + 3 and
 // 16 on from them.
-template <int R, typename X>
+template <int R, int B, typename X>
 inline IronTile<R> iron_tile_lanes(
     X x, int K, int rows, const device uint *w, const device bfloat *sb, int N, int tile, int g0,
     int g1, uint lane) {
@@ -97,8 +105,9 @@ inline IronTile<R> iron_tile_lanes(
   auto right = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto P = op.template get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
   const int KG = K / 64, row = iron_tile_row(lane), col = iron_tile_col(lane);
-  const device ushort *code =
-      (const device ushort *)w + ((int64_t)tile * KG * 32 + row) * 16 + col / 4;
+  using Four = typename IronFour<B>::type;
+  const device Four *code =
+      (const device Four *)w + ((int64_t)tile * KG * 32 + row) * 16 + col / 4;
   const device bfloat *base = (const device bfloat *)x;
   // A row past the last is the last again: its products are dropped.
   const device bfloat *upper = base + (int64_t)min(row, rows - 1) * K;
@@ -107,8 +116,8 @@ inline IronTile<R> iron_tile_lanes(
   for (int e = 0; e < R / 8; ++e)
     acc.v[e][0] = acc.v[e][1] = float4(0);
   for (int g = g0; g < g1; ++g) {
-    const device ushort *z = code + (int64_t)g * 512;
-    ushort codes[16];
+    const device Four *z = code + (int64_t)g * 512;
+    Four codes[16];
     IRON_UNROLL for (ushort a = 0; a < 4; ++a)
       IRON_UNROLL for (ushort i = 0; i < 4; ++i)
         codes[4 * a + i] = z[a * 128 + 4 * i];
@@ -117,9 +126,9 @@ inline IronTile<R> iron_tile_lanes(
     IRON_UNROLL for (ushort t = 0; t < 2; ++t) {
       IRON_UNROLL for (ushort a = 0; a < 4; ++a)
         IRON_UNROLL for (ushort h = 0; h < 2; ++h) {
-          const ushort four = codes[4 * a + 2 * t + h];
-          const half4 value =
-              half4(ushort4(four, four >> 4, four >> 8, four >> 12) & ushort4(15));
+          const Four four = codes[4 * a + 2 * t + h];
+          const half4 value = half4(
+              ushort4(four, four >> B, four >> (2 * B), four >> (3 * B)) & ushort4((1 << B) - 1));
           IRON_UNROLL for (ushort i = 0; i < 4; ++i)
             right[16 * h + 4 * a + i] = value[i];
         }
@@ -144,12 +153,13 @@ inline IronTile<R> iron_tile_lanes(
   }
   return acc;
 }
-// Through the lanes where a pass is narrow enough for them.
-template <int R, typename X>
+// Through the lanes where a pass is narrow enough for them. The units take
+// 4-bit codes alone: no pass of 8-bit ones is wider than 16 rows.
+template <int R, int B, typename X>
 inline IronTile<R> iron_tile(
     X x, int K, int rows, const device uint *w, const device bfloat *sb, int N, int tile, int g0,
     int g1, uint lane) {
-  if (R <= 16)
-    return iron_tile_lanes<R>(x, K, rows, w, sb, N, tile, g0, g1, lane);
+  if (R <= 16 || B == 8)
+    return iron_tile_lanes<R, B>(x, K, rows, w, sb, N, tile, g0, g1, lane);
   return iron_tile_units<R>(x, K, rows, w, sb, N, tile, g0, g1, lane);
 }

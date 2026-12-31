@@ -367,6 +367,25 @@ impl FlashLayerCache {
         Ok(())
     }
 
+    /// Append every row of a verified chain to the histories, as a window
+    /// of one request leaves them; the recurrent state already ends there.
+    pub(crate) fn append_window(
+        &mut self,
+        rows: usize,
+        ratio: i32,
+        target: StreamOrDevice,
+    ) -> Result<()> {
+        let [state] = self.rows.as_mut_slice() else {
+            anyhow::bail!("a verification window is one request's");
+        };
+        if let LayerState::Sparse(state) = state {
+            let path: Vec<i32> = (0..rows as i32).collect();
+            state.commit_window_on(&path, ratio, target)?;
+        }
+        self.refresh_offsets();
+        Ok(())
+    }
+
     /// Keep the rows `path` of a verified window's tree, from its first row
     /// down, and drop the others.
     pub(crate) fn commit_tree_path(

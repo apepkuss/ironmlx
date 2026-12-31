@@ -137,9 +137,14 @@ pub(crate) struct Store {
     experts: i32,
     hidden: i32,
     intermediate: i32,
+    shared_bits: i32,
 }
 
 fn affine4(n: &Native, rows: i32, k: i32, batch: Option<i32>) -> bool {
+    affine(n, rows, k, batch, 4, 64)
+}
+
+fn affine(n: &Native, rows: i32, k: i32, batch: Option<i32>, bits: i32, group: i32) -> bool {
     let w = n.weight.shape();
     let s = n.scales.shape();
     let w = w.as_slice();
@@ -154,9 +159,9 @@ fn affine4(n: &Native, rows: i32, k: i32, batch: Option<i32>) -> bool {
         && lead_ok(w)
         && lead_ok(s)
         && w[w.len() - 2] == rows
-        && w[w.len() - 1] == k / 8
+        && w[w.len() - 1] == k * bits / 32
         && s[s.len() - 2] == rows
-        && s[s.len() - 1] == k / 64
+        && s[s.len() - 1] == k / group
         && n.biases.shape().as_slice() == s
 }
 
@@ -176,11 +181,21 @@ impl Store {
             && (1..1024).contains(&e)
             && affine4(&native.gate, i, h, Some(e))
             && affine4(&native.up, i, h, Some(e))
-            && affine4(&native.down, h, i, Some(e))
-            && affine4(&native.shared_gate, i, h, None)
-            && affine4(&native.shared_up, i, h, None)
-            && affine4(&native.shared_down, h, i, None);
+            && affine4(&native.down, h, i, Some(e));
+        let shared = |bits, group| {
+            affine(&native.shared_gate, i, h, None, bits, group)
+                && affine(&native.shared_up, i, h, None, bits, group)
+                && affine(&native.shared_down, h, i, None, bits, group)
+        };
+        let shared_bits = if shared(4, 64) {
+            4
+        } else if shared(8, 128) {
+            8
+        } else {
+            return None;
+        };
         ok.then(|| Self {
+            shared_bits,
             state: Mutex::new(State::Native(Box::new(native))),
             experts: e,
             hidden: h,
@@ -211,6 +226,11 @@ impl Store {
         [self.experts, self.hidden, self.intermediate]
     }
 
+    /// Code bits of the shared expert: 4 in groups of 64, or 8 in groups of 128.
+    pub(crate) fn shared_bits(&self) -> i32 {
+        self.shared_bits
+    }
+
     /// Codes and (scale, bias) pairs of the routed gate and up rows, 32 of
     /// each in turn, of the routed down projection, and of the shared
     /// expert's two.
@@ -227,25 +247,25 @@ impl Store {
 
 /// Tiled layout of `[B, N, K/8]` codes and `[B, N, K/64]` scales / biases.
 // Layout conversion, one pass per output array (no intermediate arrays).
-// Codes: output word `(e, t, g, r, w)` of the tiled layout `[N/NT][K/64][NT][8]`
-// per expert; with interleaving (HALF < NT) output row `t * NT + r` takes
+// Codes: output word `(e, t, g, r, w)` of the tiled layout `[N/NT][K/64][NT][WG]`
+// per expert, WG words for 64 codes; with interleaving (HALF < NT) output row `t * NT + r` takes
 // rows of A and B alternately in HALF-row chunks.
 const TILE_CODES: &str = r#"
   const ulong idx = thread_position_in_grid.x;
   if (idx >= ulong(E) * NO * KW) return;
   const ulong e = idx / (ulong(NO) * KW);
   const uint rem = uint(idx % (ulong(NO) * KW));
-  constexpr uint KG8 = KW / 8;
-  const uint w = rem % 8;
-  const uint r = (rem / 8) % NT;
-  const uint g = (rem / (8 * NT)) % KG8;
-  const uint t = rem / (8 * NT * KG8);
+  constexpr uint KG8 = KW / WG;
+  const uint w = rem % WG;
+  const uint r = (rem / WG) % NT;
+  const uint g = (rem / (WG * NT)) % KG8;
+  const uint t = rem / (WG * NT * KG8);
   const uint n = t * NT + r;
   const uint chunk = n / HALF;
   const bool from_b = HALF < NT && (chunk % 2) == 1;
   const uint row = HALF < NT ? (chunk / 2) * HALF + n % HALF : n;
   const device uint32_t* src = from_b ? wb : wa;
-  out[idx] = src[(e * NA + row) * KW + g * 8 + w];
+  out[idx] = src[(e * NA + row) * KW + g * WG + w];
 "#;
 
 // (scale, bias) pairs `[E, K/64, NO, 2]` from `[E, NA, K/64]` scales/biases.
@@ -285,7 +305,9 @@ fn tile(a: &Native, b: Option<&Native>, width: i32, target: StreamOrDevice) -> R
     let &[e, na, kw] = shape.as_slice() else {
         return Err(anyhow!("moe m5 experts: codes must be [E, N, K/8]"));
     };
-    let kg = kw / 8;
+    let kg = sa.shape_at(2);
+    // Words of 64 codes: affine4's scales cover 64 inputs, affine8's 128.
+    let words = if kw == 8 * kg { 8 } else { 16 };
     let (no, half) = if b.is_some() {
         (2 * na, width / 2)
     } else {
@@ -312,6 +334,7 @@ fn tile(a: &Native, b: Option<&Native>, width: i32, target: StreamOrDevice) -> R
     .template_int("NA", na)
     .template_int("NO", no)
     .template_int("KW", kw)
+    .template_int("WG", words)
     .template_int("NT", width)
     .template_int("HALF", half)
     .stream(target)
@@ -700,6 +723,10 @@ pub(crate) fn forward_on(
         "moe m5 experts: unsupported shapes x={:?} inds={:?}",
         xs.as_slice(),
         is.as_slice()
+    );
+    ensure!(
+        store.shared_bits == 4,
+        "moe m5 experts: the shared expert must be affine4"
     );
     let tiled = store.tiled(target)?;
     let wide = t >= WIDE_TOKENS;

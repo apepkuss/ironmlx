@@ -164,6 +164,8 @@ pub(crate) struct DSparkWindowPolicy {
     /// accept different shares of the same proposals, and constrained ones
     /// (tool calls, JSON) win on text where free chat loses.
     slot: usize,
+    /// Whether the last window was left out as a stall.
+    stalled: bool,
 }
 
 /// What responses so far learned on this machine.
@@ -201,6 +203,7 @@ impl Default for DSparkWindowPolicy {
             losing: 0,
             shared: false,
             slot: 0,
+            stalled: false,
         }
     }
 }
@@ -245,6 +248,9 @@ impl DSparkWindowPolicy {
     /// each review costs well under 1%. Where some text does win (tool
     /// calls, say), the shorter limit lets the next win come soon.
     const DEAR_LOSING_PAUSE_DOUBLINGS: u32 = 6;
+    /// A window this many times slower than expected stalled on something
+    /// that will not recur, such as compiling a kernel.
+    const STALL_RATIO: f64 = 2.0;
 
     /// A policy for a new greedy response, starting from what the last one
     /// learned.
@@ -373,6 +379,21 @@ impl DSparkWindowPolicy {
             Some(w) => self.cost_us[w].unwrap_or(1.0) * self.ratio[width] / self.ratio[w],
             None => self.ratio[width],
         }
+    }
+
+    /// Whether a window's time says nothing about later windows of its width.
+    /// Two slow windows in a row are a slower machine, not a stall.
+    fn stalls(&mut self, width: usize, window_us: u64) -> bool {
+        let expected = if self.cost_us.iter().any(Option::is_some) {
+            self.cost(width)
+        } else {
+            match self.ordinary_us {
+                Some(ordinary) => ordinary * self.ratio[width],
+                None => return false,
+            }
+        };
+        self.stalled = !self.stalled && window_us as f64 > Self::STALL_RATIO * expected;
+        self.stalled
     }
 
     fn best_width(&self, acceptance: impl Iterator<Item = f64>) -> usize {
@@ -506,6 +527,7 @@ impl DSparkWindowPolicy {
             stat.0 += f64::from(u8::from(depth < accepted));
             stat.1 += 1.0;
         }
+        let steady = steady && width <= Self::MAX_WIDTH && !self.stalls(width, window_us);
         if steady {
             self.review(accepted.min(width) + 1, window_us);
         }
@@ -521,7 +543,7 @@ impl DSparkWindowPolicy {
         } else {
             self.zero_streak = 0;
         }
-        if steady && width <= Self::MAX_WIDTH {
+        if steady {
             let sample = window_us as f64;
             self.cost_us[width] = Some(match self.cost_us[width] {
                 Some(cost) if sample > cost => cost + 0.2 * (sample - cost),
@@ -3362,6 +3384,35 @@ mod tests {
         assert!(speeds.iter().all(|speed| *speed > 1.05), "{speeds:?}");
         assert!(longest > 384, "{longest}");
         *DSparkWindowPolicy::learned() = [None; 4];
+    }
+
+    #[test]
+    fn dspark_keeps_proposing_after_one_window_stalls() {
+        let _guard = DSPARK_SHARED_TEST.lock().unwrap();
+        // An M5 Max: an ordinary step takes 11.7 ms, a proposal 2.7 ms and
+        // each verified row 4.5 ms. Everything proposed is accepted.
+        let sure = [0.999_f32.ln(); DSparkWindowPolicy::MAX_WIDTH];
+        let widths = [1, 2, 3, 5, 2, 6, 5, 7, 3, 5, 2, 6, 5, 1, 7, 5, 6];
+        // Compiling a kernel holds one of the windows up by 150 ms.
+        let next_width = |stalled: Option<usize>| {
+            *DSparkWindowPolicy::learned() = [None; 4];
+            let mut policy = DSparkWindowPolicy::resume();
+            while policy.paused() {
+                policy.observe_paused(11_700);
+            }
+            for (at, width) in widths.into_iter().enumerate() {
+                let stall = if stalled == Some(at) { 150_000 } else { 0 };
+                let window_us = 14_400 + 4_500 * width as u64 + stall;
+                policy.observe(Some(&sure), width, width, window_us, true);
+            }
+            assert!(DSparkWindowPolicy::learned()[0].is_some());
+            DSparkWindowPolicy::resume().draft_width(&sure)
+        };
+        let expected = next_width(None);
+        assert!(expected > 0);
+        let after: Vec<usize> = (0..widths.len()).map(|at| next_width(Some(at))).collect();
+        *DSparkWindowPolicy::learned() = [None; 4];
+        assert_eq!(after, vec![expected; widths.len()]);
     }
 
     static DSPARK_SHARED_TEST: Mutex<()> = Mutex::new(());

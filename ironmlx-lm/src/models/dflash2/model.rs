@@ -305,7 +305,7 @@ impl DFlash2DraftModel {
     pub fn prewarm_on<T: DFlash2Target>(&self, model: &T) -> Result<()> {
         match &self.0 {
             DraftKind::Native(d) => d.prewarm_on(model),
-            DraftKind::Inkling { .. } => Ok(()),
+            DraftKind::Inkling { draft, .. } => draft.prewarm(model, &mut self.make_cache(0)?),
         }
     }
 

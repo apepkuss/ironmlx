@@ -1623,7 +1623,7 @@ impl SparseMoeBlock {
         let shared: Vec<Native> = projections
             .iter()
             .filter_map(|linear| linear.quantized_parts())
-            .filter(|p| p.bits == 4 && p.group_size == 64 && p.bias.is_none())
+            .filter(|p| matches!((p.bits, p.group_size), (4, 64) | (8, 128)) && p.bias.is_none())
             .filter_map(|p| {
                 Some(native(
                     p.weight.clone(),
@@ -1645,6 +1645,15 @@ impl SparseMoeBlock {
         }) else {
             return Ok(false);
         };
+        // An eight-bit shared expert runs on the tile kernels alone.
+        if store.shared_bits() != 4
+            && !(self.num_experts_per_tok == 8
+                && self.shared_expert_gate.as_ref().is_some_and(|gate| {
+                    crate::models::qwen4_moe::m5_tiles::takes(store.shape(), gate)
+                }))
+        {
+            return Ok(false);
+        }
         self.m5_experts = Some(store);
         self.routed = None;
         self.shared_expert = None;
@@ -1960,8 +1969,14 @@ impl SparseMoeBlock {
                 // each other; a pass wider than any window, a prefill chunk,
                 // always does.
                 let window = bs <= crate::nn::product_stable_qmm::stable_rows();
-                if (window && crate::nn::product_stable_qmm::q1_batch_armed()) || bs > 32 {
-                    let hyper = branch.map(|v| [&v.residual, &v.injection]);
+                if (window && crate::nn::product_stable_qmm::q1_batch_armed())
+                    || bs > 32
+                    || store.shared_bits() != 4
+                {
+                    // More rows than a pass takes run in parts, unmerged.
+                    let hyper = branch
+                        .filter(|_| bs <= crate::models::qwen4_moe::m5_tiles::MAX_ROWS)
+                        .map(|v| [&v.residual, &v.injection]);
                     if let Some(out) = crate::models::qwen4_moe::m5_tiles::experts_on(
                         store, &flat_x, &inds_u32, &scores, route, hyper, target,
                     )? {

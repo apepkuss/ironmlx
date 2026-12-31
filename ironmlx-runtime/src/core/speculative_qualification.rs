@@ -19,9 +19,11 @@ use {
 };
 
 const SCHEMA_VERSION: u32 = 1;
-/// Ordinary requests that price a regime. Ordinary decode cost per token
-/// barely varies between requests, so two are enough.
+/// Requests that price a regime's ordinary decode. Its cost per token barely
+/// varies between requests, so two are enough.
 const BASELINE_SAMPLES: usize = 2;
+/// Tokens a request decodes without drafts to price its regime.
+pub(crate) const PRICING_TOKENS: usize = 64;
 const PROBE_SAMPLES: usize = 8;
 const MIN_GAIN_BPS: u64 = 300;
 const REJECTED_INITIAL_COOLDOWN_TOKENS: u64 = 512;
@@ -42,6 +44,8 @@ pub(crate) enum NeuralExactSource {
 pub(crate) enum NeuralExactAction {
     Ordinary,
     Exact,
+    /// Price ordinary decode with this request's first [`PRICING_TOKENS`].
+    Price,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -154,8 +158,8 @@ struct RegimeState {
 
 #[derive(Debug)]
 enum Phase {
-    /// Ordinary requests pricing the regime. `exact` is the probe they are
-    /// judged against; a revalidation has none and probes next.
+    /// Requests pricing the regime. `exact` is the probe they are judged
+    /// against; a revalidation has none and probes next.
     Baseline {
         samples: Vec<u64>,
         exact: Option<(u64, QualificationCounters)>,
@@ -423,8 +427,18 @@ impl NeuralExactCostController {
             .phase
         {
             Phase::Probe { .. } | Phase::Qualified { .. } => NeuralExactAction::Exact,
-            Phase::Baseline { .. } | Phase::Rejected { .. } => NeuralExactAction::Ordinary,
+            Phase::Baseline { .. } => NeuralExactAction::Price,
+            Phase::Rejected { .. } => NeuralExactAction::Ordinary,
         }
+    }
+
+    /// Whether `regime` was last judged slower with drafts. The verdict
+    /// stands while lone requests probe the regime again.
+    pub(crate) fn turned_off(&self, regime: NeuralExactRegime) -> bool {
+        self.regimes
+            .get(&regime)
+            .and_then(|state| state.last_evidence.as_ref())
+            .is_some_and(|evidence| evidence.decision == Decision::Rejected)
     }
 
     pub(crate) fn record_sample(
@@ -446,7 +460,7 @@ impl NeuralExactCostController {
             .or_insert_with(initial_regime_state);
         let mut persist = false;
         match &mut state.phase {
-            Phase::Baseline { samples, exact } if action == NeuralExactAction::Ordinary => {
+            Phase::Baseline { samples, exact } if action == NeuralExactAction::Price => {
                 self.stats.ordinary_cost_samples =
                     self.stats.ordinary_cost_samples.saturating_add(1);
                 self.stats.ordinary_cost_us = self
@@ -860,7 +874,7 @@ mod tests {
         );
         record(
             &mut controller,
-            NeuralExactAction::Ordinary,
+            NeuralExactAction::Price,
             BASELINE_SAMPLES,
             100_000,
         );
@@ -881,7 +895,7 @@ mod tests {
         );
         record(
             &mut controller,
-            NeuralExactAction::Ordinary,
+            NeuralExactAction::Price,
             BASELINE_SAMPLES,
             100_000,
         );
@@ -905,7 +919,7 @@ mod tests {
         );
         record(
             &mut controller,
-            NeuralExactAction::Ordinary,
+            NeuralExactAction::Price,
             BASELINE_SAMPLES,
             100_000,
         );
@@ -934,7 +948,7 @@ mod tests {
         );
         record(
             &mut controller,
-            NeuralExactAction::Ordinary,
+            NeuralExactAction::Price,
             BASELINE_SAMPLES,
             100_000,
         );
@@ -950,6 +964,8 @@ mod tests {
                 NeuralExactSampleCounters::default(),
             );
         }
+        assert_eq!(controller.next_action(regime), NeuralExactAction::Exact);
+        assert!(controller.turned_off(regime), "a probe is no verdict yet");
         record(
             &mut controller,
             NeuralExactAction::Exact,
@@ -957,6 +973,7 @@ mod tests {
             80_000,
         );
         assert_eq!(controller.next_action(regime), NeuralExactAction::Exact);
+        assert!(!controller.turned_off(regime));
         assert_eq!(controller.stats().qualified_regimes_current, 1);
     }
 
@@ -971,7 +988,7 @@ mod tests {
         );
         record(
             &mut controller,
-            NeuralExactAction::Ordinary,
+            NeuralExactAction::Price,
             BASELINE_SAMPLES,
             100_000,
         );
@@ -989,7 +1006,7 @@ mod tests {
         }
         record(
             &mut controller,
-            NeuralExactAction::Ordinary,
+            NeuralExactAction::Price,
             BASELINE_SAMPLES,
             100_000,
         );
@@ -1017,7 +1034,7 @@ mod tests {
             );
             record(
                 &mut controller,
-                NeuralExactAction::Ordinary,
+                NeuralExactAction::Price,
                 BASELINE_SAMPLES,
                 100_000,
             );

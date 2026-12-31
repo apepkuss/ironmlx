@@ -48,6 +48,7 @@ use crate::core::speculative::{MtpSpeculativeConfig, MtpSpeculativeStats};
 use crate::core::speculative_qualification::{
     NeuralExactAction, NeuralExactCostController, NeuralExactQualificationRuntimeConfig,
     NeuralExactQualificationStats, NeuralExactRegime, NeuralExactSampleCounters, NeuralExactSource,
+    PRICING_TOKENS,
 };
 use crate::Result;
 use ironmlx_lm::core::model::Model;
@@ -688,7 +689,7 @@ where
 
     /// Decode steps between two whole prefill chunks of a joining request;
     /// `None` shortens its chunks to the decode cadence instead.
-    fn join_decode_steps(&self) -> Option<usize> {
+    fn join_decode_steps(&self, _model: &M) -> Option<usize> {
         None
     }
 
@@ -1025,6 +1026,36 @@ struct NeuralExactMeasuredEpisode {
     stats_before: MtpSpeculativeStats,
 }
 
+/// The action for the next step of the measured request, if one is measured.
+/// Pricing ordinary decode stops for a request that waits to join, which
+/// then finds a batch that drafts.
+fn next_neural_exact_step(
+    episode: &mut Option<NeuralExactMeasuredEpisode>,
+    admission_pending: bool,
+) -> NeuralExactAction {
+    if admission_pending
+        && episode
+            .as_ref()
+            .is_some_and(|episode| episode.action == NeuralExactAction::Price)
+    {
+        *episode = None;
+    }
+    episode
+        .as_ref()
+        .map_or(NeuralExactAction::Exact, |episode| episode.action)
+}
+
+impl NeuralExactMeasuredEpisode {
+    fn record_step(&mut self, elapsed: Duration, committed_tokens: usize) {
+        self.elapsed_ns = self.elapsed_ns.saturating_add(duration_ns(elapsed));
+        self.committed_tokens = self.committed_tokens.saturating_add(committed_tokens);
+    }
+
+    fn has_priced(&self) -> bool {
+        self.action == NeuralExactAction::Price && self.committed_tokens >= PRICING_TOKENS
+    }
+}
+
 enum SchedulerActorGemma4DrafterMidAdmitHandle {
     Generic(AdmitMidHandle),
     Drafter(Box<Gemma4DrafterAdmitMidHandle>),
@@ -1051,6 +1082,39 @@ impl<H> SchedulerActorMtp<H> {
         let mut mode = Self::new(mtp, mtp_draft_tokens);
         mode.exact_cost_controller = Some(NeuralExactCostController::new(qualification)?);
         Ok(mode)
+    }
+
+    /// Whether a sampled request of this batch, or the one `joining` it, has
+    /// a regime that lone requests decode faster without drafts. Requests
+    /// that share verification passes draft at another price than lone ones
+    /// and do not follow that verdict.
+    fn company_turned_off<M>(
+        &self,
+        sched: &Scheduler<M>,
+        model: &M,
+        joining: Option<&GenerateRequest>,
+    ) -> bool
+    where
+        M: Model + MtpSpeculativeModel,
+    {
+        let Some(controller) = self.exact_cost_controller.as_ref() else {
+            return false;
+        };
+        model.mtp_shared_window_rows() == 0
+            && sched
+                .active()
+                .into_iter()
+                .filter(|state| !state.finished)
+                .map(|state| (state.prompt_ids.len(), state.sampler))
+                .chain(joining.map(|request| (request.prompt_ids.len(), request.sampler)))
+                .filter(|(_, sampler)| sampler.temperature > 0.0)
+                .any(|(tokens, sampler)| {
+                    controller.turned_off(NeuralExactRegime::new(
+                        NeuralExactSource::QwenMtp,
+                        tokens,
+                        sampler,
+                    ))
+                })
     }
 
     fn publish_exact_qualification(&self, counters: &SchedulerActorMtpCounters) {
@@ -1642,8 +1706,8 @@ where
 {
     type MidAdmitHandle = SchedulerActorMtpMidAdmitHandle;
 
-    fn join_decode_steps(&self) -> Option<usize> {
-        M::MTP_JOIN_DECODE_STEPS
+    fn join_decode_steps(&self, model: &M) -> Option<usize> {
+        model.mtp_join_decode_steps()
     }
 
     fn can_start_rolling_mid_admit(&self, sched: &Scheduler<M>) -> bool {
@@ -1708,7 +1772,19 @@ where
             })
             .unwrap_or(NeuralExactAction::Exact);
         let stats_before = sched.mtp_stats().unwrap_or_default();
-        let events = if action == NeuralExactAction::Exact
+        // Where requests share verification passes, they draft together, so
+        // a request that sets the price keeps its drafter for those that
+        // join it: undrafted windows cost what ordinary decode does there.
+        // Elsewhere the price is that of ordinary decode itself, and what
+        // lone requests found holds for requests in company.
+        let drafter = match action {
+            NeuralExactAction::Exact => {
+                regime.is_some() || !self.company_turned_off(sched, model, None)
+            }
+            NeuralExactAction::Price => model.mtp_shared_window_rows() > 0,
+            NeuralExactAction::Ordinary => false,
+        };
+        let events = if drafter
             && sched.speculative_batch_active_fresh_eligible(model.supports_rowwise_mtp_sampling())
             && sched.native_mtp_fresh_exact_verify_eligible(model, self.cfg)?
         {
@@ -1747,12 +1823,8 @@ where
         counters: &SchedulerActorMtpCounters,
         admission_pending: bool,
     ) -> Result<Vec<StepEvent>> {
-        let action = self
-            .exact_episode
-            .as_ref()
-            .map(|episode| episode.action)
-            .unwrap_or(NeuralExactAction::Exact);
-        if action == NeuralExactAction::Exact
+        let action = next_neural_exact_step(&mut self.exact_episode, admission_pending);
+        if action != NeuralExactAction::Ordinary
             && sched.mtp_stats().is_some()
             && sched.mtp_at_batch_window_boundary()
             && !sched.native_mtp_next_window_exact_verify_eligible(model)?
@@ -1761,9 +1833,11 @@ where
             sched.retire_mtp_at_batch_window_boundary()?;
         }
         let started = Instant::now();
-        let events = if action == NeuralExactAction::Exact && sched.mtp_stats().is_some() {
+        let events = if action != NeuralExactAction::Ordinary && sched.mtp_stats().is_some() {
             counters.mtp_step_count.fetch_add(1, Ordering::Relaxed);
-            let events = if admission_pending {
+            let events = if action == NeuralExactAction::Price {
+                sched.step_mtp_undrafted(model, &self.mtp)?
+            } else if admission_pending {
                 sched.step_mtp_batch_without_postfill(model, &self.mtp)?
             } else {
                 sched.step_mtp_batch(model, &self.mtp)?
@@ -1773,13 +1847,11 @@ where
         } else {
             sched.step(model)?
         };
-        if let Some(episode) = self.exact_episode.as_mut() {
-            episode.elapsed_ns = episode
-                .elapsed_ns
-                .saturating_add(duration_ns(started.elapsed()));
-            episode.committed_tokens = episode.committed_tokens.saturating_add(events.len());
-        }
-        if sched.active_batch_finished() {
+        let priced = self.exact_episode.as_mut().is_some_and(|episode| {
+            episode.record_step(started.elapsed(), events.len());
+            episode.has_priced()
+        });
+        if priced || sched.active_batch_finished() {
             self.finish_exact_episode(sched.mtp_stats(), counters);
         }
         Ok(events)
@@ -1793,7 +1865,10 @@ where
     ) -> Result<Self::MidAdmitHandle> {
         self.exact_episode = None;
         if sched.mtp_stats().is_some() {
-            if !sched.native_mtp_rolling_admit_exact_verify_eligible(model, self.cfg, &request)? {
+            if self.company_turned_off(sched, model, Some(&request))
+                || !sched
+                    .native_mtp_rolling_admit_exact_verify_eligible(model, self.cfg, &request)?
+            {
                 sched.retire_mtp_at_batch_window_boundary()?;
                 return sched
                     .admit_mid_begin(request, model)
@@ -4904,7 +4979,7 @@ where
     let active_count_before_chunk = sched.active_count();
     let requested_chunk_size = A::mid_admit_chunk_size(&handle);
     let chunk_start_before = A::mid_admit_chunk_start(&handle);
-    let join_decode_steps = mtp_mode.join_decode_steps();
+    let join_decode_steps = mtp_mode.join_decode_steps(&model.blocking_lock());
     let effective_chunk_size = if join_decode_steps.is_some() {
         requested_chunk_size
     } else {
@@ -7003,6 +7078,240 @@ pub(crate) mod tests {
             let events = mode.step(&mut scheduler, &model, &counters, false)?;
             assert!(events.iter().any(|event| event.id == id));
             assert!(events.iter().any(|event| event.id == next));
+        }
+        Ok(())
+    }
+
+    /// The loaded model decides whether a prompt that joins an MTP batch is
+    /// read in whole chunks or in chunks of the decode cadence.
+    #[test]
+    fn mtp_joining_chunk_size_follows_the_loaded_model() -> anyhow::Result<()> {
+        for (join_decode_steps, chunk, decode_steps) in [
+            (Some(16), 1024, 16),
+            (None, 384, ROLLING_DECODE_STEPS_AFTER_ADMISSION_WORK),
+        ] {
+            let mut fake = SchedulerActorFakeModel;
+            fake.mtp_join_decode_steps = join_decode_steps;
+            let mut scheduler = test_scheduler(2, 32768);
+            scheduler.admit(mk_req(11))?;
+            let counters = test_mtp_counters();
+            let mut mode = SchedulerActorMtp::new(SchedulerActorFakeMtpHead, 1);
+            mode.prefill_admitted(&mut scheduler, &fake, &counters)?;
+            while !mode.can_start_rolling_mid_admit(&scheduler) {
+                mode.step(&mut scheduler, &fake, &counters, true)?;
+            }
+
+            let mut request = mk_req(21);
+            request.prompt_ids = (0..2048).collect();
+            request.prefill_chunk_size = 1024;
+            request.decode_cadence_mid_chunk_cap = 384;
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            let mut in_flight = None;
+            let steps = start_mid_admit_one_chunk(
+                SchedulerCommand::Admit { request, reply_tx },
+                &mut in_flight,
+                &mut scheduler,
+                &mut HashMap::new(),
+                &Arc::new(AtomicU64::new(0)),
+                &Arc::new(Mutex::new(fake)),
+                &mut mode,
+                &counters,
+                MidAdmitProfileContext {
+                    source: RollingMidAdmitSource::Direct,
+                    queue_wait_ms: None,
+                    queue_len: 0,
+                },
+                384,
+            );
+            let handle = in_flight.expect("the joining prompt still has chunks to read");
+            assert!(matches!(handle, SchedulerActorMtpMidAdmitHandle::Mtp(_)));
+            assert_eq!(
+                <SchedulerActorMtp<SchedulerActorFakeMtpHead> as SchedulerActorMtpMode<
+                    SchedulerActorFakeModel,
+                >>::mid_admit_chunk_start(&handle),
+                chunk,
+                "{join_decode_steps:?}"
+            );
+            assert_eq!(steps, decode_steps, "{join_decode_steps:?}");
+        }
+        Ok(())
+    }
+
+    /// An MTP mode whose cost controller has seen enough lone requests like
+    /// `request` to want the price of ordinary decode next.
+    fn mtp_mode_awaiting_ordinary_price(
+        root: &std::path::Path,
+        request: &GenerateRequest,
+    ) -> anyhow::Result<SchedulerActorMtp<SchedulerActorFakeMtpHead>> {
+        let mut mode = SchedulerActorMtp::new_with_exact_qualification(
+            SchedulerActorFakeMtpHead,
+            1,
+            NeuralExactQualificationRuntimeConfig::for_test(
+                NeuralExactSource::QwenMtp,
+                "fake-qwen",
+                root.join("qualification.json"),
+            ),
+        )?;
+        let regime = NeuralExactRegime::new(
+            NeuralExactSource::QwenMtp,
+            request.prompt_ids.len(),
+            request.sampler,
+        );
+        let controller = mode.exact_cost_controller.as_mut().unwrap();
+        while controller.next_action(regime) == NeuralExactAction::Exact {
+            controller.record_sample(
+                regime,
+                NeuralExactAction::Exact,
+                80_000,
+                10,
+                NeuralExactSampleCounters::default(),
+            );
+        }
+        Ok(mode)
+    }
+
+    fn sampled_req(token: u32, max_new_tokens: usize) -> GenerateRequest {
+        let mut request = mk_req(token);
+        request.sampler = ironmlx_core::sampler::Sampler::greedy()
+            .with_temperature(0.7)
+            .with_seed(7);
+        request.stop_token_ids.clear();
+        request.max_new_tokens = max_new_tokens;
+        request
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn pricing_ordinary_decode_ends_when_another_request_joins() -> anyhow::Result<()> {
+        let root = unique_temp_dir("actor-price-join");
+        let mut fake = SchedulerActorFakeModel;
+        fake.shared_sampled_windows = true;
+        let request = sampled_req(11, 200);
+        let mut mode = mtp_mode_awaiting_ordinary_price(&root, &request)?;
+        let mut scheduler = test_scheduler(2, 32768);
+        let counters = test_mtp_counters();
+        scheduler.admit(request)?;
+        mode.prefill_admitted(&mut scheduler, &fake, &counters)?;
+        for _ in 0..5 {
+            mode.step(&mut scheduler, &fake, &counters, false)?;
+        }
+        let stats = scheduler
+            .mtp_stats()
+            .expect("a request that prices ordinary decode keeps its drafter");
+        assert_eq!(stats.drafted_tokens, 0, "nothing is drafted while pricing");
+
+        mode.step(&mut scheduler, &fake, &counters, true)?;
+        assert!(
+            scheduler.mtp_stats().unwrap().drafted_tokens > 0,
+            "drafting resumes as soon as another request waits"
+        );
+        while !mode.can_start_rolling_mid_admit(&scheduler) {
+            mode.step(&mut scheduler, &fake, &counters, true)?;
+        }
+        let handle = mode.begin_mid_admit(&mut scheduler, &fake, sampled_req(21, 16))?;
+        assert!(
+            matches!(handle, SchedulerActorMtpMidAdmitHandle::Mtp(_)),
+            "the joining request drafts too"
+        );
+        std::fs::remove_dir_all(root).ok();
+        Ok(())
+    }
+
+    /// Requests in company follow the verdict lone ones reached, except where
+    /// they share verification passes and so draft at another price.
+    #[test]
+    #[serial(mlx_metal)]
+    fn sampled_requests_in_company_follow_a_verdict_against_mtp() -> anyhow::Result<()> {
+        for (turned_off, shared, drafts) in [
+            (false, false, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let case = format!("turned off {turned_off}, shared windows {shared}");
+            let root = unique_temp_dir("actor-company-verdict");
+            let mut fake = SchedulerActorFakeModel;
+            fake.rowwise_sampling = true;
+            fake.shared_sampled_windows = shared;
+            let request = sampled_req(11, 16);
+            let mut mode = mtp_mode_awaiting_ordinary_price(&root, &request)?;
+            if turned_off {
+                let regime = NeuralExactRegime::new(
+                    NeuralExactSource::QwenMtp,
+                    request.prompt_ids.len(),
+                    request.sampler,
+                );
+                let controller = mode.exact_cost_controller.as_mut().unwrap();
+                while controller.next_action(regime) == NeuralExactAction::Price {
+                    controller.record_sample(
+                        regime,
+                        NeuralExactAction::Price,
+                        40_000,
+                        10,
+                        NeuralExactSampleCounters::default(),
+                    );
+                }
+                assert_eq!(controller.next_action(regime), NeuralExactAction::Ordinary);
+            }
+            let counters = test_mtp_counters();
+
+            let mut together = test_scheduler(2, 32768);
+            together.admit(request.clone())?;
+            together.admit(sampled_req(12, 16))?;
+            mode.prefill_admitted(&mut together, &fake, &counters)?;
+            assert_eq!(together.mtp_stats().is_some(), drafts, "{case}, together");
+
+            // A greedy request has no verdict of its own and drafts alone.
+            let mut rolling = test_scheduler(2, 32768);
+            let mut greedy = sampled_req(13, 64);
+            greedy.sampler = ironmlx_core::sampler::Sampler::greedy();
+            rolling.admit(greedy)?;
+            mode.prefill_admitted(&mut rolling, &fake, &counters)?;
+            assert!(rolling.mtp_stats().is_some(), "{case}, greedy alone");
+            while !mode.can_start_rolling_mid_admit(&rolling) {
+                mode.step(&mut rolling, &fake, &counters, true)?;
+            }
+            let handle = mode.begin_mid_admit(&mut rolling, &fake, request)?;
+            assert_eq!(
+                matches!(handle, SchedulerActorMtpMidAdmitHandle::Mtp(_)),
+                drafts,
+                "{case}, joining"
+            );
+            assert_eq!(rolling.mtp_stats().is_some(), drafts, "{case}, joined");
+            std::fs::remove_dir_all(root).ok();
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial(mlx_metal)]
+    fn a_lone_request_prices_ordinary_decode_with_its_first_tokens() -> anyhow::Result<()> {
+        for shared in [true, false] {
+            let root = unique_temp_dir("actor-price-solo");
+            let mut fake = SchedulerActorFakeModel;
+            fake.shared_sampled_windows = shared;
+            let request = sampled_req(11, 200);
+            let mut mode = mtp_mode_awaiting_ordinary_price(&root, &request)?;
+            let mut scheduler = test_scheduler(1, 32768);
+            let counters = test_mtp_counters();
+            scheduler.admit(request)?;
+            let mut tokens = mode
+                .prefill_admitted(&mut scheduler, &fake, &counters)?
+                .len();
+            assert_eq!(scheduler.mtp_stats().is_some(), shared);
+            let mut undrafted = 0;
+            while !scheduler.active_batch_finished() {
+                tokens += mode.step(&mut scheduler, &fake, &counters, false)?.len();
+                let drafted = scheduler
+                    .mtp_stats()
+                    .map_or(0, |stats| stats.drafted_tokens);
+                undrafted += usize::from(drafted == 0);
+                let stats = mode.exact_cost_controller.as_ref().unwrap().stats();
+                assert_eq!(stats.ordinary_cost_samples, u64::from(tokens > 64));
+            }
+            assert_eq!(tokens, 200);
+            // A request that kept its drafter drafts the rest of its answer.
+            assert_eq!(undrafted, if shared { 64 } else { 199 });
+            std::fs::remove_dir_all(root).ok();
         }
         Ok(())
     }
@@ -9234,6 +9543,9 @@ pub mod test_support {
     pub struct SchedulerActorFakeModel {
         forward_delay: Duration,
         mtp_accepted_prefix_restore: bool,
+        pub(super) mtp_join_decode_steps: Option<usize>,
+        pub(super) shared_sampled_windows: bool,
+        pub(super) rowwise_sampling: bool,
         #[cfg(test)]
         cache_failure_after: Option<Arc<std::sync::atomic::AtomicIsize>>,
     }
@@ -9242,6 +9554,9 @@ pub mod test_support {
     pub const SchedulerActorFakeModel: SchedulerActorFakeModel = SchedulerActorFakeModel {
         forward_delay: Duration::ZERO,
         mtp_accepted_prefix_restore: false,
+        mtp_join_decode_steps: None,
+        shared_sampled_windows: false,
+        rowwise_sampling: false,
         #[cfg(test)]
         cache_failure_after: None,
     };
@@ -9251,6 +9566,9 @@ pub mod test_support {
             Self {
                 forward_delay,
                 mtp_accepted_prefix_restore: false,
+                mtp_join_decode_steps: None,
+                shared_sampled_windows: false,
+                rowwise_sampling: false,
                 #[cfg(test)]
                 cache_failure_after: None,
             }
@@ -9261,6 +9579,9 @@ pub mod test_support {
             Self {
                 forward_delay,
                 mtp_accepted_prefix_restore: true,
+                mtp_join_decode_steps: None,
+                shared_sampled_windows: false,
+                rowwise_sampling: false,
                 cache_failure_after: None,
             }
         }
@@ -9538,6 +9859,18 @@ pub mod test_support {
             let shape = hidden.shape();
             let dims = shape.as_slice();
             fake_batched_logits(dims[0] as usize, dims[1] as usize, 5)
+        }
+
+        fn mtp_join_decode_steps(&self) -> Option<usize> {
+            self.mtp_join_decode_steps
+        }
+
+        fn supports_rowwise_mtp_sampling(&self) -> bool {
+            self.shared_sampled_windows || self.rowwise_sampling
+        }
+
+        fn mtp_shared_window_rows(&self) -> usize {
+            2 * usize::from(self.shared_sampled_windows)
         }
 
         fn supports_mtp_accepted_prefix_restore(&self) -> bool {

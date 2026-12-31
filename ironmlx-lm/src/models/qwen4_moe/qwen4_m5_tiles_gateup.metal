@@ -31,12 +31,17 @@ const ushort y = iron_lane_row(lane), column = iron_lane_col(lane);
 const bool shared = tile.expert == 256;
 const uint r0 = tile.route[y], r1 = tile.route[y + 8];
 const int64_t at = shared ? 0 : tile.expert;
-const IronRows sum = iron_expert<2048, 64>(
-    x + (r0 >= routed ? r0 - routed : r0 / 8) * 2048,
-    x + (r1 >= routed ? r1 - routed : r1 / 8) * 2048,
-    (shared ? sw : w) + at * 262144 + (tx * 2048 + up * 32) * 8,
-    (shared ? sp : p) + (at * 32768 + tx * 64 + up * 32) * 2, 1024, lane, quarter * GROUPS,
-    (quarter + 1) * GROUPS);
+const device bfloat *x0 = x + (r0 >= routed ? r0 - routed : r0 / 8) * 2048;
+const device bfloat *x1 = x + (r1 >= routed ? r1 - routed : r1 / 8) * 2048;
+const int g0 = quarter * GROUPS, g1 = g0 + GROUPS;
+IronRows sum;
+if (SHARED_BITS == 8 && shared)
+  sum = iron_expert<2048, 64, 8>(x0, x1, sw + (tx * 2048 + up * 32) * 16,
+                                 sp + (tx * 64 + up * 32) * 2, 1024, lane, g0, g1);
+else
+  sum = iron_expert<2048, 64>(x0, x1, (shared ? sw : w) + at * 262144 + (tx * 2048 + up * 32) * 8,
+                              (shared ? sp : p) + (at * 32768 + tx * 64 + up * 32) * 2, 1024, lane,
+                              g0, g1);
 #ifdef IRON_WINDOW_TILES
 // The quarters of the gate's sums and of the up's, by lane.
 threadgroup float4 parts[4][2][32][4];

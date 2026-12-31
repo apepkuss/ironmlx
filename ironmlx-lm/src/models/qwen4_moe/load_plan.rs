@@ -645,27 +645,18 @@ impl Qwen4LoadPlan {
                 m5_projection_bytes = 0;
             }
         }
-        // A DFlash2 verification window keeps a tiled copy of the dense
-        // projections. Without room for it the window runs in two passes.
+        // A drafted verification window keeps a tiled copy of the dense
+        // projections. Without room for it a wide window runs in two passes.
         if m5.is_enabled()
-            && super::config::uniform_affine4(&root)
+            && super::config::window_projections(&root, files.tensors())
             && budget.draft_bytes != 0
             && std::env::var_os("IRONMLX_QWEN4_WINDOW").is_none_or(|v| v != "off")
         {
             let mut dense = 0u64;
             for (name, info) in files.tensors() {
-                if [
-                    ".linear_attn.in_proj_",
-                    ".linear_attn.out_proj.",
-                    "_proj.",
-                    ".input_mix_weight_",
-                    "lm_head.",
-                ]
-                .iter()
-                .any(|part| name.contains(part))
-                    && !name.contains(".mlp.")
-                    && !name.contains("vision")
-                    && !name.contains("visual")
+                // The head is tiled at four bits alone.
+                if super::config::is_window_projection(name)
+                    || name.contains("lm_head.") && super::config::uniform_affine4(&root)
                 {
                     dense = dense
                         .checked_add(info.bytes())
@@ -679,7 +670,7 @@ impl Qwen4LoadPlan {
                     .checked_add(window)
                     .context("Qwen4 window budget overflow")?;
                 residency = budget.plan()?;
-                m5_projection_bytes = window;
+                m5_projection_bytes += window;
                 m5 = m5.with_window();
             }
         }

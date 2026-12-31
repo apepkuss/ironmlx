@@ -1,4 +1,4 @@
-//! One-pass affine4 projections of a speculative verification window on the M5 tensor
+//! One-pass affine4 and affine8 projections of a speculative verification window on the M5 tensor
 //! units. A product spans eight rows, or 16 or 32 when a pass over several
 //! requests' windows holds more, and a row's bits are the same in each: they do
 //! not depend on the window's width, so verification, rollback and single-token
@@ -9,10 +9,10 @@ use mlx::{Array, Dtype, MetalKernel, Shape, StreamOrDevice};
 use std::sync::OnceLock;
 
 pub(crate) const ROWS: i32 = 8;
-/// Shared by every window kernel: the tiled affine4 product.
+/// Shared by every window kernel: the tiled product.
 const HEADER: &str = include_str!("m5_window_header.metal");
 
-/// An affine4 group-64 weight in 32-output tiles, with its scale and bias
+/// An affine4 or affine8 group-64 weight in 32-output tiles, with its scale and bias
 /// pairs grouped by input block. Output rows are padded to whole tiles.
 #[derive(Clone)]
 pub(crate) struct WindowTiles {
@@ -21,6 +21,7 @@ pub(crate) struct WindowTiles {
     pub(crate) outputs: i32,
     pub(crate) padded: i32,
     pub(crate) inputs: i32,
+    pub(crate) bits: i32,
 }
 
 impl WindowTiles {
@@ -38,9 +39,11 @@ impl WindowTiles {
         let Some(biases) = p.biases else {
             return Ok(None);
         };
-        let inputs = packed * 8;
-        if p.bits != 4
-            || p.group_size != 64
+        if !matches!(p.bits, 4 | 8) {
+            return Ok(None);
+        }
+        let inputs = packed * 32 / p.bits;
+        if p.group_size != 64
             || p.bias.is_some()
             || p.mode != crate::core::weights::QuantMode::Affine
             || inputs % 64 != 0
@@ -60,7 +63,12 @@ impl WindowTiles {
             let zeros = Array::zeros([padded - outputs, a.shape().as_slice()[1]], a.dtype())?;
             Ok(concatenate_on(&[a, &zeros], 0, t)?)
         };
-        let weight = reshape_on(&pad(p.weight)?, &[padded / 32, 32, packed / 8, 8][..], t)?;
+        let group = 2 * p.bits; // words of 64 codes
+        let weight = reshape_on(
+            &pad(p.weight)?,
+            &[padded / 32, 32, packed / group, group][..],
+            t,
+        )?;
         let weight = contiguous_on(&transpose_axes_on(&weight, &[0, 2, 1, 3][..], t)?, false, t)?;
         let weight = reshape_on(&weight, &[padded, packed][..], t)?;
         let pairs = contiguous_on(
@@ -82,7 +90,21 @@ impl WindowTiles {
             outputs,
             padded,
             inputs,
+            bits: p.bits,
         }))
+    }
+
+    /// Rows of one product of a pass over `rows`, at most 32, and the products.
+    /// The kernels read `rows` at run time: they come in these three widths,
+    /// the widest for affine4 alone.
+    pub(crate) fn products(&self, rows: i32) -> (i32, i32) {
+        let product = match rows {
+            ..=8 => 8,
+            9..=16 => 16,
+            _ if self.bits == 8 => 16,
+            _ => 32,
+        };
+        (product, (rows + product - 1) / product)
     }
 
     pub(crate) fn arrays(&self) -> [Array; 2] {
@@ -107,17 +129,6 @@ pub(crate) fn kernel<'a>(
         let _ = slot.set(built);
     }
     Ok(slot.get().unwrap())
-}
-
-/// Rows of one product of a pass over `rows`, at most 32, and the products.
-/// The kernels read `rows` at run time: they come in these three widths.
-pub(crate) fn products(rows: i32) -> (i32, i32) {
-    let product = match rows {
-        ..=8 => 8,
-        9..=16 => 16,
-        _ => 32,
-    };
-    (product, (rows + product - 1) / product)
 }
 
 /// Rows of a BF16 activation the window kernels take, if they do.
@@ -153,7 +164,7 @@ pub(crate) fn project_first_on(
     // M5 Max it is only for a pass of some 770 SIMD groups, the gated-delta
     // input projection's (32 against 29 microseconds; 704 groups take the
     // same either way, and 896 are faster through the lanes again).
-    let lanes = !(705..=800).contains(&((outputs + 31) / 32 * slices));
+    let lanes = tiles.bits == 8 || !(705..=800).contains(&((outputs + 31) / 32 * slices));
     project_rows_on(x, tiles, outputs, slices, lanes, t)
 }
 
@@ -175,7 +186,7 @@ fn project_rows_on(
     let Some(rows) = rows_of(x, tiles.inputs) else {
         return Ok(None);
     };
-    let (product, products) = products(rows);
+    let (product, products) = tiles.products(rows);
     let mut shape = x.shape().as_slice().to_vec();
     *shape.last_mut().unwrap() = outputs;
     let mut out = kernel(
@@ -190,6 +201,7 @@ fn project_rows_on(
     .output_shapes(&[Shape::from(shape.as_slice())])
     .output_dtypes(&[Dtype::Bfloat16])
     .template_int("R", product)
+    .template_int("BITS", tiles.bits)
     .template_int("N", tiles.padded)
     .template_int("NOUT", outputs)
     .template_int("K", tiles.inputs)

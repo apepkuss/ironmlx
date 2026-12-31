@@ -37,8 +37,8 @@ use ironmlx_lm::core::speculative_ops::{resolve_speculative_tokens, SpeculativeR
 use ironmlx_lm::models::dflash2::{chain, DFlash2DraftLane, DFlash2VerifyStart, DFlash2WindowLane};
 use {
     ironmlx_core::sampler::prepare_target_tokens_with_uniforms_batch,
-    ironmlx_core::sampler::prepare_uniforms, ironmlx_core::sampler::sample_position_keyed_v1_batch,
-    ironmlx_core::sampler::CompactTopKRows, ironmlx_core::sampler::PreparedTargetTokenSampling,
+    ironmlx_core::sampler::sample_position_keyed_v1_batch, ironmlx_core::sampler::CompactTopKRows,
+    ironmlx_core::sampler::PreparedTargetTokenSampling, ironmlx_core::sampler::TokenDraws,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2005,6 +2005,8 @@ struct TreeWindow {
     confidence: Vec<f32>,
     parents: Vec<i32>,
     ids: Array,
+    /// What a sampled window's output positions draw, and each row's draw.
+    token_draws: Option<TokenDraws>,
     row_uniforms: Vec<f32>,
     uniforms: Option<Array>,
     snapshots: Vec<LayerCacheSnapshot>,
@@ -2076,7 +2078,7 @@ where
     /// on the device behind the last verify. The draft cache already holds
     /// the context in `pending_context_hidden`.
     chained: Option<ChainedDraft>,
-    /// What window trees draw their uniforms from, once one sampled.
+    /// What a request without a seed draws its trees and their tests from.
     sample_key: Option<u64>,
     experimental_fixed_budget: Option<usize>,
     /// Confidence-verify threshold and draft width (see [`confidence_verify`]).
@@ -5319,13 +5321,13 @@ where
         let mask_token = rows[0].draft.config().dflash_config.mask_token_id;
         let reserved_mask = rows[0].draft.reserved_mask_token();
         let sampling_prepare_started = Instant::now();
-        let mut exact_uniforms = Vec::with_capacity(batch_size);
-        for row in rows.iter_mut() {
-            exact_uniforms.push(
+        let mut exact_draws = Vec::with_capacity(batch_size);
+        for row in rows.iter() {
+            exact_draws.push(
                 (row.request.sampler.temperature > 0.0
                     && !row.request.sampler.uses_position_keyed_v1()
                     && !row.request.sampler.requires_sampling_history())
-                .then(|| prepare_uniforms(&mut row.prng_state, verify_len))
+                .then(|| TokenDraws::peek(&row.prng_state, verify_len))
                 .transpose()?,
             );
         }
@@ -5487,7 +5489,7 @@ where
                     &logits,
                     row.request.sampler,
                     draft_len,
-                    exact_uniforms[batch_row].is_some(),
+                    exact_draws[batch_row].is_some(),
                 )?
             } else {
                 None
@@ -5530,12 +5532,20 @@ where
                 let target_tokens = greedy_tokens
                     .ok_or_else(|| anyhow!("DFlash2 greedy verification tokens are absent"))?;
                 resolve_speculative_tokens(&draft_tokens[batch_row], target_tokens)?
-            } else if let (Some(prepared), Some(uniforms)) = (
+            } else if let (Some(prepared), Some(draws)) = (
                 prepared_sampling[batch_row].take(),
-                exact_uniforms[batch_row].as_ref(),
+                exact_draws[batch_row].as_ref(),
             ) {
-                let target_tokens = prepared.sample(&uniforms.to_vec()?)?;
-                resolve_exact_deterministic_target_tokens(&draft_tokens[batch_row], &target_tokens)?
+                let target_tokens = prepared.sample(draws.uniforms())?;
+                let resolution = resolve_exact_deterministic_target_tokens(
+                    &draft_tokens[batch_row],
+                    &target_tokens,
+                )?;
+                draws.commit(
+                    &mut rows[batch_row].prng_state,
+                    resolution.tokens_to_append.len(),
+                )?;
+                resolution
             } else {
                 let logits = slice_batch_row(&verified_logits, batch_row, target)?;
                 resolve_dflash2_window(
@@ -6645,6 +6655,7 @@ where
             confidence,
             parents,
             ids: draft.ids,
+            token_draws: None,
             row_uniforms: Vec::new(),
             uniforms: None,
             snapshots: Vec::new(),
@@ -6668,12 +6679,13 @@ where
         // are alternatives for one position.
         let sampling_started = Instant::now();
         if !self.request.sampler.is_greedy() {
-            let key = self.request_key()?;
+            let draws = TokenDraws::peek(&self.prng_state, rows)?;
             window.row_uniforms = depths
                 .iter()
-                .map(|&depth| position_uniform(key, window.history_before as u64 + depth as u64))
+                .map(|&depth| draws.uniforms()[depth as usize])
                 .collect();
             window.uniforms = Some((window.row_uniforms.as_slice(), &[rows_i32][..]).try_into()?);
+            window.token_draws = Some(draws);
         }
         self.counters.sampling_us = self
             .counters
@@ -6880,6 +6892,7 @@ where
             width,
             confidence,
             parents,
+            token_draws,
             row_uniforms,
             uniforms,
             snapshots,
@@ -7034,6 +7047,9 @@ where
             }
         }
         let accepted = path.len() - 1;
+        if let Some(draws) = &token_draws {
+            draws.commit(&mut self.prng_state, path.len())?;
+        }
         let kept_i32 = i32::try_from(path.len())?;
         let rollback_started = Instant::now();
         self.model
@@ -7400,14 +7416,15 @@ where
         // a gated or confidence-trimmed window verifies fewer rows than it
         // first allowed.
         let sampling_prepare_started = Instant::now();
-        let exact_sampling_uniforms = if self.request.sampler.temperature > 0.0
+        let exact_draws = if self.request.sampler.temperature > 0.0
             && !self.request.sampler.uses_position_keyed_v1()
             && !self.request.sampler.requires_sampling_history()
         {
-            Some(prepare_uniforms(&mut self.prng_state, draft_len + 1)?)
+            Some(TokenDraws::peek(&self.prng_state, draft_len + 1)?)
         } else {
             None
         };
+        let exact_sampling_uniforms = exact_draws.as_ref().map(TokenDraws::array).transpose()?;
         self.counters.sampling_us = self
             .counters
             .sampling_us
@@ -7727,6 +7744,9 @@ where
                 &mut self.prng_state,
             )?
         };
+        if let Some(draws) = &exact_draws {
+            draws.commit(&mut self.prng_state, resolution.tokens_to_append.len())?;
+        }
         self.counters.sampling_us = self
             .counters
             .sampling_us
