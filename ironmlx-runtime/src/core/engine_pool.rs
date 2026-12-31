@@ -2657,24 +2657,45 @@ impl EnginePoolInner {
         {
             let mut beside = super::flash_load::memory_beside(planned_occupied)?;
             // Also allow the reverse switch: a fixed-size engine may need
-            // space promised to a previous Flash engine's expert cache.
-            while !adaptive && estimated_bytes > beside.machine_room {
-                tracker.checkpoint()?;
-                let fits = self
-                    .budget_after_idle_reclaim(target_id, planned_occupied)
-                    .await
-                    .is_some_and(|(room, weights)| {
-                        estimated_bytes <= room
-                            && weights.is_none_or(|limit| estimated_bytes <= limit)
+            // space promised to a previous Flash engine's expert cache, on
+            // the machine or under the launch's limits.
+            if !adaptive {
+                loop {
+                    let over_machine = estimated_bytes > beside.machine_room;
+                    let over_total = limits.total_memory_limit_bytes.is_some_and(|limit| {
+                        estimated_bytes.saturating_add(beside.occupied) > limit
                     });
-                if !fits || !self.evict_lru_idle_engine(target_id).await? {
-                    return Err(ironmlx_lm::core::residency::InsufficientMemory(format!(
+                    let over_weights = match limits.model_memory_limit_bytes {
+                        Some(limit) => {
+                            let loaded = self.loaded_model_weight_bytes_excluding(target_id).await;
+                            limited_weight_bytes.saturating_add(loaded) > limit
+                        }
+                        None => false,
+                    };
+                    if !over_machine && !over_total && !over_weights {
+                        break;
+                    }
+                    tracker.checkpoint()?;
+                    let fits = self
+                        .budget_after_idle_reclaim(target_id, planned_occupied)
+                        .await
+                        .is_some_and(|(room, weights)| {
+                            estimated_bytes <= room
+                                && weights.is_none_or(|limit| estimated_bytes <= limit)
+                        });
+                    if !fits || !self.evict_lru_idle_engine(target_id).await? {
+                        if !over_machine {
+                            // The checks below name the limit that refuses it.
+                            break;
+                        }
+                        return Err(ironmlx_lm::core::residency::InsufficientMemory(format!(
                         "model load `{target_id}` does not fit beside the loaded models: needed={estimated_bytes}, available={}, occupied={}",
                         beside.machine_room, beside.occupied
                     )).into());
+                    }
+                    (_, planned_occupied) = self.planned_memory_envelope_excluding(target_id).await;
+                    beside = super::flash_load::memory_beside(planned_occupied)?;
                 }
-                (_, planned_occupied) = self.planned_memory_envelope_excluding(target_id).await;
-                beside = super::flash_load::memory_beside(planned_occupied)?;
             }
             beside.occupied
         } else {
@@ -2737,7 +2758,14 @@ impl EnginePoolInner {
         {
             tracker.checkpoint()?;
             if let Some(reservation) = governor.reserve_model_load_up_to(estimated_bytes) {
-                if let Ok(smaller) = request.inspect(reservation.bytes()) {
+                // Only a smaller cache is taken at once. A plan that gives up
+                // more waits for memory below, as admission does.
+                let smaller = request.inspect(reservation.bytes()).ok().filter(|smaller| {
+                    flash_plan
+                        .as_ref()
+                        .is_some_and(|plan| smaller.keeps_capability_of(plan))
+                });
+                if let Some(smaller) = smaller {
                     let planned = PlannedMemory::of(&smaller);
                     anyhow::ensure!(
                         planned.peak_bytes <= reservation.bytes(),
@@ -3047,6 +3075,9 @@ impl EnginePoolInner {
         slot.publish_metrics_state(&guard);
         drop(guard);
         slot.notify.notify_waiters();
+        // The target plans with what is free now. Writes still queued for the
+        // evicted model would hold their buffers through that plan.
+        crate::core::cache::cancel_process_async_prefix_store_model(&evict_id);
         release_engine(previous, evict_id.clone()).await;
         tracing::info!(
             "ironmlx EnginePool evicted idle model id={} for target={}",
@@ -7532,8 +7563,8 @@ mod tests {
         use super::{model_config, runtime_config, write_minimal_model_config};
         use crate::core::engine_pool::{
             EngineLoadOptions, EngineLoadPolicy, EngineModelConfig, EngineMtpSettings,
-            EnginePoolState, EngineRuntimeState, EngineSlotRuntimeSnapshot, EngineUnloadReason,
-            EngineVariant, TestLoadHook, TestLoadPause,
+            EnginePoolMemoryLimits, EnginePoolState, EngineRuntimeState, EngineSlotRuntimeSnapshot,
+            EngineUnloadReason, EngineVariant, TestLoadHook, TestLoadPause,
         };
         use crate::core::load_registry::{
             LoadActivity, LoadCancelError, LoadCancelled, LoadInProgress, LoadKind, LoadStage,
@@ -7562,7 +7593,16 @@ mod tests {
         }
 
         async fn qwen4_fixture(budget_gib: usize) -> anyhow::Result<Fixture> {
-            let pool = EnginePoolState::new_dynamic(runtime_config(), Some(1))?;
+            qwen4_fixture_under(budget_gib, Default::default()).await
+        }
+
+        async fn qwen4_fixture_under(
+            budget_gib: usize,
+            memory_limits: EnginePoolMemoryLimits,
+        ) -> anyhow::Result<Fixture> {
+            let mut runtime = runtime_config();
+            runtime.memory_limits = memory_limits;
+            let pool = EnginePoolState::new_dynamic(runtime, Some(1))?;
             let hook = pool.install_test_load_hook();
             hook.flash_budget_bytes.set(budget_gib << 30).unwrap();
             let path = write_minimal_model_config("qwen4_moe");
@@ -7604,7 +7644,14 @@ mod tests {
         }
 
         async fn switch_fixture(budget_gib: usize) -> anyhow::Result<Fixture> {
-            let mut fixture = qwen4_fixture(budget_gib).await?;
+            switch_fixture_under(budget_gib, Default::default()).await
+        }
+
+        async fn switch_fixture_under(
+            budget_gib: usize,
+            memory_limits: EnginePoolMemoryLimits,
+        ) -> anyhow::Result<Fixture> {
+            let mut fixture = qwen4_fixture_under(budget_gib, memory_limits).await?;
             let pool = &fixture.pool;
             let dir = write_minimal_model_config("qwen3_5");
             fixture.dirs.push(dir.clone());
@@ -7667,6 +7714,39 @@ mod tests {
             pool.load_model("previous").await?;
             assert!(old.is_loaded().await);
             assert!(!flash.is_loaded().await);
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(model_load_governor)]
+        async fn a_switch_back_from_flash_makes_room_under_the_limits() -> anyhow::Result<()> {
+            const LIMIT: usize = 6 << 30;
+            for memory_limits in [
+                EnginePoolMemoryLimits {
+                    total_memory_limit_bytes: Some(LIMIT),
+                    model_memory_limit_bytes: None,
+                },
+                EnginePoolMemoryLimits {
+                    total_memory_limit_bytes: None,
+                    model_memory_limit_bytes: Some(LIMIT),
+                },
+            ] {
+                let fixture = switch_fixture_under(6, memory_limits).await?;
+                let pool = &fixture.pool;
+                pool.load_model("alpha").await?;
+                let flash = pool.inner.slots.lock().await["alpha"].clone();
+                *flash.planned_memory.lock().unwrap() = Some(super::super::PlannedMemory {
+                    weight_bytes: LIMIT,
+                    peak_bytes: LIMIT,
+                });
+                pool.set_model_pinned("alpha", true).await?;
+                assert!(pool.load_model("previous").await.is_err());
+                assert!(flash.is_loaded().await);
+                pool.set_model_pinned("alpha", false).await?;
+                pool.load_model("previous").await?;
+                assert!(pool.is_model_loaded("previous").await);
+                assert!(!flash.is_loaded().await);
+            }
             Ok(())
         }
 

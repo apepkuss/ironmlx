@@ -207,6 +207,12 @@ impl FlashPlan {
     fn strength(&self) -> (u8, usize) {
         (self.capability_rank(), self.max_sequences())
     }
+
+    /// Whether this plan differs from `other` at most in how much it caches.
+    pub(super) fn keeps_capability_of(&self, other: &Self) -> bool {
+        self.strength() >= other.strength()
+            && (other.pages_request_kv() || !self.pages_request_kv())
+    }
 }
 
 /// KV offload is on demand. With offload enabled, a plan pages request KV to
