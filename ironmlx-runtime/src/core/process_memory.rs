@@ -667,6 +667,19 @@ pub struct ProcessMemoryGovernor {
     manage_mlx_cache: bool,
     #[cfg(test)]
     test_telemetry: Mutex<Option<TestTelemetrySource>>,
+    #[cfg(test)]
+    test_host_free: Mutex<Option<TestHostFreeSource>>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestHostFreeSource(Arc<dyn Fn() -> usize + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestHostFreeSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TestHostFreeSource")
+    }
 }
 
 #[cfg(test)]
@@ -716,6 +729,8 @@ impl ProcessMemoryGovernor {
             manage_mlx_cache,
             #[cfg(test)]
             test_telemetry: Mutex::new(None),
+            #[cfg(test)]
+            test_host_free: Mutex::new(None),
         })
     }
 
@@ -727,6 +742,13 @@ impl ProcessMemoryGovernor {
         source: impl Fn() -> MemoryTelemetry + Send + Sync + 'static,
     ) {
         *self.test_telemetry.lock().unwrap() = Some(TestTelemetrySource(Arc::new(source)));
+    }
+
+    /// Replace the host's live count of free memory beside a test sampler,
+    /// whose own samples are otherwise taken to be current.
+    #[cfg(test)]
+    pub(crate) fn set_test_host_free(&self, source: impl Fn() -> usize + Send + Sync + 'static) {
+        *self.test_host_free.lock().unwrap() = Some(TestHostFreeSource(Arc::new(source)));
     }
 
     fn telemetry(&self) -> MemoryTelemetry {
@@ -773,11 +795,16 @@ impl ProcessMemoryGovernor {
     /// bypasses the poll interval so retry and commit decisions cannot reuse a
     /// pre-action footprint.
     pub fn refresh_process(&self) -> MemoryGovernorSnapshot {
+        self.refresh_with_host().0
+    }
+
+    fn refresh_with_host(&self) -> (MemoryGovernorSnapshot, Option<HostVmStatistics>) {
         let _sample_guard = self
             .sample_gate
             .lock()
             .expect("memory governor sample gate poisoned");
-        self.update(self.telemetry())
+        let telemetry = self.telemetry();
+        (self.update(telemetry), telemetry.vm)
     }
 
     /// Sample after this process released buffers, until `settled` accepts a
@@ -813,6 +840,60 @@ impl ProcessMemoryGovernor {
             snapshot = next;
         }
         snapshot
+    }
+
+    /// [`Self::refresh_after_release`] for a model that was unloaded, where
+    /// the next load is sized once from the result. macOS answers only a few
+    /// host statistics queries a second and repeats an old sample to the
+    /// others, so the last sample may still show the host as it was halfway
+    /// through the release. Wait, about a second at most, for a current one.
+    pub fn refresh_after_unload(
+        &self,
+        settled: &mut dyn FnMut(&MemoryGovernorSnapshot) -> bool,
+    ) -> MemoryGovernorSnapshot {
+        const INTERVAL: Duration = Duration::from_millis(100);
+        // The system starts a new quota every second.
+        const MAX_WAIT: Duration = Duration::from_millis(1100);
+        const STALE_BYTES: usize = 256 << 20;
+        let first = self.refresh_after_release(settled);
+        let started = Instant::now();
+        let mut waited = false;
+        loop {
+            let (snapshot, vm) = self.refresh_with_host();
+            let stale = vm
+                .zip(self.host_free_bytes())
+                .is_some_and(|(vm, free)| vm.free_bytes.abs_diff(free) > STALE_BYTES);
+            if !stale || started.elapsed() >= MAX_WAIT {
+                if waited {
+                    tracing::info!(
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        stale_available_bytes = first.available_ram_bytes,
+                        available_bytes = snapshot.available_ram_bytes,
+                        current = !stale,
+                        "waited for current host memory statistics after an unload"
+                    );
+                }
+                return snapshot;
+            }
+            waited = true;
+            std::thread::sleep(INTERVAL);
+        }
+    }
+
+    /// The host's free memory right now, from counters that are not rate
+    /// limited. `None` when they cannot be read.
+    fn host_free_bytes(&self) -> Option<usize> {
+        #[cfg(test)]
+        {
+            let source = self.test_host_free.lock().unwrap().clone();
+            if let Some(source) = source {
+                return Some((source.0)());
+            }
+            if self.test_telemetry.lock().unwrap().is_some() {
+                return None;
+            }
+        }
+        macos_host_free_bytes()
     }
 
     /// The total that reservations (model loads, requests, prefill chunks)
@@ -1787,6 +1868,39 @@ pub fn macos_phys_footprint_bytes() -> Option<usize> {
     }
 }
 
+/// Free pages, speculative ones included, as `HostVmStatistics::free_bytes`
+/// counts them, but always current.
+fn macos_host_free_bytes() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        fn pages(name: &std::ffi::CStr) -> Option<usize> {
+            let mut value = 0_u32;
+            let mut size = std::mem::size_of::<u32>();
+            // SAFETY: `name` is NUL-terminated; `value` and `size` are valid
+            // writable storage for the duration of the call.
+            let result = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    (&mut value as *mut u32).cast(),
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (result == 0 && size == std::mem::size_of::<u32>()).then_some(value as usize)
+        }
+        // SAFETY: no preconditions; the page size is a constant of the system.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        let free =
+            pages(c"vm.page_free_count")?.saturating_add(pages(c"vm.page_speculative_count")?);
+        Some(free.saturating_mul(page_size))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 fn macos_host_vm_statistics() -> Option<HostVmStatistics> {
     #[cfg(target_os = "macos")]
     {
@@ -2051,6 +2165,43 @@ mod tests {
         });
         let snapshot = governor.refresh_after_release(&mut |_| false);
         assert_eq!(snapshot.available_ram_bytes, Some(gib(8)));
+    }
+
+    /// A governor whose host has 8 GiB free, while its samples repeat 2 GiB
+    /// for `stale` after now.
+    fn governor_with_stale_samples(stale: Duration) -> ProcessMemoryGovernor {
+        let governor = ProcessMemoryGovernor::new(config()).unwrap();
+        let released = Instant::now();
+        governor.set_test_telemetry(move || {
+            let mut sample = telemetry(gib(4));
+            sample.vm = Some(HostVmStatistics {
+                free_bytes: gib(if released.elapsed() < stale { 2 } else { 8 }),
+                ..HostVmStatistics::default()
+            });
+            sample
+        });
+        governor.set_test_host_free(|| gib(8));
+        governor
+    }
+
+    #[test]
+    fn an_unload_is_not_judged_on_a_stale_host_sample() {
+        let governor = governor_with_stale_samples(Duration::from_millis(700));
+        let snapshot = governor.refresh_after_unload(&mut |_| false);
+        assert_eq!(snapshot.available_ram_bytes, Some(gib(8)));
+        // Neither when the footprint is down from the start.
+        let governor = governor_with_stale_samples(Duration::from_millis(700));
+        let snapshot = governor.refresh_after_unload(&mut |_| true);
+        assert_eq!(snapshot.available_ram_bytes, Some(gib(8)));
+    }
+
+    #[test]
+    fn a_host_sample_that_stays_stale_does_not_hold_an_unload() {
+        let governor = governor_with_stale_samples(Duration::from_secs(3600));
+        let started = Instant::now();
+        let snapshot = governor.refresh_after_unload(&mut |_| false);
+        assert_eq!(snapshot.available_ram_bytes, Some(gib(2)));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

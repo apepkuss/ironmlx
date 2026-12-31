@@ -521,14 +521,14 @@ fn is_load_cancelled(error: &anyhow::Error) -> bool {
     error.downcast_ref::<LoadCancelled>().is_some()
 }
 
-/// Wait, half a second at most, for the footprint to follow what MLX has
-/// released. An unload or a load that ended early gives its buffers back at
+/// Wait, usually half a second at most, for the footprint to follow what MLX
+/// has released. An unload or a load that ended early gives its buffers back at
 /// once, but the system takes another 100-200 ms to take the pages; a plan
 /// made in between counts them as occupied and settles for less.
 fn settle_released_memory() {
     /// What the process holds outside MLX's buffers stays well below this.
     const OUTSIDE_MLX: usize = 4 << 30;
-    global_process_memory_governor().refresh_after_release(&mut |snapshot| {
+    global_process_memory_governor().refresh_after_unload(&mut |snapshot| {
         let mlx = mlx::memory::snapshot();
         let held = mlx.active_bytes.saturating_add(mlx.cache_bytes);
         snapshot.current_usage_bytes <= held.saturating_add(OUTSIDE_MLX)
@@ -3170,7 +3170,7 @@ async fn release_engine(loaded: EngineSlotState, model_id: String) {
         drop(loaded);
         crate::core::cache::settle_process_async_prefix_store_model(&model_id);
         mlx::transforms::clear_cache();
-        global_process_memory_governor().refresh_after_release(&mut |_| false);
+        global_process_memory_governor().refresh_after_unload(&mut |_| false);
     })
     .await
     {
