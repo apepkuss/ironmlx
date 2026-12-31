@@ -76,7 +76,7 @@ Mac 上，见[数据位置与卸载](storage-and-uninstall.md)。历史面板中
 
 下载会按各组件自己的索引选择权重，并纳入主索引之外的独立组件。Breeze 和 Qwen3-TTS 即使选择“仅下载”，也必须包含音频 codec 权重；仅下载本身不会启用推理支持。仓库声明的可选 MTP 文件会在存在时一起下载。缺少必需组件的旧快照会标记为不完整，重新下载同一版本即可修复；支持文件克隆的文件系统会校验并复用已有主权重，修复通过验证前保留原快照。`Verified` 表示所选文件和组件检查通过，不代表运行时支持该模型。
 
-下载含多个独立变体的仓库时，如果 IronMLX 识别到多组配置和权重，先在下载任务中选择配置，再点击 **仍然下载**。例如，选择 `htdemucs_config.json` 会下载对应的 `htdemucs.safetensors`，保留上游文件名。HTDemucs 和 Bandit v2 Multi 在 **我的模型 → 语音** 下显示为 **音源分离**，目前只支持文件管理。
+下载含多个独立变体的仓库时，如果 IronMLX 识别到多组配置和权重，先在下载任务中选择配置，再点击 **仍然下载**。例如，选择 `htdemucs_config.json` 会下载对应的 `htdemucs.safetensors`，保留上游文件名。HTDemucs 和 Bandit v2 Multi 在 **我的模型 → 语音** 下显示为 **音源分离**。Bandit v2 Multi 可以加载，用于[音源分离 API](audio-separations-api.md)；HTDemucs 目前只支持文件管理。
 
 ## 导入已有模型
 

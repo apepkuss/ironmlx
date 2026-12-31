@@ -10,7 +10,7 @@ struct SupportedModelCatalogTests {
     @MainActor
     func bootstrapContainsBundledCatalog() throws {
         let catalog = try SupportedModelCatalog.bundled()
-        #expect(catalog.entries.count == 72)
+        #expect(catalog.entries.count == 73)
         let script = try DashboardWindowController.bootstrapScript(config: AppConfig(), route: .status)
         let context = JSContext()!
         context.evaluateScript("var window = {};\n" + script)
@@ -55,7 +55,7 @@ struct SupportedModelCatalogTests {
     func quantizationGroups() throws {
         let catalog = try SupportedModelCatalog.bundled()
         let groups = Dictionary(grouping: catalog.entries, by: \.modelId)
-        #expect(groups.count == 39)
+        #expect(groups.count == 40)
         let qwen4 = try #require(groups["qwen4-35b-a3b"])
         #expect(qwen4.map(\.variantLabel) == ["oQ4e · MTP", "Affine · 4 bit"])
         #expect(qwen4.filter { $0.capabilities.contains("mtp") }.map(\.id) == ["qwen4-35b-a3b-oq4e-mtp"])

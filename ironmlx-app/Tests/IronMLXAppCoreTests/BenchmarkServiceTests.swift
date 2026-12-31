@@ -1035,7 +1035,7 @@ private func dashboardHTML(_ html: String, contains needle: String) -> Bool {
     #expect(
         dashboardHTML(
             html,
-            contains: "models.filter(m => isModelLoadable(m)\n      && !['block_diffusion', 'decision', 'embedding', 'asr', 'alignment', 'diarization'].includes(m.capabilities?.runtime_kind))"
+            contains: "models.filter(m => isModelLoadable(m)\n      && !['block_diffusion', 'decision', 'embedding', 'asr', 'alignment', 'diarization', 'audio_separation'].includes(m.capabilities?.runtime_kind))"
         )
     )
 }
