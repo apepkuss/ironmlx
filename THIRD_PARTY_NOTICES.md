@@ -131,6 +131,7 @@ development dependencies excluded, build dependencies retained.
 | email_address | 0.2.9 | MIT | `THIRD_PARTY_LICENSES/rust-license-39712155836e5c10.txt` | https://github.com/johnstonskj/rust-email_address.git |
 | encoding_rs | 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause | `THIRD_PARTY_LICENSES/rust-license-3fa4ca83dcc92378.txt`<br>`THIRD_PARTY_LICENSES/rust-license-838118388fe5c2e7.txt` | https://github.com/hsivonen/encoding_rs |
 | equivalent | 1.0.2 | Apache-2.0 OR MIT | `THIRD_PARTY_LICENSES/rust-license-7365cc8878a1d7ce.txt` | https://github.com/indexmap-rs/equivalent |
+| errno | 0.3.14 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-8764a597675778dd.txt` | https://github.com/lambda-fairy/rust-errno |
 | esaxx-rs | 0.1.10 | Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-50e6751797c50ded.txt` | https://github.com/Narsil/esaxx-rs |
 | event-listener | 5.4.2 | Apache-2.0 OR MIT | `THIRD_PARTY_LICENSES/rust-license-23f18e03dc49df91.txt` | https://github.com/smol-rs/event-listener |
 | event-listener-strategy | 0.5.4 | Apache-2.0 OR MIT | `THIRD_PARTY_LICENSES/rust-license-23f18e03dc49df91.txt` | https://github.com/smol-rs/event-listener-strategy |
@@ -322,6 +323,7 @@ development dependencies excluded, build dependencies retained.
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-c9a75f18b9ab2927.txt` | https://github.com/djc/rustc-version-rs |
 | rustfst | 1.3.1 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-b05785f9f18e6716.txt` | https://github.com/Garvys/rustfst |
 | rusticata-macros | 4.1.0 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-a5c61b93b6ee1d10.txt` | https://github.com/rusticata/rusticata-macros.git |
+| rustix | 1.1.4 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `THIRD_PARTY_LICENSES/rust-license-23f18e03dc49df91.txt` | https://github.com/bytecodealliance/rustix |
 | rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT | `THIRD_PARTY_LICENSES/rust-license-709e3175b4212f7b.txt` | https://github.com/rustls/rustls |
 | rustls-pemfile | 2.2.0 | Apache-2.0 OR ISC OR MIT | `THIRD_PARTY_LICENSES/rust-license-709e3175b4212f7b.txt` | https://github.com/rustls/pemfile |
 | rustls-pki-types | 1.15.1 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-9117d922e6671255.txt` | https://github.com/rustls/pki-types |
@@ -369,6 +371,7 @@ development dependencies excluded, build dependencies retained.
 | synstructure | 0.13.2 | MIT | `THIRD_PARTY_LICENSES/rust-license-219920e865eee70b.txt` | https://github.com/mystor/synstructure |
 | system-configuration | 0.7.0 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-000cbb5bea6f2182.txt` | https://github.com/mullvad/system-configuration-rs |
 | system-configuration-sys | 0.6.0 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-000cbb5bea6f2182.txt` | https://github.com/mullvad/system-configuration-rs |
+| tempfile | 3.27.0 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-8b427f5bc5017645.txt` | https://github.com/Stebalien/tempfile |
 | termcolor | 1.4.1 | Unlicense OR MIT | `THIRD_PARTY_LICENSES/rust-license-0f96a83840e146e4.txt` | https://github.com/BurntSushi/termcolor |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-23f18e03dc49df91.txt` | https://github.com/dtolnay/thiserror |
 | thiserror | 2.0.19 | MIT OR Apache-2.0 | `THIRD_PARTY_LICENSES/rust-license-23f18e03dc49df91.txt` | https://github.com/dtolnay/thiserror |

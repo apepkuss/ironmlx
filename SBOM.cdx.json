@@ -2,7 +2,7 @@
   "$schema": "https://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:94556e3c-69bd-5f75-b31a-542370dcd770",
+  "serialNumber": "urn:uuid:36619759-e70e-539f-a7e9-7dd23641a68e",
   "version": 1,
   "metadata": {
     "component": {
@@ -47,7 +47,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "2a6f369a5fc9766ecf3805e26b8120e0f4f0bc02c8b9659b7819c32eee717894"
+          "content": "d0580b2af02dfbe5eb5b4987d0423403263a0b0f2489ba4b84931512fa975379"
         }
       ],
       "properties": [
@@ -4705,6 +4705,35 @@
         {
           "type": "vcs",
           "url": "https://github.com/indexmap-rs/equivalent"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:errno@0.3.14",
+      "group": "crates.io",
+      "name": "errno",
+      "version": "0.3.14",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ironmlx:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "ironmlx:license-files",
+          "value": "rust-license-8764a597675778dd.txt"
+        }
+      ],
+      "purl": "pkg:cargo/errno@0.3.14",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/lambda-fairy/rust-errno"
         }
       ]
     },
@@ -10249,6 +10278,35 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:rustix@1.1.4",
+      "group": "crates.io",
+      "name": "rustix",
+      "version": "1.1.4",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ironmlx:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "ironmlx:license-files",
+          "value": "rust-license-23f18e03dc49df91.txt"
+        }
+      ],
+      "purl": "pkg:cargo/rustix@1.1.4",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/bytecodealliance/rustix"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:rustls-pemfile@2.2.0",
       "group": "crates.io",
       "name": "rustls-pemfile",
@@ -11607,6 +11665,35 @@
         {
           "type": "vcs",
           "url": "https://github.com/mullvad/system-configuration-rs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:tempfile@3.27.0",
+      "group": "crates.io",
+      "name": "tempfile",
+      "version": "3.27.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ironmlx:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "ironmlx:license-files",
+          "value": "rust-license-8b427f5bc5017645.txt"
+        }
+      ],
+      "purl": "pkg:cargo/tempfile@3.27.0",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/Stebalien/tempfile"
         }
       ]
     },

@@ -5,12 +5,12 @@
         "bundled_hash_scope": "Attribution notice text; not a hash of compiled implementations",
         "bundled_modifications": "Notice retained with the complete accompanying upstream license texts. External model and dictionary distributions are not bundled.",
         "bundled_path": "ironmlx-audio/NOTICE.md",
-        "bundled_sha256": "2a6f369a5fc9766ecf3805e26b8120e0f4f0bc02c8b9659b7819c32eee717894",
+        "bundled_sha256": "d0580b2af02dfbe5eb5b4987d0423403263a0b0f2489ba4b84931512fa975379",
         "component": "Audio implementation attribution notice",
         "copyright": "Upstream authors are identified in the bundled attribution notice.",
         "license": "Apache-2.0",
         "license_file": "audio-attributions.txt",
-        "license_sha256": "2a6f369a5fc9766ecf3805e26b8120e0f4f0bc02c8b9659b7819c32eee717894",
+        "license_sha256": "d0580b2af02dfbe5eb5b4987d0423403263a0b0f2489ba4b84931512fa975379",
         "repository": "https://github.com/apepkuss/ironmlx",
         "revision": "555dcc1d484737c4235cd221278244be89876131",
         "source_path": "ironmlx-audio/NOTICE.md",
@@ -797,7 +797,7 @@
       }
     ],
     "manifest": "compliance/bundled-assets.json",
-    "manifest_sha256": "31df7a8d978383aac26227cd7a2aab6ef3da972136af034464ed305effa4b534"
+    "manifest_sha256": "2fa06058a811c8acf40f461a77156aa130f045d48780d92219dc22d42220869c"
   },
   "generation": {
     "cargo_about_config": "about.toml",
@@ -1911,6 +1911,16 @@
         "repository": "https://github.com/indexmap-rs/equivalent",
         "source": "registry+https://github.com/rust-lang/crates.io-index",
         "version": "1.0.2"
+      },
+      {
+        "license_expression": "MIT OR Apache-2.0",
+        "license_files": [
+          "rust-license-8764a597675778dd.txt"
+        ],
+        "name": "errno",
+        "repository": "https://github.com/lambda-fairy/rust-errno",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "version": "0.3.14"
       },
       {
         "license_expression": "Apache-2.0",
@@ -3825,6 +3835,16 @@
         "version": "4.1.0"
       },
       {
+        "license_expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+        "license_files": [
+          "rust-license-23f18e03dc49df91.txt"
+        ],
+        "name": "rustix",
+        "repository": "https://github.com/bytecodealliance/rustix",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "version": "1.1.4"
+      },
+      {
         "license_expression": "Apache-2.0 OR ISC OR MIT",
         "license_files": [
           "rust-license-709e3175b4212f7b.txt"
@@ -4293,6 +4313,16 @@
         "repository": "https://github.com/mullvad/system-configuration-rs",
         "source": "registry+https://github.com/rust-lang/crates.io-index",
         "version": "0.6.0"
+      },
+      {
+        "license_expression": "MIT OR Apache-2.0",
+        "license_files": [
+          "rust-license-8b427f5bc5017645.txt"
+        ],
+        "name": "tempfile",
+        "repository": "https://github.com/Stebalien/tempfile",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "version": "3.27.0"
       },
       {
         "license_expression": "Unlicense OR MIT",
@@ -5630,11 +5660,25 @@
         "sha256": "868478b984f4fdaf1c13eea31c1f04a687537cf31e9837c3e9dddafada6a7f79"
       },
       {
+        "file": "rust-license-8764a597675778dd.txt",
+        "license_ids": [
+          "MIT"
+        ],
+        "sha256": "8764a597675778ddfd4e25f81b08a05dbcf089ac05662df7613fe67f150e3aa2"
+      },
+      {
         "file": "rust-license-898b1ae9821e98da.txt",
         "license_ids": [
           "MIT"
         ],
         "sha256": "898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1"
+      },
+      {
+        "file": "rust-license-8b427f5bc5017645.txt",
+        "license_ids": [
+          "MIT"
+        ],
+        "sha256": "8b427f5bc501764575e52ba4f9d95673cf8f6d80a86d0d06599852e1a9a20a36"
       },
       {
         "file": "rust-license-8b43ce8accd61e9d.txt",
