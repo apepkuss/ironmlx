@@ -12,7 +12,7 @@ use crate::core::{
 };
 use crate::nn::{
     activations::{build_swiglu, invoke_swiglu},
-    Linear,
+    int8_prefill, Linear,
 };
 use anyhow::{ensure, Context, Result};
 use mlx::{compile::CompiledFn, Array, Dtype, StreamOrDevice};
@@ -392,6 +392,11 @@ struct Mlp {
 
 impl Mlp {
     fn forward(&self, x: &Array, t: StreamOrDevice) -> Result<Array> {
+        if int8_prefill::routes(x) {
+            if let Some(y) = int8_prefill::swiglu_mlp_on(x, &self.gate, &self.up, &self.down, t)? {
+                return Ok(y);
+            }
+        }
         let gate = self.gate.forward_on(x, t)?;
         let up = self.up.forward_on(x, t)?;
         self.down

@@ -81,7 +81,22 @@ impl MuseGlimmerModel {
         } else {
             Windows::Plain
         });
+        tracing::info!(
+            windows = ?self.windows,
+            prefill_mlp = self.prefill_mlp(),
+            "Muse Glimmer speculative windows"
+        );
         Ok(())
+    }
+
+    /// What the MLPs of prefill chunks multiply. Only the tensor route's
+    /// prefill arms the M5 scope, so nothing else reaches the int8 kernels.
+    fn prefill_mlp(&self) -> &'static str {
+        if self.tensor_windows() && crate::nn::int8_prefill::requested() {
+            "int8"
+        } else {
+            "bf16"
+        }
     }
 
     /// Every way a window's `logits` `[rows, vocab]` pick their tokens.
@@ -279,12 +294,15 @@ impl DFlash2Target for MuseGlimmerModel {
     fn dflash2_execution_fingerprint(&self) -> String {
         // A cached prefix holds either every layer's whole K/V or the
         // sliding-window layers' windows; the two do not restore into each
-        // other.
+        // other. One prefilled with int8 MLP inputs continues only a prefill
+        // of the same kind, so that a prompt's result does not depend on
+        // which server wrote its cached prefix.
         let full = self.full_kv_history.load(Ordering::Relaxed);
         format!(
-            "muse-glimmer-dflash2-v1;windows={:?};kv={}",
+            "muse-glimmer-dflash2-v1;windows={:?};kv={};mlp={}",
             self.windows,
-            if full { "full" } else { "window" }
+            if full { "full" } else { "window" },
+            self.prefill_mlp()
         )
     }
 

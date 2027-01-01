@@ -163,6 +163,12 @@ the model's own default of 64, runs in these passes too; a request with another
 `top_k` is verified on its own. Elsewhere, and with `--m5-dflash2-profile off`,
 short linear windows are verified one request at a time.
 
+With the M5 profile active, prompt processing also multiplies the MLP weights by
+activations rounded to 8 bits, with one scale per token and 64 inputs. On an M5
+Max this shortens the time to the first token by 14–22% for prompts of 2,800 to
+165,000 tokens. Answer accuracy on lookup, code-tracing and retrieval tasks is
+unchanged; the wording of an answer can differ from BF16 activations.
+
 Images, tool calls, JSON output and both prefix caches work as without DFlash2.
 
 ## Qwen3.8 Flash-Next

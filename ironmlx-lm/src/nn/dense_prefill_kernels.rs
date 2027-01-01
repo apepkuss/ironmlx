@@ -164,7 +164,7 @@ const PREFILL_TILED_SOURCE: &str = r#"
 "#;
 
 /// MLX's `Sigmoid` unary op (`unary_ops.h`), for the SwiGLU epilogue.
-const IRON_SIGMOID: &str = "struct IronSigmoid {\n\
+pub(super) const IRON_SIGMOID: &str = "struct IronSigmoid {\n\
   template <typename T>\n\
   T operator()(T x) thread {\n\
     auto y = 1 / (1 + metal::exp(metal::abs(x)));\n\

@@ -172,6 +172,13 @@ pub mod settings {
     /// tiled GEMM applies SwiGLU in its epilogue (MLX's compiled SwiGLU of the
     /// rounded products, bit for bit) instead of writing both products.
     pub const DENSE_PREFILL_FUSED_SWIGLU: &str = "IRONMLX_EXPERIMENTAL_DENSE_PREFILL_FUSED_SWIGLU";
+    /// With `DENSE_PREFILL_TILED_GEMM`, prefill MLPs round the inputs of their
+    /// projections to int8, each run of 64 inputs of a row to its own step,
+    /// and multiply them by the weights' 4-bit codes as integers
+    /// (`nn::int8_prefill`). This lowers the precision of prefill: next-token
+    /// distributions move about 1.4 to 1.9 times as far as another prefill
+    /// chunk size moves them.
+    pub const DENSE_PREFILL_INT8_FFN: &str = "IRONMLX_EXPERIMENTAL_DENSE_PREFILL_INT8_FFN";
     /// Projections whose output width is a multiple of 64 keep 64-column
     /// tiles in the M5 tiled layout and take the 64-column (two-simdgroup)
     /// tensor-unit kernel for 1..=128 rows; the same per-group integer
@@ -319,8 +326,17 @@ const FLASH_PROFILE_VALUES: &[(&str, &str)] = &[
 /// once; without that setting the model verifies on the ordinary GPU cores
 /// from the checkpoint's layout. The warmups build the kernels specialized to
 /// a prompt's length before the first request.
+///
+/// Prefill MLPs on int8 activations (M5 Max, paired servers): first token of
+/// prompts of 2.8K / 25K / 40K / 102K / 165K tokens 22 / 17 / 17 / 17 / 14%
+/// sooner, same peak memory. Over 4608 next-token positions of prose and
+/// code the mean KL from the BF16 prefill is 9.6e-4, against 5.1e-4 between
+/// two chunk sizes of MLX's own prefill, with the probability of the true
+/// token unchanged; 550 answer-keyed questions and 48 retrievals up to 102K
+/// tokens score the same (486 and 48 right either way).
 const MUSE_GLIMMER_PROFILE_VALUES: &[(&str, &str)] = &[
     (settings::DENSE_PREFILL_TILED_GEMM, "1"),
+    (settings::DENSE_PREFILL_INT8_FFN, "1"),
     (settings::MLX_CACHE_MAX_MIB, "1024"),
     (settings::DFLASH2_STARTUP_WARMUP, "1"),
     (settings::DFLASH2_STARTUP_FULL_CHUNK_WARMUP, "1"),
