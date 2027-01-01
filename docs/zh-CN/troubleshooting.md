@@ -50,6 +50,7 @@
 | GLM-4 MoE Lite | `glm4_moe_lite` |
 | Llama GQA Dense / 兼容的 MiniCPM5-1B | `llama` |
 | MiniCPM-V 4.6 | `minicpmv4_6` |
+| Muse Glimmer 1.5 | `muse_glimmer` |
 | DiffusionGemma | `diffusion_gemma` |
 | Qwen Image 2.1 | `qwen_image_2_1` |
 | Breeze TTS 2 | `breeze_tts` |

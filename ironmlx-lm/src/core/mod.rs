@@ -13,6 +13,7 @@ pub mod load_observer;
 pub mod loader;
 pub mod model;
 pub mod model_input;
+mod muse_glimmer_chat;
 pub mod native_output;
 #[cfg(unix)]
 pub mod paged_experts;

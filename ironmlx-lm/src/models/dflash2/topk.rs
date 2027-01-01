@@ -39,7 +39,7 @@ pub(super) fn candidates(logits: &Array, k: i32, target: StreamOrDevice) -> Resu
     ))
 }
 
-/// The `k` largest BF16 logits of each row by block maxima, in two small
+/// The `k` largest BF16 or fp32 logits of each row by block maxima, in two small
 /// passes instead of sorting the vocabulary. Largest first; the lower index
 /// of equal logits first. `None` for layouts it does not take. The kernels read
 /// the width at run time: a draft vocabulary grows with the request's tokens,
@@ -54,7 +54,8 @@ pub(super) fn block_candidates(
         return Ok(None);
     };
     let blocks = (width + BLOCK - 1) / BLOCK;
-    if logits.dtype() != Dtype::Bfloat16 || !(1..=32).contains(&k) || blocks < k {
+    let dtype = logits.dtype();
+    if !matches!(dtype, Dtype::Bfloat16 | Dtype::Float32) || !(1..=96).contains(&k) || blocks < k {
         return Ok(None);
     }
     let rows = batch * length;
@@ -74,7 +75,7 @@ pub(super) fn block_candidates(
                   best = max(best, float(x[row * N + i]));
                 best = simd_max(best);
                 if (lane == 0)
-                  maxima[row * BLOCKS + block] = bfloat(best);
+                  maxima[row * BLOCKS + block] = T(best);
                 "#,
             )
             .build()?;
@@ -94,7 +95,8 @@ pub(super) fn block_candidates(
         .dispatch_builder()
         .inputs(&[logits])
         .output_shapes(&[Shape::from([rows, blocks])])
-        .output_dtypes(&[Dtype::Bfloat16])
+        .output_dtypes(&[dtype])
+        .template_dtype("T", dtype)
         .template_int("B", BLOCK)
         .grid(32 * blocks, rows, 1)
         .threadgroup(128, 1, 1)
@@ -109,6 +111,7 @@ pub(super) fn block_candidates(
             .inputs(&[logits, &maxima])
             .output_shapes(&[Shape::from([batch, length, k])])
             .output_dtypes(&[Dtype::Uint32])
+            .template_dtype("T", dtype)
             .template_int("B", BLOCK)
             .template_int("K", k)
             .grid(256 * rows, 1, 1)
@@ -143,11 +146,20 @@ mod tests {
             let x: Array = (values.as_slice(), &[1, 3, n][..]).try_into()?;
             let x = mlx::ops::cast::astype(&x, Dtype::Bfloat16)?;
             let reference = mlx::ops::cast::astype(&x, Dtype::Float32)?.to_vec::<f32>()?;
-            for k in [1, 16, 64] {
-                let actual = candidates(&x, k, ().into())?.unwrap().to_vec::<u32>()?;
+            for k in [1, 16, 64, 96] {
                 let blocks = block_candidates(&x, k, ().into())?;
+                // The radix pass takes at most 64.
+                let actual = match (candidates(&x, k, ().into())?, &blocks) {
+                    (Some(ids), _) => ids.to_vec::<u32>()?,
+                    (None, Some(ids)) if k > 64 => ids.to_vec::<u32>()?,
+                    (None, None) if k > 64 && n < k * 64 => continue,
+                    _ => panic!("no top-k N={n} K={k}"),
+                };
                 if let Some(blocks) = blocks {
                     assert_eq!(blocks.to_vec::<u32>()?, actual, "block top-k N={n} K={k}");
+                    let wide = mlx::ops::cast::astype(&x, Dtype::Float32)?;
+                    let wide = block_candidates(&wide, k, ().into())?.expect("fp32 layout");
+                    assert_eq!(wide.to_vec::<u32>()?, actual, "fp32 top-k N={n} K={k}");
                 }
                 for row in 0..3_usize {
                     let values = &reference[row * n as usize..(row + 1) * n as usize];

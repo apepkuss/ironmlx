@@ -191,14 +191,14 @@ impl ConstraintTokenizer {
         })
     }
 
-    /// Byte tokens plus Inkling's channel markers as special tokens, ids
-    /// 256.. in [`INKLING_TEST_MARKERS`] order, then EOS.
+    /// Byte tokens plus a dialect's channel `markers` as special tokens, ids
+    /// 256.. in their order, then EOS.
     #[cfg(test)]
-    pub(crate) fn byte_level_inkling() -> Result<Self> {
+    pub(crate) fn byte_level_with_markers(markers: &[&str]) -> Result<Self> {
         let mut token_bytes = (0_u16..=255)
             .map(|byte| vec![byte as u8])
             .collect::<Vec<_>>();
-        for marker in INKLING_TEST_MARKERS {
+        for marker in markers {
             let mut bytes = vec![llguidance::toktrie::TokTrie::SPECIAL_TOKEN_MARKER];
             bytes.extend_from_slice(marker.as_bytes());
             token_bytes.push(bytes);
@@ -472,6 +472,50 @@ impl ConstraintTokenizer {
         })
     }
 
+    /// Muse Glimmer's calls, or an answer in its own message, as the turn's
+    /// messages after `<|start|>assistant`.
+    pub fn compile_muse_glimmer_tools(
+        &self,
+        tools: &[ToolDefinition],
+        options: &ToolConstraintOptions,
+        output_schema: Option<&Value>,
+    ) -> Result<ConstraintPlan> {
+        validate_tool_schemas(tools)?;
+        if let Some(schema) = output_schema {
+            validate_constraint_output_schema(schema)?;
+        }
+        let grammar_source = build_muse_glimmer_tool_grammar(tools, options, output_schema, false)?;
+        let grammar = TopLevelGrammar::from_lark(grammar_source.clone());
+        let matcher = Matcher::new(self.factory.create_parser(grammar.clone()));
+        if matcher.is_error() {
+            bail!(
+                "compile constrained Muse Glimmer tool grammar: {}",
+                matcher
+                    .get_error()
+                    .unwrap_or_else(|| "unknown parser error".to_string())
+            );
+        }
+        ConstraintPlan {
+            factory: Arc::clone(&self.factory),
+            grammar,
+            grammar_source: Arc::from(grammar_source),
+            vocab_size: self.vocab_size,
+            eos_token_ids: Arc::clone(&self.eos_token_ids),
+            require_accepting_state_at_length: requires_accepting_state_at_length(options),
+            budget_plan: None,
+            semantic: None,
+        }
+        .guard_tool_schemas(
+            ToolDialect::MuseGlimmer,
+            tools,
+            output_schema,
+            Some(NativeOutputDecoderConfig {
+                dialect: NativeOutputDialect::MuseGlimmer,
+                reasoning_enabled: false,
+            }),
+        )
+    }
+
     pub fn compile_minicpm5_tools(
         &self,
         tools: &[ToolDefinition],
@@ -555,7 +599,12 @@ impl ConstraintTokenizer {
         reasoning_dialect: NativeOutputDialect,
     ) -> Result<ConstraintPlan> {
         validate_constraint_output_schema(schema)?;
-        let grammar_source = build_json_output_grammar(schema)?;
+        let mut grammar_source = build_json_output_grammar(schema)?;
+        if reasoning_dialect == NativeOutputDialect::MuseGlimmer {
+            // Its answer is a message of its own, with a header.
+            grammar_source =
+                grammar_source.replacen("start: ", "start: \" to=user\" <|message|> ", 1);
+        }
         Ok(self
             .compile_reasoning_wrapped_lark(grammar_source, reasoning_dialect, false)?
             .with_json_schema_validator(
@@ -589,6 +638,9 @@ impl ConstraintTokenizer {
             ToolDialect::Glm => build_glm_tool_grammar(tools, options, output_schema)?,
             ToolDialect::Llama => build_llama_tool_grammar(tools, options, output_schema)?,
             ToolDialect::Inkling2 => build_inkling_tool_grammar(tools, options, output_schema)?,
+            ToolDialect::MuseGlimmer => {
+                build_muse_glimmer_tool_grammar(tools, options, output_schema, true)?
+            }
             ToolDialect::MiniCpm5 => build_minicpm5_tool_grammar(tools, options, output_schema)?,
         };
         self.compile_reasoning_wrapped_lark(
@@ -1817,6 +1869,10 @@ fn wrap_with_native_reasoning(
             // spell them, so reasoning ends exactly at the model's marker.
             "native_reasoning: <|message_model|> <|content_thinking|> REASONING_TEXT <|end_message|>\n",
         ),
+        NativeOutputDialect::MuseGlimmer => concat!(
+            "start: native_reasoning* native_output\n",
+            "native_reasoning: \" to=self\" <|message|> REASONING_TEXT <|eom|> <|start|> \"assistant\"\n",
+        ),
         NativeOutputDialect::Gemma => concat!(
             "start: native_reasoning? ws native_output\n",
             "native_reasoning[lazy]: \"<|channel>thought\\n\" REASONING_TEXT \"<channel|>\"\n",
@@ -2274,6 +2330,118 @@ fn build_inkling_tool_grammar(
     // strings cannot contain one, so a message ends exactly at the model's
     // `<|end_message|>`.
     grammar.push_str("text_header: <|message_model|> <|content_text|>\nmessage_end: <|end_message|>\ntext_message: text_header TEXT message_end\nTEXT: /(.|\\n)*/\nws: WS?\nWS: /[ \\t\\r\\n]+/\n");
+    Ok(grammar)
+}
+
+/// Muse Glimmer writes one message per call, each addressed to its tool, and
+/// may address progress notes to `commentary` before a call. With `reasoning`,
+/// messages to `self` (the wrapper's `native_reasoning`) may come between them.
+fn build_muse_glimmer_tool_grammar(
+    tools: &[ToolDefinition],
+    options: &ToolConstraintOptions,
+    output_schema: Option<&Value>,
+    reasoning: bool,
+) -> Result<String> {
+    let tools = crate::core::tool_calling::lower_tool_definitions(tools)?;
+    if let Some(tool) = tools
+        .iter()
+        .find(|tool| matches!(tool.name.as_str(), "user" | "self" | "commentary"))
+    {
+        bail!(
+            "Muse Glimmer reserves the name `{}` for its own messages; rename the tool",
+            tool.name
+        );
+    }
+    let indexes = selected_tool_indexes(&tools, options)?;
+    let multiple = options.allow_parallel_calls
+        && !matches!(options.choice, ToolChoiceConstraint::Function(_));
+    let mut grammar = String::from(match (&options.choice, output_schema) {
+        (ToolChoiceConstraint::Auto, Some(_)) => "start: calls | answer structured_output\n",
+        (ToolChoiceConstraint::Auto, None) => "start: note* (calls | answer TEXT)\n",
+        _ => "start: calls\n",
+    });
+    append_structured_output_rule(&mut grammar, output_schema)?;
+    grammar.push_str("calls: call");
+    if multiple {
+        grammar.push_str(if output_schema.is_some() {
+            " (next call)*"
+        } else {
+            " (next note* call)*"
+        });
+    }
+    grammar.push_str("\ncall: ");
+    grammar.push_str(
+        &indexes
+            .iter()
+            .map(|index| format!("function_{index}"))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    grammar.push('\n');
+
+    let mut next_tagged_rule = 0_usize;
+    for (tool_index, tool) in tools.iter().enumerate() {
+        let root = tool.parameters.as_object().expect("schema validated");
+        let properties = root["properties"].as_object().expect("schema validated");
+        let mut required = root
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|name| {
+                let bit = properties
+                    .keys()
+                    .position(|candidate| Some(candidate.as_str()) == name.as_str())
+                    .expect("required property exists");
+                format!("bit_set({bit})")
+            })
+            .collect::<Vec<_>>();
+        required.sort();
+        required.dedup();
+        grammar.push_str(&format!(
+            "function_{tool_index}: {} <|message|> {} muse_params_{tool_index}::0x0 {}\n",
+            lark_literal(&format!(" to={}", tool.name))?,
+            lark_literal(&format!(
+                "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+                tool.name
+            ))?,
+            lark_literal("</atem:invoke>\n</atem:function_calls>")?,
+        ));
+        grammar.push_str(&format!("muse_params_{tool_index}::_ : \"\""));
+        if !required.is_empty() {
+            grammar.push_str(&format!(" %if {}", and_condition(&required)));
+        }
+        grammar.push('\n');
+        for (index, name) in properties.keys().enumerate() {
+            let open = lark_literal(&format!(
+                "<atem:parameter name=\"{}\">",
+                crate::core::tool_calling::escape_muse_glimmer_attribute(name)
+            ))?;
+            grammar.push_str(&format!(
+                "    | {open} muse_value_{tool_index}_{index} \"\\n\" muse_params_{tool_index}::set_bit({index}) %if bit_clear({index})\n"
+            ));
+        }
+        for (index, schema) in properties.values().enumerate() {
+            append_tagged_value_rule(
+                &mut grammar,
+                &format!("muse_value_{tool_index}_{index}"),
+                schema,
+                "</atem:parameter>",
+                false,
+                &mut next_tagged_rule,
+            )?;
+        }
+    }
+    // The message markers are special tokens: no text or value can hold one.
+    grammar.push_str("answer: \" to=user\" <|message|>\n");
+    grammar.push_str("note: \" to=commentary\" <|message|> TEXT next\n");
+    grammar.push_str("next: <|eom|> <|start|> \"assistant\"");
+    grammar.push_str(if reasoning {
+        " native_reasoning*\n"
+    } else {
+        "\n"
+    });
+    grammar.push_str("TEXT: /(.|\\n)*/\n");
     Ok(grammar)
 }
 
@@ -3802,6 +3970,7 @@ mod tests {
                 ToolDialect::Qwen4 => format!("<tool_call>\n<function=count>\n<parameter=count>\n{count}\n</parameter>\n</function>\n</tool_call>"),
                 ToolDialect::Glm => format!("<tool_call>count<arg_key>count</arg_key><arg_value>{count}</arg_value></tool_call>"),
                 ToolDialect::Llama => format!("{{\"name\":\"count\",\"parameters\":{{\"count\":{count}}}}}"),
+                ToolDialect::MuseGlimmer => unreachable!("not in this matrix"),
                 ToolDialect::Inkling2 => format!("<|message_model|>count<|content_invoke_tool_json|>{{\"name\":\"count\",\"args\":{{\"count\":{count}}}}}<|end_message|>"),
                 ToolDialect::MiniCpm5 => format!("<function name=\"count\"><param name=\"count\">{count}</param></function>"),
                 ToolDialect::Gemma => format!("<|tool_call>call:count{{count:{count}}}<tool_call|>"),
@@ -3817,6 +3986,9 @@ mod tests {
                 ToolDialect::Glm => tokenizer.compile_glm_tools(tools, &options),
                 ToolDialect::Llama => tokenizer.compile_llama_tools(tools, &options),
                 ToolDialect::Inkling2 => tokenizer.compile_inkling_tools(tools, &options),
+                ToolDialect::MuseGlimmer => {
+                    tokenizer.compile_muse_glimmer_tools(tools, &options, None)
+                }
                 ToolDialect::MiniCpm5 => tokenizer.compile_minicpm5_tools(tools, &options),
                 ToolDialect::Gemma => ConstraintTokenizer::byte_level_gemma()
                     .unwrap()
@@ -3841,13 +4013,13 @@ mod tests {
         }
     }
 
-    /// Token ids of `value` on [`ConstraintTokenizer::byte_level_inkling`]:
+    /// Token ids of `value` on [`ConstraintTokenizer::byte_level_with_markers`]:
     /// markers become their special token, everything else bytes.
-    fn inkling_tokens(value: &str) -> Vec<u32> {
+    fn marked_tokens(markers: &[&str], value: &str) -> Vec<u32> {
         let mut tokens = Vec::new();
         let mut rest = value;
         while !rest.is_empty() {
-            if let Some((index, marker)) = INKLING_TEST_MARKERS
+            if let Some((index, marker)) = markers
                 .iter()
                 .enumerate()
                 .find(|(_, marker)| rest.starts_with(**marker))
@@ -3860,6 +4032,127 @@ mod tests {
             }
         }
         tokens
+    }
+
+    fn inkling_tokens(value: &str) -> Vec<u32> {
+        marked_tokens(&INKLING_TEST_MARKERS, value)
+    }
+
+    #[test]
+    fn muse_glimmer_turns_address_each_message_and_guard_their_arguments() {
+        const MARKERS: &[&str] = &["<|start|>", "<|message|>", "<|eom|>"];
+        const NEXT: &str = "<|eom|><|start|>assistant";
+        let tool = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type":"object",
+                "properties":{
+                    "note & \"tag\"":{"type":"string"},
+                    "count":{"type":"integer"},
+                    "rows":{"type":"array","items":{"type":"integer"}}
+                },
+                "required":["count"],"additionalProperties":false
+            }),
+            strict: None,
+        };
+        let tools = [tool("save"), tool("load")];
+        let tokenizer = ConstraintTokenizer::byte_level_with_markers(MARKERS).unwrap();
+        let call = |name: &str, parameters: &str| {
+            format!(
+                " to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n{parameters}</atem:invoke>\n</atem:function_calls>"
+            )
+        };
+        let count = "<atem:parameter name=\"count\">2</atem:parameter>\n";
+        let note =
+            "<atem:parameter name=\"note &amp; &quot;tag&quot;\">a <b>\n\"c\" </atem:parameter>\n";
+        let rows = "<atem:parameter name=\"rows\">[1, 2]</atem:parameter>\n";
+        let save = call("save", &format!("{note}{count}{rows}"));
+        let load = call("load", count);
+        let answer = " to=user<|message|>Done.";
+        let commentary = format!(" to=commentary<|message|>Saving.{NEXT}");
+        let thought = format!(" to=self<|message|>Plan it.{NEXT}");
+        let accepts = |plan: &ConstraintPlan, text: &str| {
+            let mut session = plan.start_session().unwrap();
+            session.commit_tokens(&marked_tokens(MARKERS, text)).is_ok()
+                && session.is_accepting().unwrap()
+        };
+        let options = |choice, allow_parallel_calls| ToolConstraintOptions {
+            choice,
+            allow_parallel_calls,
+        };
+
+        let auto = options(ToolChoiceConstraint::Auto, true);
+        let plan = tokenizer
+            .compile_muse_glimmer_tools(&tools, &auto, None)
+            .unwrap();
+        for (text, valid) in [
+            (answer.to_owned(), true),
+            (save.clone(), true),
+            (format!("{commentary}{save}"), true),
+            (format!("{commentary}{answer}"), true),
+            (format!("{save}{NEXT}{commentary}{load}"), true),
+            // Reasoning is off, a required argument is missing, a value has
+            // the wrong type, the header is missing.
+            (format!("{thought}{save}"), false),
+            (call("save", note), false),
+            (call("save", &count.replace('2', "two")), false),
+            ("Done.".to_owned(), false),
+            (format!("{save}{NEXT}"), false),
+        ] {
+            assert_eq!(accepts(&plan, &text), valid, "{text}");
+        }
+        let single = tokenizer
+            .compile_muse_glimmer_tools(
+                &tools,
+                &options(ToolChoiceConstraint::Function("load".into()), true),
+                None,
+            )
+            .unwrap();
+        assert!(accepts(&single, &load));
+        for text in [answer, &save, &format!("{load}{NEXT}{load}")] {
+            assert!(!accepts(&single, text), "{text}");
+        }
+
+        let reasoning = tokenizer
+            .compile_tools_with_output_and_reasoning(
+                ToolDialect::MuseGlimmer,
+                NativeOutputDialect::MuseGlimmer,
+                &tools,
+                &auto,
+                None,
+            )
+            .unwrap();
+        for text in [
+            format!("{thought}{thought}{commentary}{thought}{save}{NEXT}{thought}{load}"),
+            format!("{thought}{answer}"),
+            save.clone(),
+        ] {
+            assert!(accepts(&reasoning, &text), "{text}");
+        }
+
+        let schema = serde_json::json!({
+            "type":"object","properties":{"ok":{"type":"boolean"}},
+            "required":["ok"],"additionalProperties":false
+        });
+        let json = " to=user<|message|>{\"ok\":true}";
+        let output = tokenizer
+            .compile_json_output_with_reasoning(&schema, NativeOutputDialect::MuseGlimmer)
+            .unwrap();
+        let either = tokenizer
+            .compile_muse_glimmer_tools(&tools, &auto, Some(&schema))
+            .unwrap();
+        assert!(accepts(&output, &format!("{thought}{json}")));
+        assert!(accepts(&output, json));
+        assert!(!accepts(&output, answer));
+        assert!(accepts(&either, json));
+        assert!(accepts(&either, &format!("{save}{NEXT}{load}")));
+        assert!(!accepts(&either, answer));
+
+        let reserved = tokenizer
+            .compile_muse_glimmer_tools(&[tool("user")], &auto, None)
+            .unwrap_err();
+        assert!(reserved.to_string().contains("rename the tool"));
     }
 
     #[test]
@@ -3877,7 +4170,8 @@ mod tests {
             choice: ToolChoiceConstraint::Auto,
             allow_parallel_calls: true,
         };
-        let tokenizer = ConstraintTokenizer::byte_level_inkling().unwrap();
+        let tokenizer =
+            ConstraintTokenizer::byte_level_with_markers(&INKLING_TEST_MARKERS).unwrap();
         let plan = tokenizer
             .compile_inkling_tools(std::slice::from_ref(&tool), &options)
             .unwrap();
@@ -4237,6 +4531,9 @@ mod tests {
                 ToolDialect::Glm => tokenizer.compile_glm_tools(tools, &options),
                 ToolDialect::Llama => tokenizer.compile_llama_tools(tools, &options),
                 ToolDialect::Inkling2 => tokenizer.compile_inkling_tools(tools, &options),
+                ToolDialect::MuseGlimmer => {
+                    tokenizer.compile_muse_glimmer_tools(tools, &options, None)
+                }
                 ToolDialect::MiniCpm5 => tokenizer.compile_minicpm5_tools(tools, &options),
                 ToolDialect::Gemma => ConstraintTokenizer::byte_level_gemma()
                     .unwrap()
@@ -4252,6 +4549,7 @@ mod tests {
                     ToolDialect::Qwen4 => format!("<tool_call>\n<function=edit>\n<parameter=arguments_json>\n{encoded}\n</parameter>\n</function>\n</tool_call>"),
                     ToolDialect::Glm => format!("<tool_call>edit<arg_key>arguments_json</arg_key><arg_value>{encoded}</arg_value></tool_call>"),
                     ToolDialect::Llama => serde_json::json!({"name":"edit","parameters":{"arguments_json":encoded}}).to_string(),
+                    ToolDialect::MuseGlimmer => unreachable!("not in this matrix"),
                     ToolDialect::Inkling2 => format!("<|message_model|>edit<|content_invoke_tool_json|>{}<|end_message|>", serde_json::json!({"name":"edit","args":{"arguments_json":encoded}})),
                     ToolDialect::MiniCpm5 => format!("<function name=\"edit\"><param name=\"arguments_json\">{encoded}</param></function>"),
                     ToolDialect::Gemma => format!("<|tool_call>call:edit{{arguments_json:<|\"|>{encoded}<|\"|>}}<tool_call|>"),

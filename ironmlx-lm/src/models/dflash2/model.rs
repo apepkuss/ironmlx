@@ -139,6 +139,8 @@ struct NativeDraft {
     /// Projections live in single-resident M5 stores: every proposal arms
     /// the M5 route.
     m5_resident: bool,
+    /// The checkpoint came quantized; it may leave single projections in BF16.
+    quantized_checkpoint: bool,
 }
 
 /// Block draft used by the target verification runtime.
@@ -464,9 +466,7 @@ impl NativeDraft {
         target: &T,
         draft_bits: Option<i32>,
     ) -> Result<Self> {
-        if loader.quant_meta().is_some() {
-            anyhow::bail!("DFlash2 requires the original BF16 draft checkpoint");
-        }
+        ensure_checkpoint_precision(loader, draft_bits)?;
         let config = DFlash2Config::from_loader(loader)?;
         target.dflash2_validate_draft_config(&config)?;
         let draft = Self::from_validated_config(loader, config, draft_bits)?;
@@ -533,6 +533,7 @@ impl NativeDraft {
             layers,
             config,
             m5_resident: false,
+            quantized_checkpoint: loader.quant_meta().is_some(),
         })
     }
 
@@ -551,6 +552,25 @@ impl NativeDraft {
         self.m5_resident = stores > 0;
         tracing::info!(stores, "DFlash2 drafter projections in resident M5 layout");
         Ok(stores)
+    }
+
+    /// The window kernels for this drafter's blocks and contexts.
+    fn window_scopes(&self) -> impl Drop {
+        use crate::nn::product_stable_qmm::{
+            proposals_scope, window_scope, SharedScope, WindowScope,
+        };
+        struct Scopes {
+            _window: WindowScope,
+            _wide: Option<SharedScope>,
+        }
+        impl Drop for Scopes {
+            fn drop(&mut self) {}
+        }
+        Scopes {
+            _window: window_scope(),
+            _wide: (self.config.dflash_config.block_size > crate::nn::m5_window::ROWS)
+                .then(proposals_scope),
+        }
     }
 
     fn m5_scope(&self, requested: bool) -> Option<crate::nn::m5_affine4::Scope> {
@@ -572,7 +592,8 @@ impl NativeDraft {
 
     /// Precision of every projection as loaded. Norms, convolution base
     /// kernels and selector codebooks are never quantized and are not counted.
-    /// Mixed precision is an error: runtime quantization applies to all of them.
+    /// Mixed precision is an error: runtime quantization applies to all of
+    /// them, and a quantized checkpoint counts the projections it quantized.
     pub fn projection_precision(&self) -> Result<DFlash2DraftPrecision> {
         let mut projections = vec![&self.fc, self.selector.projection()];
         for layer in &self.layers {
@@ -581,6 +602,7 @@ impl NativeDraft {
         let bits: Vec<Option<i32>> = projections
             .iter()
             .map(|projection| projection.quantized_parts().map(|parts| parts.bits))
+            .filter(|bits| bits.is_some() || !self.quantized_checkpoint)
             .collect();
         let first = bits[0];
         anyhow::ensure!(
@@ -802,7 +824,7 @@ impl NativeDraft {
         let _m5_draft = self.m5_scope(false);
         let _window = target_model
             .dflash2_draft_window_kernels()
-            .then(crate::nn::product_stable_qmm::window_scope);
+            .then(|| self.window_scopes());
         let _native_walk = target_model
             .dflash2_draft_fast_paths()
             .then(super::selector::native_walk_scope);
@@ -871,7 +893,7 @@ impl NativeDraft {
         if !target_model.dflash2_draft_window_kernels() {
             return Ok(None);
         }
-        let _window = crate::nn::product_stable_qmm::window_scope();
+        let _window = self.window_scopes();
         let masks = vec![self.config.dflash_config.mask_token_id; proposals];
         let masks = Array::try_from((masks.as_slice(), [1, i32::try_from(proposals)?]))?;
         let input = mlx::ops::shape::concatenate_on(&[anchor, &masks], 1, target)?;
@@ -911,7 +933,7 @@ impl NativeDraft {
         if !target_model.dflash2_draft_window_kernels() {
             return Ok(None);
         }
-        let _window = crate::nn::product_stable_qmm::window_scope();
+        let _window = self.window_scopes();
         let mask = self.config.dflash_config.mask_token_id;
         let masks = vec![mask; proposals];
         let masks = Array::try_from((masks.as_slice(), [1, i32::try_from(proposals)?]))?;
@@ -1502,7 +1524,7 @@ fn draft_logits_on<T: DFlash2Target>(
     let logits = if common {
         target_model.dflash2_project_common_on(proposal_hidden, target)?
     } else {
-        target_model.dflash2_project_hidden_on(proposal_hidden, target)?
+        target_model.dflash2_project_draft_on(proposal_hidden, target)?
     };
     Ok((logits, None))
 }
@@ -1570,6 +1592,28 @@ fn hide_rejected_context(
     Ok(mlx::ops::indexing::where_on(&hidden, &never, mask, target)?)
 }
 
+/// A draft checkpoint is either the original BF16 one, which `draft_bits`
+/// may quantize at load, or already quantized to affine 4 or 8 bits, whose
+/// precision `draft_bits` cannot change.
+fn ensure_checkpoint_precision(loader: &Loader, draft_bits: Option<i32>) -> Result<()> {
+    let Some(meta) = loader.quant_meta() else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        meta.mode == crate::core::QuantMode::Affine
+            && meta.group_size == super::DFLASH2_DRAFT_QUANT_GROUP_SIZE
+            && matches!(meta.bits, 4 | 8),
+        "DFlash2 draft checkpoint quantization {meta:?} is not supported"
+    );
+    anyhow::ensure!(
+        draft_bits.is_none_or(|bits| bits == meta.bits),
+        "DFlash2 draft checkpoint is quantized to {} bits and cannot run at {}",
+        meta.bits,
+        draft_bits.unwrap_or_default()
+    );
+    Ok(())
+}
+
 fn validate_tensor_manifest(loader: &Loader, cfg: &DFlash2Config) -> Result<()> {
     let mut expected = BTreeMap::<String, Vec<i32>>::new();
     let h = cfg.hidden_size;
@@ -1631,6 +1675,35 @@ fn validate_tensor_manifest(loader: &Loader, cfg: &DFlash2Config) -> Result<()> 
         }
     }
 
+    // A quantized projection comes with its scales and biases; every other
+    // tensor of a quantized checkpoint is as in the original.
+    let mut dtypes = BTreeMap::new();
+    if let Some(meta) = loader.quant_meta() {
+        let quantized: Vec<String> = expected
+            .keys()
+            .filter_map(|key| key.strip_suffix(".weight"))
+            .filter(|prefix| loader.contains(&format!("{prefix}.scales")))
+            .map(str::to_owned)
+            .collect();
+        for prefix in quantized {
+            let weight = format!("{prefix}.weight");
+            let &[outputs, inputs] = expected[&weight].as_slice() else {
+                return Err(anyhow!("DFlash2 tensor {weight} cannot be quantized"));
+            };
+            anyhow::ensure!(
+                loader.quant_meta_for(&prefix) == Some(meta) && inputs % meta.group_size == 0,
+                "DFlash2 draft projections have mixed precision at {prefix}"
+            );
+            dtypes.insert(weight.clone(), Dtype::Uint32);
+            expected.insert(weight, vec![outputs, inputs * meta.bits / 32]);
+            for part in ["scales", "biases"] {
+                expected.insert(
+                    format!("{prefix}.{part}"),
+                    vec![outputs, inputs / meta.group_size],
+                );
+            }
+        }
+    }
     let actual_keys = loader
         .keys()
         .map(str::to_owned)
@@ -1648,9 +1721,10 @@ fn validate_tensor_manifest(loader: &Loader, cfg: &DFlash2Config) -> Result<()> 
     }
     for (key, expected_shape) in expected {
         let tensor = loader.tensor(&key)?;
-        if tensor.dtype() != Dtype::Bfloat16 {
+        let dtype = dtypes.get(&key).copied().unwrap_or(Dtype::Bfloat16);
+        if tensor.dtype() != dtype {
             return Err(anyhow!(
-                "DFlash2 tensor {key} must be BF16, got {:?}",
+                "DFlash2 tensor {key} must be {dtype:?}, got {:?}",
                 tensor.dtype()
             ));
         }

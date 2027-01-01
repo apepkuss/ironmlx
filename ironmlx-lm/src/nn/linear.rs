@@ -262,6 +262,19 @@ impl Linear {
         Ok(Some(store))
     }
 
+    /// Lay this projection's own store out in tiles of 32 columns now, which
+    /// frees the checkpoint layout. Returns false where it has none.
+    pub(crate) fn tile_shared_on(&self, target: StreamOrDevice) -> Result<bool> {
+        let Some(shared) = &self.shared else {
+            return Ok(false);
+        };
+        let Some(tiles) = shared.window_tiles(target)? else {
+            return Ok(false);
+        };
+        mlx::transforms::eval(&[&tiles.weight, &tiles.pairs])?;
+        Ok(true)
+    }
+
     /// Replace a former row view of a fused projection with a lazy row
     /// view of that projection's store.
     pub(crate) fn share_rows(
@@ -507,6 +520,13 @@ impl Linear {
             if let Some(tiles) = self.window_tiles() {
                 if let Some(y) = crate::nn::m5_window::project_on(x, tiles, target)? {
                     return Ok(y);
+                }
+            }
+            if let Some(shared) = &self.shared {
+                if let Some(tiles) = shared.window_tiles(target)? {
+                    if let Some(y) = crate::nn::m5_window::project_on(x, &tiles, target)? {
+                        return Ok(y);
+                    }
                 }
             }
         }

@@ -587,6 +587,12 @@ fn main() -> Result<()> {
             let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
             run_for_model(&model, &tokenizer, &args, load_ms)
         }
+        ModelArchitecture::MuseGlimmer => {
+            let model = ironmlx_lm::models::MuseGlimmerModel::from_loader(&loader)
+                .context("MuseGlimmerModel::from_loader")?;
+            let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
+            run_for_model(&model, &tokenizer, &args, load_ms)
+        }
         ModelArchitecture::MiniCpmV46 => {
             // Full MiniCpmV46Model (text + optional SigLIP vision tower).
             let model = ironmlx_lm::models::minicpmv4_6::model_from_loader(&loader)

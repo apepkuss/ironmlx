@@ -22,10 +22,12 @@ DFlash2 当前通过独立执行路径提供三类入口：
 | Draft（MoE） | `incoai/Qwen3.6-35B-A3B-DFlash2`（BF16） |
 | Target（Flash） | `mlx-community/Qwen3.8-Flash-Next-4bit` |
 | Draft（Flash） | `incoai/Qwen3.8-Flash-Next-DFlash2`（BF16） |
+| Target（Muse Glimmer） | `mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit` |
+| Draft（Muse Glimmer） | `kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit` |
 
 支持文本与图片请求，不支持视频。Target 在首个图片请求时加载视觉编码器；DFlash2 draft
 不能作为普通 base model 加载。Qwen3.8 27B Dense target 必须使用 affine 4-bit 或 affine 8-bit；Qwen3.6 35B A3B
-target 的限制见 [Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)。Flash 使用[独立配方](#qwen38-flash-next)。Qwen4 的组合与限制见 [Qwen4 35B A3B](#qwen4-35b-a3b)。其他量化格式和
+target 的限制见 [Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)。Flash 使用[独立配方](#qwen38-flash-next)。Qwen4 的组合与限制见 [Qwen4 35B A3B](#qwen4-35b-a3b)，Muse Glimmer 的见 [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)。其他量化格式和
 非量化 target 不会被 App 标记为 DFlash2 兼容。
 
 ## 启动示例
@@ -43,7 +45,7 @@ ironmlx serve \
 ```
 
 `--dflash2-block-size` 是可选的 `2..=16` 显式覆盖值；省略时 IronMLX 自动采用
-draft checkpoint 声明的宽度，并以已资格化的 Q8 作为默认上限。大于 `8` 的宽度属于
+draft checkpoint 声明的宽度，并以已资格化的 Q8 作为默认上限（Muse Glimmer 为 Q16）。对其他 target，大于 `8` 的宽度属于
 显式 opt-in，并要求 draft checkpoint 自身声明支持。
 `--dflash2-draft-bits` 接受 `0`、`4` 或
 `8`，其中 `0` 表示保持 draft BF16。`--max-sequences` 必须大于零。`--model-id`
@@ -81,7 +83,7 @@ vocab、上下文长度、target 层数、RMS epsilon 和 RoPE theta 一致的
 draft（FFN 宽度不比较，因为 draft 有自己的 FFN；target tap 数量也与 draft 层数无关），才会出现在 target 的 DFlash2 选择器中。Flash 的 RoPE theta 例外按下文作者组合合同验证；不完整或不兼容的 artifact fail closed。
 
 Dashboard 提供 DFlash2 开关、兼容 draft 选择、运行时 draft 精度和
-Tensor Batch 上限。block size 只读显示，取所选 checkpoint 宽度并以 Q8 为上限；
+Tensor Batch 上限。block size 只读显示，取所选 checkpoint 宽度，Muse Glimmer 上限为 16，其他 target 上限为 8；
 旧版 App 保存的值会被忽略，更宽的显式 block 只能通过 CLI 指定。Tensor Batch 上限留空时不下发显式参数，由后端使用默认值
 `4`；填写正整数时作为高级安全护栏下发。App 帮助信息同步说明该值与全局
 Max Sequences 的最小值关系。
@@ -175,6 +177,26 @@ Qwen4 检查点带有一张 n-gram 嵌入表，4-bit 版本约 11.5 GB，oQ4e �
 省略该参数时，走 M5 路径的模型使用 `stream`；其他情况下，表不超过本机内存的五分之一时使用
 `resident`，否则使用 `stream`。在 App 中，模型参数窗口提供同样的选项。
 
+## Muse Glimmer 1.5 30B
+
+将 `mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit` 与
+`kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit` 配对。这个草稿发布时已量化为 affine 4-bit，
+因此 `--dflash2-draft-bits` 只接受 `4`，App 也只提供这一档精度。默认块宽取检查点声明的 16。
+`--dflash2-tree-max-nodes` 大于 0 或启用 `--dflash2-position-keyed-sampling` 时，启动会被拒绝。
+
+```bash
+ironmlx serve --model /path/to/Muse-Glimmer-1.5-30B-MLX-4bit \
+  --dflash2-model-dir /path/to/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit \
+  --max-sequences 4
+```
+
+M5 profile 生效时，草稿模型给出一棵小的候选树，按估计的接受率决定验证多少个，最多 4 个活动请求合并为一次验证。
+贪心输出和指定 `seed` 的输出不随块宽变化，也不受同时运行的其他请求影响；但 M5 内核的求和顺序不同，
+文字可能与不开 DFlash2 的普通解码不同。`top_k` 为 1–64（包括模型自带的默认值 64）的采样请求同样参与合并验证，
+其他 `top_k` 的请求单独验证。在其他芯片上，或使用 `--m5-dflash2-profile off` 时，按较短的线性窗口逐个请求验证。
+
+图片、工具调用、JSON 输出和两级前缀缓存的用法与不开 DFlash2 时相同。
+
 ## Qwen3.8 Flash-Next
 
 已验证的组合为 `mlx-community/Qwen3.8-Flash-Next-4bit`（affine 4-bit、group 32）
@@ -217,7 +239,7 @@ DFlash2 server 使用独立 actor，不进入普通 Scheduler、MTP 或 Prompt L
 当 `--max-sequences=1` 时，actor 只推进一个请求；当值大于 1 时，actor 最多维护
 对应数量的活动请求。对 Qwen3.8 target，执行 key 相同的就绪请求会在 Tensor Batch 上限内组成一个
 `B=N` MLX tensor group（Qwen3.6 MoE target 改为 ragged 行合批，见
-[Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)；[Qwen4](#qwen4-35b-a3b) 在 M5 上合并验证）；超出上限的请求组成后续 group，并由 actor 轮转推进。
+[Qwen3.6 35B A3B（MoE）](#qwen36-35b-a3bmoe)；[Qwen4](#qwen4-35b-a3b) 和 [Muse Glimmer](#muse-glimmer-15-30b) 在 M5 上合并验证）；超出上限的请求组成后续 group，并由 actor 轮转推进。
 不同约束、采样形态或 cache 状态的请求保持独立；组内接受长度分歧时拆回请求级 cache，
 后续满足条件时可重新建组。`batch>1` 的实际收益仍取决于硬件、请求形态和接受率。
 

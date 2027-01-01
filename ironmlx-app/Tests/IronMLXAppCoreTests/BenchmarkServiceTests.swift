@@ -1050,7 +1050,7 @@ private func dashboardHTML(_ html: String, contains needle: String) -> Bool {
     #expect(dashboardHTML(html, contains: #"id="modal-dflash2-model""#))
     #expect(dashboardHTML(html, contains: #"id="modal-dflash2-block-size" readonly"#))
     #expect(!dashboardHTML(html, contains: "saved.dflash2_block_size"))
-    #expect(dashboardHTML(html, contains: "String(Math.min(checkpointBlockSize, 8))"))
+    #expect(dashboardHTML(html, contains: "String(Math.min(checkpointBlockSize, dflash2.block_size_cap || 8))"))
     #expect(dashboardHTML(html, contains: "dflash2_block_size: '',"))
     #expect(dashboardHTML(html, contains: #"id="modal-dflash2-draft-bits""#))
     #expect(dashboardHTML(html, contains: #"id="modal-dflash2-tensor-batch-max-width""#))

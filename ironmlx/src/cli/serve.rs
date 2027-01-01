@@ -1716,6 +1716,25 @@ fn load_dflash2_router(
                 kv_precision,
             )
         }
+        ironmlx_lm::models::ModelArchitecture::MuseGlimmer => {
+            let model = ironmlx_lm::models::MuseGlimmerModel::from_loader_dflash2(&mut loader)
+                .context("MuseGlimmerModel::from_loader_dflash2")?;
+            drop(loader);
+            load_dflash2_model_router(
+                model,
+                family,
+                tokenizer,
+                args,
+                scheduler_config,
+                scheduler_runtime_profile,
+                static_memory_estimate,
+                vision_input,
+                load_timer,
+                startup,
+                ngram_table,
+                kv_precision,
+            )
+        }
         other => bail!("DFlash2 does not support the {other:?} target architecture"),
     }
 }
@@ -2680,6 +2699,21 @@ pub fn run(mut args: ServeArgs) -> Result<()> {
                 ))?;
                 return startup.serve(load, router);
             }
+            drop(loader);
+            serve_with_model(
+                model,
+                tokenizer,
+                &args,
+                scheduler_config,
+                scheduler_runtime_profile,
+                vision_input,
+                static_memory_estimate,
+                load_timer,
+            )
+        }
+        ironmlx_lm::models::ModelArchitecture::MuseGlimmer => {
+            let model = ironmlx_lm::models::MuseGlimmerModel::from_loader(&loader)
+                .context("MuseGlimmerModel::from_loader")?;
             drop(loader);
             serve_with_model(
                 model,

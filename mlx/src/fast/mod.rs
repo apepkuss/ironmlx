@@ -210,6 +210,33 @@ pub fn scaled_dot_product_attention(
     scaled_dot_product_attention_on(queries, keys, values, scale, mask_mode, mask_arr, sinks, ())
 }
 
+/// Causal attention in which each query sees only the last `window_size` keys
+/// up to and including its own position. The queries are the last `L_q` keys;
+/// no mask array is built where MLX has a fused kernel for the shape.
+pub fn causal_window_attention_on(
+    queries: &Array,
+    keys: &Array,
+    values: &Array,
+    scale: f32,
+    window_size: i32,
+    target: impl Into<StreamOrDevice>,
+) -> Result<Array> {
+    let (has, dev_only, dev_t, idx) = target.into().encode();
+    let inner = mlx_sys::fast::ffi::fast_causal_window_attention(
+        queries.as_inner(),
+        keys.as_inner(),
+        values.as_inner(),
+        scale,
+        window_size,
+        has,
+        dev_only,
+        dev_t,
+        idx,
+    )
+    .map_err(Error::from)?;
+    Ok(Array::from_inner(inner))
+}
+
 /// Split-K NAX attention of a short B1 head-dim-128 query block in which
 /// query row `r` sees keys `[window_start + r, keys)` (no mask array).
 /// `Ok(None)` when the shape or device is not supported (or the experimental

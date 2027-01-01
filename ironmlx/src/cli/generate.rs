@@ -208,7 +208,9 @@ fn ensure_dflash2_generation_supported(
     if !args.images.is_empty()
         && !matches!(
             family,
-            DFlash2TargetFamily::Qwen38FlashNext | DFlash2TargetFamily::Qwen4Affine4
+            DFlash2TargetFamily::Qwen38FlashNext
+                | DFlash2TargetFamily::Qwen4Affine4
+                | DFlash2TargetFamily::MuseGlimmerAffine4
         )
     {
         return Err(anyhow!(
@@ -259,7 +261,7 @@ fn encode_generate_prompt(
     placeholders: &[String],
 ) -> Result<Vec<u32>> {
     let kwargs = serde_json::json!({"enable_thinking": args.enable_thinking});
-    if args.chat && tokenizer.uses_qwen4_chat() && !placeholders.is_empty() {
+    if args.chat && tokenizer.takes_content_parts() && !placeholders.is_empty() {
         // Match CLI marker placement, keeping user bytes out of image tokens.
         let parts: Vec<_> = args.prompt.split("<image>").collect();
         anyhow::ensure!(
@@ -271,7 +273,10 @@ fn encode_generate_prompt(
             if parts.len() > 1 {
                 content.push(serde_json::json!({"type": "text", "text": parts[index]}));
             }
-            let count = placeholder.matches("<|image_pad|>").count();
+            let count: usize = ["<|image_pad|>", "<|patch|>"]
+                .iter()
+                .map(|token| placeholder.matches(token).count())
+                .sum();
             content.push(serde_json::json!({"type": "image", "image_token_count": count}));
         }
         content.push(serde_json::json!({"type": "text", "text": parts.last()}));
@@ -919,6 +924,24 @@ pub fn run(mut args: GenerateArgs) -> Result<()> {
                 );
                 return Ok(());
             }
+            run_generation_with_model(&model, &tokenizer, &loader, model_type, &args)
+        }
+        ironmlx_lm::models::ModelArchitecture::MuseGlimmer => {
+            if let Some(family) = dflash2_family {
+                let model = ironmlx_lm::models::MuseGlimmerModel::from_loader_dflash2(&mut loader)
+                    .context("MuseGlimmerModel::from_loader_dflash2")?;
+                return run_generation_with_dflash2_model(
+                    model,
+                    |_| Ok(()),
+                    family,
+                    &tokenizer,
+                    loader,
+                    model_type,
+                    &args,
+                );
+            }
+            let model = ironmlx_lm::models::MuseGlimmerModel::from_loader(&loader)
+                .context("MuseGlimmerModel::from_loader")?;
             run_generation_with_model(&model, &tokenizer, &loader, model_type, &args)
         }
         ironmlx_lm::models::ModelArchitecture::MiniCpmV46 => {

@@ -6,7 +6,7 @@
 // last residual. Every draw the walk looked at is tested, with a row or not,
 // so the token is a draw from p whatever the draft proposed.
 const uint row = thread_position_in_grid.x;
-const device bfloat *values = logits + row * V;
+const device T *values = logits + row * V;
 const device uint *id = ids + row * C;
 const int k = int(filters[3]);
 const float cutoff = values[id[k - 1]], top = values[id[0]];

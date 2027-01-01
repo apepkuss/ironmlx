@@ -420,6 +420,7 @@ impl DFlash2Target for Qwen4TextModel {
             // The candidates a constrained request checks against its grammar.
             let candidates = chain::window_candidates_on(
                 &logits.reshape([width, self.config.vocab_size as i32])?,
+                20,
                 t,
             )?
             .context("Qwen4 window candidates layout")?;

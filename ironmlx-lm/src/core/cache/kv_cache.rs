@@ -1583,17 +1583,17 @@ impl KVCache {
             self.batch == 1
                 && self.turboquant.is_none()
                 && self.paged.is_none()
-                && self.int8.is_none()
-                && self.window == 0,
-            "flat tree requires dense B1 KV holding its whole history"
+                && self.int8.is_none(),
+            "flat tree requires dense B1 KV"
         );
+        let held = self.bases[0];
         anyhow::ensure!(
             !rows.is_empty()
-                && base >= 0
+                && base >= held
                 && rows.iter().all(|&r| r >= 0 && base + r < self.offsets[0]),
             "invalid tree KV commit"
         );
-        let indices = rows.iter().map(|&r| base + r).collect::<Vec<_>>();
+        let indices = rows.iter().map(|&r| base - held + r).collect::<Vec<_>>();
         let indices: Array = (indices.as_slice(), &[indices.len() as i32][..]).try_into()?;
         let keys = mlx::ops::indexing::take_on(
             self.keys

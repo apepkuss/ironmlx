@@ -1,6 +1,6 @@
-//! PIL-exact BICUBIC resize of RGB images, shared by the vision
-//! preprocessors (Qwen, MiniCPM-V, Gemma4) whose references resize with
-//! `PIL.Image.resize(size, BICUBIC)`.
+//! PIL-exact BICUBIC and LANCZOS resize of RGB images, shared by the vision
+//! preprocessors whose references resize with `PIL.Image.resize` (BICUBIC for
+//! Qwen, MiniCPM-V and Gemma4).
 //!
 //! mlx-vlm resizes with `PIL.Image.resize(size, BICUBIC)`. PIL's bicubic is a
 //! separable cubic-convolution filter (Keys, a = -0.5) applied in two passes
@@ -15,7 +15,22 @@
 //! `src/libImaging/Resample.c`.
 
 const PRECISION_BITS: i32 = 32 - 8 - 2; // 22, as in Pillow Resample.c
-const BICUBIC_SUPPORT: f64 = 2.0;
+
+/// A separable resampling kernel and its half width in source pixels.
+#[derive(Clone, Copy)]
+struct Filter {
+    kernel: fn(f64) -> f64,
+    support: f64,
+}
+
+const BICUBIC: Filter = Filter {
+    kernel: bicubic_filter,
+    support: 2.0,
+};
+const LANCZOS: Filter = Filter {
+    kernel: lanczos_filter,
+    support: 3.0,
+};
 
 /// Keys cubic convolution kernel with `a = -0.5` (Pillow `bicubic_filter`).
 fn bicubic_filter(x: f64) -> f64 {
@@ -25,6 +40,23 @@ fn bicubic_filter(x: f64) -> f64 {
         ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
     } else if x < 2.0 {
         (((x - 5.0) * x + 8.0) * x - 4.0) * A
+    } else {
+        0.0
+    }
+}
+
+/// Sinc windowed by a wider sinc, three lobes (Pillow `lanczos_filter`).
+fn lanczos_filter(x: f64) -> f64 {
+    let sinc = |x: f64| {
+        if x == 0.0 {
+            1.0
+        } else {
+            let x = x * std::f64::consts::PI;
+            x.sin() / x
+        }
+    };
+    if (-3.0..3.0).contains(&x) {
+        sinc(x) * sinc(x / 3.0)
     } else {
         0.0
     }
@@ -55,10 +87,10 @@ fn pil_round(x: f64) -> i64 {
 /// Pillow `precompute_coeffs` for one axis. Returns fixed-point integer
 /// coefficients `kk` (row-major `[out_size * ksize]`), `bounds` (`xmin,xsize`
 /// pairs) and `ksize`.
-fn precompute_coeffs(in_size: i32, out_size: i32) -> (Vec<i32>, Vec<i32>, usize) {
+fn precompute_coeffs(filter: Filter, in_size: i32, out_size: i32) -> (Vec<i32>, Vec<i32>, usize) {
     let scale = in_size as f64 / out_size as f64;
     let filterscale = scale.max(1.0);
-    let support = BICUBIC_SUPPORT * filterscale;
+    let support = filter.support * filterscale;
     let ksize = (support.ceil() as usize) * 2 + 1;
 
     let mut kk = vec![0_i32; out_size as usize * ksize];
@@ -82,7 +114,7 @@ fn precompute_coeffs(in_size: i32, out_size: i32) -> (Vec<i32>, Vec<i32>, usize)
 
         let mut ww = 0.0_f64;
         for x in 0..xmax {
-            let w = bicubic_filter((x as f64 + xmin as f64 - center + 0.5) * ss);
+            let w = (filter.kernel)((x as f64 + xmin as f64 - center + 0.5) * ss);
             prekk[x as usize] = w;
             ww += w;
         }
@@ -105,8 +137,8 @@ fn precompute_coeffs(in_size: i32, out_size: i32) -> (Vec<i32>, Vec<i32>, usize)
 
 /// Horizontal resample pass (Pillow `ImagingResampleHorizontal_8bpc`).
 /// `src`: HWC u8, `in_w`×`h`. Returns HWC u8, `out_w`×`h`.
-fn resample_horizontal(src: &[u8], in_w: usize, h: usize, out_w: i32) -> Vec<u8> {
-    let (kk, bounds, ksize) = precompute_coeffs(in_w as i32, out_w);
+fn resample_horizontal(filter: Filter, src: &[u8], in_w: usize, h: usize, out_w: i32) -> Vec<u8> {
+    let (kk, bounds, ksize) = precompute_coeffs(filter, in_w as i32, out_w);
     let out_w_us = out_w as usize;
     let mut dst = vec![0_u8; out_w_us * h * 3];
     let init = 1_i64 << (PRECISION_BITS - 1); // rounding offset
@@ -136,8 +168,8 @@ fn resample_horizontal(src: &[u8], in_w: usize, h: usize, out_w: i32) -> Vec<u8>
 
 /// Vertical resample pass (Pillow `ImagingResampleVertical_8bpc`).
 /// `src`: HWC u8, `w`×`in_h`. Returns HWC u8, `w`×`out_h`.
-fn resample_vertical(src: &[u8], w: usize, in_h: usize, out_h: i32) -> Vec<u8> {
-    let (kk, bounds, ksize) = precompute_coeffs(in_h as i32, out_h);
+fn resample_vertical(filter: Filter, src: &[u8], w: usize, in_h: usize, out_h: i32) -> Vec<u8> {
+    let (kk, bounds, ksize) = precompute_coeffs(filter, in_h as i32, out_h);
     let out_h_us = out_h as usize;
     let mut dst = vec![0_u8; w * out_h_us * 3];
     let init = 1_i64 << (PRECISION_BITS - 1);
@@ -164,12 +196,18 @@ fn resample_vertical(src: &[u8], w: usize, in_h: usize, out_h: i32) -> Vec<u8> {
     dst
 }
 
-/// PIL-exact BICUBIC resize of an HWC u8 RGB buffer `in_w`×`in_h` → `out_w`×`out_h`.
-/// Two-pass (horizontal then vertical), matching `PIL.Image.resize(BICUBIC)`.
-fn pil_bicubic_resize(src: &[u8], in_w: usize, in_h: usize, out_w: usize, out_h: usize) -> Vec<u8> {
-    // Pillow resizes horizontally first, then vertically.
-    let horiz = resample_horizontal(src, in_w, in_h, out_w as i32);
-    resample_vertical(&horiz, out_w, in_h, out_h as i32)
+/// PIL-exact resize of an HWC u8 RGB buffer `in_w`×`in_h` → `out_w`×`out_h`.
+/// Two-pass (horizontal then vertical), matching `PIL.Image.resize`.
+fn pil_resize(
+    filter: Filter,
+    src: &[u8],
+    in_w: usize,
+    in_h: usize,
+    out_w: usize,
+    out_h: usize,
+) -> Vec<u8> {
+    let horiz = resample_horizontal(filter, src, in_w, in_h, out_w as i32);
+    resample_vertical(filter, &horiz, out_w, in_h, out_h as i32)
 }
 
 /// `src_hwc` (HWC u8 RGB, `orig_w`×`orig_h`) resized to `dst_w`×`dst_h`
@@ -181,17 +219,32 @@ pub(crate) fn resize_rgb(
     dst_w: i32,
     dst_h: i32,
 ) -> Vec<u8> {
-    if orig_w == dst_w && orig_h == dst_h {
-        src_hwc.to_vec()
-    } else {
-        pil_bicubic_resize(
-            src_hwc,
-            orig_w as usize,
-            orig_h as usize,
-            dst_w as usize,
-            dst_h as usize,
-        )
+    resize_rgb_with(BICUBIC, src_hwc, (orig_w, orig_h), (dst_w, dst_h))
+}
+
+/// [`resize_rgb`] with PIL's LANCZOS.
+pub(crate) fn resize_rgb_lanczos(
+    src_hwc: &[u8],
+    orig_w: i32,
+    orig_h: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Vec<u8> {
+    resize_rgb_with(LANCZOS, src_hwc, (orig_w, orig_h), (dst_w, dst_h))
+}
+
+fn resize_rgb_with(filter: Filter, src: &[u8], from: (i32, i32), to: (i32, i32)) -> Vec<u8> {
+    if from == to {
+        return src.to_vec();
     }
+    pil_resize(
+        filter,
+        src,
+        from.0 as usize,
+        from.1 as usize,
+        to.0 as usize,
+        to.1 as usize,
+    )
 }
 
 #[cfg(test)]
@@ -215,7 +268,7 @@ mod tests {
             10, 20, 30, 40, 50, 60, // row 0: px(0,0), px(1,0)
             70, 80, 90, 100, 110, 120, // row 1: px(0,1), px(1,1)
         ];
-        let out = pil_bicubic_resize(&src, 2, 2, 2, 2);
+        let out = pil_resize(BICUBIC, &src, 2, 2, 2, 2);
         assert_eq!(out, src);
     }
 
@@ -223,7 +276,7 @@ mod tests {
     fn pil_bicubic_resize_output_dims() {
         // 4×4 → 2×3 (out_w=2, out_h=3): output length = out_w*out_h*3.
         let src: Vec<u8> = (0..(4 * 4 * 3)).map(|i| (i % 256) as u8).collect();
-        let out = pil_bicubic_resize(&src, 4, 4, 2, 3);
+        let out = pil_resize(BICUBIC, &src, 4, 4, 2, 3);
         assert_eq!(out.len(), 2 * 3 * 3);
     }
 
@@ -231,11 +284,11 @@ mod tests {
     fn precompute_coeffs_downscale_produces_normalized_taps() {
         // 8 → 4: filterscale = 2.0 > 1.0, so ksize is larger than in the upscale
         // (same-size) case where filterscale == 1.0.
-        let (kk_down, _bounds_down, ksize_down) = precompute_coeffs(8, 4);
+        let (kk_down, _bounds_down, ksize_down) = precompute_coeffs(BICUBIC, 8, 4);
 
         // ksize for downscale (filterscale=2): support = 2*2 = 4 → ceil(4)*2+1 = 9
         // ksize for identity (filterscale=1): support = 2*1 = 2 → ceil(2)*2+1 = 5
-        let (_kk_id, _bounds_id, ksize_id) = precompute_coeffs(4, 4);
+        let (_kk_id, _bounds_id, ksize_id) = precompute_coeffs(BICUBIC, 4, 4);
         assert!(
             ksize_down > ksize_id,
             "downscale ksize ({ksize_down}) should exceed identity ksize ({ksize_id})"

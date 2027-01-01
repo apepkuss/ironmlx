@@ -367,6 +367,8 @@ private struct DFlash2CompatibilitySignature: Equatable {
     var role: String
     var flashDraftRecipe: Bool = false
     var qwen4DraftRecipe: Bool = false
+    /// Precision of a draft published quantized; nil for a BF16 one.
+    var draftQuantizationBits: Int? = nil
     /// Target family (`qwen35_dense` or `qwen36_moe`); nil for drafts.
     var targetFamily: String? = nil
     var hiddenSize: Int?
@@ -380,8 +382,11 @@ private struct DFlash2CompatibilitySignature: Equatable {
     var targetLayerIDs: [Int]
 
     func isDraftCompatible(withTarget target: Self) -> Bool {
+        // Muse Glimmer's draft is published in 4-bit; the others in BF16, which
+        // the backend quantizes at load.
         guard role == "draft", target.role == "target",
-              qwen4DraftRecipe == (target.targetFamily == "qwen4_affine4") else {
+              qwen4DraftRecipe == (target.targetFamily == "qwen4_affine4"),
+              draftQuantizationBits == (target.targetFamily == "muse_glimmer_affine4" ? 4 : nil) else {
             return false
         }
         // Draft and target FFN widths are unrelated (a dense draft MLP and an
@@ -567,6 +572,8 @@ public struct LocalModelDFlash2Info: Codable, Equatable, Sendable {
     /// quantized at load to 4-bit (the default, listed first, as the
     /// backend's own default is) and with BF16 itself.
     public static let moeDraftBitsOptions = [4, 0]
+    /// Widest proposal block a target runs when its family names no other.
+    public static let defaultBlockSizeCap = 8
 
     public var status: String
     public var enabled: Bool
@@ -576,6 +583,8 @@ public struct LocalModelDFlash2Info: Codable, Equatable, Sendable {
     public var targetFamily: String?
     /// Draft precisions the target is qualified with (0 = BF16).
     public var draftBitsOptions: [Int]?
+    /// The draft checkpoint's block size is used up to this width.
+    public var blockSizeCap: Int?
 
     public init(
         status: String,
@@ -583,7 +592,8 @@ public struct LocalModelDFlash2Info: Codable, Equatable, Sendable {
         candidates: [LocalDFlash2Candidate] = [],
         incompatibleCandidates: [LocalDFlash2Candidate] = [],
         targetFamily: String? = nil,
-        draftBitsOptions: [Int]? = nil
+        draftBitsOptions: [Int]? = nil,
+        blockSizeCap: Int? = nil
     ) {
         self.status = status
         self.enabled = enabled
@@ -591,6 +601,7 @@ public struct LocalModelDFlash2Info: Codable, Equatable, Sendable {
         self.incompatibleCandidates = incompatibleCandidates
         self.targetFamily = targetFamily
         self.draftBitsOptions = draftBitsOptions
+        self.blockSizeCap = blockSizeCap
     }
 
     enum CodingKeys: String, CodingKey {
@@ -600,6 +611,7 @@ public struct LocalModelDFlash2Info: Codable, Equatable, Sendable {
         case incompatibleCandidates = "incompatible_candidates"
         case targetFamily = "target_family"
         case draftBitsOptions = "draft_bits_options"
+        case blockSizeCap = "block_size_cap"
     }
 }
 
@@ -781,9 +793,13 @@ public struct LocalModelScanner: Sendable {
                     let draftBitsOptions =
                         family == "qwen38_flash_next"
                         ? [0]
+                        : family == "muse_glimmer_affine4"
+                            ? [4]
                         : family == "qwen36_moe" || family == "qwen4_affine4"
                             ? LocalModelDFlash2Info.moeDraftBitsOptions
                         : LocalModelDFlash2Info.denseDraftBitsOptions
+                    let blockSizeCap =
+                        family == "muse_glimmer_affine4" ? 16 : LocalModelDFlash2Info.defaultBlockSizeCap
                     if !compatible.isEmpty {
                         let enabled = dflash2EnabledModels.contains(model.id)
                         model.dflash2 = LocalModelDFlash2Info(
@@ -791,20 +807,23 @@ public struct LocalModelScanner: Sendable {
                             enabled: enabled,
                             candidates: compatible,
                             targetFamily: family,
-                            draftBitsOptions: draftBitsOptions
+                            draftBitsOptions: draftBitsOptions,
+                            blockSizeCap: blockSizeCap
                         )
                     } else if !incompatible.isEmpty {
                         model.dflash2 = LocalModelDFlash2Info(
                             status: "incompatible",
                             incompatibleCandidates: incompatible,
                             targetFamily: family,
-                            draftBitsOptions: draftBitsOptions
+                            draftBitsOptions: draftBitsOptions,
+                            blockSizeCap: blockSizeCap
                         )
                     } else {
                         model.dflash2 = LocalModelDFlash2Info(
                             status: "unavailable",
                             targetFamily: family,
-                            draftBitsOptions: draftBitsOptions
+                            draftBitsOptions: draftBitsOptions,
+                            blockSizeCap: blockSizeCap
                         )
                     }
                 }
@@ -1380,6 +1399,14 @@ public struct LocalModelScanner: Sendable {
                 defaultEffort: "medium", supportsDisable: true, source: "chat_template"
             )
         }
+        if modelType == "muse_glimmer",
+           ["<|start|>", "to=self", "<atem:function_calls>", "reasoning_effort"].allSatisfy(template.contains) {
+            // Thinking off is `supportsDisable`, not one of the levels.
+            return LocalModelReasoningMetadata(
+                nativeEfforts: ["low", "medium", "high", "xhigh"],
+                defaultEffort: "xhigh", supportsDisable: true, source: "chat_template"
+            )
+        }
         guard modelType == "qwen3_5" || modelType == "qwen3_5_moe" || modelType == "qwen4_exp" else { return nil }
         let qwen38Markers = [
             "message.reasoning_content is string",
@@ -1516,7 +1543,7 @@ public struct LocalModelScanner: Sendable {
                 signals: modelCapabilitySignals(config: config)
             ),
             supportsMtp: !isDiffusion && mtpCompatibilitySignature(config)?.supportsMtp == true,
-            supportsPromptLookup: !isDiffusion && !["inkling2", "inkling2-loop", "qwen4-exp", "qwen4-moe"].contains(modelType),
+            supportsPromptLookup: !isDiffusion && !["inkling2", "inkling2-loop", "muse-glimmer", "qwen4-exp", "qwen4-moe"].contains(modelType),
             supportsSpeculativeDecoding: !isDiffusion
                 && (modelType == "qwen4-exp" || mtpCompatibilitySignature(config)?.supportsMtp == true),
             supportsKvCache: !isDiffusion,
@@ -1707,6 +1734,26 @@ public struct LocalModelScanner: Sendable {
             if normalizedString(config["model_type"]) == "qwen3-5-moe" {
                 return qwen36MoeDFlash2TargetSignature(config)
             }
+            if normalizedString(config["model_type"]) == "muse-glimmer" {
+                guard let text = config["text_config"] as? [String: Any],
+                      let quant = config["quantization"] as? [String: Any], quant.count == 3,
+                      intValue(quant["bits"]) == 4, intValue(quant["group_size"]) == 64,
+                      normalizedString(quant["mode"]) == "affine",
+                      let hiddenSize = positiveIntValue(text["hidden_size"]),
+                      intValue(text["num_attention_heads"]) == 32, intValue(text["num_key_value_heads"]) == 2,
+                      intValue(text["head_dim"]) == 128,
+                      let layers = positiveIntValue(text["num_hidden_layers"]),
+                      let vocab = positiveIntValue(text["vocab_size"]),
+                      let cap = positiveIntValue(text["max_position_embeddings"]),
+                      let eps = finitePositiveDouble(text["rms_norm_eps"]),
+                      let rope = text["rope_parameters"] as? [String: Any],
+                      let theta = finitePositiveDouble(rope["rope_theta"])
+                else { return nil }
+                return DFlash2CompatibilitySignature(
+                    role: "target", targetFamily: "muse_glimmer_affine4", hiddenSize: hiddenSize, vocabSize: vocab,
+                    maxPositionEmbeddings: cap, targetLayerCount: layers, rmsNormEps: eps, ropeTheta: theta,
+                    targetLayerIDs: [])
+            }
             guard normalizedString(config["model_type"]) == "qwen3-5",
                   let quantization = config["quantization"] as? [String: Any],
                   normalizedString(quantization["mode"]) == "affine",
@@ -1789,6 +1836,14 @@ public struct LocalModelScanner: Sendable {
             else {
                 return nil
             }
+            // A draft published quantized carries one affine recipe throughout.
+            var draftQuantizationBits: Int?
+            if let value = config["quantization"], !(value is NSNull) {
+                guard let quant = value as? [String: Any], quant.count == 3,
+                      let bits = positiveIntValue(quant["bits"]), intValue(quant["group_size"]) == 64,
+                      normalizedString(quant["mode"]) == "affine" else { return nil }
+                draftQuantizationBits = bits
+            }
             if causal {
                 guard hiddenSize == 2048, intermediateSize == 6144, vocabSize == 248320,
                       maxPositionEmbeddings == 1048576, targetLayerCount == 40, numHiddenLayers == 5,
@@ -1807,6 +1862,7 @@ public struct LocalModelScanner: Sendable {
                     && slidingWindow == 2048 && blockSize == 8 && maskTokenID == 248077
                     && targetLayerIDs == [5, 15, 25, 35, 45],
                 qwen4DraftRecipe: causal,
+                draftQuantizationBits: draftQuantizationBits,
                 hiddenSize: hiddenSize,
                 intermediateSize: intermediateSize,
                 vocabSize: vocabSize,

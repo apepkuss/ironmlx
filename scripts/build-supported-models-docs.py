@@ -49,12 +49,13 @@ def capability(entries, name, language):
 
 
 # DFlash2 drafters are named after the target family; map each to its main model.
-DFLASH2_MAIN_MODELS = (("Qwen4-35B-A3B", "Qwen4 35B A3B"), ("Qwen3.8-Flash-Next", "Qwen 3.8 Flash-Next"), ("Qwen3.6-35B-A3B", "Qwen 3.6 35B A3B"), ("Qwen3.8-27B", "Qwen 3.8 27B"))
+DFLASH2_MAIN_MODELS = (("Qwen4-35B-A3B", "Qwen4 35B A3B"), ("Qwen3.8-Flash-Next", "Qwen 3.8 Flash-Next"), ("Qwen3.6-35B-A3B", "Qwen 3.6 35B A3B"), ("Qwen3.8-27B", "Qwen 3.8 27B"), ("Muse-Glimmer-1.5-30B", "Muse Glimmer 1.5 30B"))
 # Target weight formats each DFlash2 main model is qualified for.
 DFLASH2_TARGET_FORMATS = {
     "Qwen4 35B A3B": {"Affine 4-bit"},
     "Qwen 3.8 Flash-Next": {"Affine 4-bit"},
     "Qwen 3.8 27B": {"Affine 4-bit", "Affine 8-bit"},
+    "Muse Glimmer 1.5 30B": {"Affine 4-bit"},
     "Qwen 3.6 35B A3B": {"Affine 4-bit", "Affine 5-bit", "Affine 6-bit", "Affine 8-bit"},
 }
 

@@ -268,6 +268,30 @@ impl Shared {
         self.store.with_tiled(target, run).map(Some)
     }
 
+    /// This whole view's store as the tiles of a verification window, without
+    /// a second copy of the weight. `None` where the store's tiles are not
+    /// the window kernels' 32 columns wide.
+    pub(crate) fn window_tiles(
+        &self,
+        target: StreamOrDevice,
+    ) -> Result<Option<super::m5_window::WindowTiles>> {
+        let outputs = i32::try_from(self.out_features)?;
+        if m5_affine4::tile_width(outputs) != 32 {
+            return Ok(None);
+        }
+        let inputs = i32::try_from(self.in_features)?;
+        self.with_tiled_prepared(target, |prepared| {
+            Ok(super::m5_window::WindowTiles {
+                weight: prepared.weight.clone(),
+                pairs: prepared.sb.clone(),
+                outputs,
+                padded: outputs,
+                inputs,
+                bits: 4,
+            })
+        })
+    }
+
     pub(crate) fn prefill_swiglu_on(
         &self,
         x: &Array,

@@ -46,7 +46,7 @@
 | `models[].mtp_model_dir` / `mtp_draft_tokens` | 逐模型 MTP 设置；使用 manifest 时不接受全局 MTP 参数 |
 
 启用模型必须有受支持的配置与目录，不兼容架构会在启动时失败，而不是等首次请求。
-支持的标识包括 `qwen3_5`、`qwen3_5_moe`、`gemma4`、`gemma4_unified`、`glm4_moe_lite`、`llama`、`minicpmv4_6` 和 `diffusion_gemma`；具体模型限制见[支持模型](supported-models.md)。
+支持的标识包括 `qwen3_5`、`qwen3_5_moe`、`gemma4`、`gemma4_unified`、`glm4_moe_lite`、`llama`、`minicpmv4_6`、`muse_glimmer` 和 `diffusion_gemma`；具体模型限制见[支持模型](supported-models.md)。
 
 ## 加载与卸载
 

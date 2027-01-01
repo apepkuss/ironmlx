@@ -105,6 +105,23 @@ std::unique_ptr<MlxArray> fast_scaled_dot_product_attention(
           target));
 }
 
+std::unique_ptr<MlxArray> fast_causal_window_attention(
+    const MlxArray& queries, const MlxArray& keys, const MlxArray& values,
+    float scale, int32_t window_size,
+    bool has_target, bool is_device_only, uint8_t device_type, int32_t stream_index) {
+  auto target = cxx_mlx::helpers::decode_stream_or_device(
+      has_target, is_device_only, device_type, stream_index);
+  return std::make_unique<MlxArray>(
+      mlx::core::fast::scaled_dot_product_attention(
+          queries, keys, values, scale,
+          window_size,
+          "causal",
+          std::nullopt,
+          std::nullopt,
+          false,
+          target));
+}
+
 std::unique_ptr<MlxArray> fast_window_attention(
     const MlxArray& queries, const MlxArray& keys, const MlxArray& values,
     float scale, int32_t window_start,

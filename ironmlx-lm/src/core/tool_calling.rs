@@ -53,13 +53,20 @@ pub enum ToolDialect {
     MiniCpmV46,
     MiniCpm5,
     Inkling2,
+    MuseGlimmer,
 }
 
 impl ToolDialect {
     pub(crate) fn ordinary_constraint_tokens(self) -> &'static [&'static str] {
         match self {
-            // Inkling grammars name its channel markers as special tokens.
-            Self::Qwen35 | Self::Qwen4 | Self::Llama | Self::MiniCpmV46 | Self::Inkling2 => &[],
+            // Inkling and Muse Glimmer grammars name their channel markers as
+            // special tokens.
+            Self::Qwen35
+            | Self::Qwen4
+            | Self::Llama
+            | Self::MiniCpmV46
+            | Self::Inkling2
+            | Self::MuseGlimmer => &[],
             Self::MiniCpm5 => &["<function", "</function>", "<param", "</param>"],
             Self::Glm => &[
                 TOOL_CALL_OPEN,
@@ -95,6 +102,18 @@ impl ToolDialect {
             .all(|marker| template.contains(marker))
         {
             return Some(Self::Inkling2);
+        }
+        if model_type == "muse_glimmer"
+            && [
+                "<atem:function_calls>\\n<atem:invoke name=\"",
+                "<atem:parameter name=\"",
+                "tc.function.arguments",
+                "tool_call_id",
+            ]
+            .iter()
+            .all(|marker| template.contains(marker))
+        {
+            return Some(Self::MuseGlimmer);
         }
         if matches!(model_type, "qwen3_5" | "qwen3_5_moe" | "qwen4_exp") {
             let required = [
@@ -197,7 +216,7 @@ impl ToolDialect {
     pub fn skip_special_tokens(self) -> bool {
         !matches!(
             self,
-            Self::Gemma | Self::Glm | Self::MiniCpm5 | Self::Inkling2
+            Self::Gemma | Self::Glm | Self::MiniCpm5 | Self::Inkling2 | Self::MuseGlimmer
         )
     }
 }
@@ -745,6 +764,7 @@ impl From<ToolCall> for TemplateToolCall {
 pub enum ToolCallParser {
     SchemaEnvelope(SchemaEnvelopeParser),
     Inkling2(InklingToolCallParser),
+    MuseGlimmer(MuseGlimmerToolCallParser),
     Qwen(QwenToolCallParser),
     Gemma(GemmaToolCallParser),
     Glm(GlmToolCallParser),
@@ -786,6 +806,10 @@ impl ToolCallParser {
                 response_id,
                 tools,
             )?)),
+            ToolDialect::MuseGlimmer => Ok(Self::MuseGlimmer(MuseGlimmerToolCallParser::new(
+                response_id,
+                tools,
+            )?)),
             ToolDialect::Qwen35 => Ok(Self::Qwen(QwenToolCallParser::new(response_id, tools)?)),
             ToolDialect::Qwen4 => Ok(Self::Qwen(QwenToolCallParser::new_for_dialect(
                 response_id,
@@ -814,6 +838,7 @@ impl ToolCallParser {
         match self {
             Self::SchemaEnvelope(parser) => parser.push(delta),
             Self::Inkling2(parser) => parser.push(delta),
+            Self::MuseGlimmer(parser) => parser.push(delta),
             Self::Qwen(parser) => parser.push(delta),
             Self::Gemma(parser) => parser.push(delta),
             Self::Glm(parser) => parser.push(delta),
@@ -827,6 +852,7 @@ impl ToolCallParser {
         match self {
             Self::SchemaEnvelope(parser) => parser.finish(),
             Self::Inkling2(parser) => parser.finish(),
+            Self::MuseGlimmer(parser) => parser.finish(),
             Self::Qwen(parser) => parser.finish(),
             Self::Gemma(parser) => parser.finish(),
             Self::Glm(parser) => parser.finish(),
@@ -844,6 +870,7 @@ impl ToolCallParser {
         match self {
             Self::SchemaEnvelope(parser) => parser.finish_truncated(),
             Self::Inkling2(parser) => parser.finish_truncated(),
+            Self::MuseGlimmer(parser) => parser.finish_truncated(),
             Self::Qwen(parser) => parser.finish_truncated(),
             Self::Gemma(parser) => parser.finish_truncated(),
             Self::Glm(parser) => parser.finish_truncated(),
@@ -952,6 +979,197 @@ impl InklingToolCallParser {
             break;
         }
         Ok(events)
+    }
+}
+
+/// What the native output parser puts around a Muse Glimmer message addressed
+/// to a tool, so call syntax quoted in an answer stays text.
+pub(crate) const MUSE_GLIMMER_CALL_OPEN: &str = "<|start|>tool_call<|message|>";
+pub(crate) const MUSE_GLIMMER_CALL_CLOSE: &str = "<|eom|>";
+const MUSE_GLIMMER_CALLS_CLOSE: &str = "</atem:function_calls>";
+
+/// `value` as the Muse Glimmer template writes it into a tag attribute.
+pub(crate) fn escape_muse_glimmer_attribute(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn unescape_muse_glimmer_attribute(value: &str) -> String {
+    value
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+/// Muse Glimmer tool calls: one `<atem:invoke>` per message to a tool.
+pub struct MuseGlimmerToolCallParser {
+    definitions: HashMap<String, ToolDefinition>,
+    response_id: String,
+    pending: String,
+    state: MuseGlimmerCallState,
+    calls: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MuseGlimmerCallState {
+    Text,
+    /// Inside a call message; its call is not complete.
+    Call,
+    /// After the call, before the end of its message.
+    Called,
+}
+
+impl MuseGlimmerToolCallParser {
+    fn new(response_id: String, tools: &[ToolDefinition]) -> anyhow::Result<Self> {
+        let tools = crate::core::constrained::normalize_tool_schemas(tools)?;
+        validate_tool_definitions(&tools)?;
+        Ok(Self {
+            definitions: tools
+                .into_iter()
+                .map(|tool| (tool.name.clone(), tool))
+                .collect(),
+            response_id,
+            pending: String::new(),
+            state: MuseGlimmerCallState::Text,
+            calls: 0,
+        })
+    }
+
+    fn push(&mut self, delta: &str) -> anyhow::Result<Vec<GeneratedOutputEvent>> {
+        self.pending.push_str(delta);
+        anyhow::ensure!(
+            self.pending.len() <= MAX_PENDING_BYTES,
+            "Muse Glimmer tool call exceeds pending buffer limit"
+        );
+        self.advance(false)
+    }
+
+    fn finish(mut self) -> anyhow::Result<(Vec<GeneratedOutputEvent>, bool)> {
+        let events = self.advance(true)?;
+        anyhow::ensure!(
+            self.state != MuseGlimmerCallState::Call,
+            "unterminated Muse Glimmer tool call"
+        );
+        Ok((events, self.calls > 0))
+    }
+
+    fn finish_truncated(mut self) -> anyhow::Result<(Vec<GeneratedOutputEvent>, bool, bool)> {
+        let mut events = self.advance(false)?;
+        let in_call = self.state == MuseGlimmerCallState::Call;
+        if !in_call {
+            events.extend(self.advance(true)?);
+        }
+        Ok((events, self.calls > 0, in_call))
+    }
+
+    fn advance(&mut self, eof: bool) -> anyhow::Result<Vec<GeneratedOutputEvent>> {
+        let mut events = Vec::new();
+        loop {
+            match self.state {
+                MuseGlimmerCallState::Text => {
+                    let open = self.pending.find(MUSE_GLIMMER_CALL_OPEN);
+                    let end = open.unwrap_or_else(|| {
+                        let keep = if eof {
+                            0
+                        } else {
+                            partial_marker_suffix_len(&self.pending, MUSE_GLIMMER_CALL_OPEN)
+                        };
+                        self.pending.len() - keep
+                    });
+                    if end > 0 {
+                        events.push(GeneratedOutputEvent::TextDelta(
+                            self.pending.drain(..end).collect(),
+                        ));
+                    }
+                    if open.is_none() {
+                        break;
+                    }
+                    self.pending.drain(..MUSE_GLIMMER_CALL_OPEN.len());
+                    self.state = MuseGlimmerCallState::Call;
+                }
+                MuseGlimmerCallState::Call => {
+                    // Each closing tag is a candidate end: a value may quote one.
+                    let call = self
+                        .pending
+                        .match_indices(MUSE_GLIMMER_CALLS_CLOSE)
+                        .map(|(start, tag)| start + tag.len())
+                        .find_map(|end| {
+                            split_muse_glimmer_call(&self.pending[..end]).map(|call| (end, call))
+                        });
+                    let Some((end, (name, parameters))) = call else {
+                        anyhow::ensure!(
+                            !self.pending.ends_with(MUSE_GLIMMER_CALL_CLOSE),
+                            "invalid Muse Glimmer tool call"
+                        );
+                        break;
+                    };
+                    let definition = self.definitions.get(&name).ok_or_else(|| {
+                        anyhow!("model requested unknown Muse Glimmer tool `{name}`")
+                    })?;
+                    let mut arguments = Map::new();
+                    for (parameter, raw) in parameters {
+                        validate_parameter_name(&parameter)?;
+                        let value = parse_argument(definition, &parameter, &raw)?;
+                        anyhow::ensure!(
+                            arguments.insert(parameter.clone(), value).is_none(),
+                            "duplicate parameter `{parameter}` for tool `{name}`"
+                        );
+                    }
+                    let arguments = Value::Object(arguments);
+                    validate_schema_value(&definition.parameters, &arguments).with_context(
+                        || format!("tool `{name}` arguments do not match its schema"),
+                    )?;
+                    self.pending.drain(..end);
+                    events.push(GeneratedOutputEvent::ToolCall(ToolCall {
+                        id: format!("call_{}_{}", self.response_id, self.calls),
+                        name,
+                        arguments,
+                    }));
+                    self.calls += 1;
+                    self.state = MuseGlimmerCallState::Called;
+                }
+                MuseGlimmerCallState::Called => {
+                    let Some(end) = self.pending.find(MUSE_GLIMMER_CALL_CLOSE) else {
+                        break;
+                    };
+                    anyhow::ensure!(
+                        self.pending[..end].trim().is_empty(),
+                        "unexpected text after a Muse Glimmer tool call"
+                    );
+                    self.pending.drain(..end + MUSE_GLIMMER_CALL_CLOSE.len());
+                    self.state = MuseGlimmerCallState::Text;
+                }
+            }
+        }
+        Ok(events)
+    }
+}
+
+/// The function name and raw parameter values of one complete call block;
+/// `None` when `block` is not one.
+fn split_muse_glimmer_call(block: &str) -> Option<(String, Vec<(String, String)>)> {
+    let rest = block.trim_start().strip_prefix("<atem:function_calls>")?;
+    let rest = rest.trim_start().strip_prefix("<atem:invoke name=\"")?;
+    let (name, mut rest) = rest.split_once("\">")?;
+    let mut parameters = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(tail) = rest.strip_prefix("</atem:invoke>") {
+            return (tail.trim_start() == MUSE_GLIMMER_CALLS_CLOSE)
+                .then(|| (unescape_muse_glimmer_attribute(name), parameters));
+        }
+        let (parameter, tail) = rest
+            .strip_prefix("<atem:parameter name=\"")?
+            .split_once("\">")?;
+        let (value, tail) = tail.split_once("</atem:parameter>")?;
+        parameters.push((unescape_muse_glimmer_attribute(parameter), value.to_owned()));
+        rest = tail;
     }
 }
 

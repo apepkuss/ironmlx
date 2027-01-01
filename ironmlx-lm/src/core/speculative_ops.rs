@@ -9,7 +9,7 @@ use crate::core::sampler::{
 use crate::core::speculative_model::MtpSpeculativeModel;
 #[cfg(test)]
 use crate::core::{Loader, Model};
-use crate::models::dflash2::chain::{sample_window_on, WindowSampling};
+use crate::models::dflash2::chain::{sample_window_on, takes_top_k, WindowSampling};
 #[cfg(test)]
 use crate::nn::MtpStepOutput;
 use crate::Result;
@@ -377,17 +377,22 @@ impl DeviceDraftWindow {
         );
         let positions = dims[1] as usize;
         let rows = target_logits.reshape(&[dims[1], dims[2]][..])?;
-        let picked = sample_window_on(
-            &rows,
-            uniforms,
-            WindowSampling {
-                temperature: sampler.temperature,
-                top_k: sampler.top_k.unwrap_or(0),
-                top_p: sampler.top_p.unwrap_or(1.0),
-                min_p: sampler.min_p.unwrap_or(0.0),
-            },
-            StreamOrDevice::default(),
-        )?;
+        let top_k = sampler.top_k.unwrap_or(0);
+        let picked = if takes_top_k(top_k) {
+            sample_window_on(
+                &rows,
+                uniforms,
+                WindowSampling {
+                    temperature: sampler.temperature,
+                    top_k,
+                    top_p: sampler.top_p.unwrap_or(1.0),
+                    min_p: sampler.min_p.unwrap_or(0.0),
+                },
+                StreamOrDevice::default(),
+            )?
+        } else {
+            None
+        };
         let compact = if picked.is_some() {
             None
         } else {

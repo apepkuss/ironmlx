@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-28",
+  "updatedAt": "2027-01-01",
   "starter": {
     "tiers": [
       {
@@ -1596,6 +1596,30 @@
       "variantLabel": "BF16"
     },
     {
+      "id": "dflash2-muse-glimmer-15-30b-affine4",
+      "name": "Muse Glimmer 1.5 30B DFlash2",
+      "parameters": null,
+      "weightFormat": "Affine 4-bit",
+      "weightBytes": 1711014953,
+      "downloadBytes": 1711030972,
+      "category": "assistant",
+      "capabilities": [
+        "assistant"
+      ],
+      "status": "verified",
+      "noteKey": "catalog_note_dflash",
+      "hfRepo": "kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
+      "msRepo": null,
+      "metadataRevision": "5cff2e6493d8983b9d8510efc8163f3bd4696238",
+      "evidence": [
+        "https://huggingface.co/kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit/tree/5cff2e6493d8983b9d8510efc8163f3bd4696238",
+        "docs/dflash2-server-api.md"
+      ],
+      "msMetadataRevision": null,
+      "modelId": "dflash2-muse-glimmer-15-30b",
+      "variantLabel": "Affine · 4 bit"
+    },
+    {
       "id": "gemma4-12b-it-assistant-affine4",
       "name": "Gemma 4 12B IT Assistant",
       "parameters": "12B",
@@ -2064,6 +2088,34 @@
         "ironmlx-lm/src/models/dflash2/dspark.rs",
         "ironmlx-runtime/tests/inkling_dspark.rs",
         "https://huggingface.co/mlx-community/Inkling-2-Mini-oQ4e-mtp/tree/3eea042751cd296b7266628a8342c1749242e1fe"
+      ]
+    },
+    {
+      "id": "muse-glimmer-15-30b-affine4",
+      "modelId": "muse-glimmer-15-30b",
+      "name": "Muse Glimmer 1.5 30B",
+      "parameters": "29.8B",
+      "weightFormat": "Affine 4-bit",
+      "variantLabel": "Affine · 4 bit",
+      "weightBytes": 19514287992,
+      "downloadBytes": 19542761697,
+      "category": "vision",
+      "capabilities": [
+        "text",
+        "vision",
+        "reasoning",
+        "tools"
+      ],
+      "status": "verified",
+      "noteKey": null,
+      "hfRepo": "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+      "msRepo": "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+      "metadataRevision": "1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607",
+      "msMetadataRevision": "a1522cc2da1b15c6aed7e3f35ca9784bf4ba969e",
+      "evidence": [
+        "ironmlx-lm/src/models/muse_glimmer",
+        "ironmlx-lm/tests/muse_glimmer_parity.rs",
+        "https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/tree/1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607"
       ]
     },
     {

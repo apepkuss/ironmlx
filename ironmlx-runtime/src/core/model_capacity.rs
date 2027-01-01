@@ -58,6 +58,7 @@ fn context_window_from_config(config: &Value, cache_cap: usize) -> Option<usize>
         | ModelArchitecture::Qwen4Moe
         | ModelArchitecture::Gemma4
         | ModelArchitecture::Inkling2
+        | ModelArchitecture::MuseGlimmer
         | ModelArchitecture::MiniCpmV46 => config.get("text_config")?,
         ModelArchitecture::DiffusionGemma => return None,
     };
@@ -99,6 +100,7 @@ mod tests {
             "gemma4",
             "gemma4_unified",
             "minicpmv4_6",
+            "muse_glimmer",
         ] {
             let config = json!({"model_type": kind, "max_position_embeddings": 64,
                 "text_config": {"max_position_embeddings": 262144}});

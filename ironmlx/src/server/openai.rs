@@ -712,7 +712,7 @@ pub(crate) fn prepare_tool_request(
 
     let dialect = dialect.ok_or_else(|| {
         anyhow::anyhow!(
-            "this model chat template does not support API-1 tools; supported native dialects: Qwen3.5/Qwen3.6/Qwen3.8, Gemma, GLM, Llama, and MiniCPM"
+            "this model chat template does not support API-1 tools; supported native dialects: Qwen3.5/Qwen3.6/Qwen3.8, Gemma, GLM, Llama, MiniCPM, Inkling, and Muse Glimmer"
         )
     })?;
     if wire_tools.len() > 128 {
@@ -1038,7 +1038,7 @@ pub(crate) fn render_tool_prompt(
     let needs_envelope =
         ironmlx_lm::core::tool_calling::tool_schemas_need_envelope(&prepared.definitions);
     let render = |messages: &[AgentMessage]| {
-        if tokenizer.uses_qwen4_chat() {
+        if tokenizer.takes_content_parts() {
             let mut native = Vec::with_capacity(messages.len());
             for (message, expanded) in messages.iter().zip(expanded) {
                 let mut json = serde_json::to_value(message)?;

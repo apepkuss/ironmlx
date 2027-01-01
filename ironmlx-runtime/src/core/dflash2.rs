@@ -110,11 +110,13 @@ pub struct DFlash2BlockSizeResolution {
 
 /// Resolve the runtime proposal width from an optional operator override and
 /// the draft checkpoint capability. Automatic selection never promotes a lane
-/// wider than the qualified Q8 default; explicit Q16 remains available when
-/// the checkpoint supports it.
+/// wider than `automatic_cap`, the widest block qualified for the target
+/// ([`DEFAULT_DFLASH2_BLOCK_SIZE_CAP`] for most); an explicit block may be as
+/// wide as the checkpoint supports.
 pub fn resolve_dflash2_block_size(
     requested: Option<usize>,
     checkpoint_block_size: usize,
+    automatic_cap: usize,
 ) -> Result<DFlash2BlockSizeResolution> {
     anyhow::ensure!(
         checkpoint_block_size >= 2,
@@ -131,7 +133,7 @@ pub fn resolve_dflash2_block_size(
         );
         requested
     } else {
-        checkpoint_block_size.min(DEFAULT_DFLASH2_BLOCK_SIZE_CAP)
+        checkpoint_block_size.min(automatic_cap)
     };
     Ok(DFlash2BlockSizeResolution {
         checkpoint_block_size,
@@ -2573,8 +2575,14 @@ impl DFlash2VlPrompt {
         let ids: Vec<i32> = request.prompt_ids.iter().map(|&id| id as i32).collect();
         let token = request.image_token_id;
         let merge = request.image_spatial_merge_size;
-        let positions = build_position_ids_vl(&ids, grids, token, merge)?;
-        let rope_delta = vl_rope_delta(&ids, grids, token, merge)?;
+        let (positions, rope_delta) = if model.dflash2_multi_axis_images() {
+            (
+                build_position_ids_vl(&ids, grids, token, merge)?,
+                vl_rope_delta(&ids, grids, token, merge)?,
+            )
+        } else {
+            (build_position_ids(0, i32::try_from(ids.len())?)?, 0)
+        };
         let (first, consumed_rows) = match identity.uncached_images(restored) {
             Some(rest) => (rest.first, rest.rows_inside),
             None => (0, count_image_pad(&request.prompt_ids[..restored], token)),
@@ -6260,7 +6268,7 @@ where
         let sampler = self.request.sampler;
         let picked_on_device = sampler.is_greedy()
             || sampler.temperature > 0.0
-                && chain::takes_top_k(sampler.top_k.unwrap_or(0))
+                && (1..=self.model.dflash2_window_top_k()).contains(&sampler.top_k.unwrap_or(0))
                 && !sampler.uses_position_keyed_v1()
                 && !sampler.requires_sampling_history();
         if self.path_width_policy().is_none() || !picked_on_device {
@@ -6546,7 +6554,7 @@ where
         let rejecting = !sampler.is_greedy()
             && !sampler.seed_given
             && self.model.dflash2_rejection_sampling()
-            && chain::takes_top_k(sampler.top_k.unwrap_or(0));
+            && (1..=self.model.dflash2_window_top_k()).contains(&sampler.top_k.unwrap_or(0));
         let draft = match self.chained.take() {
             Some(draft) => draft,
             None => {
@@ -6758,8 +6766,12 @@ where
             (Some(_), Some(_)) => {
                 let width = logits.shape_at(2);
                 Some(
-                    chain::window_candidates_on(&logits.reshape(&[rows_i32, width][..])?, t)?
-                        .ok_or_else(|| anyhow!("DFlash2 window candidates layout"))?,
+                    chain::window_candidates_on(
+                        &logits.reshape(&[rows_i32, width][..])?,
+                        sampler.top_k.unwrap_or(0),
+                        t,
+                    )?
+                    .ok_or_else(|| anyhow!("DFlash2 window candidates layout"))?,
                 )
             }
             _ => None,
@@ -7546,7 +7558,11 @@ where
         // A small top-k reads its candidates back instead of sorting the
         // vocabulary for every row; ties at the cutoff take the full pipeline.
         let chain_sampling = match &exact_sampling_uniforms {
-            Some(uniforms) if by_path && self.constraint.is_none() => {
+            Some(uniforms)
+                if by_path
+                    && self.constraint.is_none()
+                    && chain::takes_top_k(self.request.sampler.top_k.unwrap_or(0)) =>
+            {
                 let dims = verified_logits.shape().as_slice().to_vec();
                 let sampler = &self.request.sampler;
                 chain::sample_window_on(
@@ -9393,7 +9409,7 @@ mod tests {
     #[test]
     fn automatic_block_size_uses_checkpoint_width_up_to_q8() {
         assert_eq!(
-            resolve_dflash2_block_size(None, 4).expect("Q4 auto"),
+            resolve_dflash2_block_size(None, 4, DEFAULT_DFLASH2_BLOCK_SIZE_CAP).expect("Q4 auto"),
             DFlash2BlockSizeResolution {
                 checkpoint_block_size: 4,
                 block_size: 4,
@@ -9401,13 +9417,13 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_dflash2_block_size(None, 8)
+            resolve_dflash2_block_size(None, 8, DEFAULT_DFLASH2_BLOCK_SIZE_CAP)
                 .expect("Q8 auto")
                 .block_size,
             8
         );
         assert_eq!(
-            resolve_dflash2_block_size(None, 32)
+            resolve_dflash2_block_size(None, 32, DEFAULT_DFLASH2_BLOCK_SIZE_CAP)
                 .expect("b32 remains Q8 by default")
                 .block_size,
             8
@@ -9416,11 +9432,12 @@ mod tests {
 
     #[test]
     fn explicit_block_size_preserves_q16_opt_in_and_checkpoint_guard() {
-        let q16 = resolve_dflash2_block_size(Some(16), 32).expect("explicit Q16");
+        let q16 = resolve_dflash2_block_size(Some(16), 32, DEFAULT_DFLASH2_BLOCK_SIZE_CAP)
+            .expect("explicit Q16");
         assert_eq!(q16.block_size, 16);
         assert!(q16.explicit);
-        assert!(resolve_dflash2_block_size(Some(16), 8).is_err());
-        assert!(resolve_dflash2_block_size(Some(1), 8).is_err());
+        assert!(resolve_dflash2_block_size(Some(16), 8, DEFAULT_DFLASH2_BLOCK_SIZE_CAP).is_err());
+        assert!(resolve_dflash2_block_size(Some(1), 8, DEFAULT_DFLASH2_BLOCK_SIZE_CAP).is_err());
     }
 
     fn assert_array_exact(label: &str, expected: &Array, actual: &Array) {

@@ -26,6 +26,9 @@ pub enum ModelArchitecture {
     Llama,
     /// Inkling 2 looped MoE decoder with an optional vision tower.
     Inkling2,
+    /// Muse Glimmer dense decoder (interleaved sliding-window and full
+    /// attention) with an optional vision tower.
+    MuseGlimmer,
     /// MiniCPM-V-4.6 (`model_type = "minicpmv4_6"`). A vision-language model
     /// whose language backbone is Qwen3.5-text verbatim
     /// (`text_config.model_type = "qwen3_5_text"`; mlx-vlm derives its
@@ -42,7 +45,7 @@ pub enum ModelArchitecture {
 
 impl ModelArchitecture {
     pub const EXPECTED_MODEL_TYPES: &'static str =
-        "'qwen3_5', 'qwen3_5_moe', 'qwen4_exp', 'qwen4_moe', 'gemma4', 'gemma4_unified', 'glm4_moe_lite', 'llama', 'minicpmv4_6', 'inkling2_loop', 'inkling2', or 'diffusion_gemma'";
+        "'qwen3_5', 'qwen3_5_moe', 'qwen4_exp', 'qwen4_moe', 'gemma4', 'gemma4_unified', 'glm4_moe_lite', 'llama', 'minicpmv4_6', 'inkling2_loop', 'inkling2', 'muse_glimmer', or 'diffusion_gemma'";
 
     pub fn from_config_value(raw: &Value) -> Result<Self> {
         let model_type = raw
@@ -62,6 +65,7 @@ impl ModelArchitecture {
             "glm4_moe_lite" => Ok(Self::Glm4MoeLite),
             "llama" => Ok(Self::Llama),
             "inkling2" | "inkling2_loop" => Ok(Self::Inkling2),
+            "muse_glimmer" => Ok(Self::MuseGlimmer),
             "minicpmv4_6" => Ok(Self::MiniCpmV46),
             "diffusion_gemma" => Ok(Self::DiffusionGemma),
             other => Err(anyhow!(
@@ -81,6 +85,7 @@ impl ModelArchitecture {
             Self::Glm4MoeLite => "glm4_moe_lite",
             Self::Llama => "llama",
             Self::Inkling2 => "inkling2_loop",
+            Self::MuseGlimmer => "muse_glimmer",
             Self::MiniCpmV46 => "minicpmv4_6",
             Self::DiffusionGemma => "diffusion_gemma",
         }
@@ -94,7 +99,7 @@ impl ModelArchitecture {
         loader: &crate::core::Loader,
         max_image_pixels: Option<i32>,
     ) -> Result<crate::core::vision_input::VisionInputConfig> {
-        use super::{gemma4, inkling2, minicpmv4_6, qwen3_5, qwen4_exp, qwen4_moe};
+        use super::{gemma4, inkling2, minicpmv4_6, muse_glimmer, qwen3_5, qwen4_exp, qwen4_moe};
         match self {
             Self::Qwen35Dense | Self::Qwen35Moe => {
                 qwen3_5::vision_input_config(loader, max_image_pixels)
@@ -102,6 +107,7 @@ impl ModelArchitecture {
             Self::Qwen38FlashNext => qwen4_exp::vision_input_config(loader, max_image_pixels),
             Self::Qwen4Moe => qwen4_moe::vision_input_config(loader, max_image_pixels),
             Self::Inkling2 => inkling2::vision_input_config(loader, max_image_pixels),
+            Self::MuseGlimmer => muse_glimmer::vision_input_config(loader, max_image_pixels),
             Self::Gemma4 => gemma4::vision_input_config(loader),
             Self::MiniCpmV46 => minicpmv4_6::vision_input_config(loader),
             Self::Glm4MoeLite | Self::Llama => {
@@ -120,7 +126,11 @@ impl ModelArchitecture {
     pub fn supports_prompt_lookup(self) -> bool {
         !matches!(
             self,
-            Self::DiffusionGemma | Self::Inkling2 | Self::Qwen38FlashNext | Self::Qwen4Moe
+            Self::DiffusionGemma
+                | Self::Inkling2
+                | Self::MuseGlimmer
+                | Self::Qwen38FlashNext
+                | Self::Qwen4Moe
         )
     }
 }

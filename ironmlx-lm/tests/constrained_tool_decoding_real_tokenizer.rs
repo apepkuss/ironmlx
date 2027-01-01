@@ -101,6 +101,13 @@ fn native_weather_call(dialect: ToolDialect) -> &'static str {
             r#"{"name":"get_weather","args":{"city":"Tokyo","days":2}}"#,
             "<|end_message|>"
         ),
+        ToolDialect::MuseGlimmer => concat!(
+            " to=get_weather<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Tokyo</atem:parameter>\n",
+            "<atem:parameter name=\"days\">2</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls>"
+        ),
     }
 }
 
@@ -147,12 +154,13 @@ fn real_tokenizer_enforces_structured_output_and_auto_tool_union() {
             < invalid.len()
     );
 
-    // Next to tools, Inkling frames the structured answer as a text message,
-    // as its chat template renders every assistant message.
+    // Next to tools, Inkling and Muse Glimmer frame the structured answer as
+    // a message, as their chat templates render every assistant message.
     let framed = match dialect {
         ToolDialect::Inkling2 => {
             format!("<|message_model|><|content_text|>{structured}<|end_message|>")
         }
+        ToolDialect::MuseGlimmer => format!(" to=user<|message|>{structured}"),
         _ => structured.to_owned(),
     };
     let framed_tokens = tokenizer
@@ -186,11 +194,16 @@ fn real_tokenizer_enforces_structured_output_and_auto_tool_union() {
     let mut parser =
         ToolCallParser::new_with_output_schema(dialect, "structured-real", &tools, Some(schema))
             .expect("create structured-output parser");
-    // The native channel parser removes Inkling's message framing before
-    // the tool parser sees the text, as in generation.
-    let mut native = (dialect == ToolDialect::Inkling2).then(|| {
+    // The native channel parser removes the message framing before the tool
+    // parser sees the text, as in generation.
+    let channels = match dialect {
+        ToolDialect::Inkling2 => Some(NativeOutputDialect::Inkling2),
+        ToolDialect::MuseGlimmer => Some(NativeOutputDialect::MuseGlimmer),
+        _ => None,
+    };
+    let mut native = channels.map(|dialect| {
         NativeOutputParser::new(NativeOutputDecoderConfig {
-            dialect: NativeOutputDialect::Inkling2,
+            dialect,
             reasoning_enabled: false,
         })
     });

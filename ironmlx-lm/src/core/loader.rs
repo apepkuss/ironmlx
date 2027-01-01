@@ -924,6 +924,8 @@ impl Loader {
                     && !k.starts_with("model.encoder.embed_vision.")
                     && !k.starts_with("vit_merger.")
                     && !k.starts_with("merger.")
+                    && !k.starts_with("vision_adapter.")
+                    && !k.starts_with("vision_projection.")
             });
         }
 
@@ -1249,6 +1251,8 @@ fn is_vision_tensor_key(key: &str) -> bool {
         "model.encoder.embed_vision.",
         "vit_merger.",
         "merger.",
+        "vision_adapter.",
+        "vision_projection.",
     ];
     VISION_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }

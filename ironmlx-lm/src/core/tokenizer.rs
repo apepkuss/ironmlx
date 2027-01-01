@@ -361,6 +361,16 @@ impl Tokenizer {
         )
     }
 
+    /// Whether prompts are rendered from structured content parts (images
+    /// with an `image_token_count`) rather than flattened text.
+    pub fn takes_content_parts(&self) -> bool {
+        self.uses_qwen4_chat()
+            || self
+                .chat
+                .as_ref()
+                .is_some_and(ChatTemplate::takes_content_parts)
+    }
+
     pub fn uses_qwen4_chat(&self) -> bool {
         matches!(self.inner, TokenizerBackend::Qwen4(_))
     }
@@ -386,7 +396,13 @@ impl Tokenizer {
             return Ok(token_ids);
         }
 
-        let prompt = self.apply_chat_template(messages, true, Some(extra_kwargs))?;
+        // Without `tools` (tool choice `none`) no grammar writes the message
+        // header, so this is a free-form prompt.
+        let prompt = if extra_kwargs.get("tools").is_some() {
+            self.apply_chat_template(messages, true, Some(extra_kwargs))?
+        } else {
+            self.apply_generation_chat_template(messages, Some(extra_kwargs))?
+        };
         let (token_ids, boundaries) = match self
             .tool_prompt_cache
             .lookup_after_render(&cache_key, &prompt)
@@ -550,6 +566,9 @@ impl Tokenizer {
             (Some(ToolDialect::Inkling2), Some(constraint)) => {
                 constraint.compile_inkling_tools(tools, options)
             }
+            (Some(ToolDialect::MuseGlimmer), Some(constraint)) => {
+                constraint.compile_muse_glimmer_tools(tools, options, None)
+            }
             (Some(ToolDialect::MiniCpmV46), Some(constraint)) => {
                 constraint.compile_qwen_tools(tools, options)
             }
@@ -591,6 +610,9 @@ impl Tokenizer {
             }
             (Some(ToolDialect::Inkling2), Some(constraint)) => {
                 constraint.compile_inkling_tools_with_output(tools, options, Some(output_schema))
+            }
+            (Some(ToolDialect::MuseGlimmer), Some(constraint)) => {
+                constraint.compile_muse_glimmer_tools(tools, options, Some(output_schema))
             }
             (Some(ToolDialect::MiniCpmV46), Some(constraint)) => {
                 constraint.compile_qwen_tools_with_output(tools, options, Some(output_schema))

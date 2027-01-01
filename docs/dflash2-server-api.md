@@ -22,8 +22,10 @@ Recorded validation covers:
 | Draft (MoE) | `incoai/Qwen3.6-35B-A3B-DFlash2` (BF16) |
 | Target (Flash) | `mlx-community/Qwen3.8-Flash-Next-4bit` |
 | Draft (Flash) | `incoai/Qwen3.8-Flash-Next-DFlash2` (BF16) |
+| Target (Muse Glimmer) | `mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit` |
+| Draft (Muse Glimmer) | `kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit` |
 
-Text and image requests are served; video is not. The target loads its vision encoder on the first image request, and the draft cannot be loaded as a normal base model. Qwen3.8 27B Dense targets must use affine 4-bit or 8-bit; Qwen3.6 35B A3B targets have their own limits, described in [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe). Flash has its own [qualified recipe](#qwen38-flash-next). Qwen4 has its own [pair and limits](#qwen4-35b-a3b). Other quantized or unquantized targets are not marked compatible by the App.
+Text and image requests are served; video is not. The target loads its vision encoder on the first image request, and the draft cannot be loaded as a normal base model. Qwen3.8 27B Dense targets must use affine 4-bit or 8-bit; Qwen3.6 35B A3B targets have their own limits, described in [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe). Flash has its own [qualified recipe](#qwen38-flash-next). Qwen4 has its own [pair and limits](#qwen4-35b-a3b), and so does [Muse Glimmer](#muse-glimmer-15-30b). Other quantized or unquantized targets are not marked compatible by the App.
 
 ## Startup example
 
@@ -41,7 +43,7 @@ ironmlx serve \
 
 | Option | Accepted values / behavior |
 | --- | --- |
-| `--dflash2-block-size` | Optional 2–16 override. When omitted, IronMLX uses the checkpoint width capped at the qualified Q8 default. Widths above 8 are explicit opt-in and require a compatible checkpoint. |
+| `--dflash2-block-size` | Optional 2–16 override. When omitted, IronMLX uses the checkpoint width capped at the qualified Q8 default (Q16 for Muse Glimmer). For the other targets, widths above 8 are explicit opt-in and require a compatible checkpoint. |
 | `--dflash2-draft-bits` | 0, 4 or 8; 0 preserves BF16 draft weights |
 | `--dflash2-tree-max-nodes` | 0–15; 0 is the stable linear default, while a positive value opts affine-4 B1 requests into the bounded best-first tree |
 | `--dflash2-position-keyed-sampling` | Explicitly opts sampled requests into the versioned device-side position-keyed sampler; changes same-seed output |
@@ -59,7 +61,7 @@ The recorded `z-lab/Qwen3.8-27B-DFlash2` checkpoint declares block size 8, so au
 
 The scanner identifies `DFlash2DraftModel` as an auxiliary artifact. A draft appears in the selector only if it satisfies backend constraints and matches the target's hidden size, vocabulary, context length, layer count, RMS epsilon and RoPE theta. FFN widths are not compared because the draft has its own FFN, and the number of target taps is independent of the draft's depth. Flash's intentional RoPE-theta difference is checked against its author pair contract below. Incomplete or incompatible artifacts are rejected.
 
-Dashboard exposes the DFlash2 switch, compatible draft, draft precision and Tensor Batch limit. Block size is shown read-only: it is the selected checkpoint width capped at Q8, and a value saved by an earlier App version is ignored. Wider explicit blocks remain a CLI option. An empty tensor batch limit uses the backend default of 4. The effective tensor batch width is also bounded by Max Sequences.
+Dashboard exposes the DFlash2 switch, compatible draft, draft precision and Tensor Batch limit. Block size is shown read-only: it is the selected checkpoint width, capped at 16 for Muse Glimmer and at 8 for other targets, and a value saved by an earlier App version is ignored. Wider explicit blocks remain a CLI option. An empty tensor batch limit uses the backend default of 4. The effective tensor batch width is also bounded by Max Sequences.
 Enabling DFlash2 makes the target the default and only chat model and restarts the backend into the fixed target/draft actor; loaded speech, source separation, embedding and decision models load again beside it. Disabling or changing its settings also requires a controlled restart. Validation, startup or recovery failure restores the prior configuration and model parameters, then restarts the previous path.
 
 `GET /v1/models` and `/healthz` list the target first, followed by the [models that run beside it](#models-beside-the-target). Dashboard and menu bar recover target/draft state from health and saved settings without exposing the draft as an ordinary model.
@@ -136,6 +138,33 @@ When the option is omitted, a model on the M5 path uses `stream`. Elsewhere the
 table is `resident` if it takes at most a fifth of the machine's memory, and
 `stream` otherwise. In the App, the same choice is in the model's parameters.
 
+## Muse Glimmer 1.5 30B
+
+Pair `mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit` with
+`kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit`. This draft is published already
+quantized to affine 4-bit, so `--dflash2-draft-bits` accepts only `4`, and the
+App offers only that precision. The default block size is the checkpoint's 16.
+`--dflash2-tree-max-nodes` above 0 and `--dflash2-position-keyed-sampling` are
+rejected at startup.
+
+```bash
+ironmlx serve --model /path/to/Muse-Glimmer-1.5-30B-MLX-4bit \
+  --dflash2-model-dir /path/to/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit \
+  --max-sequences 4
+```
+
+With the M5 profile active, the drafter proposes a small tree of continuations,
+the number verified follows their estimated acceptance, and up to four active
+requests are verified in one pass. Greedy output and output with a given `seed`
+depend neither on the block size nor on the requests that run alongside. Their
+text can differ from ordinary decoding without DFlash2, because the M5 kernels
+add up products in another order. Sampling with a `top_k` of 1–64, which includes
+the model's own default of 64, runs in these passes too; a request with another
+`top_k` is verified on its own. Elsewhere, and with `--m5-dflash2-profile off`,
+short linear windows are verified one request at a time.
+
+Images, tool calls, JSON output and both prefix caches work as without DFlash2.
+
 ## Qwen3.8 Flash-Next
 
 The qualified pair is `mlx-community/Qwen3.8-Flash-Next-4bit` (affine 4-bit,
@@ -181,7 +210,7 @@ is not exposed by the current HTTP image contract.
 ## Execution and concurrency
 
 The separate actor does not use ordinary Scheduler, MTP or Prompt Lookup execution. Each request owns target/draft caches, a sampler and PRNG state.
-With one max sequence, one request advances; larger limits permit that many active requests. For Qwen3.8 27B Dense targets, ready requests with identical execution keys form bounded MLX tensor groups (the Qwen3.6 MoE and Flash targets batch as ragged rows instead; see [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe). [Qwen4](#qwen4-35b-a3b) shares verification passes on M5). Excess requests form subsequent groups and advance in rotation. Different constraints, sampling shapes or cache states remain separate; differing accepted lengths split caches back into requests, which can regroup later. Benefits depend on hardware, workload and acceptance rate.
+With one max sequence, one request advances; larger limits permit that many active requests. For Qwen3.8 27B Dense targets, ready requests with identical execution keys form bounded MLX tensor groups (the Qwen3.6 MoE and Flash targets batch as ragged rows instead; see [Qwen3.6 35B A3B (MoE)](#qwen36-35b-a3b-moe). [Qwen4](#qwen4-35b-a3b) and [Muse Glimmer](#muse-glimmer-15-30b) share verification passes on M5). Excess requests form subsequent groups and advance in rotation. Different constraints, sampling shapes or cache states remain separate; differing accepted lengths split caches back into requests, which can regroup later. Benefits depend on hardware, workload and acceptance rate.
 
 The optional tree builds a best-first candidate lattice capped at 15 nodes, batches at most eight root-to-leaf paths into one target verify forward, and commits only the accepted row's transactional cache state. For Qwen3.8 27B Dense it is limited to affine-4, unconstrained B1 execution, and enabling it sets the effective cross-request tensor width to one because its batch lanes are reserved for tree paths. The Qwen3.6 MoE flat tree verifies its nodes in one forward at every qualified bit width. `tree_windows` and `tree_drafted_nodes` expose actual use rather than merely configured eligibility.
 

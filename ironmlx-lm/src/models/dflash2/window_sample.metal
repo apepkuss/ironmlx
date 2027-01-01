@@ -1,6 +1,6 @@
 // `ids` are a row's C largest logits, largest first, lower id first.
 const uint row = thread_position_in_grid.x;
-const device bfloat *values = logits + row * V;
+const device T *values = logits + row * V;
 const device uint *id = ids + row * C;
 const int k = int(filters[3]);
 const float cutoff = values[id[k - 1]], top = values[id[0]];

@@ -58,7 +58,7 @@ Startup validation:
   `model_type`. Unsupported enabled models fail startup instead of failing on
   first lazy request.
 - Supported `model_type` values are `qwen3_5`, `qwen3_5_moe`, `gemma4`, `gemma4_unified`,
-  `glm4_moe_lite`, `llama`, `minicpmv4_6`, and `diffusion_gemma`.
+  `glm4_moe_lite`, `llama`, `minicpmv4_6`, `muse_glimmer`, and `diffusion_gemma`.
 - `disabled` models remain non-routable manifest entries and are not loaded.
 
 ## Runtime Behavior

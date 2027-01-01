@@ -213,6 +213,9 @@ pub enum M5ProfileTarget {
     /// profile's qualification, so no profile setting applies; it carries
     /// only [`Self::family_defaults`].
     Qwen4Affine4,
+    /// Muse Glimmer affine4/g64: every weight lives once in the tensor
+    /// units' tiled layout, for prefill, decoding and verification.
+    MuseGlimmerAffine4,
     /// No qualified profile: every setting stays off.
     Unqualified,
 }
@@ -224,6 +227,7 @@ impl M5ProfileTarget {
             Self::Qwen36Moe => "qwen36-moe",
             Self::Qwen38FlashNext => "qwen38-flash-next",
             Self::Qwen4Affine4 => "qwen4-affine4",
+            Self::MuseGlimmerAffine4 => "muse-glimmer-affine4",
             Self::Unqualified => "unqualified",
         }
     }
@@ -250,6 +254,7 @@ impl M5ProfileTarget {
             Self::Qwen35Dense => PROFILE_VALUES,
             Self::Qwen36Moe => MOE_PROFILE_VALUES,
             Self::Qwen38FlashNext => FLASH_PROFILE_VALUES,
+            Self::MuseGlimmerAffine4 => MUSE_GLIMMER_PROFILE_VALUES,
             Self::Qwen4Affine4 | Self::Unqualified => &[],
         }
     }
@@ -308,6 +313,17 @@ const FLASH_PROFILE_VALUES: &[(&str, &str)] = &[
     (settings::DFLASH2_RAGGED_SOLO_BUDGET, "3"),
     (settings::DFLASH2_DRAFT_BATCHED, "1"),
     (settings::MLX_CACHE_MAX_MIB, "512"),
+];
+
+/// Prefill reads the tiled weights the windows read, so they stay resident
+/// once; without that setting the model verifies on the ordinary GPU cores
+/// from the checkpoint's layout. The warmups build the kernels specialized to
+/// a prompt's length before the first request.
+const MUSE_GLIMMER_PROFILE_VALUES: &[(&str, &str)] = &[
+    (settings::DENSE_PREFILL_TILED_GEMM, "1"),
+    (settings::MLX_CACHE_MAX_MIB, "1024"),
+    (settings::DFLASH2_STARTUP_WARMUP, "1"),
+    (settings::DFLASH2_STARTUP_FULL_CHUNK_WARMUP, "1"),
 ];
 
 const MOE_PROFILE_VALUES: &[(&str, &str)] = &[

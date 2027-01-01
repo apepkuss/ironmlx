@@ -23,7 +23,7 @@ const PARTIAL: &str = r#"
   const uint per = (V + CHUNKS - 1) / CHUNKS;
   const uint start = chunk * per;
   const uint stop = min(start + per, uint(V));
-  const device bfloat* x = (const device bfloat*)X + ulong(row) * V;
+  const device T* x = (const device T*)X + ulong(row) * V;
   float best = -INFINITY;
   uint best_i = 0xffffffffu;
   for (uint i = start + lid; i < stop; i += 256) {
@@ -82,12 +82,15 @@ fn kernels() -> (&'static MetalKernel, &'static MetalKernel) {
     (partial, fin)
 }
 
-/// `argmax(x, -1)` (uint32, last axis dropped) of bf16 `x` with a wide last
+/// `argmax(x, -1)` (uint32, last axis dropped) of bf16 or fp32 `x` with a wide last
 /// axis; other inputs return `None` for the caller's MLX path.
 pub fn argmax_last_on(x: &Array, target: StreamOrDevice) -> Result<Option<Array>> {
     let shape = x.shape();
     let dims = shape.as_slice();
-    if x.dtype() != Dtype::Bfloat16 || dims.is_empty() || *dims.last().unwrap() < 4096 {
+    if !matches!(x.dtype(), Dtype::Bfloat16 | Dtype::Float32)
+        || dims.is_empty()
+        || *dims.last().unwrap() < 4096
+    {
         return Ok(None);
     }
     let v = *dims.last().unwrap();
@@ -105,6 +108,7 @@ pub fn argmax_last_on(x: &Array, target: StreamOrDevice) -> Result<Option<Array>
         .output_dtypes(&[Dtype::Float32, Dtype::Uint32])
         .grid(CHUNKS * 256, rows, 1)
         .threadgroup(256, 1, 1)
+        .template_dtype("T", x.dtype())
         .template_int("V", v)
         .template_int("CHUNKS", CHUNKS)
         .stream(target)
@@ -152,6 +156,11 @@ mod tests {
                 .expect("fast path")
                 .to_vec::<u32>()?;
             assert_eq!(got, want, "rows {rows} v {v}");
+            let wide = mlx::ops::cast::astype(&x, Dtype::Float32)?;
+            let got = argmax_last_on(&wide, StreamOrDevice::default())?
+                .expect("fp32 fast path")
+                .to_vec::<u32>()?;
+            assert_eq!(got, want, "fp32 rows {rows} v {v}");
         }
         Ok(())
     }

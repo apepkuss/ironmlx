@@ -303,7 +303,7 @@ JSON Schema 契约见[通用约束](#json-schema)。
 | `top_p` | number | 否 | 模型采样默认值 | 有限数，范围 (0,1]。 |
 | `seed` | integer | 否 | 每个请求随机 | IronMLX 扩展：无符号请求种子。省略时每个请求各自采样；相同种子重放相同结果。 |
 | `ignore_eos` | boolean | 否 | `false` | IronMLX 扩展：忽略 EOS，继续到最终输出预算，用于受控测量。 |
-| `reasoning_effort` | string | 否 | 原生模板默认值；Inkling 为 `medium` | Qwen3.8 的 low/medium/xhigh；Inkling 的 none/minimal/low/medium/high/xhigh/max；要求匹配模板。 |
+| `reasoning_effort` | string | 否 | 原生模板默认值；Inkling 为 `medium` | Qwen3.8 的 low/medium/xhigh；Inkling 的 none/minimal/low/medium/high/xhigh/max；Muse Glimmer 的 low/medium/high/xhigh（模板默认 xhigh）及 none；要求匹配模板。 |
 | `chat_template_kwargs` | object | 否 | — | IronMLX 扩展：enable_thinking 等受支持模板参数。 |
 
 两个预算字段均省略或为 null 时，App 与 CLI 多模型服务使用所选模型的 `default_max_output_tokens`（App 的 **MAX OUTPUT TOKENS**），未配置再回退到 256；固定单模型 CLI 服务回退到 256。同时提供两个字段时，两者都必须是正整数，即使首选字段已决定预算。因果推理会把输出预算限制在输入后剩余的上下文空间内。若连一个输出 token 都无法容纳，服务返回 413。输出预算不会修改 **MAX CONTEXT TOKENS**。两个惩罚参数只影响当前请求，不修改模型默认值；DiffusionGemma 拒绝非零惩罚。
@@ -421,7 +421,7 @@ MTP/辅助 drafter 和 DiffusionGemma。若因 token 上限以 `finish_reason:"l
 工具调用历史必须提供匹配且非空的 `tools` 数组。
 
 具有受支持原生工具模板的 Qwen 3.5/3.6/3.8、Gemma 4、DiffusionGemma、GLM、
-Llama、MiniCPM 和 Inkling 2 模型，可通过 Chat Completions 的 `tools` 字段请求客户端
+Llama、MiniCPM、Inkling 2 和 Muse Glimmer 模型，可通过 Chat Completions 的 `tools` 字段请求客户端
 函数调用。具体模型与模板要求见[支持模型矩阵](supported-models.md)：
 
 ```json
@@ -462,14 +462,14 @@ Chat tools 当前边界：
   `required`。无效 Schema 或缺失引用资源会在生成前返回 400。
 - 旧 `functions` / `function_call` 字段会被忽略；工具调用应使用 `tools`。Responses 客户端应使用上文独立的 `/v1/responses` typed-item 协议。
 - 当前支持经过精确模板契约检测的 Qwen 3.5/3.6/3.8、Gemma 4/Gemma 4 Unified、
-  DiffusionGemma、GLM-4 MoE Lite、Llama 3.1/3.2、MiniCPM-V 4.6、MiniCPM5
-  和 Inkling 2 原生工具 dialect；其他模板收到 `tools` 时会在生成前返回 400。
+  DiffusionGemma、GLM-4 MoE Lite、Llama 3.1/3.2、MiniCPM-V 4.6、MiniCPM5、
+  Inkling 2 和 Muse Glimmer 原生工具 dialect；其他模板收到 `tools` 时会在生成前返回 400。
 - 工具结果必须引用此前尚未完成的 assistant tool call；孤立、重复或缺失 ID
   会在生成前返回 400。
 
 ### 限制
 
-仅接受 function 工具与受支持原生模板。旧 functions/function_call 会被忽略。Qwen3.8 reasoning_effort 接受 low/medium/xhigh，原生默认 xhigh；chat_template_kwargs.enable_thinking:false 关闭思考，preserve_thinking:false 不回传历史 reasoning_content。需要独立思考条目/块时使用 Responses/Messages。
+仅接受 function 工具与受支持原生模板。旧 functions/function_call 会被忽略。Qwen3.8 reasoning_effort 接受 low/medium/xhigh，原生默认 xhigh；chat_template_kwargs.enable_thinking:false 关闭思考，preserve_thinking:false 不回传历史 reasoning_content。Inkling 2 与 Muse Glimmer 在决定是否调用工具前总会短暂思考；关闭思考时这段文本不返回，但计入输出预算。需要独立思考条目/块时使用 Responses/Messages。
 
 ## Anthropic Messages
 

@@ -85,6 +85,20 @@ std::unique_ptr<MlxArray> fast_scaled_dot_product_attention(
     uint8_t device_type,
     int32_t stream_index);
 
+// Causal attention limited to the last `window_size` keys of each query, in
+// MLX's own attention (its fused kernels where they apply). The queries are the
+// last L_q keys.
+std::unique_ptr<MlxArray> fast_causal_window_attention(
+    const MlxArray& queries,
+    const MlxArray& keys,
+    const MlxArray& values,
+    float scale,
+    int32_t window_size,
+    bool has_target,
+    bool is_device_only,
+    uint8_t device_type,
+    int32_t stream_index);
+
 // Split-K NAX sliding-window attention of a short B1 query block (row r sees
 // keys [window_start + r, keys)); nullptr when the shape is unsupported.
 std::unique_ptr<MlxArray> fast_window_attention(

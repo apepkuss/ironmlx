@@ -64,7 +64,9 @@ pub(crate) fn m5_resident_requested() -> bool {
 }
 
 fn load_linear(loader: &Loader, prefix: &str, draft_bits: Option<i32>) -> Result<Linear> {
-    let Some(bits) = draft_bits else {
+    // A quantized checkpoint settles the precision of every projection,
+    // including the ones it leaves in BF16.
+    let Some(bits) = draft_bits.filter(|_| loader.quant_meta().is_none()) else {
         return Linear::from_loader(loader, prefix);
     };
     if !matches!(bits, 4 | 8) {
@@ -731,7 +733,7 @@ pub trait DFlash2Target: crate::core::Model {
 
     /// Draft-only projection onto a fixed subset of the target vocabulary:
     /// `(logits [.., N], token ids [N])`. `None` projects drafts onto the full
-    /// vocabulary with [`Self::dflash2_project_hidden_on`]. Verification is
+    /// vocabulary with [`Self::dflash2_project_draft_on`]. Verification is
     /// unaffected; a token outside the subset is only never proposed.
     /// `extra`: request tokens outside the subset (from
     /// [`Self::dflash2_draft_vocab_lacks`]) projected alongside it.
@@ -753,6 +755,13 @@ pub trait DFlash2Target: crate::core::Model {
         None
     }
 
+    /// Whether the tokens of an image take multi-axis positions, after which
+    /// the text continues at a position of its own; otherwise every token's
+    /// position is its index in the prompt.
+    fn dflash2_multi_axis_images(&self) -> bool {
+        true
+    }
+
     /// Whether a prompt with nothing restored from a prefix cache prefills
     /// its last token with the chunk before it, as a prompt of several chunks
     /// and the rest of a restored one already do, rather than as one more
@@ -772,6 +781,12 @@ pub trait DFlash2Target: crate::core::Model {
         false
     }
 
+    /// The widest top-k of a sampled request whose windows are picked on the
+    /// device, and so verified as trees and together with other requests'.
+    fn dflash2_window_top_k(&self) -> i32 {
+        chain::WINDOW_TOP_K
+    }
+
     /// `(first, specials)` where drafts of ordinary text can do with the
     /// first token ids: proposals take only ids below `first` when the recent
     /// text holds none from there up to `specials`. Verification is
@@ -780,9 +795,16 @@ pub trait DFlash2Target: crate::core::Model {
         None
     }
 
-    /// [`Self::dflash2_project_hidden_on`] for proposals from the ids below
+    /// [`Self::dflash2_project_draft_on`] for proposals from the ids below
     /// [`Self::dflash2_common_vocab`]'s first bound.
     fn dflash2_project_common_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
+        self.dflash2_project_draft_on(hidden, target)
+    }
+
+    /// Logits of a drafter's hidden states through this target's LM head.
+    /// Targets that transform their head's output before sampling override it
+    /// where drafters are trained on the head alone.
+    fn dflash2_project_draft_on(&self, hidden: &Array, target: StreamOrDevice) -> Result<Array> {
         self.dflash2_project_hidden_on(hidden, target)
     }
 

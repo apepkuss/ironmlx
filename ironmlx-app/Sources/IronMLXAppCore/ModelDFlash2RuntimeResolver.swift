@@ -1,12 +1,6 @@
 import Foundation
 
 public struct ModelDFlash2Runtime: Equatable, Sendable {
-    public static let qualifiedAutomaticBlockSizeCap = 8
-
-    public static func blockSize(forCheckpoint checkpointBlockSize: Int) -> Int {
-        min(checkpointBlockSize, qualifiedAutomaticBlockSizeCap)
-    }
-
     public var targetModelID: String
     public var targetModelDir: String
     public var draftModelID: String
@@ -139,10 +133,11 @@ public enum ModelDFlash2RuntimeResolver {
         ) else {
             throw ModelDFlash2RuntimeError.draftPathNotFound(model: selected)
         }
-        // The block size follows the draft checkpoint, capped at the qualified
-        // Q8 width. A `dflash2_block_size` saved by an earlier App is ignored:
+        // The block size follows the draft checkpoint, capped at the width the
+        // target is qualified for. A `dflash2_block_size` saved by an earlier App is ignored:
         // a narrower block forfeits draft budget the target profile expects.
-        let resolvedBlockSize = ModelDFlash2Runtime.blockSize(forCheckpoint: checkpointBlockSize)
+        let resolvedBlockSize = min(
+            checkpointBlockSize, info?.blockSizeCap ?? LocalModelDFlash2Info.defaultBlockSizeCap)
         // Draft precision is a target qualification. Without an explicit
         // choice the target's first option applies (BF16 for Flash-Next,
         // otherwise 4-bit); Qwen3.6 MoE accepts 4-bit and BF16 only.

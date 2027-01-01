@@ -1251,9 +1251,12 @@ where
         vision_input.validate_image_input().is_ok() && model.dflash2_supports_images();
     let checkpoint_block_size = usize::try_from(draft.config().dflash_config.block_size)
         .context("DFlash2 checkpoint block_size")?;
-    let block_size =
-        crate::core::dflash2::resolve_dflash2_block_size(Some(block_size), checkpoint_block_size)?
-            .block_size;
+    let block_size = crate::core::dflash2::resolve_dflash2_block_size(
+        Some(block_size),
+        checkpoint_block_size,
+        block_size,
+    )?
+    .block_size;
     let m1_plan = model.m1_execution_plan();
     let mut static_memory_estimate = static_memory_estimate;
     static_memory_estimate.text_cold_bytes = static_memory_estimate

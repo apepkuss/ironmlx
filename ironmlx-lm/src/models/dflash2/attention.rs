@@ -663,6 +663,10 @@ impl DFlash2Attention {
             } else {
                 None
             }
+        } else if kept.is_some() {
+            // That kernel reads every key: here the mask hides the context
+            // rows the target did not keep.
+            None
         } else {
             mlx::fast::window_attention_on(
                 &q,

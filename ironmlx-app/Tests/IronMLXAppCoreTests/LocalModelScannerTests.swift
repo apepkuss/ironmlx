@@ -1280,6 +1280,29 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     #expect(model.capabilities?.supportsMtp == false)
 }
 
+@Test func localModelScannerReadsMuseGlimmerVisionContextAndReasoning() throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    _ = try writeVerifiedTestSnapshot(
+        root: root, repoID: "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+        files: [
+            "config.json": Data(#"{"model_type":"muse_glimmer","text_config":{"hidden_size":6656,"max_position_embeddings":1048576},"vision_config":{"hidden_size":1536},"quantization":{"mode":"affine","bits":4,"group_size":64}}"#.utf8),
+            "tokenizer_config.json": Data("{}".utf8),
+            "chat_template.jinja": Data("<|start|>assistant to=self<|message|><atem:function_calls>reasoning_effort".utf8),
+            "model.safetensors": Data("weights".utf8),
+        ]
+    )
+    let model = try #require(LocalModelScanner(rootURL: root).scan().first)
+    #expect(model.readiness?.isLoadable == true)
+    #expect(model.type == "vlm")
+    #expect(model.maxPositionEmbeddings == 1048576)
+    #expect(model.reasoning?.nativeEfforts == ["low", "medium", "high", "xhigh"])
+    #expect(model.reasoning?.defaultEffort == "xhigh")
+    #expect(model.reasoning?.supportsDisable == true)
+    #expect(model.capabilities?.supportsPromptLookup == false)
+    #expect(model.capabilities?.supportsMtp == false)
+}
+
 @Test func localModelScannerOffersInklingDSparkOnlyWhenBundledWeightsArePresent() throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1364,6 +1387,54 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     #expect(
         ModelLoadParameters.maxCacheCap(
             for: targetID, scanner: scanner, parameterStore: parameters, activeKvOffloadEnabled: true) == nil)
+}
+
+@Test func museGlimmerPairsOnlyWithItsQuantizedDraftAndRunsItsBlock() throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let targetID = "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"
+    let draftID = "kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
+    let target = """
+        {"model_type":"muse_glimmer","quantization":{"mode":"affine","bits":4,"group_size":64},
+        "vision_config":{"hidden_size":1536},
+        "text_config":{"hidden_size":6656,"intermediate_size":19968,"num_hidden_layers":52,
+          "num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"vocab_size":202048,
+          "max_position_embeddings":1048576,"rms_norm_eps":0.00001,
+          "rope_parameters":{"rope_type":"default","rope_theta":500000.0}}}
+        """
+    let plain = dflash2DraftConfig(hiddenSize: 6656, blockSize: 16)
+        .replacingOccurrences(of: "17408", with: "19968")
+        .replacingOccurrences(of: "248320", with: "202048")
+        .replacingOccurrences(of: "262144", with: "1048576")
+        .replacingOccurrences(of: #""num_target_layers": 64"#, with: #""num_target_layers": 52"#)
+        .replacingOccurrences(of: "0.000001", with: "0.00001")
+        .replacingOccurrences(of: #""rope_theta": 10000000"#, with: #""rope_theta": 500000"#)
+        .replacingOccurrences(of: "248070", with: "201818")
+        .replacingOccurrences(of: "[5, 19, 33, 47, 61]", with: "[1, 13, 25, 37, 49]")
+    let draft = plain.replacingOccurrences(
+        of: #""model_type": "qwen3","#,
+        with: #""model_type": "qwen3", "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},"#)
+    #expect(draft != plain)
+    try writeVerifiedTestSnapshot(root: root, repoID: targetID, files: [
+        "config.json": Data(target.utf8), "model.safetensors": Data("weights".utf8),
+        "tokenizer.json": Data("{}".utf8), "tokenizer_config.json": Data("{}".utf8),
+    ])
+    _ = try writeSnapshot(root: root, repoID: draftID, configJSON: draft)
+    _ = try writeSnapshot(root: root, repoID: "wrong/unquantized", configJSON: plain)
+    _ = try writeSnapshot(
+        root: root, repoID: "wrong/eight-bit",
+        configJSON: draft.replacingOccurrences(of: #""bits": 4"#, with: #""bits": 8"#))
+    let scanner = LocalModelScanner(rootURL: root)
+    let model = try #require(scanner.scan().first { $0.id == targetID })
+    #expect(model.dflash2?.targetFamily == "muse_glimmer_affine4")
+    #expect(model.dflash2?.candidates.map(\.id) == [draftID])
+    #expect(model.dflash2?.draftBitsOptions == [4])
+    #expect(model.dflash2?.blockSizeCap == 16)
+    let runtime = try #require(try ModelDFlash2RuntimeResolver.runtime(
+        for: targetID, useDFlash2: true, scanner: scanner,
+        parameterStore: ModelParameterStore(url: root.appendingPathComponent("parameters.json"))))
+    #expect(runtime.blockSize == 16)
+    #expect(runtime.draftBits == 4)
 }
 
 @Test func qwen4AffinePairsOnlyWithItsCausalDraft() throws {

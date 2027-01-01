@@ -35,6 +35,7 @@ pub struct ChatTemplate {
     env: Environment<'static>,
     special_tokens: ChatTemplateSpecialTokens,
     inkling_channels: bool,
+    muse_glimmer: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -224,12 +225,16 @@ impl ChatTemplate {
         let inkling_channels = jinja_source.contains("<|content_invoke_tool_json|>")
             && jinja_source.contains("<|message_model|>")
             && jinja_source.contains("<|content_thinking|>");
+        let muse_glimmer = super::muse_glimmer_chat::is_template(jinja_source);
         // HF generation annotations mark token spans for training; rendering them
         // has no effect on an inference prompt.
         let source = if inkling_channels {
             jinja_source
                 .replace("{%- generation -%}", "")
                 .replace("{%- endgeneration -%}", "")
+        } else if muse_glimmer {
+            super::muse_glimmer_chat::configure(&mut env);
+            super::muse_glimmer_chat::source(jinja_source)
         } else {
             jinja_source.to_owned()
         };
@@ -239,7 +244,14 @@ impl ChatTemplate {
             env,
             special_tokens,
             inkling_channels,
+            muse_glimmer,
         })
+    }
+
+    /// Whether messages may carry structured content parts (text, and images
+    /// with an `image_token_count`) instead of flattened text.
+    pub fn takes_content_parts(&self) -> bool {
+        self.muse_glimmer
     }
 
     /// Render `messages` through the template. `add_generation_prompt` is
@@ -315,6 +327,9 @@ impl ChatTemplate {
                 }
                 dst.insert(k.clone(), v.clone());
             }
+        }
+        if self.muse_glimmer {
+            return super::muse_glimmer_chat::render(&tmpl, ctx);
         }
         let image_counts = if self.inkling_channels {
             prepare_inkling_messages(&mut ctx)?

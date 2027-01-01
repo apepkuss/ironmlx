@@ -7,6 +7,7 @@
 use anyhow::bail;
 
 use crate::core::generated_output::GeneratedOutputEvent;
+use crate::core::tool_calling::{MUSE_GLIMMER_CALL_CLOSE, MUSE_GLIMMER_CALL_OPEN};
 use crate::Result;
 
 const THINK_OPEN: &str = "<think>";
@@ -28,6 +29,7 @@ pub enum NativeOutputDialect {
     MiniCpm5,
     Gemma,
     Inkling2,
+    MuseGlimmer,
 }
 
 impl NativeOutputDialect {
@@ -40,6 +42,7 @@ impl NativeOutputDialect {
             Self::Inkling2 => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::Qwen38 => &["low", "medium", "xhigh"],
             Self::Qwen4 => &["low", "high", "xhigh"],
+            Self::MuseGlimmer => &["low", "medium", "high", "xhigh"],
             Self::Qwen35
             | Self::Qwen36
             | Self::Glm
@@ -73,6 +76,14 @@ impl NativeOutputDialect {
                 "none" => Some("off"),
                 "minimal" | "low" => Some("low"),
                 "medium" | "high" => Some("high"),
+                "xhigh" | "max" => Some("xhigh"),
+                _ => None,
+            },
+            Self::MuseGlimmer => match requested {
+                "none" => Some("off"),
+                "minimal" | "low" => Some("low"),
+                "medium" => Some("medium"),
+                "high" => Some("high"),
                 "xhigh" | "max" => Some("xhigh"),
                 _ => None,
             },
@@ -120,6 +131,18 @@ impl NativeOutputDialect {
             .all(|marker| template.contains(marker))
         {
             return Some(Self::Inkling2);
+        }
+        if model_type == "muse_glimmer"
+            && [
+                "to=self<|message|>",
+                "to=commentary<|message|>",
+                "<|eom|>",
+                "reasoning_effort_map",
+            ]
+            .iter()
+            .all(|marker| template.contains(marker))
+        {
+            return Some(Self::MuseGlimmer);
         }
         if matches!(model_type, "qwen3_5" | "qwen3_5_moe" | "qwen4_exp") {
             let qwen38 = [
@@ -199,7 +222,12 @@ impl NativeOutputDialect {
     pub fn default_reasoning_enabled(self) -> bool {
         matches!(
             self,
-            Self::Qwen36 | Self::Qwen38 | Self::Qwen4 | Self::Glm | Self::Inkling2
+            Self::Qwen36
+                | Self::Qwen38
+                | Self::Qwen4
+                | Self::Glm
+                | Self::Inkling2
+                | Self::MuseGlimmer
         )
     }
 
@@ -226,6 +254,16 @@ impl NativeOutputDialect {
         {
             return Ok(false);
         }
+        if self == Self::MuseGlimmer
+            && matches!(
+                object
+                    .get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                Some("off" | "none")
+            )
+        {
+            return Ok(false);
+        }
         match object.get("enable_thinking") {
             None | Some(serde_json::Value::Null) => Ok(self.default_reasoning_enabled()),
             Some(serde_json::Value::Bool(enabled)) => Ok(*enabled),
@@ -239,12 +277,15 @@ impl NativeOutputDialect {
     /// Inkling's template only states a thinking effort; at effort 0 the
     /// model still opens `<|content_thinking|>` on its own. Starting the
     /// assistant message in `<|content_text|>` matches how the next turn
-    /// renders the reply, so the whole prompt stays a reusable prefix.
+    /// renders the reply, so the whole prompt stays a reusable prefix. Muse
+    /// Glimmer's template likewise only states a strength; addressing the
+    /// message to the user skips its message to itself.
     /// Constrained tool and schema grammars choose the channel themselves and
     /// must not receive this suffix.
     pub fn reasoning_off_prompt_suffix(self) -> Option<&'static str> {
         match self {
             Self::Inkling2 => Some("<|message_model|><|content_text|>"),
+            Self::MuseGlimmer => Some(" to=user<|message|>"),
             _ => None,
         }
     }
@@ -257,8 +298,12 @@ impl NativeOutputDialect {
     /// Its reasoning message opens with a special token that no text or call
     /// rule can produce, so a grammar without an explicit reasoning rule masks
     /// the model's first choice and it answers in text instead of calling.
+    ///
+    /// Muse Glimmer has no level without reasoning either. With its `self`
+    /// messages masked, half of 36 requests that needed a tool announced the
+    /// call and ended the turn; with them hidden instead, all 36 called.
     pub fn tool_grammar_keeps_reasoning(self) -> bool {
-        matches!(self, Self::Inkling2)
+        matches!(self, Self::Inkling2 | Self::MuseGlimmer)
     }
 
     /// Whether an automatic tool choice parses enabled reasoning as its own
@@ -266,20 +311,23 @@ impl NativeOutputDialect {
     /// so reasoning that mentions a call would otherwise open the lazy call
     /// grammar inside the reasoning and never reach `</think>`.
     pub fn auto_tool_grammar_wraps_reasoning(self) -> bool {
-        matches!(self, Self::Inkling2 | Self::Qwen4)
+        matches!(self, Self::Inkling2 | Self::Qwen4 | Self::MuseGlimmer)
     }
 
     /// Whether a response hides reasoning this dialect produced although the
     /// request disabled it (see [`Self::tool_grammar_keeps_reasoning`]).
     pub fn hides_disabled_reasoning(self) -> bool {
-        matches!(self, Self::Inkling2 | Self::Qwen4)
+        matches!(self, Self::Inkling2 | Self::Qwen4 | Self::MuseGlimmer)
     }
 
-    /// Gemma, GLM, Inkling and Qwen4 use special reasoning delimiter
-    /// tokens and must remain visible to the parser. The remaining tagged
+    /// Gemma, GLM, Inkling, Qwen4 and Muse Glimmer use special reasoning
+    /// delimiter tokens and must remain visible to the parser. The remaining tagged
     /// reasoning dialects encode their markers as ordinary text.
     pub fn skip_special_tokens(self) -> bool {
-        !matches!(self, Self::Gemma | Self::Glm | Self::Inkling2 | Self::Qwen4)
+        !matches!(
+            self,
+            Self::Gemma | Self::Glm | Self::Inkling2 | Self::Qwen4 | Self::MuseGlimmer
+        )
     }
 }
 
@@ -295,6 +343,17 @@ enum ChannelState {
     Reasoning,
 }
 
+/// Where a Muse Glimmer reply stands in its sequence of messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MuseGlimmerMessage {
+    /// Nothing decided yet: the prompt may already have opened the answer.
+    Start,
+    Header,
+    Body {
+        tool: bool,
+    },
+}
+
 /// Incrementally splits native reasoning from visible text.
 #[derive(Clone)]
 pub struct NativeOutputParser {
@@ -307,6 +366,10 @@ pub struct NativeOutputParser {
     probe_qwen4_preamble: bool,
     inkling_header: bool,
     inkling_tool: bool,
+    muse_glimmer: MuseGlimmerMessage,
+    /// A visible Muse Glimmer message ended; the next one starts a paragraph.
+    muse_glimmer_break: bool,
+    saw_text: bool,
 }
 
 impl NativeOutputParser {
@@ -320,6 +383,7 @@ impl NativeOutputParser {
         let close = match self.dialect {
             NativeOutputDialect::Gemma => GEMMA_CHANNEL_CLOSE,
             NativeOutputDialect::Inkling2 => "<|end_message|>",
+            NativeOutputDialect::MuseGlimmer => "<|eom|>",
             _ => THINK_CLOSE,
         };
         Some(if close.starts_with(&self.pending) {
@@ -329,9 +393,13 @@ impl NativeOutputParser {
         })
     }
 
-    /// True when output stopped inside the header of a new Inkling message.
-    /// A partial end-of-sampling marker is not a new message.
+    /// True when output stopped inside the header of a new Inkling or Muse
+    /// Glimmer message. A partial end-of-sampling marker is not a new message;
+    /// Muse Glimmer's `<|eom|>` always announces one.
     pub(crate) fn cut_inside_message_header(&self) -> bool {
+        if self.dialect == NativeOutputDialect::MuseGlimmer {
+            return self.muse_glimmer == MuseGlimmerMessage::Header;
+        }
         self.dialect == NativeOutputDialect::Inkling2
             && self.inkling_header
             && !self.pending.is_empty()
@@ -342,7 +410,9 @@ impl NativeOutputParser {
         let state = if config.reasoning_enabled
             && !matches!(
                 config.dialect,
-                NativeOutputDialect::Gemma | NativeOutputDialect::Inkling2
+                NativeOutputDialect::Gemma
+                    | NativeOutputDialect::Inkling2
+                    | NativeOutputDialect::MuseGlimmer
             ) {
             ChannelState::Reasoning
         } else {
@@ -359,6 +429,9 @@ impl NativeOutputParser {
                 && !config.reasoning_enabled,
             inkling_header: true,
             inkling_tool: false,
+            muse_glimmer: MuseGlimmerMessage::Start,
+            muse_glimmer_break: false,
+            saw_text: false,
         }
     }
 
@@ -416,6 +489,15 @@ impl NativeOutputParser {
             self.pending.clear();
             return Ok(events);
         }
+        let cut_first_header = self.dialect == NativeOutputDialect::MuseGlimmer
+            && self.muse_glimmer == MuseGlimmerMessage::Start
+            && finish_reason == "length"
+            && (self.pending.starts_with(" to=") || " to=".starts_with(&self.pending));
+        if cut_first_header || self.muse_glimmer == MuseGlimmerMessage::Header {
+            // The turn ended, or the limit cut it, before the next message
+            // had a recipient: there is nothing to show.
+            return Ok(Vec::new());
+        }
         let events = self.advance(true)?;
         if matches!(self.state, ChannelState::Reasoning) && finish_reason != "length" {
             bail!("unterminated native reasoning channel")
@@ -427,6 +509,7 @@ impl NativeOutputParser {
         match self.dialect {
             NativeOutputDialect::Gemma => self.advance_gemma(eof),
             NativeOutputDialect::Inkling2 => self.advance_inkling(eof),
+            NativeOutputDialect::MuseGlimmer => self.advance_muse_glimmer(eof),
             _ => self.advance_tagged(eof),
         }
     }
@@ -520,6 +603,112 @@ impl NativeOutputParser {
             self.pending.drain(..end);
             self.emit_current(&mut events, text);
             break;
+        }
+        Ok(events)
+    }
+
+    /// A Muse Glimmer turn is a sequence of messages, each addressed in its
+    /// header: `self` (reasoning), `commentary` (progress notes) and `user`
+    /// (the answer) or a tool. The prompt ends in `<|start|>assistant`, or
+    /// inside the answer when reasoning is off.
+    fn advance_muse_glimmer(&mut self, eof: bool) -> Result<Vec<GeneratedOutputEvent>> {
+        const RECIPIENT: &str = " to=";
+        const OPEN: &str = "<|message|>";
+        const END: &str = "<|eom|>";
+        let mut events = Vec::new();
+        loop {
+            match self.muse_glimmer {
+                MuseGlimmerMessage::Start | MuseGlimmerMessage::Header => {
+                    let first = self.muse_glimmer == MuseGlimmerMessage::Start;
+                    if first {
+                        if self.pending.is_empty() {
+                            break;
+                        }
+                        // ` to=name`, then the marker, is a header; anything
+                        // else is an answer the prompt already opened.
+                        let name = self.pending.strip_prefix(RECIPIENT).map(|rest| {
+                            let end = rest.find("<|").unwrap_or(rest.len());
+                            (&rest[..end], &rest[end..])
+                        });
+                        let header = match name {
+                            Some((name, marker)) => {
+                                !name.contains(char::is_whitespace)
+                                    && (marker.starts_with(OPEN)
+                                        || (!eof && OPEN.starts_with(marker)))
+                            }
+                            None => {
+                                self.pending.starts_with(OPEN)
+                                    || (!eof
+                                        && (RECIPIENT.starts_with(&self.pending)
+                                            || OPEN.starts_with(&self.pending)))
+                            }
+                        };
+                        if !header {
+                            self.muse_glimmer = MuseGlimmerMessage::Body { tool: false };
+                            continue;
+                        }
+                    }
+                    let Some(end) = self.pending.find(OPEN) else {
+                        break;
+                    };
+                    let header = self.pending[..end].to_owned();
+                    self.pending.drain(..end + OPEN.len());
+                    let address = if first {
+                        header.as_str()
+                    } else {
+                        header
+                            .strip_prefix("<|start|>assistant")
+                            .ok_or_else(|| anyhow::anyhow!("invalid Muse Glimmer message header"))?
+                    };
+                    let recipient = address.trim().strip_prefix("to=").unwrap_or("user");
+                    self.state = ChannelState::Text;
+                    let mut tool = false;
+                    match recipient {
+                        "self" => {
+                            self.state = ChannelState::Reasoning;
+                            self.saw_reasoning = true;
+                        }
+                        "user" | "commentary" => self.muse_glimmer_break = self.saw_text,
+                        _ => {
+                            tool = true;
+                            events.push(GeneratedOutputEvent::TextDelta(
+                                MUSE_GLIMMER_CALL_OPEN.to_owned(),
+                            ));
+                        }
+                    }
+                    self.muse_glimmer = MuseGlimmerMessage::Body { tool };
+                }
+                MuseGlimmerMessage::Body { tool } => {
+                    let close = self.pending.find(END);
+                    let end = close.unwrap_or_else(|| {
+                        let keep = if eof {
+                            0
+                        } else {
+                            partial_marker_suffix_len(&self.pending, END)
+                        };
+                        self.pending.len() - keep
+                    });
+                    let body: String = self.pending.drain(..end).collect();
+                    if !tool && !body.is_empty() && self.state == ChannelState::Text {
+                        if std::mem::take(&mut self.muse_glimmer_break) {
+                            events.push(GeneratedOutputEvent::TextDelta("\n\n".to_owned()));
+                        }
+                        self.saw_text = true;
+                    }
+                    self.emit_current(&mut events, body);
+                    if close.is_none() {
+                        break;
+                    }
+                    self.pending.drain(..END.len());
+                    if tool {
+                        events.push(GeneratedOutputEvent::TextDelta(
+                            MUSE_GLIMMER_CALL_CLOSE.to_owned(),
+                        ));
+                    }
+                    self.state = ChannelState::Text;
+                    self.muse_glimmer = MuseGlimmerMessage::Header;
+                }
+            }
         }
         Ok(events)
     }

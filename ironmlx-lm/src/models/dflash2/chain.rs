@@ -116,12 +116,24 @@ pub struct WindowSampling {
     pub min_p: f32,
 }
 
-/// Candidates [`sample_window_on`] reads for each row.
-const CANDIDATES: i32 = 32;
+/// The top-k up to which every target's windows are sampled on the device.
+pub const WINDOW_TOP_K: i32 = 31;
+/// The widest top-k [`sample_window_on`] and [`reject_window_on`] take.
+pub const MAX_WINDOW_TOP_K: i32 = 64;
 
-/// Whether [`sample_window_on`] takes a top-k of `k`.
+/// Candidates read for each row under a top-k of `k`, with room for ties at
+/// its cutoff, or `None` for one the window kernels do not take.
+fn candidates_for(k: i32) -> Option<i32> {
+    if takes_top_k(k) {
+        Some(32)
+    } else {
+        (1..=MAX_WINDOW_TOP_K).contains(&k).then_some(96)
+    }
+}
+
+/// Whether a top-k of `k` is at most [`WINDOW_TOP_K`].
 pub fn takes_top_k(k: i32) -> bool {
-    (1..CANDIDATES).contains(&k)
+    (1..=WINDOW_TOP_K).contains(&k)
 }
 
 /// One token per row of `logits` (`[rows, vocab]`, BF16), each picked with its
@@ -141,9 +153,11 @@ pub fn sample_window_on(
     let &[rows, vocab] = logits.shape().as_slice() else {
         return Ok(None);
     };
-    if !takes_top_k(filters.top_k)
-        || filters.temperature <= 0.0
-        || logits.dtype() != Dtype::Bfloat16
+    let Some(candidates) = candidates_for(filters.top_k) else {
+        return Ok(None);
+    };
+    if filters.temperature <= 0.0
+        || !matches!(logits.dtype(), Dtype::Bfloat16 | Dtype::Float32)
         || uniforms.dtype() != Dtype::Float32
         || uniforms.size() != rows as usize
         || vocab < 4096
@@ -151,7 +165,7 @@ pub fn sample_window_on(
         return Ok(None);
     }
     let Some(ids) =
-        super::topk::block_candidates(&logits.reshape_on([1, rows, vocab], t)?, CANDIDATES, t)?
+        super::topk::block_candidates(&logits.reshape_on([1, rows, vocab], t)?, candidates, t)?
     else {
         return Ok(None);
     };
@@ -179,8 +193,9 @@ pub fn sample_window_on(
         .inputs(&[&ids, logits, uniforms, &values])
         .output_shapes(&[Shape::from([1, rows]), Shape::from([1, rows])])
         .output_dtypes(&[Dtype::Uint32, Dtype::Uint32])
+        .template_dtype("T", logits.dtype())
         .template_int("V", vocab)
-        .template_int("C", CANDIDATES)
+        .template_int("C", candidates)
         .grid(rows, 1, 1)
         .threadgroup(1, 1, 1)
         .stream(t)
@@ -192,16 +207,23 @@ pub fn sample_window_on(
 /// row of `logits` (`[rows, vocab]`), largest first, and their logits as
 /// fp32: a caller that has to know which tokens a row's filters can keep
 /// checks the leading `top_k` and the ones tied with the last of them.
-pub fn window_candidates_on(logits: &Array, t: StreamOrDevice) -> Result<Option<(Array, Array)>> {
+pub fn window_candidates_on(
+    logits: &Array,
+    top_k: i32,
+    t: StreamOrDevice,
+) -> Result<Option<(Array, Array)>> {
+    let Some(candidates) = candidates_for(top_k) else {
+        return Ok(None);
+    };
     let &[rows, vocab] = logits.shape().as_slice() else {
         return Ok(None);
     };
     let Some(ids) =
-        super::topk::block_candidates(&logits.reshape_on([1, rows, vocab], t)?, CANDIDATES, t)?
+        super::topk::block_candidates(&logits.reshape_on([1, rows, vocab], t)?, candidates, t)?
     else {
         return Ok(None);
     };
-    let ids = ids.reshape_on([rows, CANDIDATES], t)?;
+    let ids = ids.reshape_on([rows, candidates], t)?;
     let values = mlx::ops::indexing::take_along_axis_on(logits, &ids, 1, t)?;
     let values = mlx::ops::cast::astype_on(&values, Dtype::Float32, t)?;
     Ok(Some((ids, values)))
@@ -293,9 +315,11 @@ pub fn reject_window_on(
     let &[nodes, 48] = draws.shape().as_slice() else {
         return Ok(None);
     };
-    if !takes_top_k(filters.top_k)
-        || filters.temperature <= 0.0
-        || logits.dtype() != Dtype::Bfloat16
+    let Some(candidates) = candidates_for(filters.top_k) else {
+        return Ok(None);
+    };
+    if filters.temperature <= 0.0
+        || !matches!(logits.dtype(), Dtype::Bfloat16 | Dtype::Float32)
         || seeds.dtype() != Dtype::Uint32
         || seeds.shape().as_slice() != [rows, 2]
         || draws.dtype() != Dtype::Uint32
@@ -304,7 +328,7 @@ pub fn reject_window_on(
         return Ok(None);
     }
     let Some(ids) =
-        super::topk::block_candidates(&logits.reshape_on([1, rows, vocab], t)?, CANDIDATES, t)?
+        super::topk::block_candidates(&logits.reshape_on([1, rows, vocab], t)?, candidates, t)?
     else {
         return Ok(None);
     };
@@ -332,8 +356,9 @@ pub fn reject_window_on(
         .inputs(&[&ids, logits, seeds, &values, draws])
         .output_shapes(&[Shape::from([1, rows]), Shape::from([1, rows])])
         .output_dtypes(&[Dtype::Uint32, Dtype::Uint32])
+        .template_dtype("T", logits.dtype())
         .template_int("V", vocab)
-        .template_int("C", CANDIDATES)
+        .template_int("C", candidates)
         .template_int("N", nodes)
         .grid(rows, 1, 1)
         .threadgroup(1, 1, 1)
@@ -412,14 +437,15 @@ mod tests {
                 .sample()?
                 .astype(Dtype::Float32)?;
             let spread = Array::try_from((&[1.0 + (round % 5) as f32][..], ()))?;
-            let x = (&x * &spread).astype(Dtype::Bfloat16)?;
+            let dtype = [Dtype::Bfloat16, Dtype::Float32][round as usize % 2];
+            let x = (&x * &spread).astype(dtype)?;
             let u: Vec<f32> = (0..ROWS)
                 .map(|r| ((round * 8 + r as u64) as f32 * 0.618_034) % 1.0)
                 .collect();
             let uniforms = Array::try_from((u.as_slice(), [ROWS]))?;
             let filters = WindowSampling {
                 temperature: 0.7 + 0.1 * (round % 4) as f32,
-                top_k: 20,
+                top_k: [20, 12, 32, 64][round as usize / 2 % 4],
                 top_p: [0.95, 0.8, 1.0][round as usize % 3],
                 min_p: [0.0, 0.05][round as usize % 2],
             };
@@ -443,7 +469,7 @@ mod tests {
                 }
             }
             // The candidates a constrained window reads give the same picks.
-            let (ids, values) = window_candidates_on(&x, ().into())?.unwrap();
+            let (ids, values) = window_candidates_on(&x, filters.top_k, ().into())?.unwrap();
             let (ids, values) = (ids.to_vec::<u32>()?, values.to_vec::<f32>()?);
             let each = ids.len() / ROWS as usize;
             for r in 0..ROWS as usize {
@@ -470,8 +496,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let additive =
-                Array::try_from((additive.as_slice(), [1, V]))?.astype(Dtype::Bfloat16)?;
+            let additive = Array::try_from((additive.as_slice(), [1, V]))?.astype(dtype)?;
             let masked = prepare_target_tokens_with_uniforms_batch(
                 &vec![&sampler; ROWS as usize],
                 &(&x + &additive),
@@ -502,7 +527,7 @@ mod tests {
     #[serial_test::serial(mlx_metal)]
     fn rejection_sampling_keeps_the_target_distribution() -> Result<()> {
         setup();
-        const V: i32 = 4096;
+        const V: i32 = 8192;
         const ROWS: i32 = 16384;
         const K: usize = 20;
         let mut state = 0x1234_5678_u64;
@@ -512,8 +537,9 @@ mod tests {
             let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             x ^ (x >> 31)
         };
-        // One row of logits for every trial: 20 tokens stand out.
-        let mut row = vec![-20.0_f32; V as usize];
+        // One row of logits for every trial: 20 tokens stand out, and no two
+        // of the others, which a wider top-k reaches, are equal.
+        let mut row: Vec<f32> = (0..V).map(|i| -40.0 - 0.001 * i as f32).collect();
         let top: Vec<u32> = (0..K as u32).map(|i| 37 + i * 191).collect();
         let heights = [
             4.0, 3.5, 3.25, 2.5, 2.0, 1.75, 1.0, 0.5, 0.25, 0.0, -0.5, -0.75, -1.0, -1.5, -2.0,
@@ -522,12 +548,6 @@ mod tests {
         for (token, height) in top.iter().zip(heights) {
             row[*token as usize] = height;
         }
-        let filters = WindowSampling {
-            temperature: 1.0,
-            top_k: K as i32,
-            top_p: 1.0,
-            min_p: 0.0,
-        };
         let weights: Vec<f64> = heights.iter().map(|h| f64::from(*h).exp()).collect();
         let total: f64 = weights.iter().sum();
         let p: Vec<f64> = weights.iter().map(|w| w / total).collect();
@@ -548,8 +568,7 @@ mod tests {
         let raw_total: f64 = raw.iter().sum();
         let q: Vec<f64> = raw.iter().map(|w| w / raw_total).collect();
         let logits = Array::try_from((row.as_slice(), [1, V]))?;
-        let logits =
-            mlx::ops::shape::broadcast_to(&logits, &[ROWS, V][..])?.astype(Dtype::Bfloat16)?;
+        let logits = mlx::ops::shape::broadcast_to(&logits, &[ROWS, V][..])?;
         let mut draws = Vec::with_capacity(ROWS as usize * 48);
         let mut seeds = Vec::with_capacity(ROWS as usize * 2);
         let mut first = vec![u32::MAX; ROWS as usize];
@@ -578,29 +597,6 @@ mod tests {
         }
         let draws = Array::try_from((draws.as_slice(), [ROWS, 48]))?;
         let seeds = Array::try_from((seeds.as_slice(), [ROWS, 2]))?;
-        let (tokens, certain) =
-            reject_window_on(&logits, &seeds, filters, &draws, ().into())?.unwrap();
-        let (tokens, certain) = (tokens.to_vec::<u32>()?, certain.to_vec::<u32>()?);
-        assert!(certain.iter().all(|c| *c == 1));
-        // Each count of shown draws alone gives the target's distribution.
-        for shown in 0..5 {
-            let picked: Vec<u32> = tokens
-                .iter()
-                .enumerate()
-                .filter(|(trial, _)| trial % 5 == shown)
-                .map(|(_, token)| *token)
-                .collect();
-            let n = picked.len() as f64;
-            for (token, chance) in top.iter().zip(&p) {
-                let seen = picked.iter().filter(|t| *t == token).count() as f64 / n;
-                let slack = 5.0 * (chance * (1.0 - chance) / n).sqrt() + 1e-3;
-                assert!(
-                    (seen - chance).abs() < slack,
-                    "{shown} draws: token {token} at {seen:.4}, wants {chance:.4}"
-                );
-            }
-            assert!(picked.iter().all(|t| top.contains(t)));
-        }
         // One draw is kept at the overlap of the two distributions.
         let overlap: f64 = candidates
             .iter()
@@ -611,13 +607,49 @@ mod tests {
                     .map_or(0.0, |i| chance.min(p[i]))
             })
             .sum();
-        let single: Vec<usize> = (0..ROWS as usize).filter(|trial| trial % 5 == 1).collect();
-        let kept =
-            single.iter().filter(|&&t| tokens[t] == first[t]).count() as f64 / single.len() as f64;
-        assert!(
-            (kept - overlap).abs() < 0.04,
-            "kept {kept:.3} of single draws, overlap {overlap:.3}"
-        );
+        for (top_k, dtype) in [
+            (K as i32, Dtype::Bfloat16),
+            (K as i32, Dtype::Float32),
+            (MAX_WINDOW_TOP_K, Dtype::Float32),
+        ] {
+            let filters = WindowSampling {
+                temperature: 1.0,
+                top_k,
+                top_p: 1.0,
+                min_p: 0.0,
+            };
+            let (tokens, certain) =
+                reject_window_on(&logits.astype(dtype)?, &seeds, filters, &draws, ().into())?
+                    .unwrap();
+            let (tokens, certain) = (tokens.to_vec::<u32>()?, certain.to_vec::<u32>()?);
+            assert!(certain.iter().all(|c| *c == 1));
+            // Each count of shown draws alone gives the target's distribution.
+            for shown in 0..5 {
+                let picked: Vec<u32> = tokens
+                    .iter()
+                    .enumerate()
+                    .filter(|(trial, _)| trial % 5 == shown)
+                    .map(|(_, token)| *token)
+                    .collect();
+                let n = picked.len() as f64;
+                for (token, chance) in top.iter().zip(&p) {
+                    let seen = picked.iter().filter(|t| *t == token).count() as f64 / n;
+                    let slack = 5.0 * (chance * (1.0 - chance) / n).sqrt() + 1e-3;
+                    assert!(
+                        (seen - chance).abs() < slack,
+                        "{shown} draws: token {token} at {seen:.4}, wants {chance:.4}"
+                    );
+                }
+                assert!(picked.iter().all(|t| top.contains(t)));
+            }
+            let single: Vec<usize> = (0..ROWS as usize).filter(|trial| trial % 5 == 1).collect();
+            let kept = single.iter().filter(|&&t| tokens[t] == first[t]).count() as f64
+                / single.len() as f64;
+            assert!(
+                (kept - overlap).abs() < 0.04,
+                "kept {kept:.3} of single draws, overlap {overlap:.3}"
+            );
+        }
         Ok(())
     }
 }

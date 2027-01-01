@@ -209,7 +209,7 @@ pub fn render_and_encode(
             "tokenizer has no chat_template — cannot serve /v1/chat/completions or /v1/messages"
         ));
     }
-    if tokenizer.uses_qwen4_chat() {
+    if tokenizer.takes_content_parts() {
         return tokenizer.render_and_encode_generation_prompt(messages, chat_template_kwargs);
     }
     let template_messages: Vec<ChatMessage> = messages

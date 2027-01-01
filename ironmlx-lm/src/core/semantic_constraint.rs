@@ -210,6 +210,7 @@ impl PreparedSemantic<'_> {
                     ToolDialect::Gemma => b"<tool_call|>".as_slice(),
                     ToolDialect::Llama => b"}".as_slice(),
                     ToolDialect::Inkling2 => b"<|end_message|>".as_slice(),
+                    ToolDialect::MuseGlimmer => b"</atem:function_calls>".as_slice(),
                 };
                 if !token.contains(marker.last().expect("nonempty marker")) {
                     return false;

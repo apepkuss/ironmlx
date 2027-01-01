@@ -287,7 +287,7 @@ The JSON Schema contract is defined in [Common constraints](#json-schema).
 | `top_p` | number | No | Model sampling default | Finite value in (0,1]. |
 | `seed` | integer | No | Random per request | IronMLX extension: unsigned request seed. Requests that omit it sample independently; the same seed replays the same sample. |
 | `ignore_eos` | boolean | No | `false` | IronMLX extension: continue to the effective output budget despite EOS, for controlled measurements. |
-| `reasoning_effort` | string | No | Native template default; Inkling `medium` | Qwen3.8 low/medium/xhigh; Inkling none/minimal/low/medium/high/xhigh/max; requires matching template. |
+| `reasoning_effort` | string | No | Native template default; Inkling `medium` | Qwen3.8 low/medium/xhigh; Inkling none/minimal/low/medium/high/xhigh/max; Muse Glimmer low/medium/high/xhigh (template default xhigh) plus none; requires matching template. |
 | `chat_template_kwargs` | object | No | — | IronMLX extension: supported template parameters such as enable_thinking. |
 
 When both budget fields are omitted or null, App and CLI multi-model serving use the selected model’s `default_max_output_tokens` (App **MAX OUTPUT TOKENS**), then fall back to 256. Fixed single-model CLI serving falls back to 256. Both supplied fields must be positive integers, even when the preferred field takes precedence. For causal inference the server caps the output budget at the space left after the prompt. It returns 413 if the prompt leaves no room for an output token. These budgets do not change **MAX CONTEXT TOKENS**. Penalties apply only to the current request and do not change model defaults; DiffusionGemma rejects nonzero penalties.
@@ -430,13 +430,13 @@ Tool-call history requires the matching nonempty `tools` array. The client appen
 
 - `tool_choice` accepts `auto`, `none`, `required` or `{"type":"function","function":{"name":"..."}}`.
 - `parallel_tool_calls` defaults to true; false limits the turn to one call. Llama 3.1/3.2 native custom tools always allow only one call and exclude its built-in-tool dialect.
-- Only function tools and supported native Qwen, Gemma/Unified, DiffusionGemma, GLM, Llama, MiniCPM and Inkling 2 templates are accepted. Unknown templates fail before generation.
+- Only function tools and supported native Qwen, Gemma/Unified, DiffusionGemma, GLM, Llama, MiniCPM, Inkling 2 and Muse Glimmer templates are accepted. Unknown templates fail before generation.
 - Legacy `functions` and `function_call` are ignored; use `tools` to request tool calling. Strict tool schemas follow the rules above.
 - Results must refer to preceding unfinished calls; orphaned, duplicate or missing IDs are rejected.
 
 ### Limits
 
-Only function tools and supported native templates are accepted. Legacy functions/function_call are ignored. Qwen3.8 reasoning_effort accepts low/medium/xhigh (native default xhigh); chat_template_kwargs.enable_thinking:false disables thinking and preserve_thinking:false omits historical reasoning_content. Use Responses/Messages for independent reasoning items/blocks.
+Only function tools and supported native templates are accepted. Legacy functions/function_call are ignored. Qwen3.8 reasoning_effort accepts low/medium/xhigh (native default xhigh); chat_template_kwargs.enable_thinking:false disables thinking and preserve_thinking:false omits historical reasoning_content. Inkling 2 and Muse Glimmer always reason briefly before deciding on a tool call; with thinking disabled that text is not returned but counts toward the output budget. Use Responses/Messages for independent reasoning items/blocks.
 
 ## Anthropic Messages
 

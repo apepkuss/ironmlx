@@ -18,6 +18,8 @@ const DENSE_DEFAULT_DRAFT_BITS: i32 = 4;
 const MOE_DEFAULT_DRAFT_BITS: i32 = 4;
 /// Default runtime quantization of the BF16 draft for the Qwen4 affine4 target.
 const QWEN4_DEFAULT_DRAFT_BITS: i32 = 4;
+/// Precision of the published Muse Glimmer draft checkpoint.
+const MUSE_GLIMMER_DRAFT_BITS: i32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DFlash2TargetFamily {
@@ -25,6 +27,9 @@ pub(crate) enum DFlash2TargetFamily {
     Qwen35Dense,
     Qwen38FlashNext,
     Qwen4Affine4,
+    /// Muse Glimmer affine4 with its author's 4-bit draft, which proposes
+    /// blocks of 16.
+    MuseGlimmerAffine4,
     /// Qwen3.6-35B-A3B MoE with an exactly qualified affine recipe. Requests
     /// verify one at a time, or as ragged rows of up to four requests when
     /// the M5 profile enables ragged linear batching (never as tensor groups);
@@ -58,8 +63,12 @@ impl DFlash2TargetFamily {
                         )
                     })
             }
+            ModelArchitecture::MuseGlimmer => {
+                ironmlx_lm::models::muse_glimmer::ensure_dflash2_target(config_raw)?;
+                Ok(Self::MuseGlimmerAffine4)
+            }
             _ => Err(anyhow!(
-                "--dflash2-model-dir supports dense Qwen3.5 targets and qualified Qwen3.6-35B-A3B MoE targets only"
+                "--dflash2-model-dir does not support this target model"
             )),
         }
     }
@@ -71,6 +80,7 @@ impl DFlash2TargetFamily {
             Self::Qwen35Dense => M5ProfileTarget::Qwen35Dense,
             Self::Qwen38FlashNext => M5ProfileTarget::Qwen38FlashNext,
             Self::Qwen4Affine4 => M5ProfileTarget::Qwen4Affine4,
+            Self::MuseGlimmerAffine4 => M5ProfileTarget::MuseGlimmerAffine4,
             Self::Qwen36Moe { .. } => M5ProfileTarget::Qwen36Moe,
         }
     }
@@ -80,20 +90,21 @@ impl DFlash2TargetFamily {
         match (self, profile_active) {
             (Self::Qwen35Dense, true) => ironmlx_core::m5_profile::DFLASH2_TREE_MAX_NODES,
             (Self::Qwen36Moe { .. }, true) => ironmlx_core::m5_profile::MOE_DFLASH2_TREE_MAX_NODES,
-            (Self::Qwen38FlashNext | Self::Qwen4Affine4, _) | (_, false) => 0,
+            (Self::Qwen38FlashNext | Self::Qwen4Affine4 | Self::MuseGlimmerAffine4, _)
+            | (_, false) => 0,
         }
     }
 
     /// Default admission window in milliseconds when the option is omitted,
-    /// for the families that set one. A Qwen4 request that arrives while
-    /// others decode joins between their steps, so the first request of a
+    /// for the families that set one. A Qwen4 or Muse Glimmer request that
+    /// arrives while others decode joins between their steps, so the first request of a
     /// batch does not wait for more before its second token.
     pub(crate) fn default_admission_deadline_ms(self, profile_active: bool) -> Option<u64> {
         match (self, profile_active) {
             (Self::Qwen35Dense, true) => {
                 Some(ironmlx_core::m5_profile::DFLASH2_ADMISSION_DEADLINE_MS)
             }
-            (Self::Qwen4Affine4, _) => Some(0),
+            (Self::Qwen4Affine4 | Self::MuseGlimmerAffine4, _) => Some(0),
             _ => None,
         }
     }
@@ -116,6 +127,13 @@ impl DFlash2TargetFamily {
                     "Qwen4 DFlash2 is qualified with the 4-bit (default) and BF16 drafts only; --dflash2-draft-bits {bits} is not supported (use 4 or 0)"
                 )),
             },
+            Self::MuseGlimmerAffine4 => {
+                anyhow::ensure!(
+                    requested.unwrap_or(MUSE_GLIMMER_DRAFT_BITS) == MUSE_GLIMMER_DRAFT_BITS,
+                    "the Muse Glimmer DFlash2 draft is published in 4-bit only (--dflash2-draft-bits 4)"
+                );
+                Ok(MUSE_GLIMMER_DRAFT_BITS)
+            }
             Self::Qwen38FlashNext => {anyhow::ensure!(requested.unwrap_or(0)==0,"Flash-Next currently requires its BF16 DFlash2 draft (--dflash2-draft-bits 0)");Ok(0)},
             Self::Qwen36Moe { .. } => match requested.unwrap_or(MOE_DEFAULT_DRAFT_BITS) {
                 bits @ (0 | 4) => Ok(bits),
@@ -136,6 +154,12 @@ impl DFlash2TargetFamily {
             anyhow::ensure!(
                 tree_max_nodes.unwrap_or(0) == 0 && !position_keyed_sampling,
                 "Qwen4 DFlash2 requires linear verification without position-keyed sampling"
+            );
+        }
+        if self == Self::MuseGlimmerAffine4 {
+            anyhow::ensure!(
+                tree_max_nodes.unwrap_or(0) == 0 && !position_keyed_sampling,
+                "Muse Glimmer DFlash2 picks its own proposal trees and takes neither --dflash2-tree-max-nodes nor position-keyed sampling"
             );
         }
         if self == Self::Qwen38FlashNext {
@@ -171,6 +195,7 @@ impl DFlash2TargetFamily {
                 Self::Qwen36Moe { bits } => format!("Qwen3.6 MoE affine{bits}"),
                 Self::Qwen38FlashNext => "Qwen3.8 Flash-Next affine4g32".to_owned(),
                 Self::Qwen4Affine4 => "Qwen4 affine4g64".to_owned(),
+                Self::MuseGlimmerAffine4 => "Muse Glimmer affine4g64".to_owned(),
                 Self::Qwen35Dense => unreachable!(),
             };
             let certified = model.dflash2_verify_capabilities().flat_tree_max_nodes;
@@ -195,12 +220,17 @@ impl DFlash2TargetFamily {
         let mut resolution = ironmlx_runtime::core::dflash2::resolve_dflash2_block_size(
             requested,
             checkpoint_block_size,
+            match self {
+                Self::MuseGlimmerAffine4 => 16,
+                _ => ironmlx_runtime::core::dflash2::DEFAULT_DFLASH2_BLOCK_SIZE_CAP,
+            },
         )?;
         if !matches!(self, Self::Qwen35Dense) {
             let target = match self {
                 Self::Qwen36Moe { bits } => format!("Qwen3.6 MoE affine{bits}"),
                 Self::Qwen38FlashNext => "Qwen3.8 Flash-Next affine4g32".to_owned(),
                 Self::Qwen4Affine4 => "Qwen4 affine4g64".to_owned(),
+                Self::MuseGlimmerAffine4 => "Muse Glimmer affine4g64".to_owned(),
                 Self::Qwen35Dense => unreachable!(),
             };
             let capabilities = model.dflash2_verify_capabilities();
@@ -286,6 +316,43 @@ mod tests {
         raw["quantization"]["language_model.lm_head"] =
             serde_json::json!({"bits":6,"group_size":64,"mode":"affine"});
         assert!(DFlash2TargetFamily::detect(ModelArchitecture::Qwen4Moe, &raw).is_err());
+    }
+
+    #[test]
+    fn muse_glimmer_scope_keeps_its_published_draft_and_block() {
+        let mut config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ironmlx-lm/tests/fixtures/muse_glimmer/config.json"
+        ))
+        .unwrap();
+        config["quantization"] = serde_json::json!({"bits": 4, "group_size": 64, "mode": "affine"});
+        for (key, value) in [
+            ("num_attention_heads", 32),
+            ("num_key_value_heads", 2),
+            ("head_dim", 128),
+        ] {
+            config["text_config"][key] = value.into();
+        }
+        let detect = |raw: &serde_json::Value| {
+            DFlash2TargetFamily::detect(ModelArchitecture::MuseGlimmer, raw)
+        };
+        let family = detect(&config).unwrap();
+        assert_eq!(family, DFlash2TargetFamily::MuseGlimmerAffine4);
+        assert_eq!(
+            family.m5_profile_target(),
+            M5ProfileTarget::MuseGlimmerAffine4
+        );
+        assert_eq!(family.resolve_draft_bits(None).unwrap(), 4);
+        assert!(family.resolve_draft_bits(Some(0)).is_err());
+        assert!(family.resolve_draft_bits(Some(8)).is_err());
+        assert!(family.ensure_execution_scope(None, false).is_ok());
+        assert!(family.ensure_execution_scope(Some(8), false).is_err());
+        assert!(family.ensure_execution_scope(None, true).is_err());
+        assert_eq!(family.default_tree_max_nodes(true), 0);
+        for (key, value) in [("bits", 8), ("group_size", 32)] {
+            let mut raw = config.clone();
+            raw["quantization"][key] = value.into();
+            assert!(detect(&raw).is_err(), "{key}={value}");
+        }
     }
 
     #[test]

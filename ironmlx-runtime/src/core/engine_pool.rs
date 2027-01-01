@@ -29,6 +29,7 @@ use ironmlx_core::sampler::Sampler;
 use ironmlx_image::models::QwenImage21Pipeline;
 use ironmlx_lm::core::model::Model;
 use ironmlx_lm::core::speculative_model::MtpSpeculativeModel;
+use ironmlx_lm::models::muse_glimmer::MuseGlimmerModel;
 use ironmlx_lm::models::qwen4_exp::text_model::FlashTextModel;
 use ironmlx_lm::models::qwen4_moe::text_model::Qwen4TextModel;
 use {ironmlx_lm::core::loader::Loader, ironmlx_lm::core::tokenizer::Tokenizer};
@@ -940,6 +941,7 @@ pub enum EngineVariant {
     Glm4MoeLite(AppState<Glm4MoeLiteModel>),
     Llama(AppState<LlamaModel>),
     Inkling2(AppState<ironmlx_lm::models::Inkling2Model>),
+    MuseGlimmer(AppState<MuseGlimmerModel>),
     MiniCpmV46(AppState<MiniCpmV46Model>),
     DiffusionGemma(crate::core::diffusion_execution::DiffusionGemmaRuntime),
     QwenImage(crate::core::qwen_image_execution::QwenImageRuntime),
@@ -4372,6 +4374,7 @@ impl EngineVariant {
             Self::Glm4MoeLite(state) => state.effective_cap_max,
             Self::Llama(state) => state.effective_cap_max,
             Self::Inkling2(state) => state.effective_cap_max,
+            Self::MuseGlimmer(state) => state.effective_cap_max,
             Self::MiniCpmV46(state) => state.effective_cap_max,
             Self::DiffusionGemma(_)
             | Self::QwenImage(_)
@@ -4408,6 +4411,7 @@ impl EngineVariant {
             Self::Glm4MoeLite(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Llama(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::Inkling2(state) => state.request_execution.clear_shared_prompt_lookup().await,
+            Self::MuseGlimmer(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::MiniCpmV46(state) => state.request_execution.clear_shared_prompt_lookup().await,
             Self::DiffusionGemma(_)
             | Self::QwenImage(_)
@@ -4520,6 +4524,9 @@ impl EngineVariant {
             Self::Inkling2(state) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
+            Self::MuseGlimmer(state) => {
+                LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
+            }
             Self::MiniCpmV46(state) => {
                 LoadedEngineHealth::Causal(Box::new(state.health_collector.snapshot()))
             }
@@ -4563,6 +4570,7 @@ impl EngineVariant {
             Self::Glm4MoeLite(state) => state.tokenizer.native_output_dialect(),
             Self::Llama(state) => state.tokenizer.native_output_dialect(),
             Self::Inkling2(state) => state.tokenizer.native_output_dialect(),
+            Self::MuseGlimmer(state) => state.tokenizer.native_output_dialect(),
             Self::MiniCpmV46(state) => state.tokenizer.native_output_dialect(),
             Self::Qwen38FlashNext(state) => state.tokenizer.native_output_dialect(),
             Self::Qwen4Moe(state) => state.tokenizer.native_output_dialect(),
@@ -4592,6 +4600,7 @@ impl EngineVariant {
             Self::Glm4MoeLite(_) => "glm4_moe_lite",
             Self::Llama(_) => "llama",
             Self::Inkling2(_) => "inkling2_loop",
+            Self::MuseGlimmer(_) => "muse_glimmer",
             Self::MiniCpmV46(_) => "minicpmv4_6",
             Self::DiffusionGemma(_) => "diffusion_gemma",
             Self::QwenImage(_) => "qwen_image_2_1",
@@ -4620,6 +4629,7 @@ impl EngineVariant {
             Self::Glm4MoeLite(state) => state.kv_cache_turboquant_bits,
             Self::Llama(state) => state.kv_cache_turboquant_bits,
             Self::Inkling2(state) => state.kv_cache_turboquant_bits,
+            Self::MuseGlimmer(state) => state.kv_cache_turboquant_bits,
             Self::MiniCpmV46(state) => state.kv_cache_turboquant_bits,
             _ => None,
         };
@@ -4638,6 +4648,7 @@ impl EngineVariant {
             Self::Glm4MoeLite(state) => state.model_weight_bytes,
             Self::Llama(state) => state.model_weight_bytes,
             Self::Inkling2(state) => state.model_weight_bytes,
+            Self::MuseGlimmer(state) => state.model_weight_bytes,
             Self::MiniCpmV46(state) => state.model_weight_bytes,
             Self::DiffusionGemma(state) => state.model_weight_bytes,
             Self::QwenImage(state) => state.model_weight_bytes,
@@ -4693,6 +4704,7 @@ impl EngineVariant {
             Self::Glm4MoeLite(state) => causal_pending_requests(state),
             Self::Llama(state) => causal_pending_requests(state),
             Self::Inkling2(state) => causal_pending_requests(state),
+            Self::MuseGlimmer(state) => causal_pending_requests(state),
             Self::MiniCpmV46(state) => causal_pending_requests(state),
             Self::DiffusionGemma(state) => {
                 let stats = state.lane.stats();
@@ -4719,6 +4731,7 @@ impl EngineVariant {
             Self::Glm4MoeLite(state) => state.runtime_usage.snapshot(true),
             Self::Llama(state) => state.runtime_usage.snapshot(true),
             Self::Inkling2(state) => state.runtime_usage.snapshot(true),
+            Self::MuseGlimmer(state) => state.runtime_usage.snapshot(true),
             Self::MiniCpmV46(state) => state.runtime_usage.snapshot(true),
             Self::DiffusionGemma(state) => state.runtime_usage.snapshot(false),
             Self::QwenImage(state) => state.runtime_usage.snapshot(false),
@@ -4772,6 +4785,7 @@ impl EngineVariant {
             Self::Glm4MoeLite(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Llama(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Inkling2(state) => causal(&state.health_collector, &state.runtime_usage),
+            Self::MuseGlimmer(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::MiniCpmV46(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Qwen38FlashNext(state) => causal(&state.health_collector, &state.runtime_usage),
             Self::Qwen4Moe(state) => causal(&state.health_collector, &state.runtime_usage),
@@ -5494,6 +5508,24 @@ async fn load_engine_variant(
             )
             .await?;
             Ok(EngineVariant::Inkling2(state))
+        }
+        ModelArchitecture::MuseGlimmer => {
+            let model_impl = run_load_section(|| MuseGlimmerModel::from_loader(&loader))
+                .context("MuseGlimmerModel::from_loader")?;
+            let state = build_plain_or_prompt_lookup_causal_state(
+                model_impl,
+                tokenizer,
+                model,
+                runtime,
+                static_memory_estimate,
+                paged_prefix_cache,
+                prefix_lru_cache,
+                prompt_lookup,
+                vision_input,
+                tracker,
+            )
+            .await?;
+            Ok(EngineVariant::MuseGlimmer(state))
         }
         ModelArchitecture::MiniCpmV46 => {
             let model_impl =

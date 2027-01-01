@@ -118,6 +118,10 @@ const PREFILL_TILED_SOURCE: &str = r#"
 #else
     auto a = tA.template slice<BK, RS>(st * BK, 0);
 #endif
+#if CHECK
+    // A simdgroup past the last row has nothing to multiply.
+    if (mr >= M) continue;
+#endif
     if (st & 1) op.run(a, tB1, P); else op.run(a, tB0, P);
   }
 #if SWIGLU
