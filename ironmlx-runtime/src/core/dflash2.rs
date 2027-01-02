@@ -1979,6 +1979,8 @@ struct TreeDraft {
     rejecting: bool,
     /// The anchor and every proposal, `[1, rows]`.
     ids: Array,
+    /// The proposals alone.
+    proposals: Array,
     tree_parents: Array,
     /// The row each row of `ids` follows.
     device_parents: Array,
@@ -2007,6 +2009,11 @@ struct TreeWindow {
     confidence: Vec<f32>,
     parents: Vec<i32>,
     ids: Array,
+    /// The drafter's proposals, read where a lookup chain may join them.
+    drafted: Vec<u32>,
+    /// The drafter's rows that stay and the row a lookup chain hangs from,
+    /// where the window holds one behind them.
+    lookup: Option<(usize, usize)>,
     /// What a sampled window's output positions draw, and each row's draw.
     token_draws: Option<TokenDraws>,
     row_uniforms: Vec<f32>,
@@ -2080,6 +2087,12 @@ where
     /// on the device behind the last verify. The draft cache already holds
     /// the context in `pending_context_hidden`.
     chained: Option<ChainedDraft>,
+    /// Where this request's latest tokens occurred before (see
+    /// [`Self::offer_lookup_rows`]).
+    lookup: super::dflash2_lookup::LookupIndex,
+    /// How often the target took a lookup chain's token over the drafter's
+    /// where both went on from one row, lately.
+    lookup_trust: f64,
     /// What a request without a seed draws its trees and their tests from.
     sample_key: Option<u64>,
     experimental_fixed_budget: Option<usize>,
@@ -3062,6 +3075,8 @@ where
                 .with_verify_tile_width(model.dflash2_verify_tile_width()),
                 dspark_policy: None,
                 chained: None,
+                lookup: Default::default(),
+                lookup_trust: 0.5,
                 sample_key: None,
                 path_policy: model
                     .dflash2_path_width_policy()
@@ -3760,6 +3775,8 @@ where
             pending_tree_commit: None,
             verify_capabilities,
             chained: None,
+            lookup: Default::default(),
+            lookup_trust: 0.5,
             sample_key: None,
             path_policy: (model.dflash2_path_width_policy()
                 && p2_options.tree_max_nodes == 0
@@ -6292,6 +6309,7 @@ where
             return Ok(());
         };
         let mut window = self.plan_row_tree(drafted)?;
+        self.offer_lookup_rows(&mut window)?;
         self.open_row_tree(&mut window)?;
         let t = StreamOrDevice::default();
         let verify_started = Instant::now();
@@ -6390,6 +6408,12 @@ where
             let widths = policy.widths(&reach, limit);
             for ((_, window), width) in windows.iter_mut().zip(widths) {
                 window.width = width;
+            }
+        }
+        if let [(index, window)] = windows.as_mut_slice() {
+            if let Err(error) = streams[*index].offer_lookup_rows(window) {
+                results[*index] = Err(error);
+                windows.clear();
             }
         }
         let requests = windows.len();
@@ -6598,6 +6622,7 @@ where
             common,
             rejecting,
             ids,
+            proposals: draft.tokens,
             tree_parents,
             device_parents,
             confidence: draft.confidence,
@@ -6637,6 +6662,11 @@ where
         let confidence = draft.confidence.to_vec::<f32>()?;
         let mut parents = vec![-1_i32];
         parents.extend(draft.tree_parents.to_vec::<i32>()?);
+        let drafted = if self.lookup_rows(draft.rejecting) {
+            draft.proposals.to_vec::<u32>()?
+        } else {
+            Vec::new()
+        };
         self.counters.host_sync_us = self
             .counters
             .host_sync_us
@@ -6663,11 +6693,72 @@ where
             confidence,
             parents,
             ids: draft.ids,
+            drafted,
+            lookup: None,
             token_draws: None,
             row_uniforms: Vec::new(),
             uniforms: None,
             snapshots: Vec::new(),
         })
+    }
+
+    /// Whether this request's windows may hold a lookup chain (see
+    /// [`Self::offer_lookup_rows`]).
+    fn lookup_rows(&self, rejecting: bool) -> bool {
+        self.request.sampler.is_greedy() && !rejecting && self.model.dflash2_lookup_rows()
+    }
+
+    /// Joins to a greedy request's tree the tokens that followed an earlier
+    /// occurrence of its latest ones: a request that repeats text finds there
+    /// what the drafter's window and block do not reach. The chain shares the
+    /// drafter's rows as far as they agree and goes on below the last of
+    /// them, in the rows the tree leaves and in as many of the drafter's
+    /// least likely ones as this request's chains have earned: where both
+    /// went on from one row, how often the target took the chain's token.
+    /// The target verifies every row, so the output does not change.
+    fn offer_lookup_rows(&mut self, window: &mut TreeWindow) -> Result<()> {
+        let most = self.row_tree_nodes().min(window.remaining);
+        let width = window.width;
+        if !self.lookup_rows(window.rejecting)
+            || window.started.is_some()
+            || window.drafted.len() < width
+            || most < width
+        {
+            return Ok(());
+        }
+        let Some(chain) = self.lookup.chain(&self.history, most) else {
+            return Ok(());
+        };
+        let Some(super::dflash2_lookup::Joined {
+            keep,
+            from,
+            shared,
+            take,
+        }) = super::dflash2_lookup::join(
+            &window.parents,
+            &window.drafted,
+            width,
+            &chain,
+            most,
+            self.lookup_trust,
+        )
+        else {
+            return Ok(());
+        };
+        let t = StreamOrDevice::default();
+        let kept = mlx::ops::indexing::slice_on(&window.ids, [0, 0], [1, keep as i32 + 1], t)?;
+        let tokens: Array = (&chain[shared..shared + take], &[1, take as i32][..]).try_into()?;
+        window.ids = mlx::ops::shape::concatenate_on(&[&kept, &tokens], 1, t)?;
+        window.parents.truncate(keep + 1);
+        window.parents.push(from as i32);
+        window
+            .parents
+            .extend((keep + 1..keep + take).map(|row| row as i32));
+        window.confidence.truncate(keep);
+        window.confidence.resize(keep + take, 0.0);
+        window.width = keep + take;
+        window.lookup = Some((keep, from));
+        Ok(())
     }
 
     /// Settles the window's rows and readies the caches for its verify.
@@ -6904,6 +6995,7 @@ where
             width,
             confidence,
             parents,
+            lookup,
             token_draws,
             row_uniforms,
             uniforms,
@@ -7168,21 +7260,33 @@ where
                 "committed": committed,
                 "window_us": window_us,
                 "shared": shared,
+                "lookup": lookup.map(|(kept, from)| [kept, from]),
             })
         });
         self.record_budget_window(width, window_us, DFlash2WindowRole::Exploit);
         // The first window also drafts over the prompt's context.
         // A shared pass's time is not that of this request's rows.
         let steady = self.counters.windows > 1 && !shared;
+        // The drafter's rows alone tell of its path probabilities.
+        let drafted = lookup.map_or(width, |(kept, _)| kept);
         if let Some(policy) = self.path_policy.as_mut() {
             policy.observe_tree(
-                &confidence[..width],
-                &parents[1..],
+                &confidence[..drafted],
+                &parents[1..=drafted],
+                drafted,
                 width,
                 &path,
                 window_us,
                 steady,
             );
+        }
+        if let Some((kept, from)) = lookup {
+            // The path reached the row the chain hangs from: what it took
+            // there, the chain's token or another.
+            if let Some(at) = path.iter().position(|&row| row as usize == from) {
+                let took = path.get(at + 1).is_some_and(|&row| row as usize > kept);
+                self.lookup_trust += 0.25 * (f64::from(u8::from(took)) - self.lookup_trust);
+            }
         }
         Ok(())
     }

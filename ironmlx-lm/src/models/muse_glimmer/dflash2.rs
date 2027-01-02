@@ -439,6 +439,10 @@ impl DFlash2Target for MuseGlimmerModel {
         self.embed(ids, t)
     }
 
+    fn dflash2_lookup_rows(&self) -> bool {
+        self.tensor_windows()
+    }
+
     fn dflash2_window_top_k(&self) -> i32 {
         // The checkpoint's own generation config samples with a top-k of 64.
         chain::MAX_WINDOW_TOP_K

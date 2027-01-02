@@ -715,17 +715,20 @@ impl PathWidthPolicy {
     ) {
         let parents: Vec<i32> = (0..confidence.len() as i32).collect();
         let path: Vec<i32> = (0..=accepted.min(width) as i32).collect();
-        self.observe_tree(confidence, &parents, width, &path, window_us, steady);
+        self.observe_tree(confidence, &parents, width, width, &path, window_us, steady);
     }
 
     /// A window that verified the first `width` proposals and kept the rows
     /// `path`, the anchor first. `steady` is false when it also paid a
     /// one-time cost (the context after a prefill).
+    /// `width` proposals of the drafter's, of `verified` in the window.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_tree(
         &mut self,
         confidence: &[f32],
         parents: &[i32],
         width: usize,
+        verified: usize,
         path: &[i32],
         window_us: u64,
         steady: bool,
@@ -745,7 +748,7 @@ impl PathWidthPolicy {
         if !steady {
             return;
         }
-        let w = width as f64;
+        let w = verified as f64;
         let mut sample = window_us as f64;
         let sums = match &mut self.line {
             Some(sums) => sums,
@@ -3628,7 +3631,7 @@ mod tests {
         // Only proposals after a kept row were tried.
         let mut policy = PathWidthPolicy::default();
         let before = policy.accept;
-        policy.observe_tree(&sure, &parents, 4, &[0, 2, 4], 10_000, true);
+        policy.observe_tree(&sure, &parents, 4, 4, &[0, 2, 4], 10_000, true);
         let tried = |kind: usize, p: f32| {
             let bin = PathWidthPolicy::bin(p.ln());
             let (a, b) = (policy.accept[kind][bin], before[kind][bin]);

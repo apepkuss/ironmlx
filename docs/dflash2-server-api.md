@@ -166,6 +166,13 @@ the model's own default of 64, runs in these passes too; a request with another
 `top_k` is verified on its own. Elsewhere, and with `--m5-dflash2-profile off`,
 short linear windows are verified one request at a time.
 
+A greedy request that runs alone also has verified, beside the drafter's
+proposals, the tokens that followed an earlier occurrence of its latest ones.
+Text a request repeats from its prompt or its own output, such as code it
+copies or edits, is then accepted up to a whole window at a time: on an M5 Max,
+copying code from a 6,000-token prompt decodes about 40% faster. The output is
+the same with and without it.
+
 With the M5 profile active, prompt processing also multiplies the MLP weights by
 activations rounded to 8 bits, with one scale per token and 64 inputs. On an M5
 Max this shortens the time to the first token by 14–22% for prompts of 2,800 to
