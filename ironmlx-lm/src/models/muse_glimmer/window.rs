@@ -15,6 +15,10 @@ const KV_HEADS: i32 = 2;
 const DIM: i32 = 128;
 /// Parts of a row's keys that are summed apart. A row's bits follow from it.
 const CLASSES: i32 = 32;
+/// Classes of a layer whose window holds at most 33 runs: each takes up to
+/// five of them in turn, and the partial sums a row writes and reads again
+/// are a quarter of what a class a run would make them.
+const WINDOW_CLASSES: i32 = 8;
 
 /// Whether the window kernels take the attention layout of `config`.
 pub(super) fn supports(config: &super::config::TextConfig) -> bool {
@@ -254,8 +258,9 @@ pub(super) fn attend_on(
     // The runs of 64 keys any row may read, from the first a window of the
     // shallowest row reaches to the one the deepest row ends in: only their
     // classes are run, at most every class.
+    let classes = if window > 0 { WINDOW_CLASSES } else { CLASSES };
     let low = held.max(if window > 0 { base + 1 - window } else { 0 }) / 64;
-    let live = ((base + rows + 63) / 64 - low).clamp(1, CLASSES);
+    let live = ((base + rows + 63) / 64 - low).clamp(1, classes);
     let params = ints(&[
         rows,
         base,
@@ -308,7 +313,7 @@ pub(super) fn attend_on(
     ])
     .output_dtypes(&[Dtype::Float32; 2])
     .template_int("STRIDE", STRIDE)
-    .template_int("CLASSES", CLASSES)
+    .template_int("CLASSES", classes)
     .template_int("ROWS", each)
     .grid(128 * live, (rows + each - 1) / each, KV_HEADS)
     .threadgroup(128, 1, 1)
@@ -325,10 +330,10 @@ pub(super) fn attend_on(
         include_str!("window_join.metal"),
     )?
     .dispatch_builder()
-    .inputs(&[&partials, &sums, &gate, &ints(&[low % CLASSES, live])?])
+    .inputs(&[&partials, &sums, &gate, &ints(&[low % classes, live])?])
     .output_shapes(&[Shape::from([1, rows, HEADS * DIM])])
     .output_dtypes(&[Dtype::Bfloat16])
-    .template_int("CLASSES", CLASSES)
+    .template_int("CLASSES", classes)
     .grid(DIM, rows * HEADS, 1)
     .threadgroup(DIM, 1, 1)
     .stream(t)
