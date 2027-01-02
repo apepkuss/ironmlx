@@ -301,11 +301,14 @@ impl Linear {
             return Ok(None);
         };
         let (in_features, out_features) = (self.in_features(), self.out_features());
+        let slices = self.window_slices;
         *self = Self::shared_placeholder(super::shared_weight_layout::whole(
             &store,
             in_features,
             out_features,
         ))?;
+        // The projection's own split stays with it in the shared layout.
+        self.window_slices = slices;
         Ok(Some(store))
     }
 
@@ -330,12 +333,14 @@ impl Linear {
         start: usize,
     ) -> Result<()> {
         let (in_features, len) = (self.in_features(), self.out_features());
+        let slices = self.window_slices;
         *self = Self::shared_placeholder(super::shared_weight_layout::rows(
             store,
             i32::try_from(start)?,
             i32::try_from(len)?,
             in_features,
         ))?;
+        self.window_slices = slices;
         Ok(())
     }
     /// Fuse output rows from matching quantized projections without retaining

@@ -405,6 +405,49 @@ mod tests {
             .collect())
     }
 
+    /// A projection keeps its own split of a window's product in the shared
+    /// layout: the bits its tiles give with that split, not with the
+    /// kernel's own.
+    #[test]
+    #[serial(mlx_metal)]
+    fn a_shared_projection_keeps_its_window_split() -> Result<()> {
+        if let Ok(root) = std::env::var("MLX_DIR") {
+            mlx::metal::set_metallib_path(&format!("{root}/lib/mlx.metallib"))?;
+        }
+        if !crate::nn::m5_affine4::tensor_unit_available() {
+            return Ok(());
+        }
+        let t = mlx::StreamOrDevice::default();
+        // More than 4096 outputs: the kernel would split the inputs in two.
+        let (n, k) = (4128, 4096);
+        let q = quantized(n, k, 20270103)?;
+        let make =
+            || Linear::new_quant(q[0].clone(), q[1].clone(), Some(q[2].clone()), None, 64, 4);
+        let own = make();
+        let tiles = crate::nn::m5_window::WindowTiles::prepare(
+            &own.quantized_parts().expect("quantized"),
+            t,
+        )?
+        .expect("window tiles");
+        let mut shared = make().with_window_slices(8);
+        shared.share_whole()?.expect("eligible affine4 projection");
+        let key = mlx::random::key(7)?;
+        let x = mlx::random::normal()
+            .shape(&[1, 16, k][..])
+            .key(&key)
+            .sample()?
+            .astype(Dtype::Bfloat16)?;
+        let _window = crate::nn::product_stable_qmm::window_scope();
+        let _shared = crate::nn::product_stable_qmm::shared_scope();
+        let split = |slices: i32| -> Result<Vec<u32>> {
+            bits(&crate::nn::m5_window::project_sliced_on(&x, &tiles, slices, t)?.expect("rows"))
+        };
+        let expected = split(8)?;
+        assert!(expected != split(0)?, "the split moves no bit");
+        assert!(bits(&shared.forward_on(&x, t)?)? == expected);
+        Ok(())
+    }
+
     /// Shared layout must reproduce the baseline Linear bit-for-bit across
     /// prefill/decode alternation (both conversion directions), for the whole
     /// projection and for row views, with and without the M5 scope.
