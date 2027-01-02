@@ -14,6 +14,9 @@ pub struct Linear {
     /// The output is cast to the activation's dtype where the quantization
     /// parameters are wider than it (MLX computes in the wider of the two).
     activation_dtype: bool,
+    /// SIMD groups that share a tile's inputs in a verification window's
+    /// product; 0 takes the kernel's own choice.
+    window_slices: i32,
 }
 #[derive(Default)]
 struct PreparedLayouts {
@@ -27,6 +30,7 @@ impl Linear {
             layouts: Default::default(),
             shared: None,
             activation_dtype: false,
+            window_slices: 0,
             inner: ironmlx_core::nn::Linear::from_loader(loader, prefix)?,
         })
     }
@@ -35,6 +39,7 @@ impl Linear {
             layouts: Default::default(),
             shared: None,
             activation_dtype: false,
+            window_slices: 0,
             inner: ironmlx_core::nn::Linear::new_fp(weight, bias),
         }
     }
@@ -53,6 +58,7 @@ impl Linear {
             layouts: Default::default(),
             shared: None,
             activation_dtype: false,
+            window_slices: 0,
         }
     }
     pub fn new_quant_with_mode(
@@ -71,6 +77,7 @@ impl Linear {
             layouts: Default::default(),
             shared: None,
             activation_dtype: false,
+            window_slices: 0,
         }
     }
     /// MLX-VLM singleton quantized projection morphology for Flash gates.
@@ -247,6 +254,7 @@ impl Linear {
             layouts: Default::default(),
             shared: Some(Box::new(shared)),
             activation_dtype: false,
+            window_slices: 0,
         })
     }
 
@@ -449,6 +457,7 @@ impl Linear {
                 parts.mode,
             );
             projection.activation_dtype = self.activation_dtype;
+            projection.window_slices = self.window_slices;
             projections.push(projection);
         }
         // `split_at_on` produces lazy row views on the loading thread's MLX
@@ -526,6 +535,14 @@ impl Linear {
 
     /// Keep every output in its activation's dtype: for a projection whose
     /// quantization parameters are FP32 under BF16 activations.
+    /// Splits each tile's inputs over `slices` SIMD groups in a verification
+    /// window's product: a projection of many more inputs than outputs is
+    /// otherwise held back by the length of each group's run.
+    pub(crate) fn with_window_slices(mut self, slices: i32) -> Self {
+        self.window_slices = slices;
+        self
+    }
+
     pub(crate) fn in_activation_dtype(mut self) -> Self {
         self.activation_dtype = true;
         self
@@ -544,13 +561,20 @@ impl Linear {
     fn forward_routed_on(&self, x: &Array, target: StreamOrDevice) -> Result<Array> {
         if super::product_stable_qmm::window_armed() {
             if let Some(tiles) = self.window_tiles() {
-                if let Some(y) = crate::nn::m5_window::project_on(x, tiles, target)? {
+                if let Some(y) =
+                    crate::nn::m5_window::project_sliced_on(x, tiles, self.window_slices, target)?
+                {
                     return Ok(y);
                 }
             }
             if let Some(shared) = &self.shared {
                 if let Some(tiles) = shared.window_tiles(target)? {
-                    if let Some(y) = crate::nn::m5_window::project_on(x, &tiles, target)? {
+                    if let Some(y) = crate::nn::m5_window::project_sliced_on(
+                        x,
+                        &tiles,
+                        self.window_slices,
+                        target,
+                    )? {
                         return Ok(y);
                     }
                 }

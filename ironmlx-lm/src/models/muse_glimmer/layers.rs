@@ -33,6 +33,11 @@ impl CenteredNorm {
         Ok(Self { scale, eps })
     }
 
+    /// The scale and the epsilon.
+    fn pair(&self) -> (&Array, f32) {
+        (&self.scale, self.eps)
+    }
+
     /// The fp32 norm of `x`.
     fn forward(&self, x: &Array, t: StreamOrDevice) -> Result<Array> {
         let x = x.astype_on(Dtype::Float32, t)?;
@@ -435,8 +440,10 @@ impl DecoderLayer {
             mlp: Mlp {
                 gate: Linear::from_loader(loader, &format!("{p}.mlp.gate_proj"))?,
                 up: Linear::from_loader(loader, &format!("{p}.mlp.up_proj"))?,
+                // Three times as many inputs as outputs: see `with_window_slices`.
                 down: Linear::from_loader(loader, &format!("{p}.mlp.down_proj"))
-                    .context("Muse Glimmer MLP")?,
+                    .context("Muse Glimmer MLP")?
+                    .with_window_slices(8),
                 swiglu: build_swiglu(),
             },
             input_norm: norm("input_layernorm", c.rms_norm_eps)?,
@@ -462,19 +469,59 @@ impl DecoderLayer {
         ]
     }
 
-    /// [`Self::forward`] for the rows of speculative windows.
+    /// [`Self::forward`] for the rows of speculative windows. `normalized` is
+    /// the layer's input norm where the layer before wrote it, and with
+    /// `next` the result comes with that layer's.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_window(
         &self,
         x: &Array,
+        normalized: Option<&Array>,
+        next: Option<&Self>,
         layer: usize,
         lanes: &mut [WindowLane<'_>],
         tensor: bool,
         t: StreamOrDevice,
-    ) -> Result<Array> {
-        self.around(x, t, |input| {
-            self.attention
-                .forward_window(input, layer, lanes, tensor, t)
-        })
+    ) -> Result<(Array, Option<Array>)> {
+        let fused = tensor && x.dtype() == Dtype::Float32 && self.dtype == Dtype::Bfloat16;
+        if !fused {
+            let x = self.around(x, t, |input| {
+                self.attention
+                    .forward_window(input, layer, lanes, tensor, t)
+            })?;
+            return Ok((x, None));
+        }
+        let input = match normalized {
+            Some(input) => input.clone(),
+            None => self.input_norm.forward(x, t)?.astype_on(self.dtype, t)?,
+        };
+        let attended = self
+            .attention
+            .forward_window(&input, layer, lanes, tensor, t)?;
+        let (x, input) = window::norms_on(
+            x,
+            &attended,
+            self.post_attention_norm.pair(),
+            self.pre_mlp_norm.pair(),
+            t,
+        )?;
+        let mixed = self.mlp.forward(&input, t)?;
+        match next {
+            Some(next) => {
+                let (x, input) = window::norms_on(
+                    &x,
+                    &mixed,
+                    self.post_mlp_norm.pair(),
+                    next.input_norm.pair(),
+                    t,
+                )?;
+                Ok((x, Some(input)))
+            }
+            None => Ok((
+                x.try_add_on(&self.post_mlp_norm.forward(&mixed, t)?, t)?,
+                None,
+            )),
+        }
     }
 
     /// `x` and the result are the fp32 residual stream. The norms run in

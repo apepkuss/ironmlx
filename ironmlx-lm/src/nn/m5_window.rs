@@ -157,6 +157,28 @@ pub(crate) fn project_on(
     project_first_on(x, tiles, tiles.outputs, t)
 }
 
+/// [`project_on`] with each tile's inputs split over `slices` SIMD groups,
+/// or the kernel's own choice for 0. The partial sums of more groups add in
+/// another order: a projection keeps one count wherever it runs.
+pub(crate) fn project_sliced_on(
+    x: &Array,
+    tiles: &WindowTiles,
+    slices: i32,
+    t: StreamOrDevice,
+) -> Result<Option<Array>> {
+    if slices == 0 {
+        return project_on(x, tiles, t);
+    }
+    project_rows_on(
+        x,
+        tiles,
+        tiles.outputs,
+        slices.min(tiles.inputs / 64),
+        true,
+        t,
+    )
+}
+
 /// [`project_on`] for the first `outputs` outputs alone, with their bits.
 pub(crate) fn project_first_on(
     x: &Array,

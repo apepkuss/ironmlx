@@ -157,8 +157,17 @@ impl MuseGlimmerModel {
         let _plain = (!tensor).then(crate::nn::rs4_qmm::scope);
         let mut taps = Taps::new(captures, self.cache_dtype(), t);
         let mut x = self.enter(&self.embed(ids, t)?, t)?;
+        let mut normalized = None;
         for (index, layer) in self.layers.iter().enumerate() {
-            x = layer.forward_window(&x, index, lanes, tensor, t)?;
+            (x, normalized) = layer.forward_window(
+                &x,
+                normalized.as_ref(),
+                self.layers.get(index + 1),
+                index,
+                lanes,
+                tensor,
+                t,
+            )?;
             taps.take(index, &x)?;
         }
         Ok(DFlash2TargetOutput {

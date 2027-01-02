@@ -115,6 +115,51 @@ fn ints(values: &[i32]) -> Result<Array> {
     Ok((values, &[values.len() as i32][..]).try_into()?)
 }
 
+/// `x + post(y)` in the fp32 stream and its `next` norm in BF16, for rows
+/// `x` `[.., hidden]` and a sublayer's output `y`: each norm is a scale and
+/// its epsilon. One dispatch for two norms, the sum and the casts between.
+pub(super) fn norms_on(
+    x: &Array,
+    y: &Array,
+    post: (&Array, f32),
+    next: (&Array, f32),
+    t: StreamOrDevice,
+) -> Result<(Array, Array)> {
+    static SLOT: OnceLock<MetalKernel> = OnceLock::new();
+    let hidden = *x.shape().as_slice().last().unwrap_or(&0);
+    ensure!(
+        x.shape() == y.shape()
+            && x.dtype() == Dtype::Float32
+            && y.dtype() == Dtype::Bfloat16
+            && [post.0, next.0]
+                .iter()
+                .all(|w| w.shape().as_slice() == [hidden] && w.dtype() == Dtype::Float32),
+        "Muse Glimmer window norm layout"
+    );
+    let rows = x.shape().as_slice().iter().product::<i32>() / hidden;
+    let params = ints(&[hidden, post.1.to_bits() as i32, next.1.to_bits() as i32])?;
+    let x = mlx::ops::shape::contiguous_on(x, false, t)?;
+    let y = mlx::ops::shape::contiguous_on(y, false, t)?;
+    let mut out = built(
+        &SLOT,
+        "ironmlx_muse_glimmer_window_norms",
+        &["x", "y", "w_post", "w_next", "params"],
+        &["stream", "normalized"],
+        "",
+        include_str!("window_norms.metal"),
+    )?
+    .dispatch_builder()
+    .inputs(&[&x, &y, post.0, next.0, &params])
+    .output_shapes(&[x.shape(), x.shape()])
+    .output_dtypes(&[Dtype::Float32, Dtype::Bfloat16])
+    .grid(1024 * rows, 1, 1)
+    .threadgroup(1024, 1, 1)
+    .stream(t)
+    .dispatch()?;
+    let normalized = out.take_at(1)?;
+    Ok((out.take_at(0)?, normalized))
+}
+
 /// Rows the query buffer holds: whole tiles of the widest product.
 fn padded(rows: i32) -> i32 {
     (rows + 3) / 4 * 4
@@ -302,6 +347,56 @@ mod tests {
         let values = a.astype(Dtype::Float32)?.to_vec::<f32>()?;
         ensure!(values.iter().all(|v| v.is_finite()), "value is not finite");
         Ok(values)
+    }
+
+    /// The fused norms are MLX's norm, sum and norm bit for bit, over rows of
+    /// very different sizes and whichever rows share the pass.
+    #[test]
+    #[serial(mlx_metal)]
+    fn fused_norms_are_the_separate_ones() -> Result<()> {
+        let t = StreamOrDevice::default();
+        let (rows, hidden) = (16, 6656);
+        let number = |v: f32| -> Result<Array> { Ok((&[v][..], &[1][..]).try_into()?) };
+        let sizes = &normal(&[1, rows, 1], 5)?.astype(Dtype::Float32)? * &number(30.0)?;
+        let x = &normal(&[1, rows, hidden], 1)?.astype(Dtype::Float32)? * &sizes;
+        let y = (&normal(&[1, rows, hidden], 2)?.astype(Dtype::Float32)? * &sizes)
+            .astype(Dtype::Bfloat16)?;
+        let scale = |seed: u64| -> Result<Array> {
+            Ok(
+                &(&normal(&[hidden], seed)?.astype(Dtype::Float32)? * &number(0.1)?)
+                    + &number(1.0)?,
+            )
+        };
+        let (post, next) = (scale(3)?, scale(4)?);
+        let (post_eps, next_eps) = (1e-6, 1e-5);
+        let normed = mlx::fast::rms_norm_on(&y.astype(Dtype::Float32)?, Some(&post), post_eps, t)?;
+        let stream = x.try_add_on(&normed, t)?;
+        let normalized =
+            mlx::fast::rms_norm_on(&stream, Some(&next), next_eps, t)?.astype(Dtype::Bfloat16)?;
+        let (got_stream, got_normalized) =
+            norms_on(&x, &y, (&post, post_eps), (&next, next_eps), t)?;
+        let same = |a: &Array, b: &Array| -> Result<bool> {
+            let (a, b) = (values_of(a)?, values_of(b)?);
+            Ok(a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()))
+        };
+        assert!(same(&got_stream, &stream)?, "the stream's bits");
+        assert!(same(&got_normalized, &normalized)?, "the next norm's bits");
+        for part in [1, 5] {
+            let first =
+                |a: &Array| indexing::slice_on(a, &[0, 0, 0][..], &[1, part, hidden][..], t);
+            let (s, n) = norms_on(
+                &first(&x)?,
+                &first(&y)?,
+                (&post, post_eps),
+                (&next, next_eps),
+                t,
+            )?;
+            assert!(
+                same(&s, &first(&got_stream)?)? && same(&n, &first(&got_normalized)?)?,
+                "{part} rows"
+            );
+        }
+        Ok(())
     }
 
     #[test]
