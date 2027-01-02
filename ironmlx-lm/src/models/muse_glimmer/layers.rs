@@ -300,10 +300,17 @@ impl Attention {
         tensor: bool,
         t: StreamOrDevice,
     ) -> Result<Array> {
-        let q = self.q.forward_on(x, t)?;
-        let k = self.k.forward_on(x, t)?;
-        let v = self.v.forward_on(x, t)?;
-        let gate = self.gate.forward_on(x, t)?;
+        // The four read the same rows: one pass on the tensor units.
+        let inputs = [&self.q, &self.k, &self.v, &self.gate];
+        let [q, k, v, gate]: [Array; 4] = match Linear::window_project_many_on(&inputs, x, t)? {
+            Some(outputs) => outputs,
+            None => inputs
+                .iter()
+                .map(|projection| projection.forward_on(x, t))
+                .collect::<Result<Vec<_>>>()?,
+        }
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Muse Glimmer attention projections"))?;
         let mut first = 0;
         let mut outputs = Vec::with_capacity(lanes.len());
         for lane in lanes.iter_mut() {
@@ -402,8 +409,11 @@ impl Mlp {
                 return Ok(y);
             }
         }
-        let gate = self.gate.forward_on(x, t)?;
-        let up = self.up.forward_on(x, t)?;
+        // A window's rows take both in one pass on the tensor units.
+        let (gate, up) = match Linear::window_project_many_on(&[&self.gate, &self.up], x, t)? {
+            Some(both) => (both[0].clone(), both[1].clone()),
+            None => (self.gate.forward_on(x, t)?, self.up.forward_on(x, t)?),
+        };
         self.down
             .forward_on(&invoke_swiglu(&self.swiglu, &gate, &up)?, t)
     }

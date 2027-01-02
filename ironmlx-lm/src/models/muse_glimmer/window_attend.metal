@@ -8,7 +8,10 @@
 // range, so no running maximum is needed.
 constexpr int D = 128, EACH = 16, B = 16, DIMS = 32, M = ROWS * EACH;
 const int lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const int cls = threadgroup_position_in_grid.x, kv = threadgroup_position_in_grid.z;
+// Threadgroup `slot` takes the class of run params[8] + slot: the classes that
+// hold a run of this window come first, and only params[9] of them are run.
+const int slot = threadgroup_position_in_grid.x, live = params[9];
+const int cls = (params[8] + slot) % CLASSES, kv = threadgroup_position_in_grid.z;
 const int rows = params[0], base = params[1], held = params[2], runs = params[3], own = params[4];
 const int window = params[5], padded = params[6];
 const float scale = as_type<float>(params[7]);
@@ -98,9 +101,9 @@ for (ushort i = 0; i < acc.get_capacity(); ++i)
     const auto to = acc.get_multidimensional_index(i);
     const int r = to[1] / EACH, h = kv * EACH + to[1] % EACH;
     if (r < count)
-      partials[(((first + r) * 32 + h) * CLASSES + cls) * D + sg * DIMS + to[0]] = acc[i];
+      partials[(((first + r) * 32 + h) * live + slot) * D + sg * DIMS + to[0]] = acc[i];
   }
 if (sg == 0)
   for (int l = lane, n = 0; l < M; l += 32, ++n)
     if (l / EACH < count)
-      sums[((first + l / EACH) * 32 + kv * EACH + l % EACH) * CLASSES + cls] = total[n];
+      sums[((first + l / EACH) * 32 + kv * EACH + l % EACH) * live + slot] = total[n];

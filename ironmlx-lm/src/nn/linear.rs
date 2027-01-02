@@ -149,6 +149,37 @@ impl Linear {
         self.layouts.get()?.window.get()
     }
 
+    /// A verification window's rows `x` through each of `projections` in one
+    /// pass, with the bits of each one's own. `None` outside a window or
+    /// where they cannot share a pass.
+    pub(crate) fn window_project_many_on(
+        projections: &[&Self],
+        x: &Array,
+        target: impl Into<StreamOrDevice>,
+    ) -> Result<Option<Vec<Array>>> {
+        let target = target.into();
+        if !super::product_stable_qmm::window_armed()
+            || projections
+                .iter()
+                .any(|p| p.activation_dtype || p.window_slices != 0)
+        {
+            return Ok(None);
+        }
+        let mut tiles = Vec::with_capacity(projections.len());
+        for projection in projections {
+            let own = match (projection.window_tiles(), &projection.shared) {
+                (Some(tiles), _) => Some(tiles.clone()),
+                (None, Some(shared)) => shared.window_tiles(target)?,
+                (None, None) => None,
+            };
+            let Some(own) = own else {
+                return Ok(None);
+            };
+            tiles.push(own);
+        }
+        crate::nn::m5_window::project_many_on(x, &tiles.iter().collect::<Vec<_>>(), target)
+    }
+
     /// The arrays of the checkpoint layout this layer was built with
     /// (empty for a layer routed through the shared weight store). Layouts
     /// prepared later for a device (M5 affine4) are not included.

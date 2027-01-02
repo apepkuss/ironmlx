@@ -251,6 +251,11 @@ pub(super) fn attend_on(
     // through them there are to copy.
     let runs = if base % 64 + rows > 64 { 2 } else { 1 };
     let own = if tree.chain { 1 } else { rows };
+    // The runs of 64 keys any row may read, from the first a window of the
+    // shallowest row reaches to the one the deepest row ends in: only their
+    // classes are run, at most every class.
+    let low = held.max(if window > 0 { base + 1 - window } else { 0 }) / 64;
+    let live = ((base + rows + 63) / 64 - low).clamp(1, CLASSES);
     let params = ints(&[
         rows,
         base,
@@ -260,6 +265,8 @@ pub(super) fn attend_on(
         window,
         padded(rows),
         scale.to_bits() as i32,
+        low,
+        live,
     ])?;
     let copies = own * runs + 1;
     let mut copied = built(
@@ -296,14 +303,14 @@ pub(super) fn attend_on(
     .dispatch_builder()
     .inputs(&[queries, keys, values, &own_k, &own_v, &tree.paths, &params])
     .output_shapes(&[
-        Shape::from([rows, HEADS, CLASSES, DIM]),
-        Shape::from([rows, HEADS, CLASSES]),
+        Shape::from([rows, HEADS, live, DIM]),
+        Shape::from([rows, HEADS, live]),
     ])
     .output_dtypes(&[Dtype::Float32; 2])
     .template_int("STRIDE", STRIDE)
     .template_int("CLASSES", CLASSES)
     .template_int("ROWS", each)
-    .grid(128 * CLASSES, (rows + each - 1) / each, KV_HEADS)
+    .grid(128 * live, (rows + each - 1) / each, KV_HEADS)
     .threadgroup(128, 1, 1)
     .stream(t)
     .dispatch()?;
@@ -312,13 +319,13 @@ pub(super) fn attend_on(
     let mut out = built(
         &JOIN,
         "ironmlx_muse_glimmer_window_join",
-        &["partials", "sums", "gate"],
+        &["partials", "sums", "gate", "span"],
         &["out"],
         "",
         include_str!("window_join.metal"),
     )?
     .dispatch_builder()
-    .inputs(&[&partials, &sums, &gate])
+    .inputs(&[&partials, &sums, &gate, &ints(&[low % CLASSES, live])?])
     .output_shapes(&[Shape::from([1, rows, HEADS * DIM])])
     .output_dtypes(&[Dtype::Bfloat16])
     .template_int("CLASSES", CLASSES)
