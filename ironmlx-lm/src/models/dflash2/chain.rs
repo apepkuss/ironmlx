@@ -299,13 +299,15 @@ pub struct Draw {
 /// fourth array of the proposal tree, of `nodes` rows): each row tests the
 /// draws of its own in the order drawn, by recursive rejection sampling, so
 /// its token is a draw from the same filtered distribution and more often one
-/// the draft proposed. Rows from `nodes` on have no draws. `seeds` is
-/// `[rows, 2]`.
+/// the draft proposed. Only the first `drawn` rows test draws, and none from
+/// `nodes` on: the others, as those a caller put behind the draft's, take a
+/// plain draw each. `seeds` is `[rows, 2]`.
 pub fn reject_window_on(
     logits: &Array,
     seeds: &Array,
     filters: WindowSampling,
     draws: &Array,
+    drawn: i32,
     t: StreamOrDevice,
 ) -> Result<Option<(Array, Array)>> {
     static SLOT: OnceLock<MetalKernel> = OnceLock::new();
@@ -346,8 +348,9 @@ pub fn reject_window_on(
             filters.top_p,
             filters.min_p,
             filters.top_k as f32,
+            drawn.clamp(0, nodes) as f32,
         ][..],
-        [4],
+        [5],
     ))?;
     let mut out = SLOT
         .get()
@@ -359,7 +362,6 @@ pub fn reject_window_on(
         .template_dtype("T", logits.dtype())
         .template_int("V", vocab)
         .template_int("C", candidates)
-        .template_int("N", nodes)
         .grid(rows, 1, 1)
         .threadgroup(1, 1, 1)
         .stream(t)
@@ -618,9 +620,15 @@ mod tests {
                 top_p: 1.0,
                 min_p: 0.0,
             };
-            let (tokens, certain) =
-                reject_window_on(&logits.astype(dtype)?, &seeds, filters, &draws, ().into())?
-                    .unwrap();
+            let (tokens, certain) = reject_window_on(
+                &logits.astype(dtype)?,
+                &seeds,
+                filters,
+                &draws,
+                ROWS,
+                ().into(),
+            )?
+            .unwrap();
             let (tokens, certain) = (tokens.to_vec::<u32>()?, certain.to_vec::<u32>()?);
             assert!(certain.iter().all(|c| *c == 1));
             // Each count of shown draws alone gives the target's distribution.
@@ -649,6 +657,45 @@ mod tests {
                 (kept - overlap).abs() < 0.04,
                 "kept {kept:.3} of single draws, overlap {overlap:.3}"
             );
+            // Rows told to test no draws, as those of a chain the draft did
+            // not propose: the first half tests its draws, the rest none.
+            let (tokens, certain) = reject_window_on(
+                &logits.astype(dtype)?,
+                &seeds,
+                filters,
+                &draws,
+                ROWS / 2,
+                ().into(),
+            )?
+            .unwrap();
+            let (tokens, certain) = (tokens.to_vec::<u32>()?, certain.to_vec::<u32>()?);
+            assert!(certain.iter().all(|c| *c == 1));
+            for half in [0, 1] {
+                let picked = &tokens[half * ROWS as usize / 2..][..ROWS as usize / 2];
+                let n = picked.len() as f64;
+                for (token, chance) in top.iter().zip(&p) {
+                    let seen = picked.iter().filter(|t| *t == token).count() as f64 / n;
+                    let slack = 5.0 * (chance * (1.0 - chance) / n).sqrt() + 1e-3;
+                    assert!(
+                        (seen - chance).abs() < slack,
+                        "half {half}: token {token} at {seen:.4}, wants {chance:.4}"
+                    );
+                }
+            }
+            // A row that tests none takes its token whatever the draws hold.
+            let blank = Array::zeros((ROWS, 48_i32), Dtype::Uint32)?;
+            let (plain, _) = reject_window_on(
+                &logits.astype(dtype)?,
+                &seeds,
+                filters,
+                &blank,
+                ROWS / 2,
+                ().into(),
+            )?
+            .unwrap();
+            let plain = plain.to_vec::<u32>()?;
+            assert_eq!(plain[ROWS as usize / 2..], tokens[ROWS as usize / 2..]);
+            assert!(tokens.iter().all(|t| top.contains(t)));
         }
         Ok(())
     }

@@ -413,6 +413,7 @@ impl DFlash2Target for Qwen4TextModel {
                     min_p: 0.0,
                 },
                 &draws,
+                width,
                 t,
             )?
             .context("Qwen4 window rejection sampling layout")?;

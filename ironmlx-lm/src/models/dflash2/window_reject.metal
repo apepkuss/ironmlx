@@ -50,7 +50,7 @@ for (int i = 0; i < support; ++i) {
 ulong state = (ulong(seeds[row * 2]) | (ulong(seeds[row * 2 + 1]) << 32));
 uint chosen = 0;
 bool taken = false;
-if (row < uint(N) && support > 0) {
+if (row < uint(filters[4]) && support > 0) {
   const device uint *mine = draws + row * 48;
   float q[16], rest = 0;
   // The candidates' place in the support, or -1.

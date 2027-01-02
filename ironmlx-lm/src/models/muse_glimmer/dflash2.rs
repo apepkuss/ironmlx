@@ -117,8 +117,8 @@ impl MuseGlimmerModel {
             };
             let sampled =
                 chain::sample_window_on(logits, &uniforms, filters, t)?.context(layout)?;
-            let rejected =
-                chain::reject_window_on(logits, &seeds, filters, &draws, t)?.context(layout)?;
+            let rejected = chain::reject_window_on(logits, &seeds, filters, &draws, rows, t)?
+                .context(layout)?;
             let candidates = chain::window_candidates_on(logits, top_k, t)?.context(layout)?;
             mlx::transforms::eval(&[&sampled.0, &rejected.0, &candidates.0, &candidates.1])?;
         }

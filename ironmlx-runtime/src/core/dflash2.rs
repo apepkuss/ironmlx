@@ -6662,7 +6662,7 @@ where
         let confidence = draft.confidence.to_vec::<f32>()?;
         let mut parents = vec![-1_i32];
         parents.extend(draft.tree_parents.to_vec::<i32>()?);
-        let drafted = if self.lookup_rows(draft.rejecting) {
+        let drafted = if self.lookup_rows() {
             draft.proposals.to_vec::<u32>()?
         } else {
             Vec::new()
@@ -6702,24 +6702,27 @@ where
         })
     }
 
-    /// Whether this request's windows may hold a lookup chain (see
+    /// Whether this request's trees may take a lookup chain (see
     /// [`Self::offer_lookup_rows`]).
-    fn lookup_rows(&self, rejecting: bool) -> bool {
-        self.request.sampler.is_greedy() && !rejecting && self.model.dflash2_lookup_rows()
+    fn lookup_rows(&self) -> bool {
+        self.model.dflash2_lookup_rows()
     }
 
-    /// Joins to a greedy request's tree the tokens that followed an earlier
+    /// Joins to a request's tree the tokens that followed an earlier
     /// occurrence of its latest ones: a request that repeats text finds there
     /// what the drafter's window and block do not reach. The chain shares the
     /// drafter's rows as far as they agree and goes on below the last of
     /// them, in the rows the tree leaves and in as many of the drafter's
     /// least likely ones as this request's chains have earned: where both
     /// went on from one row, how often the target took the chain's token.
-    /// The target verifies every row, so the output does not change.
+    /// The target picks every row's token as it does without the chain, a
+    /// sampled one by the row's draw, and a row of the chain is kept where it
+    /// holds that token: the output is the same text, or a draw from the same
+    /// distribution.
     fn offer_lookup_rows(&mut self, window: &mut TreeWindow) -> Result<()> {
         let most = self.row_tree_nodes().min(window.remaining);
         let width = window.width;
-        if !self.lookup_rows(window.rejecting)
+        if !self.lookup_rows()
             || window.started.is_some()
             || window.drafted.len() < width
             || most < width
@@ -6841,7 +6844,9 @@ where
                             })
                             .collect();
                         let seeds = Array::try_from((seeds.as_slice(), [rows_i32, 2]))?;
-                        chain::reject_window_on(&logits, &seeds, filters, draws, t)?
+                        // A lookup chain's rows are none the drafter drew.
+                        let drawn = window.lookup.map_or(rows_i32, |(kept, _)| kept as i32 + 1);
+                        chain::reject_window_on(&logits, &seeds, filters, draws, drawn, t)?
                     }
                     _ => chain::sample_window_on(&logits, uniforms, filters, t)?,
                 };

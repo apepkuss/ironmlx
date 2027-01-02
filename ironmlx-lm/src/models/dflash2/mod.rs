@@ -721,9 +721,9 @@ pub trait DFlash2Target: crate::core::Model {
         anyhow::bail!("target does not verify proposal trees in one window")
     }
 
-    /// Whether a greedy request's window may hold, in place of the drafter's
-    /// rows, a chain of tokens that followed an earlier occurrence of its
-    /// latest ones: a target whose windows cost about the same at any width.
+    /// Whether a request's proposal tree may take, behind the drafter's rows,
+    /// a chain of tokens that followed an earlier occurrence of its latest
+    /// ones: a target whose windows cost about the same at any width.
     fn dflash2_lookup_rows(&self) -> bool {
         false
     }
