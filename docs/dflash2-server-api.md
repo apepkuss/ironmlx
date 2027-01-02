@@ -143,7 +143,10 @@ table is `resident` if it takes at most a fifth of the machine's memory, and
 Pair `mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit` with
 `kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit`. This draft is published already
 quantized to affine 4-bit, so `--dflash2-draft-bits` accepts only `4`, and the
-App offers only that precision. The default block size is the checkpoint's 16.
+App offers only that precision. The publisher's own 4-bit draft,
+`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`, loads the same way, with its
+scales and zero points as stored; on an M5 Max it accepts as many tokens a
+window on prose and about 3.5% fewer on coding prompts. The default block size is the checkpoint's 16.
 `--dflash2-tree-max-nodes` above 0 and `--dflash2-position-keyed-sampling` are
 rejected at startup.
 

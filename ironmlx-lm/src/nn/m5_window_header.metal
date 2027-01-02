@@ -3,7 +3,8 @@ using namespace mpp::tensor_ops;
 // Affine products of a verification window on the M5 tensor units: R
 // activation rows by 32 outputs per SIMD group, a 64-wide quantization group
 // at a time. Weights of B bits, 4 or 8, are tiled [N / 32][K / 64][32][8 B bytes]
-// and scale/bias pairs are [K / 64][N]. A pass spans 8, 16 or 32 rows and sums a row's
+// and scale/bias pairs are [K / 64][N], or [K / 128][N] where two groups share
+// a pair (`shift` 1); the pairs are BF16 or FP32. A pass spans 8, 16 or 32 rows and sums a row's
 // products in the same order in each, so a row's bits do not depend on how
 // many rows the pass holds.
 //
@@ -46,11 +47,11 @@ inline float4 iron_tile_sums(const device bfloat *x, int K, int rows, int g, int
 }
 // Adds a group's products `p` with codes, by its scales, and its rows' sums,
 // by its biases. `pairs` are the group's from the lane's first column.
-template <int R, typename P>
+template <int R, typename P, typename C>
 inline void iron_tile_add(
-    thread IronTile<R> &acc, thread P &p, float4 sum, const device bfloat *pairs) {
+    thread IronTile<R> &acc, thread P &p, float4 sum, const device C *pairs) {
   IRON_UNROLL for (int f = 0; f < 2; ++f) {
-    auto q = *reinterpret_cast<const device vec<bfloat, 8> *>(pairs + 32 * f);
+    auto q = *reinterpret_cast<const device vec<C, 8> *>(pairs + 32 * f);
     float4 scale = float4(q[0], q[2], q[4], q[6]), bias = float4(q[1], q[3], q[5], q[7]);
     IRON_UNROLL for (int e = 0; e < R / 8; ++e) {
       const int i = (e / 2) * 16 + f * 8 + (e % 2) * 4;
@@ -63,10 +64,10 @@ inline void iron_tile_add(
 // Sum over groups [g0, g1) of one 32-output tile; `x` holds `rows` rows of
 // K. The units read the group's codes themselves: one op a group, about a
 // microsecond each.
-template <int R, typename X>
+template <int R, typename X, typename C>
 inline IronTile<R> iron_tile_units(
-    X x, int K, int rows, const device uint *w, const device bfloat *sb, int N, int tile, int g0,
-    int g1, uint lane) {
+    X x, int K, int rows, const device uint *w, const device C *sb, int N, int tile, int g0,
+    int g1, uint lane, int shift = 0) {
   constexpr auto desc = matmul2d_descriptor(
       R, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroup> op;
@@ -84,7 +85,7 @@ inline IronTile<R> iron_tile_units(
     op.run(a, b, P);
     iron_tile_add(
         acc, P, iron_tile_sums<R>((const device bfloat *)x, K, rows, g, row, col),
-        sb + 2 * (g * N + tile * 32 + col));
+        sb + 2 * ((g >> shift) * N + tile * 32 + col));
   }
   return acc;
 }
@@ -94,10 +95,10 @@ inline IronTile<R> iron_tile_units(
 // together. Of a 16x32 op a lane fills rows y and y + 8 of the activations
 // and, for the codes, outputs y + 8 a (a < 4); of both, inputs x to x + 3 and
 // 16 on from them.
-template <int R, int B, typename X>
+template <int R, int B, typename X, typename C>
 inline IronTile<R> iron_tile_lanes(
-    X x, int K, int rows, const device uint *w, const device bfloat *sb, int N, int tile, int g0,
-    int g1, uint lane) {
+    X x, int K, int rows, const device uint *w, const device C *sb, int N, int tile, int g0,
+    int g1, uint lane, int shift = 0) {
   constexpr auto desc = matmul2d_descriptor(
       16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
@@ -149,17 +150,18 @@ inline IronTile<R> iron_tile_lanes(
       op.run(left, right, P);
     }
     iron_tile_add(
-        acc, P, iron_tile_sums<R>(base, K, rows, g, row, col), sb + 2 * (g * N + tile * 32 + col));
+        acc, P, iron_tile_sums<R>(base, K, rows, g, row, col),
+        sb + 2 * ((g >> shift) * N + tile * 32 + col));
   }
   return acc;
 }
 // Through the lanes where a pass is narrow enough for them. The units take
 // 4-bit codes alone: no pass of 8-bit ones is wider than 16 rows.
-template <int R, int B, typename X>
+template <int R, int B, typename X, typename C>
 inline IronTile<R> iron_tile(
-    X x, int K, int rows, const device uint *w, const device bfloat *sb, int N, int tile, int g0,
-    int g1, uint lane) {
+    X x, int K, int rows, const device uint *w, const device C *sb, int N, int tile, int g0,
+    int g1, uint lane, int shift = 0) {
   if (R <= 16 || B == 8)
-    return iron_tile_lanes<R, B>(x, K, rows, w, sb, N, tile, g0, g1, lane);
-  return iron_tile_units<R>(x, K, rows, w, sb, N, tile, g0, g1, lane);
+    return iron_tile_lanes<R, B>(x, K, rows, w, sb, N, tile, g0, g1, lane, shift);
+  return iron_tile_units<R>(x, K, rows, w, sb, N, tile, g0, g1, lane, shift);
 }

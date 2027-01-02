@@ -1424,10 +1424,25 @@ func localModelScannerReevaluatesDownloadedEmbeddingGemma2(quantized: Bool, visi
     _ = try writeSnapshot(
         root: root, repoID: "wrong/eight-bit",
         configJSON: draft.replacingOccurrences(of: #""bits": 4"#, with: #""bits": 8"#))
+    // Its publisher's draft: packed 4-bit codes in groups of 256.
+    let packedID = "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant"
+    let packed = plain.replacingOccurrences(
+        of: #""model_type": "qwen3","#,
+        with: #""model_type": "qwen3", "quantization_config": {"quant_method": "fractional_q4", "bits": 4, "group_size": 256, "format": "packed"},"#)
+    #expect(packed != plain)
+    // An earlier build downloaded it for file use only.
+    let packedFolder = try writeSnapshot(root: root, repoID: packedID, configJSON: packed)
+    var packedManifest = try ModelSnapshotVerifier().loadManifest(at: packedFolder)
+    packedManifest.compatibility.downloadOnly = true
+    packedManifest.compatibility.artifactRole = ModelArtifactRole.dflash2Drafter
+    try ModelDownloadStore(rootURL: root).writeManifest(packedManifest, to: packedFolder)
+    _ = try writeSnapshot(
+        root: root, repoID: "wrong/packed-groups",
+        configJSON: packed.replacingOccurrences(of: #""group_size": 256"#, with: #""group_size": 128"#))
     let scanner = LocalModelScanner(rootURL: root)
     let model = try #require(scanner.scan().first { $0.id == targetID })
     #expect(model.dflash2?.targetFamily == "muse_glimmer_affine4")
-    #expect(model.dflash2?.candidates.map(\.id) == [draftID])
+    #expect(Set(model.dflash2?.candidates.map(\.id) ?? []) == [draftID, packedID])
     #expect(model.dflash2?.draftBitsOptions == [4])
     #expect(model.dflash2?.blockSizeCap == 16)
     let runtime = try #require(try ModelDFlash2RuntimeResolver.runtime(

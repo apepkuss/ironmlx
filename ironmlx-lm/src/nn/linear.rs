@@ -11,6 +11,9 @@ pub struct Linear {
     /// Experimental single-resident weight store; when set, `inner` is an
     /// empty placeholder and every forward routes through the store.
     shared: Option<Box<super::shared_weight_layout::Shared>>,
+    /// The output is cast to the activation's dtype where the quantization
+    /// parameters are wider than it (MLX computes in the wider of the two).
+    activation_dtype: bool,
 }
 #[derive(Default)]
 struct PreparedLayouts {
@@ -23,6 +26,7 @@ impl Linear {
         Ok(Self {
             layouts: Default::default(),
             shared: None,
+            activation_dtype: false,
             inner: ironmlx_core::nn::Linear::from_loader(loader, prefix)?,
         })
     }
@@ -30,6 +34,7 @@ impl Linear {
         Self {
             layouts: Default::default(),
             shared: None,
+            activation_dtype: false,
             inner: ironmlx_core::nn::Linear::new_fp(weight, bias),
         }
     }
@@ -47,6 +52,7 @@ impl Linear {
             ),
             layouts: Default::default(),
             shared: None,
+            activation_dtype: false,
         }
     }
     pub fn new_quant_with_mode(
@@ -64,6 +70,7 @@ impl Linear {
             ),
             layouts: Default::default(),
             shared: None,
+            activation_dtype: false,
         }
     }
     /// MLX-VLM singleton quantized projection morphology for Flash gates.
@@ -239,6 +246,7 @@ impl Linear {
             inner: ironmlx_core::nn::Linear::new_fp(empty, None),
             layouts: Default::default(),
             shared: Some(Box::new(shared)),
+            activation_dtype: false,
         })
     }
 
@@ -370,7 +378,7 @@ impl Linear {
             arrays.push(bias);
         }
         mlx::transforms::eval(&arrays)?;
-        Ok(Self::new_quant_with_mode(
+        let mut fused = Self::new_quant_with_mode(
             weight,
             scales,
             biases,
@@ -378,7 +386,9 @@ impl Linear {
             first_parts.group_size,
             first_parts.bits,
             first_parts.mode,
-        ))
+        );
+        fused.activation_dtype = projections.iter().any(|p| p.activation_dtype);
+        Ok(fused)
     }
 
     /// Split a fused quantized projection into row views that share the fused
@@ -429,7 +439,7 @@ impl Linear {
             .transpose()?;
         let mut projections = Vec::with_capacity(output_widths.len());
         for index in 0..output_widths.len() {
-            let projection = Self::new_quant_with_mode(
+            let mut projection = Self::new_quant_with_mode(
                 weights[index].clone(),
                 scales[index].clone(),
                 biases.as_ref().map(|arrays| arrays[index].clone()),
@@ -438,6 +448,7 @@ impl Linear {
                 parts.bits,
                 parts.mode,
             );
+            projection.activation_dtype = self.activation_dtype;
             projections.push(projection);
         }
         // `split_at_on` produces lazy row views on the loading thread's MLX
@@ -513,9 +524,24 @@ impl Linear {
         Ok(Some(y))
     }
 
+    /// Keep every output in its activation's dtype: for a projection whose
+    /// quantization parameters are FP32 under BF16 activations.
+    pub(crate) fn in_activation_dtype(mut self) -> Self {
+        self.activation_dtype = true;
+        self
+    }
+
     /// Stream-targeted forward pass.
     pub fn forward_on(&self, x: &Array, target: impl Into<StreamOrDevice>) -> Result<Array> {
         let target = target.into();
+        let y = self.forward_routed_on(x, target)?;
+        if self.activation_dtype && y.dtype() != x.dtype() {
+            return Ok(mlx::ops::cast::astype_on(&y, x.dtype(), target)?);
+        }
+        Ok(y)
+    }
+
+    fn forward_routed_on(&self, x: &Array, target: StreamOrDevice) -> Result<Array> {
         if super::product_stable_qmm::window_armed() {
             if let Some(tiles) = self.window_tiles() {
                 if let Some(y) = crate::nn::m5_window::project_on(x, tiles, target)? {

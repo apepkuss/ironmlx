@@ -7,8 +7,9 @@ constexpr int KG = K / 64;
 const int M = x_ndim > 2 ? x_shape[0] * x_shape[1] : x_shape[0];
 const int top = int(threadgroup_position_in_grid.y) * R;
 const int g0 = sg * KG / SK, g1 = (sg + 1) * KG / SK;
-IronTile<R> acc = LANES ? iron_tile<R, BITS>(x + top * K, K, M - top, w, sb, N, tile, g0, g1, lane)
-                        : iron_tile_units<R>(x + top * K, K, M - top, w, sb, N, tile, g0, g1, lane);
+IronTile<R> acc =
+    LANES ? iron_tile<R, BITS>(x + top * K, K, M - top, w, sb, N, tile, g0, g1, lane, SHIFT)
+          : iron_tile_units<R>(x + top * K, K, M - top, w, sb, N, tile, g0, g1, lane, SHIFT);
 threadgroup float4 part[SK * 64];
 const int col = iron_tile_col(lane);
 for (int e = 0; e < R / 8; ++e) {

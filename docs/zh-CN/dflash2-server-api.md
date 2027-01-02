@@ -181,7 +181,9 @@ Qwen4 检查点带有一张 n-gram 嵌入表，4-bit 版本约 11.5 GB，oQ4e �
 
 将 `mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit` 与
 `kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit` 配对。这个草稿发布时已量化为 affine 4-bit，
-因此 `--dflash2-draft-bits` 只接受 `4`，App 也只提供这一档精度。默认块宽取检查点声明的 16。
+因此 `--dflash2-draft-bits` 只接受 `4`，App 也只提供这一档精度。发布方自己的 4 位草稿
+`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` 也按同样方式加载，缩放和零点保持文件里的原值；
+在 M5 Max 上，它在散文类提示词上每轮接受的 token 数相同，在编程提示词上约少 3.5%。默认块宽取检查点声明的 16。
 `--dflash2-tree-max-nodes` 大于 0 或启用 `--dflash2-position-keyed-sampling` 时，启动会被拒绝。
 
 ```bash

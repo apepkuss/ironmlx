@@ -171,6 +171,9 @@ fn validate_dflash2_draft_metadata(config: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+const FRACTIONAL_Q4_DRAFTS_ONLY: &str =
+    "unsupported quantization: a fractional_q4 checkpoint loads as a DFlash2 draft only";
+
 /// Validate architecture and quantization metadata without opening weights.
 ///
 /// Tensor storage is still validated by [`Loader`] when the completed snapshot
@@ -220,6 +223,22 @@ pub fn preflight_model_metadata(model_dir: &Path) -> Result<ModelMetadataPreflig
         }
     };
 
+    if super::fractional_q4::declared(&config_raw)? {
+        anyhow::ensure!(
+            artifact_role == "dflash2_drafter",
+            "{FRACTIONAL_Q4_DRAFTS_ONLY}"
+        );
+        return Ok(ModelMetadataPreflight {
+            model_type: model_type.to_owned(),
+            artifact_role,
+            quantization: Some(QuantizationMetadataPreflight {
+                mode: "fractional_q4",
+                bits: 4,
+                group_size: super::fractional_q4::GROUP,
+                override_count: 0,
+            }),
+        });
+    }
     let optiq_metadata = load_optiq_metadata(model_dir)?;
     let quant = parse_quant_meta_with_optiq(&config_raw, optiq_metadata.as_ref())?;
     let quant_overrides = match quant {
@@ -636,6 +655,11 @@ impl Loader {
             None => HashMap::new(),
         };
 
+        anyhow::ensure!(
+            matches!(sanitize_mode, SanitizeMode::DFlash2Draft)
+                || !super::fractional_q4::declared(&config_raw)?,
+            "{FRACTIONAL_Q4_DRAFTS_ONLY}"
+        );
         let mut tensors = load_safetensors(model_dir)?;
         if matches!(
             sanitize_mode,
@@ -1036,7 +1060,7 @@ impl Loader {
     /// contract; the loader only prevents this mode from being used for a
     /// plain Qwen3 base model or a legacy DFlash draft.
     fn sanitize_dflash2_draft(
-        _weights: &mut HashMap<String, Array>,
+        weights: &mut HashMap<String, Array>,
         config_raw: &serde_json::Value,
     ) -> Result<()> {
         if !is_dflash2_draft_metadata(config_raw) {
@@ -1045,7 +1069,11 @@ impl Loader {
             ));
         }
         validate_dflash2_draft_metadata(config_raw)
-            .context("Loader::open_dflash2 metadata validation")
+            .context("Loader::open_dflash2 metadata validation")?;
+        if super::fractional_q4::declared(config_raw)? {
+            super::fractional_q4::into_affine(weights)?;
+        }
+        Ok(())
     }
 
     /// Sanitize a standalone Gemma4 assistant/drafter checkpoint.
@@ -1326,6 +1354,9 @@ fn parse_quant_meta_with_optiq(
     if let Some(metadata) = optiq_metadata {
         validate_optiq_metadata(metadata)?;
     }
+    if super::fractional_q4::declared(config_raw)? {
+        return Ok(Some(super::fractional_q4::affine_meta()));
+    }
     let Some(q) = quant_config_value(config_raw) else {
         if optiq_metadata.is_some() {
             return Err(anyhow!(
@@ -1356,6 +1387,9 @@ fn parse_quant_overrides_with_optiq(
     global: QuantMeta,
     optiq_metadata: Option<&serde_json::Value>,
 ) -> Result<HashMap<String, QuantMeta>> {
+    if super::fractional_q4::declared(config_raw)? {
+        return Ok(HashMap::new());
+    }
     let Some(q) = quant_config_value(config_raw) else {
         return Ok(HashMap::new());
     };

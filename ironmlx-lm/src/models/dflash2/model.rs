@@ -1593,16 +1593,18 @@ fn hide_rejected_context(
 }
 
 /// A draft checkpoint is either the original BF16 one, which `draft_bits`
-/// may quantize at load, or already quantized to affine 4 or 8 bits, whose
-/// precision `draft_bits` cannot change.
+/// may quantize at load, or already quantized, to affine 4 or 8 bits or as
+/// packed 4-bit codes (`core::fractional_q4`), whose precision `draft_bits`
+/// cannot change.
 fn ensure_checkpoint_precision(loader: &Loader, draft_bits: Option<i32>) -> Result<()> {
     let Some(meta) = loader.quant_meta() else {
         return Ok(());
     };
     anyhow::ensure!(
-        meta.mode == crate::core::QuantMode::Affine
+        (meta.mode == crate::core::QuantMode::Affine
             && meta.group_size == super::DFLASH2_DRAFT_QUANT_GROUP_SIZE
-            && matches!(meta.bits, 4 | 8),
+            && matches!(meta.bits, 4 | 8))
+            || packed_checkpoint(loader)?,
         "DFlash2 draft checkpoint quantization {meta:?} is not supported"
     );
     anyhow::ensure!(
@@ -1612,6 +1614,12 @@ fn ensure_checkpoint_precision(loader: &Loader, draft_bits: Option<i32>) -> Resu
         draft_bits.unwrap_or_default()
     );
     Ok(())
+}
+
+/// Whether the checkpoint came in the packed `fractional_q4` format, whose
+/// projections hold FP32 scales and biases over groups of 128.
+fn packed_checkpoint(loader: &Loader) -> Result<bool> {
+    crate::core::fractional_q4::declared(loader.config_raw_value())
 }
 
 fn validate_tensor_manifest(loader: &Loader, cfg: &DFlash2Config) -> Result<()> {
@@ -1678,6 +1686,7 @@ fn validate_tensor_manifest(loader: &Loader, cfg: &DFlash2Config) -> Result<()> 
     // A quantized projection comes with its scales and biases; every other
     // tensor of a quantized checkpoint is as in the original.
     let mut dtypes = BTreeMap::new();
+    let packed = packed_checkpoint(loader)?;
     if let Some(meta) = loader.quant_meta() {
         let quantized: Vec<String> = expected
             .keys()
@@ -1697,6 +1706,9 @@ fn validate_tensor_manifest(loader: &Loader, cfg: &DFlash2Config) -> Result<()> 
             dtypes.insert(weight.clone(), Dtype::Uint32);
             expected.insert(weight, vec![outputs, inputs * meta.bits / 32]);
             for part in ["scales", "biases"] {
+                if packed {
+                    dtypes.insert(format!("{prefix}.{part}"), Dtype::Float32);
+                }
                 expected.insert(
                     format!("{prefix}.{part}"),
                     vec![outputs, inputs / meta.group_size],

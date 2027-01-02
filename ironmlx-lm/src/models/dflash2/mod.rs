@@ -67,7 +67,15 @@ fn load_linear(loader: &Loader, prefix: &str, draft_bits: Option<i32>) -> Result
     // A quantized checkpoint settles the precision of every projection,
     // including the ones it leaves in BF16.
     let Some(bits) = draft_bits.filter(|_| loader.quant_meta().is_none()) else {
-        return Linear::from_loader(loader, prefix);
+        let linear = Linear::from_loader(loader, prefix)?;
+        // A packed checkpoint's parameters are FP32; the draft runs in BF16.
+        return Ok(
+            if crate::core::fractional_q4::declared(loader.config_raw_value())? {
+                linear.in_activation_dtype()
+            } else {
+                linear
+            },
+        );
     };
     if !matches!(bits, 4 | 8) {
         anyhow::bail!("DFlash2 runtime draft quantization supports only 4 or 8 bits");

@@ -5,6 +5,7 @@ pub mod audio_input;
 pub mod cache;
 pub mod chat_template;
 pub mod constrained;
+pub(crate) mod fractional_q4;
 pub mod generated_output;
 pub mod image_input;
 pub(crate) mod image_resample;

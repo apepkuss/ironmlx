@@ -284,6 +284,7 @@ impl Shared {
             Ok(super::m5_window::WindowTiles {
                 weight: prepared.weight.clone(),
                 pairs: prepared.sb.clone(),
+                shift: 0,
                 outputs,
                 padded: outputs,
                 inputs,

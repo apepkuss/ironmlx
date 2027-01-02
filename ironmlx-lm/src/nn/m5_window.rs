@@ -14,10 +14,15 @@ const HEADER: &str = include_str!("m5_window_header.metal");
 
 /// An affine4 or affine8 group-64 weight in 32-output tiles, with its scale and bias
 /// pairs grouped by input block. Output rows are padded to whole tiles.
+///
+/// An affine4 weight of FP32 parameters over groups of 128 is one too, its
+/// codes tiled the same way and a pair for every two blocks of 64 inputs.
 #[derive(Clone)]
 pub(crate) struct WindowTiles {
     pub(crate) weight: Array,
     pub(crate) pairs: Array,
+    /// Blocks of 64 inputs that share a pair, as a power of two.
+    pub(crate) shift: i32,
     pub(crate) outputs: i32,
     pub(crate) padded: i32,
     pub(crate) inputs: i32,
@@ -43,14 +48,17 @@ impl WindowTiles {
             return Ok(None);
         }
         let inputs = packed * 32 / p.bits;
-        if p.group_size != 64
-            || p.bias.is_some()
+        let shift = match (p.group_size, p.scales.dtype()) {
+            (64, Dtype::Bfloat16) => 0,
+            (128, Dtype::Float32) if p.bits == 4 => 1,
+            _ => return Ok(None),
+        };
+        if p.bias.is_some()
             || p.mode != crate::core::weights::QuantMode::Affine
-            || inputs % 64 != 0
+            || inputs % p.group_size != 0
             || p.weight.dtype() != Dtype::Uint32
-            || p.scales.dtype() != Dtype::Bfloat16
-            || biases.dtype() != Dtype::Bfloat16
-            || p.scales.shape().as_slice() != [outputs, inputs / 64]
+            || biases.dtype() != p.scales.dtype()
+            || p.scales.shape().as_slice() != [outputs, inputs / p.group_size]
             || biases.shape() != p.scales.shape()
         {
             return Ok(None);
@@ -87,6 +95,7 @@ impl WindowTiles {
         Ok(Some(Self {
             weight,
             pairs,
+            shift,
             outputs,
             padded,
             inputs,
@@ -207,6 +216,7 @@ fn project_rows_on(
     .template_int("K", tiles.inputs)
     .template_int("SK", slices)
     .template_int("LANES", i32::from(lanes))
+    .template_int("SHIFT", tiles.shift)
     .grid((outputs + 31) / 32 * 32 * slices, products, 1)
     .threadgroup(32 * slices, 1, 1)
     .stream(t)
@@ -285,6 +295,94 @@ mod tests {
                         "{n} by {k}: {rows} rows, lanes {lanes}"
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// FP32 parameters over groups of 128: the products of the weight's FP32
+    /// values, whichever rows share a pass.
+    #[test]
+    #[serial(mlx_metal)]
+    fn pairs_over_two_blocks_give_the_fp32_weights_products() -> Result<()> {
+        if !crate::nn::m5_affine4::tensor_unit_available() {
+            return Ok(());
+        }
+        let t = StreamOrDevice::default();
+        let _window = crate::nn::product_stable_qmm::window_scope();
+        let _shared = crate::nn::product_stable_qmm::shared_scope();
+        let normal = |shape: &[i32], seed: u64, scale: f64| -> Result<Array> {
+            let key = mlx::random::key(seed)?;
+            Ok(mlx::random::normal()
+                .shape(shape)
+                .scale(scale)
+                .key(&key)
+                .sample()?)
+        };
+        for (n, k) in [(100, 256), (4128, 2048), (300, 6656)] {
+            let q = mlx::quantization::quantize(
+                &normal(&[n, k], 1, 0.05)?,
+                Some(128),
+                Some(4),
+                "affine",
+                None,
+            )?;
+            let (scales, biases) = (q[1].astype(Dtype::Float32)?, q[2].astype(Dtype::Float32)?);
+            let parts = QuantizedLinearParts {
+                weight: &q[0],
+                scales: &scales,
+                biases: Some(&biases),
+                bias: None,
+                group_size: 128,
+                bits: 4,
+                mode: crate::core::weights::QuantMode::Affine,
+            };
+            let tiles = WindowTiles::prepare(&parts, t)?.expect("window tiles");
+            assert_eq!(tiles.shift, 1);
+            let dense = mlx::quantization::dequantize(
+                &q[0],
+                &scales,
+                Some(&biases),
+                Some(128),
+                Some(4),
+                "affine",
+                None,
+                Some(Dtype::Float32),
+            )?;
+            let x = normal(&[1, 32, k], 2, 1.0)?.astype(Dtype::Bfloat16)?;
+            let reference = mlx::ops::matmul::matmul_on(
+                &x.astype(Dtype::Float32)?,
+                &mlx::ops::shape::transpose_on(&dense, t)?,
+                t,
+            )?
+            .astype(Dtype::Bfloat16)?
+            .astype(Dtype::Float32)?
+            .to_vec::<f32>()?;
+            let values = |a: &Array| -> Result<Vec<f32>> {
+                let values = a.astype(Dtype::Float32)?.to_vec::<f32>()?;
+                anyhow::ensure!(values.iter().all(|v| v.is_finite()), "not finite");
+                Ok(values)
+            };
+            let whole = values(&project_on(&x, &tiles, t)?.expect("rows"))?;
+            let error: f64 = whole
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| f64::from(a - b).powi(2))
+                .sum();
+            let norm: f64 = reference.iter().map(|v| f64::from(*v).powi(2)).sum();
+            assert!(
+                (error / norm).sqrt() < 5e-4,
+                "{n} by {k}: {}",
+                (error / norm).sqrt()
+            );
+            for rows in [1, 5, 8, 13, 16, 27] {
+                let part = mlx::ops::indexing::slice_on(&x, &[0, 0, 0][..], &[1, rows, k][..], t)?;
+                let got = values(&project_on(&part, &tiles, t)?.expect("rows"))?;
+                let same = got
+                    .iter()
+                    .zip(&whole)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "{n} by {k}: {rows} rows");
             }
         }
         Ok(())

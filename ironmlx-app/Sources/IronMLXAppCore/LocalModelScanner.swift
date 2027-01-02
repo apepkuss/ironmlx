@@ -1836,13 +1836,21 @@ public struct LocalModelScanner: Sendable {
             else {
                 return nil
             }
-            // A draft published quantized carries one affine recipe throughout.
+            // A draft published quantized carries one recipe throughout: MLX's
+            // affine one, or packed 4-bit codes with a scale and a fractional
+            // zero point for every 256 inputs.
             var draftQuantizationBits: Int?
             if let value = config["quantization"], !(value is NSNull) {
                 guard let quant = value as? [String: Any], quant.count == 3,
                       let bits = positiveIntValue(quant["bits"]), intValue(quant["group_size"]) == 64,
                       normalizedString(quant["mode"]) == "affine" else { return nil }
                 draftQuantizationBits = bits
+            } else if let value = config["quantization_config"], !(value is NSNull) {
+                guard let quant = value as? [String: Any],
+                      normalizedString(quant["quant_method"]) == "fractional-q4",
+                      intValue(quant["bits"]) == 4, intValue(quant["group_size"]) == 256,
+                      normalizedString(quant["format"]) == "packed" else { return nil }
+                draftQuantizationBits = 4
             }
             if causal {
                 guard hiddenSize == 2048, intermediateSize == 6144, vocabSize == 248320,
@@ -2459,9 +2467,13 @@ public struct LocalModelScanner: Sendable {
             missingFiles.append("tokenizer.json")
         }
         // Draft-only repositories are omitted from the base model promotion scan.
-        let supportedQwen4Draft = manifest.compatibility.artifactRole == ModelArtifactRole.dflash2Drafter
-            && dflash2CompatibilitySignature(configJSON, kind: .dflash2Draft)?.qwen4DraftRecipe == true
-        let canPromote = standard != nil && (supportedQwen4Draft || supportedEmbedding || supportedASR
+        let draftSignature = manifest.compatibility.artifactRole == ModelArtifactRole.dflash2Drafter
+            ? dflash2CompatibilitySignature(configJSON, kind: .dflash2Draft) : nil
+        let supportedQwen4Draft = draftSignature?.qwen4DraftRecipe == true
+        // Earlier builds kept a draft of packed 4-bit codes for file use only.
+        let supportedPackedDraft = draftSignature != nil && quantization.quantization.kind == "fractional_q4"
+            && quantization.unsupportedReason == nil
+        let canPromote = standard != nil && (supportedQwen4Draft || supportedPackedDraft || supportedEmbedding || supportedASR
             || supportedDiarization || supportedBandit || supportedBreeze || isSupportedInklingSnapshot(configJSON, manifest: manifest)
             || supportedFlashNext)
         if standard == nil || (manifest.compatibility.downloadOnly == true && !canPromote)
@@ -2587,6 +2599,21 @@ public struct LocalModelScanner: Sendable {
                 quantization: LocalModelQuantization(kind: "unknown", label: "Unknown quantization"),
                 missingFiles: [],
                 unsupportedReason: "Quantization metadata must include integer bits and group_size."
+            )
+        }
+
+        // Packed 4-bit codes with a scale and a fractional zero point for
+        // every 256 inputs: the backend loads it for a DFlash2 draft alone.
+        if normalizedString(rawQuantization["quant_method"]) == "fractional-q4" {
+            let supported = bits == 4 && groupSize == 256
+                && normalizedString(rawQuantization["format"]) == "packed"
+                && isDFlash2DraftConfig(config)
+            return QuantizationInspection(
+                quantization: LocalModelQuantization(
+                    kind: "fractional_q4", label: "INT4 4-bit", bits: bits, groupSize: groupSize),
+                missingFiles: [],
+                unsupportedReason: supported
+                    ? nil : "Packed INT4 weights are supported for DFlash2 drafts in groups of 256 only."
             )
         }
 
