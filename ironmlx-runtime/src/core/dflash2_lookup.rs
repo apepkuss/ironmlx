@@ -26,15 +26,22 @@ pub(crate) struct LookupIndex {
     ends: HashMap<[u32; KEY], Vec<u32>>,
     /// The history positions below this one are indexed as key ends.
     indexed: usize,
+    /// The occurrence the last chain followed, and the history's length then.
+    last: Option<(usize, usize)>,
 }
 
 impl LookupIndex {
     /// Up to `most` tokens that followed the occurrence of `history`'s latest
-    /// tokens before their own which shares the most tokens with them, the
-    /// latest of equals. `None` without one that shares [`SHARED`].
-    pub(crate) fn chain(&mut self, history: &[u32], most: usize) -> Option<Vec<u32>> {
+    /// tokens before their own which shares the most tokens with them. Of
+    /// equals the one the last chain followed goes first, as far on as the
+    /// history has grown since: text that is being copied from one of two
+    /// look-alike passages keeps to it. Otherwise the latest does. `None`
+    /// without one that shares [`SHARED`], or else every one of the `own`
+    /// tokens the request has written itself, more than a key of them: an
+    /// output that is an occurrence's text from its first token on.
+    pub(crate) fn chain(&mut self, history: &[u32], own: usize, most: usize) -> Option<Vec<u32>> {
         let len = history.len();
-        if len <= SHARED || most == 0 {
+        if len <= KEY || most == 0 {
             return None;
         }
         // Every occurrence that ends before the last token.
@@ -45,22 +52,36 @@ impl LookupIndex {
         }
         self.indexed = self.indexed.max(len - 1);
         let key: [u32; KEY] = history[len - KEY..].try_into().ok()?;
-        let mut best = (0, 0);
-        for &end in self.ends.get(&key)?.iter().rev().take(RECENT) {
-            let end = end as usize;
-            let mut shared = KEY;
+        // Tokens an occurrence that ends at `end` shares with the latest.
+        let shares = |end: usize| {
+            let mut shared = 0;
             while shared < DEPTH
                 && end >= shared
                 && history[end - shared] == history[len - 1 - shared]
             {
                 shared += 1;
             }
+            shared
+        };
+        let mut best = (0, 0);
+        if let Some((end, then)) = self.last.take() {
+            let end = end + len.saturating_sub(then);
+            if end < len - 1 {
+                best = (shares(end), end);
+            }
+        }
+        for &end in self.ends.get(&key).into_iter().flatten().rev().take(RECENT) {
+            let shared = shares(end as usize);
             if shared > best.0 {
-                best = (shared, end);
+                best = (shared, end as usize);
             }
         }
         let (shared, end) = best;
-        (shared >= SHARED).then(|| history[end + 1..len.min(end + 1 + most)].to_vec())
+        if shared < SHARED && !(own > KEY && shared >= own) {
+            return None;
+        }
+        self.last = Some((end, len));
+        Some(history[end + 1..len.min(end + 1 + most)].to_vec())
     }
 }
 
@@ -182,6 +203,47 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_keeps_to_the_passage_it_follows() {
+        let mut index = LookupIndex::default();
+        // Two passages with the same 40 tokens, which go on differently.
+        let same: Vec<u32> = (100..140).collect();
+        let mut history: Vec<u32> = (0..20).collect();
+        history.extend(&same);
+        history.extend(200..220);
+        history.extend(&same);
+        history.extend(300..320);
+        // The request copies the first from before the tokens they share.
+        history.extend(10..20);
+        assert_eq!(index.chain(&history, 0, 4), Some(vec![100, 101, 102, 103]));
+        // Deep in the shared tokens both occurrences share as much as is
+        // compared: the copy keeps to the first, whose end it reaches.
+        history.extend(&same[..38]);
+        assert_eq!(index.chain(&history, 0, 4), Some(vec![138, 139, 200, 201]));
+        // A request that starts there takes the latest.
+        let mut fresh = LookupIndex::default();
+        assert_eq!(fresh.chain(&history, 0, 4), Some(vec![138, 139, 300, 301]));
+        // Once the copy turns to the second passage, so does the chain.
+        history.extend([138, 139, 300, 301, 302]);
+        assert_eq!(index.chain(&history, 0, 3), Some(vec![303, 304, 305]));
+    }
+
+    #[test]
+    fn an_output_that_starts_as_an_occurrence_is_followed_at_once() {
+        let mut index = LookupIndex::default();
+        let mut history: Vec<u32> = (0..60).collect();
+        history.extend([900, 901]);
+        // Four tokens of a prompt's text, written as the request's first.
+        history.extend(20..24);
+        assert_eq!(index.chain(&history, 0, 3), None);
+        assert_eq!(index.chain(&history, 4, 3), Some(vec![24, 25, 26]));
+        // They are not enough behind other text of its own.
+        assert_eq!(index.chain(&history, 5, 3), None);
+        // Nor is a key alone.
+        let mut index = LookupIndex::default();
+        assert_eq!(index.chain(&history[..history.len() - 1], 3, 3), None);
+    }
+
+    #[test]
     fn what_followed_the_longest_shared_run_is_proposed() {
         let mut index = LookupIndex::default();
         // 100.. is a passage; it recurs after other text, then a shorter
@@ -192,17 +254,17 @@ mod tests {
         history.extend(200..230);
         history.extend([7, 8, 9, 118, 119, 120, 500, 501]);
         history.extend(300..320);
-        assert_eq!(index.chain(&history, 15), None);
+        assert_eq!(index.chain(&history, 0, 15), None);
         // The request starts to repeat the passage.
         history.extend(&passage[..12]);
-        assert_eq!(index.chain(&history, 15), Some(passage[12..27].to_vec()));
+        assert_eq!(index.chain(&history, 0, 15), Some(passage[12..27].to_vec()));
         // Through the look-alike's key the passage still shares more.
         history.extend(&passage[12..21]);
-        assert_eq!(index.chain(&history, 4), Some(passage[21..25].to_vec()));
+        assert_eq!(index.chain(&history, 0, 4), Some(passage[21..25].to_vec()));
         // What follows ends with the history.
         history.extend(&passage[21..]);
         history.extend(200..210);
-        assert_eq!(index.chain(&history, 15), Some((210..225).collect()));
+        assert_eq!(index.chain(&history, 0, 15), Some((210..225).collect()));
     }
 
     #[test]
@@ -210,7 +272,7 @@ mod tests {
         let mut index = LookupIndex::default();
         let mut history: Vec<u32> = (0..50).collect();
         history.extend([900, 901, 10, 11, 12]);
-        assert_eq!(index.chain(&history, 15), None);
-        assert_eq!(index.chain(&history[..5], 15), None);
+        assert_eq!(index.chain(&history, 0, 15), None);
+        assert_eq!(index.chain(&history[..5], 0, 15), None);
     }
 }

@@ -11,10 +11,15 @@ int from = -1;
 if (pos >= held && pos < base) {
   from = pos - held;
 } else if (mine && pos >= base) {
-  // A chain's rows share the run its last row reads.
-  const device int *path = paths + (own == 1 ? params[0] - 1 : which / runs) * STRIDE;
-  if (pos - base <= path[0])
-    from = base - held + path[1 + pos - base];
+  if (own == 1) {
+    // A chain's rows share one run, where they lie in their own order.
+    if (pos - base < params[0])
+      from = pos - held;
+  } else {
+    const device int *path = paths + which / runs * STRIDE;
+    if (pos - base <= path[0])
+      from = base - held + path[1 + pos - base];
+  }
 }
 const int to = n * D + c;
 bfloat4 a = bfloat4(0), b = bfloat4(0);

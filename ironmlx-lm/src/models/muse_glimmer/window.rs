@@ -9,6 +9,9 @@ use std::sync::OnceLock;
 
 /// Most rows of one request's window: an anchor and the proposals after it.
 pub(super) const MAX_ROWS: usize = 16;
+/// Most rows of a window whose rows each follow the one before: the kernels
+/// need a row's depth alone of such a window, not its path.
+pub(super) const CHAIN_ROWS: usize = 2 * MAX_ROWS;
 const STRIDE: i32 = MAX_ROWS as i32 + 1;
 const HEADS: i32 = 32;
 const KV_HEADS: i32 = 2;
@@ -44,8 +47,11 @@ impl WindowTree {
     /// `parents[row]` is the row that `row` follows, -1 for row 0, whose
     /// position is `base`.
     pub(super) fn new(parents: &[i32], base: i32) -> Result<Self> {
+        let chain = (-1..)
+            .zip(parents)
+            .all(|(before, &parent)| parent == before);
         ensure!(
-            (1..=MAX_ROWS).contains(&parents.len())
+            (1..=if chain { CHAIN_ROWS } else { MAX_ROWS }).contains(&parents.len())
                 && parents[0] == -1
                 && parents
                     .iter()
@@ -77,7 +83,7 @@ impl WindowTree {
         }
         let positions: Vec<i32> = depths.iter().map(|depth| base + depth).collect();
         Ok(Self {
-            chain: depths.iter().enumerate().all(|(row, &d)| d == row as i32),
+            chain,
             depths,
             paths: (flat.as_slice(), &[flat.len() as i32][..]).try_into()?,
             positions: (positions.as_slice(), &[rows as i32][..]).try_into()?,
@@ -422,7 +428,14 @@ mod tests {
         assert!(WindowTree::chain(16, 0)?.chain);
         assert!(WindowTree::new(&[-1, 1], 0).is_err());
         assert!(WindowTree::new(&[0], 0).is_err());
-        assert!(WindowTree::chain(17, 0).is_err());
+        // A chain may be wider than a tree.
+        let wide = WindowTree::chain(CHAIN_ROWS, 5)?;
+        assert!(wide.chain);
+        assert_eq!(wide.positions.to_vec::<i32>()?[CHAIN_ROWS - 1], 36);
+        assert!(WindowTree::chain(CHAIN_ROWS + 1, 0).is_err());
+        let mut tree: Vec<i32> = (-1..MAX_ROWS as i32).collect();
+        tree[MAX_ROWS] = 0;
+        assert!(WindowTree::new(&tree, 0).is_err());
         Ok(())
     }
 
@@ -449,7 +462,7 @@ mod tests {
             // The history's keys as the heads kernel leaves them.
             let history = mlx::fast::rms_norm_on(&normal(&[1, 2, base, DIM], 1)?, None, eps, t)?;
             let history_v = normal(&[1, 2, base, DIM], 2)?;
-            let rows = MAX_ROWS as i32;
+            let rows = CHAIN_ROWS as i32;
             let q = normal(&[1, rows, HEADS * DIM], 3)?;
             let k = normal(&[1, rows, KV_HEADS * DIM], 4)?;
             let v = normal(&[1, KV_HEADS, rows, DIM], 5)?;
@@ -489,7 +502,7 @@ mod tests {
             } else {
                 0
             };
-            for width in [1_usize, 2, 3, 5, 8, 11, 16] {
+            for width in [1_usize, 2, 3, 5, 8, 11, 16, 17, 27] {
                 for held in [0, reach / 2, reach] {
                     let got = run(&chain[..width], &all[..width], held)?;
                     assert!(

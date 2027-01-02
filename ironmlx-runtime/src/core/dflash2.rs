@@ -2014,6 +2014,13 @@ struct TreeWindow {
     /// The drafter's rows that stay and the row a lookup chain hangs from,
     /// where the window holds one behind them.
     lookup: Option<(usize, usize)>,
+    /// What followed the earlier occurrence of the latest tokens, with or
+    /// without rows of its own in the window, and how many of its tokens lie
+    /// past the window's rows.
+    chain: Vec<u32>,
+    ahead: usize,
+    /// The window holds a lookup chain and no tree of the drafter's.
+    chain_only: bool,
     /// What a sampled window's output positions draw, and each row's draw.
     token_draws: Option<TokenDraws>,
     row_uniforms: Vec<f32>,
@@ -2093,6 +2100,9 @@ where
     /// How often the target took a lookup chain's token over the drafter's
     /// where both went on from one row, lately.
     lookup_trust: f64,
+    /// Tokens of lookup chains the target has taken since the last one it did
+    /// not.
+    lookup_streak: usize,
     /// What a request without a seed draws its trees and their tests from.
     sample_key: Option<u64>,
     experimental_fixed_budget: Option<usize>,
@@ -3077,6 +3087,7 @@ where
                 chained: None,
                 lookup: Default::default(),
                 lookup_trust: 0.5,
+                lookup_streak: 0,
                 sample_key: None,
                 path_policy: model
                     .dflash2_path_width_policy()
@@ -3777,6 +3788,7 @@ where
             chained: None,
             lookup: Default::default(),
             lookup_trust: 0.5,
+            lookup_streak: 0,
             sample_key: None,
             path_policy: (model.dflash2_path_width_policy()
                 && p2_options.tree_max_nodes == 0
@@ -6303,13 +6315,19 @@ where
     /// The next tree is drafted behind the verify, on the context and anchor
     /// the device resolves.
     fn fill_row_tree_window(&mut self, current_token: u32) -> Result<()> {
-        let mut drafted = [self.draft_row_tree(current_token)?];
-        Self::start_row_trees(&[self], &mut drafted)?;
-        let [Some(drafted)] = drafted else {
-            return Ok(());
+        let mut window = match self.lookup_window(current_token)? {
+            Some(window) => window,
+            None => {
+                let mut drafted = [self.draft_row_tree(current_token)?];
+                Self::start_row_trees(&[self], &mut drafted)?;
+                let [Some(drafted)] = drafted else {
+                    return Ok(());
+                };
+                let mut window = self.plan_row_tree(drafted)?;
+                self.offer_lookup_rows(&mut window)?;
+                window
+            }
         };
-        let mut window = self.plan_row_tree(drafted)?;
-        self.offer_lookup_rows(&mut window)?;
         self.open_row_tree(&mut window)?;
         let t = StreamOrDevice::default();
         let verify_started = Instant::now();
@@ -6695,6 +6713,9 @@ where
             ids: draft.ids,
             drafted,
             lookup: None,
+            chain: Vec::new(),
+            ahead: 0,
+            chain_only: false,
             token_draws: None,
             row_uniforms: Vec::new(),
             uniforms: None,
@@ -6706,6 +6727,13 @@ where
     /// [`Self::offer_lookup_rows`]).
     fn lookup_rows(&self) -> bool {
         self.model.dflash2_lookup_rows()
+    }
+
+    /// Tokens of the history the request has written itself.
+    fn written(&self) -> usize {
+        self.history
+            .len()
+            .saturating_sub(self.request.prompt_ids.len())
     }
 
     /// Joins to a request's tree the tokens that followed an earlier
@@ -6729,9 +6757,17 @@ where
         {
             return Ok(());
         }
-        let Some(chain) = self.lookup.chain(&self.history, most) else {
+        // Read a window further: whether the occurrence goes on decides if
+        // the next tree is drafted (see [`Self::lookup_goes_on`]).
+        let Some(found) = self
+            .lookup
+            .chain(&self.history, self.written(), 2 * most + 1)
+        else {
             return Ok(());
         };
+        let chain = found[..found.len().min(most)].to_vec();
+        let beyond = found.len() - chain.len();
+        window.chain = found;
         let Some(super::dflash2_lookup::Joined {
             keep,
             from,
@@ -6743,7 +6779,14 @@ where
             width,
             &chain,
             most,
-            self.lookup_trust,
+            // Half a window's worth of a chain's tokens taken one after
+            // another: the request is copying, and the chain takes every
+            // row below the path it shares with the tree.
+            if self.lookup_streak >= LOOKUP_STREAK / 2 {
+                1.0
+            } else {
+                self.lookup_trust
+            },
         )
         else {
             return Ok(());
@@ -6761,7 +6804,105 @@ where
         window.confidence.resize(keep + take, 0.0);
         window.width = keep + take;
         window.lookup = Some((keep, from));
+        window.ahead = chain.len() - (shared + take) + beyond;
         Ok(())
+    }
+
+    /// A window of a lookup chain alone, for a request that has taken a
+    /// window's worth of its chains' tokens one after another: it is copying
+    /// text, and the chain holds what a tree would. No tree is drafted for
+    /// such a window (see [`Self::lookup_goes_on`]); one that was is dropped.
+    /// Its rows' context waits for the next draft with the context before
+    /// it. The chain is the one [`Self::offer_lookup_rows`] would join to a
+    /// tree; after two windows' worth of its tokens the window is as wide as
+    /// the target verifies a chain.
+    fn lookup_window(&mut self, current_token: u32) -> Result<Option<TreeWindow>> {
+        let remaining = self
+            .request
+            .max_new_tokens
+            .saturating_sub(self.emitted_new_tokens);
+        let tree = self.row_tree_nodes().min(remaining);
+        if tree == 0
+            || !self.lookup_rows()
+            || self.lookup_streak < LOOKUP_STREAK
+            || self.pending_context_hidden.shape_at(1) > LOOKUP_PENDING_ROWS
+        {
+            return Ok(None);
+        }
+        let wide = self
+            .model
+            .dflash2_chain_window_rows()
+            .saturating_sub(1)
+            .min(remaining);
+        let Some(chain) =
+            self.lookup
+                .chain(&self.history, self.written(), wide.max(tree) + tree + 1)
+        else {
+            return Ok(None);
+        };
+        let most = if self.lookup_streak >= 2 * LOOKUP_STREAK && chain.len() >= wide {
+            wide.max(tree)
+        } else {
+            tree
+        };
+        if chain.len() < most {
+            return Ok(None);
+        }
+        if self.chained.take().is_some() {
+            // The tree drafted behind the last window took its context in.
+            let t = StreamOrDevice::default();
+            let width = self.pending_context_hidden.shape_at(2);
+            self.pending_context_hidden = mlx::ops::indexing::slice_on(
+                &self.pending_context_hidden,
+                [0, 0, 0],
+                [1, 0, width],
+                t,
+            )?;
+        }
+        let mut ids = vec![current_token];
+        ids.extend(&chain[..most]);
+        let ids: Array = (ids.as_slice(), &[1, i32::try_from(most)? + 1][..]).try_into()?;
+        let history_before = self.history.len();
+        Ok(Some(TreeWindow {
+            window_started: Instant::now(),
+            stage_clock: StageClock::start()?,
+            current_token,
+            remaining,
+            common: false,
+            rejecting: false,
+            draws: None,
+            started: None,
+            history_before,
+            start: i32::try_from(history_before - 1)? + self.rope_delta,
+            width: most,
+            reach: vec![1.0; most + 1],
+            confidence: vec![0.0; most],
+            parents: (-1..i32::try_from(most)?).collect(),
+            ids,
+            drafted: Vec::new(),
+            lookup: Some((0, 0)),
+            ahead: chain.len() - most,
+            chain,
+            chain_only: true,
+            token_draws: None,
+            row_uniforms: Vec::new(),
+            uniforms: None,
+            snapshots: Vec::new(),
+        }))
+    }
+
+    /// Whether the window after this one is expected to be a lookup chain
+    /// alone: this one holds a chain up to its last row, the chain's
+    /// occurrence goes on for another window, and the request is copying
+    /// (see [`Self::lookup_window`]). No tree is then drafted behind this
+    /// window's verify; if the next window turns out to need one, it drafts
+    /// it first.
+    fn lookup_goes_on(&self, window: &TreeWindow) -> bool {
+        let most = self.row_tree_nodes();
+        window.lookup.is_some()
+            && window.width == most
+            && window.ahead > most
+            && self.lookup_streak >= LOOKUP_STREAK
     }
 
     /// Settles the window's rows and readies the caches for its verify.
@@ -6893,7 +7034,9 @@ where
         let proposals = mlx::ops::indexing::slice_on(&window.ids, [0, 1], [1, rows_i32], t)?;
         // The path's context rows in order, filled up behind it.
         let mut next = None;
-        if window.remaining > rows {
+        // A chain-only window leaves the draft its context rows to take in
+        // together: the tree after it is drafted when its window starts.
+        if window.remaining > rows && !window.chain_only && !self.lookup_goes_on(window) {
             let parents: Array = (window.parents.as_slice(), &[rows_i32][..]).try_into()?;
             let (kept, anchor, path) = chain::resolve_tree_on(&proposals, &parents, &picked, t)?;
             let context = mlx::ops::indexing::take_on(&context_hidden, &path, 1, t)?;
@@ -7001,6 +7144,8 @@ where
             confidence,
             parents,
             lookup,
+            chain,
+            chain_only,
             token_draws,
             row_uniforms,
             uniforms,
@@ -7163,13 +7308,18 @@ where
         let rollback_started = Instant::now();
         self.model
             .dflash2_commit_tree_on(&mut self.target_cache, &snapshots, &path, t)?;
-        self.pending_context_hidden =
-            if accepted == width && path == (0..rows_i32).collect::<Vec<_>>() {
-                context_hidden
-            } else {
-                let path: Array = (path.as_slice(), &[kept_i32][..]).try_into()?;
-                mlx::ops::indexing::take_on(&context_hidden, &path, 1, t)?
-            };
+        let context = if accepted == width && path == (0..rows_i32).collect::<Vec<_>>() {
+            context_hidden
+        } else {
+            let path: Array = (path.as_slice(), &[kept_i32][..]).try_into()?;
+            mlx::ops::indexing::take_on(&context_hidden, &path, 1, t)?
+        };
+        self.pending_context_hidden = if chain_only {
+            // No draft has taken in the context that was pending.
+            mlx::ops::shape::concatenate_on(&[&self.pending_context_hidden, &context], 1, t)?
+        } else {
+            context
+        };
         if let Some(next) = next {
             let rejected = rows - path.len();
             if certain {
@@ -7223,6 +7373,16 @@ where
         self.note_first_accept(accepted > 0);
         let mut append = kept_proposals;
         append.push(picked[path[accepted] as usize]);
+        if !chain.is_empty() {
+            // The window's tokens are the chain's as far as it reaches, or
+            // the target left it.
+            let compared = append.len().min(chain.len());
+            self.lookup_streak = if append[..compared] == chain[..compared] {
+                self.lookup_streak + compared
+            } else {
+                0
+            };
+        }
         if let Some(stop) = append
             .iter()
             .position(|token| self.request.stop_token_ids.contains(token))
@@ -7266,6 +7426,7 @@ where
                 "window_us": window_us,
                 "shared": shared,
                 "lookup": lookup.map(|(kept, from)| [kept, from]),
+                "chain_only": chain_only,
             })
         });
         self.record_budget_window(width, window_us, DFlash2WindowRole::Exploit);
@@ -7274,7 +7435,8 @@ where
         let steady = self.counters.windows > 1 && !shared;
         // The drafter's rows alone tell of its path probabilities.
         let drafted = lookup.map_or(width, |(kept, _)| kept);
-        if let Some(policy) = self.path_policy.as_mut() {
+        // A chain-only window has none, and not the cost of a drafted one.
+        if let Some(policy) = self.path_policy.as_mut().filter(|_| !chain_only) {
             policy.observe_tree(
                 &confidence[..drafted],
                 &parents[1..=drafted],
@@ -7285,7 +7447,16 @@ where
                 steady,
             );
         }
-        if let Some((kept, from)) = lookup {
+        if chain_only {
+            // The share of the chain's tokens the target took before the
+            // first it did not.
+            let took = if accepted == width {
+                1.0
+            } else {
+                accepted as f64 / (accepted + 1) as f64
+            };
+            self.lookup_trust += 0.25 * (took - self.lookup_trust);
+        } else if let Some((kept, from)) = lookup {
             // The path reached the row the chain hangs from: what it took
             // there, the chain's token or another.
             if let Some(at) = path.iter().position(|&row| row as usize == from) {
@@ -8519,6 +8690,13 @@ fn position_bits(key: u64, position: u64) -> u64 {
     };
     mix(mix(key) ^ position)
 }
+
+/// Tokens of a request's lookup chains the target has to have taken one
+/// after another, a window's worth, for its next window to be a chain alone
+/// with no tree drafted for it.
+const LOOKUP_STREAK: usize = 16;
+/// Most context rows that wait for a draft while windows are chains alone.
+const LOOKUP_PENDING_ROWS: i32 = 512;
 
 /// Streams of a request's key: the noise a window's draft draws its tree
 /// with, the one drafted behind a verify, and its rows' rejection tests.

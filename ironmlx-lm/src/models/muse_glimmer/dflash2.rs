@@ -425,6 +425,14 @@ impl DFlash2Target for MuseGlimmerModel {
         }
     }
 
+    fn dflash2_chain_window_rows(&self) -> usize {
+        if self.tensor_windows() {
+            window::CHAIN_ROWS
+        } else {
+            0
+        }
+    }
+
     fn dflash2_shared_window_rows(&self) -> usize {
         if self.tensor_windows() {
             2 * window::MAX_ROWS
@@ -895,6 +903,40 @@ mod tests {
                 }
                 model.dflash2_commit_tree_on(&mut cache, &before, &path, t)?;
                 at += path.len();
+            }
+            // Chains wider than a tree, the second one kept in part.
+            for (rows, kept) in [(model.dflash2_chain_window_rows(), 20), (17, 17)] {
+                let ids = &tokens[context + at..][..rows];
+                let parents: Vec<i32> = (-1..rows as i32 - 1).collect();
+                let before = snapshot(&cache)?;
+                let started = std::time::Instant::now();
+                let out = model.dflash2_forward_window_on(
+                    None,
+                    &row_of(ids)?,
+                    &parents,
+                    (context + at) as i32,
+                    &mut cache,
+                    &TAPS,
+                    t,
+                )?;
+                let logits = bits(&model.dflash2_project_hidden_on(&out.hidden, t)?)?;
+                let taps = bits(&out.context_hidden)?;
+                eprintln!(
+                    "chain of {rows}: {:.2} ms",
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+                let known = rows.min(64 - at);
+                assert!(
+                    logits[..known * vocab] == expected[at * vocab..][..known * vocab],
+                    "chain of {rows} at {at}"
+                );
+                assert!(
+                    taps[..known * wide] == expected_taps[at * wide..][..known * wide],
+                    "taps of a chain of {rows} at {at}"
+                );
+                let path: Vec<i32> = (0..kept).collect();
+                model.dflash2_commit_tree_on(&mut cache, &before, &path, t)?;
+                at += kept as usize;
             }
         }
         for width in [1, 2, 4, 8, 12, 16].into_iter().filter(|w| *w <= most) {

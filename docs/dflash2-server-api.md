@@ -170,10 +170,13 @@ A request that runs alone, greedy or sampling with a `top_k` of 1–64, also has
 verified, beside the drafter's proposals, the tokens that followed an earlier
 occurrence of its latest ones.
 Text a request repeats from its prompt or its own output, such as code it
-copies or edits, is then accepted up to a whole window at a time: on an M5 Max,
-copying code from a 6,000-token prompt decodes about 40% faster. Greedy output
-and output with a given `seed` are the same with and without it; without a seed
-the tokens are drawn from the same distribution.
+copies or edits, is then accepted up to a whole window at a time. Once a request
+has taken 16 such tokens one after another, its windows hold them alone, up to
+32 tokens a window, and nothing is drafted for them until the output leaves the
+repeated text. On an M5 Max, copying code from a 6,000-token prompt decodes
+about twice as fast as with the drafter alone. Greedy output and output with a
+given `seed` are the same with and without it; without a seed the tokens are
+drawn from the same distribution.
 
 With the M5 profile active, prompt processing also multiplies the MLP weights by
 activations rounded to 8 bits, with one scale per token and 64 inputs. On an M5
